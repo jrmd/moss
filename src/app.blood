@@ -230,6 +230,7 @@ pub struct App {
     ws_label_w: f32 = 0.0
     picker_tab_widths: Vec<f32> = []
     sidebar_tab_widths: [f32; 2] = [0.0, 0.0]
+    sidebar_changes_tab_w: f32 = 0.0
     term_title_w: f32 = 0.0
     settings_scope_widths: [f32; 2] = [0.0, 0.0]
     config_mtime_global: u64 = 0u64
@@ -291,6 +292,27 @@ pub struct App {
     ws_dropdown_open: bool = false
     ws_dropdown_selected: Option<u64> = .None
     ws_dropdown_items: Vec<moss.DropdownItemView> = []
+    // Phase 5: Git source control, commit dock, branch dropdown, inline diff gutter & hunk peek
+    git_repo_root: str = ""
+    git_status: moss.GitRepoStatus = moss.GitRepoStatus {}
+    git_dirty: bool = true
+    git_poll_ticks: u64 = 0u64
+    git_commit_msg: str = ""
+    git_commit_focused: bool = false
+    git_scroll_y: f32 = 0.0
+    git_hover_row: Option<u64> = .None
+    git_branch_dropdown_open: bool = false
+    git_branch_dropdown_selected: Option<u64> = .None
+    git_branch_dropdown_items: Vec<moss.DropdownItemView> = []
+    git_head_paths: Vec<str> = []
+    git_head_texts: Vec<str> = []
+    git_head_found: Vec<bool> = []
+    git_diff_paths: Vec<str> = []
+    git_diff_vers: Vec<u64> = []
+    git_diffs: Vec<moss.FileDiff> = []
+    hunk_peek: Option<moss.HunkPeekView> = .None
+    hunk_peek_path: str = ""
+    hunk_peek_hunk: Option<moss.DiffHunk> = .None
     recent_projects: Vec<str> = []
     recent_projects_file: str = ""
     want_pick_folder: bool = false
@@ -1111,6 +1133,7 @@ pub fn App.close_term_menu(mut app: moss.App) {
 
 pub fn App.open_term_menu(mut app: moss.App) needs { std.sys.Fs } {
     app.ws_dropdown_open = false
+    app.git_branch_dropdown_open = false
     if app.run_tasks_dirty {
         let roots: Vec<str> = if app.project_roots.len() > 0u64 {
             app.project_roots.clone()
@@ -1798,6 +1821,7 @@ pub fn App.build_ws_dropdown(app: moss.App) -> moss.DropdownView needs { std.sys
 
 pub fn App.open_ws_dropdown(mut app: moss.App) needs { std.sys.Env } {
     app.term_menu_open = false
+    app.git_branch_dropdown_open = false
     let dv = app.build_ws_dropdown()
     app.ws_dropdown_items = dv.items.clone()
     app.ws_dropdown_selected = first_selectable_dropdown_idx(app.ws_dropdown_items.view_of())
@@ -1843,7 +1867,7 @@ pub fn App.execute_ws_dropdown_item(mut app: moss.App, idx: u64) needs { std.sys
 
 /// Handles keyboard navigation (`Up`, `Down`, `Enter`, `Escape`) for open dropdown menus,
 /// returning `true` if a dropdown is open (consuming all keys so nothing leaks to editor/PTY).
-pub fn App.handle_dropdown_key(mut app: moss.App, ev: moss.KeyEvent) -> bool needs { std.sys.Fs, std.sys.Env } {
+pub fn App.handle_dropdown_key(mut app: moss.App, ev: moss.KeyEvent) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
     if app.ws_dropdown_open {
         if ev.code == moss.VIM_KEY_ESCAPE {
             app.close_ws_dropdown()
@@ -1858,6 +1882,24 @@ pub fn App.handle_dropdown_key(mut app: moss.App, ev: moss.KeyEvent) -> bool nee
                 app.execute_ws_dropdown_item(si)
             } else {
                 app.close_ws_dropdown()
+            }
+        }
+        return true
+    }
+    if app.git_branch_dropdown_open {
+        if ev.code == moss.VIM_KEY_ESCAPE {
+            app.close_git_branch_dropdown()
+        } else if ev.code == moss.VIM_KEY_DOWN {
+            app.git_branch_dropdown_selected = step_selectable_dropdown_idx(app.git_branch_dropdown_items.view_of(), app.git_branch_dropdown_selected, true)
+            app.dirty_frame = true
+        } else if ev.code == moss.VIM_KEY_UP {
+            app.git_branch_dropdown_selected = step_selectable_dropdown_idx(app.git_branch_dropdown_items.view_of(), app.git_branch_dropdown_selected, false)
+            app.dirty_frame = true
+        } else if ev.code == moss.VIM_KEY_ENTER {
+            if app.git_branch_dropdown_selected is .Some(si) {
+                app.execute_branch_dropdown_item(si)
+            } else {
+                app.close_git_branch_dropdown()
             }
         }
         return true
@@ -1881,6 +1923,582 @@ pub fn App.handle_dropdown_key(mut app: moss.App, ev: moss.KeyEvent) -> bool nee
         return true
     }
     false
+}
+
+// ============================================================================
+// Phase 5: Git Source Control, Branch Dropdown, Diff Cache & Hunk Peek
+// ============================================================================
+
+priv fn git_rel_path_for_app(root: str, abs_path: str) -> str {
+    let rel = std.path.relative(root, abs_path)
+    if rel.is_empty() || rel == "." || rel == ".." || rel.starts_with("../") {
+        if root.starts_with("/private/") && !abs_path.starts_with("/private/") {
+            let alt = std.path.relative(root, "/private$abs_path")
+            if !alt.is_empty() && alt != "." && alt != ".." && !alt.starts_with("../") {
+                return alt
+            }
+        } else if !root.starts_with("/private/") && abs_path.starts_with("/private/") {
+            let alt = std.path.relative("/private$root", abs_path)
+            if !alt.is_empty() && alt != "." && alt != ".." && !alt.starts_with("../") {
+                return alt
+            }
+        }
+        return moss.buf_basename(abs_path)
+    }
+    rel
+}
+
+priv fn git_summary_for_app(app: moss.App) -> str {
+    if !app.git_status.is_repo { return "" }
+    let branch = if app.git_status.branch.len() > 0u64 {
+        app.git_status.branch.clone()
+    } else if app.git_status.detached {
+        "(detached)"
+    } else {
+        "HEAD"
+    }
+    let total = app.git_status.total_changes()
+    if total > 0u64 {
+        "$branch · $total changed"
+    } else {
+        branch
+    }
+}
+
+priv fn App.build_git_sidebar_view(app: moss.App) -> moss.GitSidebarView {
+    moss.GitSidebarView {
+        is_repo: app.git_status.is_repo
+        branch: app.git_status.branch.clone()
+        detached: app.git_status.detached
+        ahead: app.git_status.ahead
+        behind: app.git_status.behind
+        staged: app.git_status.staged.clone()
+        unstaged: app.git_status.unstaged.clone()
+        commit_msg: app.git_commit_msg.clone()
+        commit_focused: app.git_commit_focused
+        hover_row: app.git_hover_row
+        scroll_y: app.git_scroll_y
+    }
+}
+
+/// Clears cached `HEAD` file snapshots, computed line diffs, and any open hunk peek popover.
+pub fn App.invalidate_git_heads(mut app: moss.App) {
+    app.git_head_paths = []
+    app.git_head_texts = []
+    app.git_head_found = []
+    app.git_diff_paths = []
+    app.git_diff_vers = []
+    app.git_diffs = []
+    app.hunk_peek = .None
+    app.hunk_peek_path = ""
+    app.hunk_peek_hunk = .None
+}
+
+priv fn App.clamp_git_scroll(mut app: moss.App) {
+    let layout = app_layout(app)
+    let gv = app.build_git_sidebar_view()
+    let max_s = moss.git_max_scroll_y(layout, gv)
+    if app.git_scroll_y < 0.0 {
+        app.git_scroll_y = 0.0
+    } else if app.git_scroll_y > max_s {
+        app.git_scroll_y = max_s
+    }
+}
+
+/// Detects the repository root for `app.project_root` and refreshes `app.git_status`.
+pub fn App.refresh_git_status(mut app: moss.App) needs { std.sys.Process } {
+    if app.project_root.is_empty() {
+        app.git_repo_root = ""
+        app.git_status = moss.GitRepoStatus {}
+        app.git_dirty = false
+        app.git_scroll_y = 0.0
+        app.git_hover_row = .None
+        app.invalidate_git_heads()
+        return
+    }
+    let root_opt = moss.git_repo_root(app.project_root)
+    if root_opt is .Some(root) {
+        let prev_root = app.git_repo_root.clone()
+        let prev_branch = app.git_status.branch.clone()
+        let prev_detached = app.git_status.detached
+        let st = moss.git_status(root)
+        if root != prev_root || (prev_branch.len() > 0u64 && (st.branch != prev_branch || st.detached != prev_detached)) {
+            app.invalidate_git_heads()
+        }
+        app.git_repo_root = root
+        app.git_status = st
+        app.git_dirty = false
+        app.clamp_git_scroll()
+    } else {
+        app.git_repo_root = ""
+        app.git_status = moss.GitRepoStatus {}
+        app.git_dirty = false
+        app.git_scroll_y = 0.0
+        app.git_hover_row = .None
+        app.invalidate_git_heads()
+    }
+}
+
+priv fn App.ensure_git_head_cached(mut app: moss.App, path: str) -> (bool, str) needs { std.sys.Process } {
+    for i in 0u64..app.git_head_paths.len() {
+        if app.git_head_paths[i] == path {
+            return (app.git_head_found[i], app.git_head_texts[i].clone())
+        }
+    }
+    let head_opt = moss.git_head_file_text(app.git_repo_root, path)
+    let (found, text) = match head_opt {
+        .Some(t) => (true, t)
+        .None => (false, "")
+    }
+    app.git_head_paths.push(path.clone())
+    app.git_head_found.push(found)
+    app.git_head_texts.push(text.clone())
+    (found, text)
+}
+
+priv fn App.store_git_diff_cache(mut app: moss.App, path: str, ver: u64, move diff: moss.FileDiff) {
+    for i in 0u64..app.git_diff_paths.len() {
+        if app.git_diff_paths[i] == path {
+            app.git_diff_vers[i] = ver
+            app.git_diffs[i] = move diff
+            return
+        }
+    }
+    app.git_diff_paths.push(path.clone())
+    app.git_diff_vers.push(ver)
+    app.git_diffs.push(move diff)
+}
+
+/// Ensures `app.git_diffs` holds an up-to-date diff for buffer `bi`, fetching `HEAD` only on cache miss.
+pub fn App.ensure_git_diff_for_buf(mut app: moss.App, bi: u64) needs { std.sys.Process } {
+    if bi >= app.buffers.len() || app.git_repo_root.is_empty() { return }
+    let path = app.buffers[bi].path.clone()
+    if path.is_empty() { return }
+    let ver = app.buffers[bi].edit_version
+    for i in 0u64..app.git_diff_paths.len() {
+        if app.git_diff_paths[i] == path && app.git_diff_vers[i] == ver {
+            return
+        }
+    }
+    let (found, head_text) = app.ensure_git_head_cached(path)
+    let diff = if found {
+        moss.compute_file_diff(head_text, app.buffers[bi].to_text())
+    } else {
+        moss.FileDiff {}
+    }
+    app.store_git_diff_cache(path, ver, move diff)
+}
+
+/// Pure cache-only recomputation of a buffer's inline diff against an already-cached `HEAD` snapshot.
+priv fn App.recompute_git_diff_from_cache(mut app: moss.App, bi: u64) {
+    if bi >= app.buffers.len() { return }
+    let path = app.buffers[bi].path.clone()
+    if path.is_empty() { return }
+    for i in 0u64..app.git_head_paths.len() {
+        if app.git_head_paths[i] == path {
+            let diff = if app.git_head_found[i] {
+                moss.compute_file_diff(app.git_head_texts[i], app.buffers[bi].to_text())
+            } else {
+                moss.FileDiff {}
+            }
+            app.store_git_diff_cache(path, app.buffers[bi].edit_version, move diff)
+            return
+        }
+    }
+}
+
+/// Pure cache read returning the latest computed [[moss.FileDiff]] for `path`, if cached.
+pub fn App.git_diff_for_path(app: moss.App, path: str) -> Option<moss.FileDiff> {
+    if path.is_empty() { return .None }
+    for i in 0u64..app.git_diff_paths.len() {
+        if app.git_diff_paths[i] == path {
+            return .Some(app.git_diffs[i].clone())
+        }
+    }
+    .None
+}
+
+priv fn App.set_buffer_text_preserve_cursor(mut app: moss.App, bi: u64, new_text: str, mark_dirty: bool) {
+    if bi >= app.buffers.len() { return }
+    app.buffers[bi].lines = moss.split_lines_preserve_empty(new_text)
+    app.buffers[bi].edit_version += 1u64
+    app.buffers[bi].dirty = mark_dirty
+    app.buffers[bi].selection_anchor = .None
+    app.buffers[bi].clear_extra_cursors()
+    let clamped = app.buffers[bi].clamp_pos(app.buffers[bi].cursor)
+    app.buffers[bi].cursor = clamped
+    app.buffers[bi].preferred_col = clamped.col
+    app.ensure_cache(bi)
+    app.recompute_git_diff_from_cache(bi)
+}
+
+priv fn App.reload_open_buffer_from_disk(mut app: moss.App, abs_path: str) needs { std.sys.Fs } {
+    let norm = std.path.normalize(abs_path)
+    for i in 0u64..app.buffers.len() {
+        if std.path.normalize(app.buffers[i].path) == norm {
+            let text_opt: Option<str> = try {
+                .Some(moss.read_file_text(app.buffers[i].path)?)
+            } catch {
+                std.sys.IoError { .. } => .None
+                std.Malformed { .. } => .None
+            }
+            if text_opt is .Some(disk_text) {
+                app.set_buffer_text_preserve_cursor(i, disk_text, false)
+            }
+        }
+    }
+}
+
+pub fn App.close_git_branch_dropdown(mut app: moss.App) {
+    app.git_branch_dropdown_open = false
+    app.git_branch_dropdown_selected = .None
+    app.dirty_frame = true
+}
+
+pub fn App.open_git_branch_dropdown(mut app: moss.App) needs { std.sys.Process } {
+    if app.git_repo_root.is_empty() { return }
+    app.ws_dropdown_open = false
+    app.term_menu_open = false
+    app.ctx_menu_active = false
+    let branches = moss.git_list_branches(app.git_repo_root)
+    let items: Vec<moss.DropdownItemView> = []
+    items.push(moss.DropdownItemView { label: "BRANCHES", is_header: true })
+    for i in 0u64..branches.len() {
+        let (bname, is_cur) = branches[i]
+        let det = if is_cur && app.git_status.ahead > 0u64 {
+            "↑${app.git_status.ahead}"
+        } else {
+            ""
+        }
+        items.push(moss.DropdownItemView {
+            id: "branch:$bname"
+            label: bname.clone()
+            detail: det
+            icon: "arrow.triangle.branch"
+            active: is_cur
+        })
+    }
+    items.push(moss.DropdownItemView { is_sep: true })
+    items.push(moss.DropdownItemView { id: "git:new_branch", label: "New Branch…", icon: "plus" })
+    app.git_branch_dropdown_items = items
+    app.git_branch_dropdown_selected = first_selectable_dropdown_idx(app.git_branch_dropdown_items.view_of())
+    app.git_branch_dropdown_open = true
+    app.dirty_frame = true
+}
+
+priv fn App.build_branch_dropdown_view(app: moss.App, layout: moss.EditorLayout) -> Option<moss.DropdownView> {
+    if !app.git_branch_dropdown_open || app.git_branch_dropdown_items.len() == 0u64 {
+        return .None
+    }
+    let br = moss.git_branch_btn_rect(layout)
+    let ax = if br.w > 0.0 { br.x } else { layout.sidebar.x + 10.0 }
+    let ay = if br.h > 0.0 { br.bottom() + 4.0 } else { layout.sidebar.bottom() - 8.0 }
+    let top_y = if br.h > 0.0 { br.y } else { layout.sidebar.bottom() - 36.0 }
+    .Some(moss.DropdownView {
+        anchor_x: ax
+        anchor_y: ay
+        anchor_top_y: top_y
+        width: 240.0
+        align_right: false
+        items: app.git_branch_dropdown_items.clone()
+        selected_idx: app.git_branch_dropdown_selected
+    })
+}
+
+pub fn App.execute_branch_dropdown_item(mut app: moss.App, idx: u64) needs { std.sys.Process } {
+    if idx >= app.git_branch_dropdown_items.len() {
+        app.close_git_branch_dropdown()
+        return
+    }
+    let id = app.git_branch_dropdown_items[idx].id.clone()
+    app.close_git_branch_dropdown()
+    if id == "git:new_branch" {
+        app.git_commit_focused = false
+        app.start_file_prompt("new_branch", app.git_repo_root.clone(), "", "")
+    } else if id.starts_with("branch:") {
+        let bname = moss.str_slice(id, 7u64, id.len())
+        let res = moss.git_checkout_branch(app.git_repo_root, bname)
+        if res.ok {
+            app.invalidate_git_heads()
+            app.refresh_git_status()
+            app.status_msg = if res.message.len() > 0u64 { res.message } else { "Switched to $bname" }
+            app.status_is_err = false
+        } else {
+            app.status_msg = res.message
+            app.status_is_err = true
+        }
+        app.dirty_frame = true
+    }
+}
+
+priv fn App.perform_git_commit(mut app: moss.App) -> bool needs { std.sys.Process } {
+    if app.git_repo_root.is_empty() {
+        app.status_msg = "Not a git repository"
+        app.status_is_err = true
+        app.dirty_frame = true
+        return false
+    }
+    let msg = app.git_commit_msg.trim()
+    if msg.is_empty() {
+        app.status_msg = "Commit message is empty"
+        app.status_is_err = true
+        app.dirty_frame = true
+        return false
+    }
+    if app.git_status.staged.len() == 0u64 {
+        app.status_msg = "No staged changes to commit"
+        app.status_is_err = true
+        app.dirty_frame = true
+        return false
+    }
+    let res = moss.git_commit(app.git_repo_root, msg)
+    if res.ok {
+        app.git_commit_msg = ""
+        app.invalidate_git_heads()
+        app.refresh_git_status()
+        app.status_msg = "Committed: $msg"
+        app.status_is_err = false
+    } else {
+        app.status_msg = res.message
+        app.status_is_err = true
+    }
+    app.dirty_frame = true
+    res.ok
+}
+
+priv fn App.perform_git_pull(mut app: moss.App) needs { std.sys.Process } {
+    if app.git_repo_root.is_empty() { return }
+    let res = moss.git_pull(app.git_repo_root)
+    if res.ok {
+        app.invalidate_git_heads()
+        app.refresh_git_status()
+        app.status_msg = if res.message.len() > 0u64 { res.message } else { "Pulled latest changes" }
+        app.status_is_err = false
+    } else {
+        app.status_msg = res.message
+        app.status_is_err = true
+    }
+    app.dirty_frame = true
+}
+
+priv fn App.perform_git_push(mut app: moss.App) needs { std.sys.Process } {
+    if app.git_repo_root.is_empty() { return }
+    let res = moss.git_push(app.git_repo_root)
+    if res.ok {
+        app.refresh_git_status()
+        app.status_msg = if res.message.len() > 0u64 { res.message } else { "Pushed changes" }
+        app.status_is_err = false
+    } else {
+        app.status_msg = res.message
+        app.status_is_err = true
+    }
+    app.dirty_frame = true
+}
+
+pub fn App.stage_active_file(mut app: moss.App) -> bool needs { std.sys.Process } {
+    if app.git_repo_root.is_empty() || app.active_buf >= app.buffers.len() { return false }
+    let path = app.buffers[app.active_buf].path.clone()
+    if path.is_empty() {
+        app.status_msg = "Save file before staging"
+        app.status_is_err = true
+        app.dirty_frame = true
+        return false
+    }
+    let rel = git_rel_path_for_app(app.git_repo_root, path)
+    let res = moss.git_stage_file(app.git_repo_root, rel)
+    if res.ok {
+        app.refresh_git_status()
+        app.status_msg = if res.message.len() > 0u64 { res.message } else { "Staged $rel" }
+        app.status_is_err = false
+    } else {
+        app.status_msg = res.message
+        app.status_is_err = true
+    }
+    app.dirty_frame = true
+    res.ok
+}
+
+/// Handles keyboard input while the Git Commit Dock input box is focused.
+/// Returns `true` whenever focus was held (consuming all keys so nothing leaks to editor/PTY).
+pub fn App.handle_git_commit_key(mut app: moss.App, ev: moss.KeyEvent) -> bool needs { std.sys.Process } {
+    if !app.git_commit_focused { return false }
+    if ev.code == moss.VIM_KEY_ESCAPE {
+        app.git_commit_focused = false
+        app.dirty_frame = true
+        return true
+    }
+    if ev.code == moss.VIM_KEY_BACKSPACE {
+        if app.git_commit_msg.len() > 0u64 {
+            let cut = moss.prev_char_col(app.git_commit_msg, app.git_commit_msg.len())
+            app.git_commit_msg = moss.str_slice(app.git_commit_msg, 0u64, cut)
+            app.dirty_frame = true
+        }
+        return true
+    }
+    if ev.code == moss.VIM_KEY_ENTER {
+        let _ = app.perform_git_commit()
+        return true
+    }
+    if !ev.mods.ctrl && !ev.mods.super && !ev.mods.alt && ev.text.len() > 0u64 {
+        let b0 = ev.text.byte(0u64)
+        if b0 >= 32u8 && b0 != 127u8 {
+            app.git_commit_msg.push(ev.text)
+            app.dirty_frame = true
+        }
+    }
+    true
+}
+
+pub fn App.close_hunk_peek(mut app: moss.App) {
+    app.hunk_peek = .None
+    app.hunk_peek_path = ""
+    app.hunk_peek_hunk = .None
+    app.dirty_frame = true
+}
+
+priv fn App.hunk_index_of(diff: moss.FileDiff, target: moss.DiffHunk) -> u64 {
+    for i in 0u64..diff.hunks.len() {
+        let h = diff.hunks[i]
+        if h.old_start == target.old_start && h.new_start == target.new_start {
+            return i
+        }
+    }
+    0u64
+}
+
+/// Opens the floating hunk-peek card for 0-based `line` inside the given pane rects.
+pub fn App.open_hunk_peek_for_line(
+    mut app: moss.App,
+    pane_rect: moss.Rect,
+    code_rect: moss.Rect,
+    line: u64,
+) -> bool {
+    if app.active_buf >= app.buffers.len() { return false }
+    let path = app.buffers[app.active_buf].path.clone()
+    let .Some(diff) = app.git_diff_for_path(path) else { return false }
+    let .Some(hunk) = moss.hunk_at_line(diff, line) else { return false }
+    let hidx = App.hunk_index_of(diff, hunk)
+    let m = app.metrics()
+    let vis_row = if line >= app.scroll_line { line - app.scroll_line } else { 0u64 }
+    let ax = pane_rect.x + 48.0
+    let ay = code_rect.y + 20.0 + (vis_row + 1u64).to_f32() * m.line_h + 4.0
+    app.hunk_peek = .Some(moss.HunkPeekView {
+        line
+        header: hunk.header.clone()
+        removed: hunk.removed.clone()
+        added: hunk.added.clone()
+        hunk_idx: hidx
+        hunk_total: diff.hunks.len()
+        anchor_x: ax
+        anchor_y: ay
+    })
+    app.hunk_peek_path = path
+    app.hunk_peek_hunk = .Some(hunk)
+    app.dirty_frame = true
+    true
+}
+
+/// Toggles the hunk-peek popover for the active buffer's cursor line.
+pub fn App.peek_hunk_at_cursor(mut app: moss.App) -> bool {
+    if app.active_buf >= app.buffers.len() { return false }
+    let path = app.buffers[app.active_buf].path.clone()
+    let cur_line = app.buffers[app.active_buf].cursor.line
+    if app.hunk_peek is .Some(hp) && app.hunk_peek_path == path && hp.line == cur_line {
+        app.close_hunk_peek()
+        return true
+    }
+    let (pane_rect, code_rect) = app.active_editor_pane_and_code_rects()
+    let ok = app.open_hunk_peek_for_line(pane_rect, code_rect, cur_line)
+    if !ok {
+        app.status_msg = "No diff hunk at cursor"
+        app.status_is_err = false
+        app.dirty_frame = true
+    }
+    ok
+}
+
+priv fn App.revert_specific_hunk(mut app: moss.App, hunk: moss.DiffHunk) -> bool {
+    if app.active_buf >= app.buffers.len() { return false }
+    let bi = app.active_buf
+    let updated = moss.revert_hunk_in_text(app.buffers[bi].to_text(), hunk)
+    app.set_buffer_text_preserve_cursor(bi, updated, true)
+    app.close_hunk_peek()
+    app.status_msg = "Reverted hunk"
+    app.status_is_err = false
+    app.dirty_frame = true
+    true
+}
+
+/// Reverts the diff hunk covering the active buffer's cursor line.
+pub fn App.revert_hunk_at_cursor(mut app: moss.App) -> bool {
+    if app.active_buf >= app.buffers.len() { return false }
+    let bi = app.active_buf
+    let .Some(diff) = app.git_diff_for_path(app.buffers[bi].path) else {
+        app.status_msg = "No diff hunk at cursor"
+        app.status_is_err = false
+        app.dirty_frame = true
+        return false
+    }
+    let cur_line = app.buffers[bi].cursor.line
+    let .Some(hunk) = moss.hunk_at_line(diff, cur_line) else {
+        app.status_msg = "No diff hunk at cursor"
+        app.status_is_err = false
+        app.dirty_frame = true
+        return false
+    }
+    app.revert_specific_hunk(hunk)
+}
+
+/// Jumps the active buffer's cursor to the next or previous diff hunk, wrapping around.
+pub fn App.jump_hunk(mut app: moss.App, fwd: bool) {
+    if app.active_buf >= app.buffers.len() { return }
+    let bi = app.active_buf
+    let .Some(diff) = app.git_diff_for_path(app.buffers[bi].path) else {
+        app.status_msg = "No diff hunks"
+        app.status_is_err = false
+        app.dirty_frame = true
+        return
+    }
+    if diff.hunks.len() == 0u64 {
+        app.status_msg = "No diff hunks"
+        app.status_is_err = false
+        app.dirty_frame = true
+        return
+    }
+    let cur_line = app.buffers[bi].cursor.line
+    let target_line = diff.hunks[0u64].new_start
+    if fwd {
+        let found = false
+        for i in 0u64..diff.hunks.len() {
+            if diff.hunks[i].new_start > cur_line {
+                target_line = diff.hunks[i].new_start
+                found = true
+                break
+            }
+        }
+        if !found {
+            target_line = diff.hunks[0u64].new_start
+        }
+    } else {
+        let found = false
+        let i = diff.hunks.len()
+        while i > 0u64 {
+            i -= 1u64
+            if diff.hunks[i].new_start < cur_line {
+                target_line = diff.hunks[i].new_start
+                found = true
+                break
+            }
+        }
+        if !found {
+            target_line = diff.hunks[diff.hunks.len() - 1u64].new_start
+        }
+    }
+    let pos = app.buffers[bi].clamp_pos(moss.Pos.new(target_line, 0u64))
+    app.buffers[bi].cursor = pos
+    app.buffers[bi].preferred_col = 0u64
+    app.ensure_scroll_visible()
+    app.dirty_frame = true
 }
 
 // --- MOSS-17: Safe SaveAs, Soft-Wrap Click Hit Testing, Sidebar Keyboard Nav ---
@@ -1942,6 +2560,8 @@ pub fn App.save_active_as(mut app: moss.App, raw_target: str) -> bool needs { st
         }
         app.lsp_saved_paths.push(dest.clone())
         app.ws_todos_dirty = true
+        app.git_dirty = true
+        app.recompute_git_diff_from_cache(bi)
         app.refresh_tree()
         app.status_msg = "Saved as ${moss.buf_basename(dest)}"
         app.status_is_err = false
@@ -2691,7 +3311,7 @@ priv fn cmd_suggestions_for(query: str) -> Vec<moss.PopupItemView> {
     let q = std.text.ascii_lower_str(query.trim())
     let names: Vec<str> = [
         "w", "wa", "q", "q!", "qa", "wq", "e ", "b", "bn", "bp", "bd",
-        "vs", "sp", "term", "run", "newwin", "open-folder",
+        "vs", "sp", "term", "run", "newwin", "open-folder", "git", "gs", "commit",
         "project", "project add ", "project rm ", "folder add ", "folder rm ",
         "theme", "config", "todos", "setf ", "eol ", "retab", "retab!",
         "set et", "set noet", "set ts=4", "relnum", "wrap", "noh", "lsp restart",
@@ -2701,7 +3321,8 @@ priv fn cmd_suggestions_for(query: str) -> Vec<moss.PopupItemView> {
         "Save and quit", "Open file by path", "Switch buffer", "Next buffer", "Previous buffer",
         "Close buffer", "Split editor vertically", "Split editor horizontally",
         "Toggle or open terminal drawer", "Run project task", "Open new window",
-        "Open folder picker", "Switch project", "Add project folder", "Remove project",
+        "Open folder picker", "Toggle Git changes panel", "Toggle Git changes panel",
+        "Focus Git commit message", "Switch project", "Add project folder", "Remove project",
         "Add folder to project", "Remove folder from project", "Color theme picker",
         "Open Settings", "Jump to TODO/FIXME/NOTE comments", "Set file language", "Set line ending (lf/crlf)",
         "Convert indent to spaces", "Convert indent to tabs", "Use spaces for indent",
@@ -3155,7 +3776,7 @@ priv fn App.start_file_prompt(mut app: moss.App, mode: str, dir: str, src: str, 
     app.dirty_frame = true
 }
 
-priv fn App.submit_file_prompt(mut app: moss.App) needs { std.sys.Fs } {
+priv fn App.submit_file_prompt(mut app: moss.App) needs { std.sys.Fs, std.sys.Process } {
     let mode = app.file_prompt_mode.clone()
     let dir = app.file_prompt_dir.clone()
     let src = app.file_prompt_src.clone()
@@ -3219,12 +3840,25 @@ priv fn App.submit_file_prompt(mut app: moss.App) needs { std.sys.Fs } {
                 app.status_is_err = true
             }
         }
+    } else if mode == "new_branch" {
+        if app.git_repo_root.len() > 0u64 {
+            let res = moss.git_create_branch(app.git_repo_root, entered)
+            if res.ok {
+                app.invalidate_git_heads()
+                app.refresh_git_status()
+                app.status_msg = if res.message.len() > 0u64 { res.message } else { "Created branch $entered" }
+                app.status_is_err = false
+            } else {
+                app.status_msg = res.message
+                app.status_is_err = true
+            }
+        }
     }
     app.dirty_frame = true
 }
 
 /// Executes a context menu item by index. Returns optional clipboard action (`"clip:<txt>"` or `"__paste__"`).
-pub fn App.exec_ctx_menu_row(mut app: moss.App, idx: u64) -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+pub fn App.exec_ctx_menu_row(mut app: moss.App, idx: u64) -> Option<str> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
     if idx >= app.ctx_menu_ids.len() { app.close_ctx_menu(); return .None }
     let id = app.ctx_menu_ids[idx].clone()
     let path = app.ctx_menu_path.clone()
@@ -3455,7 +4089,7 @@ pub fn App.handle_sidebar_drag_start(mut app: moss.App, px: f32, py: f32) -> boo
     let layout = moss.compute_layout(m, app.is_cmd_bar_visible(), active_line_count(app))
     if !layout.sidebar.contains(px, py) { return false }
     if app.sidebar_tab != 0u64 { return false }
-    if moss.hit_sidebar_tab_for(layout, px, py, app.sidebar_tab_widths, 0u64) is .Some(_) { return false }
+    if moss.hit_sidebar_tab_3(layout, px, py, app.sidebar_tab_widths, app.sidebar_changes_tab_w, 0u64, app.git_status.total_changes()) is .Some(_) { return false }
     if moss.hit_sidebar_add_folder(layout, px, py) { return false }
     if moss.hit_sidebar_new_file(layout, px, py) {
         return false
@@ -3519,7 +4153,7 @@ pub fn App.handle_sidebar_drag_move(mut app: moss.App, px: f32, py: f32) {
     app.dirty_frame = true
 }
 
-pub fn App.handle_sidebar_drag_end(mut app: moss.App, px: f32, py: f32) needs { std.sys.Fs, std.sys.Env } {
+pub fn App.handle_sidebar_drag_end(mut app: moss.App, px: f32, py: f32) needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
     if app.drag_src_path.is_empty() { return }
     if !app.drag_active {
         let sx = app.drag_start_x
@@ -3613,6 +4247,8 @@ pub fn App.open_file_at(mut app: moss.App, raw_path: str, goto_line: u64, goto_c
         app.tree_scroll_y = 0.0
         app.all_files = collect_all_files(app.tree)
         app.run_tasks_dirty = true
+        app.git_dirty = true
+        app.invalidate_git_heads()
         app.ws_index.index_dir(path)
         app.show_sidebar = true
         app.record_recent_dir(path)
@@ -3766,6 +4402,8 @@ pub fn App.save_active(mut app: moss.App) -> bool needs { std.sys.Fs } {
             app.want_lint_on_save = true
         }
         app.ws_todos_dirty = true
+        app.git_dirty = true
+        app.recompute_git_diff_from_cache(app.active_buf)
         app.refresh_tree()
         app.dirty_frame = true
         true
@@ -3792,7 +4430,7 @@ pub fn App.clamp_tree_scroll(mut app: moss.App) {
 
 /// Routes a click inside the sidebar (new-file button, folder toggle, or file open)
 /// using the exact row height and offsets shared with `draw_sidebar`.
-pub fn App.handle_sidebar_click(mut app: moss.App, px: f32, py: f32) -> bool needs { std.sys.Fs, std.sys.Env } {
+pub fn App.handle_sidebar_click(mut app: moss.App, px: f32, py: f32) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
     let m = app.metrics()
     let layout = moss.compute_layout(m, app.is_cmd_bar_visible(), active_line_count(app))
     if !layout.sidebar.contains(px, py) { return false }
@@ -3800,12 +4438,106 @@ pub fn App.handle_sidebar_click(mut app: moss.App, px: f32, py: f32) -> bool nee
         let (_, _, tc) = merged_todos_for_app(app)
         tc[0u64] + tc[1u64] + tc[2u64] + tc[3u64]
     } else { 0u64 }
-    if moss.hit_sidebar_tab_for(layout, px, py, app.sidebar_tab_widths, sb_todo_total) is .Some(tab_i) {
+    if moss.hit_sidebar_tab_3(layout, px, py, app.sidebar_tab_widths, app.sidebar_changes_tab_w, sb_todo_total, app.git_status.total_changes()) is .Some(tab_i) {
+        if tab_i != 2u64 {
+            app.git_commit_focused = false
+            app.close_git_branch_dropdown()
+        }
         app.sidebar_tab = tab_i
         app.term_focused = false
         if tab_i == 1u64 {
             app.ensure_ws_todos()
+        } else if tab_i == 2u64 {
+            app.refresh_git_status()
         }
+        app.dirty_frame = true
+        return true
+    }
+    if app.sidebar_tab == 2u64 {
+        app.term_focused = false
+        if app.git_status.is_repo {
+            if moss.git_commit_input_rect(layout).contains(px, py) {
+                app.git_commit_focused = true
+                app.sidebar_focused = false
+                app.close_git_branch_dropdown()
+                app.dirty_frame = true
+                return true
+            }
+            if moss.git_branch_btn_rect(layout).contains(px, py) {
+                app.git_commit_focused = false
+                app.sidebar_focused = false
+                if app.git_branch_dropdown_open {
+                    app.close_git_branch_dropdown()
+                } else {
+                    app.open_git_branch_dropdown()
+                }
+                return true
+            }
+            if moss.git_commit_btn_rect(layout).contains(px, py) {
+                app.sidebar_focused = false
+                let _ = app.perform_git_commit()
+                return true
+            }
+            if moss.git_pull_btn_rect(layout).contains(px, py) {
+                app.git_commit_focused = false
+                app.sidebar_focused = false
+                app.perform_git_pull()
+                return true
+            }
+            if moss.git_push_btn_rect(layout).contains(px, py) {
+                app.git_commit_focused = false
+                app.sidebar_focused = false
+                app.perform_git_push()
+                return true
+            }
+            let gv = app.build_git_sidebar_view()
+            if moss.hit_git_row(layout, gv, px, py) is .Some((is_staged, ridx, action)) {
+                app.git_commit_focused = false
+                app.close_git_branch_dropdown()
+                let entry_opt: Option<moss.GitChangeEntry> = if is_staged && ridx < app.git_status.staged.len() {
+                    .Some(app.git_status.staged[ridx].clone())
+                } else if !is_staged && ridx < app.git_status.unstaged.len() {
+                    .Some(app.git_status.unstaged[ridx].clone())
+                } else {
+                    .None
+                }
+                if entry_opt is .Some(entry) {
+                    if action == "open" {
+                        app.sidebar_focused = false
+                        app.open_file_at(entry.path, 0u64, 0u64)
+                    } else if action == "stage" {
+                        let res = moss.git_stage_file(app.git_repo_root, entry.rel_path)
+                        app.status_msg = if res.ok {
+                            if res.message.len() > 0u64 { res.message } else { "Staged ${entry.rel_path}" }
+                        } else { res.message }
+                        app.status_is_err = !res.ok
+                        app.refresh_git_status()
+                    } else if action == "unstage" {
+                        let res = moss.git_unstage_file(app.git_repo_root, entry.rel_path)
+                        app.status_msg = if res.ok {
+                            if res.message.len() > 0u64 { res.message } else { "Unstaged ${entry.rel_path}" }
+                        } else { res.message }
+                        app.status_is_err = !res.ok
+                        app.refresh_git_status()
+                    } else if action == "discard" {
+                        let res = moss.git_discard_file(app.git_repo_root, entry.rel_path)
+                        if res.ok {
+                            app.reload_open_buffer_from_disk(entry.path)
+                            app.invalidate_git_heads()
+                            app.status_msg = "Discarded changes in ${moss.buf_basename(entry.path)}"
+                            app.status_is_err = false
+                        } else {
+                            app.status_msg = res.message
+                            app.status_is_err = true
+                        }
+                        app.refresh_git_status()
+                    }
+                    app.dirty_frame = true
+                }
+                return true
+            }
+        }
+        app.git_commit_focused = false
         app.dirty_frame = true
         return true
     }
@@ -4174,6 +4906,9 @@ pub fn App.handle_scroll(mut app: moss.App, raw_dx: i32, raw_dy: i32, mods: u32)
             app.todo_scroll_y += if precise { dy } else { dy * 1.5 }
             if app.todo_scroll_y < 0.0 { app.todo_scroll_y = 0.0 }
             else if app.todo_scroll_y > max_s { app.todo_scroll_y = max_s }
+        } else if app.sidebar_tab == 2u64 {
+            app.git_scroll_y += if precise { dy } else { dy * 1.5 }
+            app.clamp_git_scroll()
         } else {
             app.tree_scroll_y += if precise { dy } else { dy * 1.5 }
             app.clamp_tree_scroll()
@@ -4515,6 +5250,8 @@ pub fn App.open_settings(mut app: moss.App) {
     app.term_focused = false
     app.sidebar_focused = false
     app.ws_dropdown_open = false
+    app.git_branch_dropdown_open = false
+    app.git_commit_focused = false
     app.term_menu_open = false
     app.ctx_menu_active = false
     app.lsp_popover_open = false
@@ -4852,6 +5589,8 @@ pub fn App.open_picker(mut app: moss.App, kind: moss.PickerKind) needs { std.sys
     app.comp_active = false
     app.hover_active = false
     app.ws_dropdown_open = false
+    app.git_branch_dropdown_open = false
+    app.git_commit_focused = false
     app.term_menu_open = false
     app.ctx_menu_active = false
     app.lsp_popover_open = false
@@ -5300,7 +6039,7 @@ pub fn App.refresh_picker_items(mut app: moss.App) needs { std.sys.Fs, std.sys.E
     }
 }
 
-pub fn App.accept_picker(mut app: moss.App) needs { std.sys.Fs, std.sys.Env } {
+pub fn App.accept_picker(mut app: moss.App) needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
     if !app.picker_active || app.picker_paths.len() == 0u64 {
         app.close_picker()
         return
@@ -5497,7 +6236,7 @@ priv fn picker_kind_for_tab(idx: u64) -> moss.PickerKind {
 }
 
 /// Handles a `KeyEvent` while the centered fuzzy picker is open.
-pub fn App.handle_picker_key(mut app: moss.App, ev: moss.KeyEvent) needs { std.sys.Fs, std.sys.Env } {
+pub fn App.handle_picker_key(mut app: moss.App, ev: moss.KeyEvent) needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
     if ev.code == moss.VIM_KEY_ESCAPE || (ev.mods.ctrl && ev.text == "c") {
         app.close_picker()
         return
@@ -5633,7 +6372,7 @@ priv fn App.close_buffer_at(mut app: moss.App, idx: u64, force: bool) {
 }
 
 /// Executes one `EditorAction` emitted by `vim.handle_key`. Returns optional clipboard write text.
-pub fn App.apply_action(mut app: moss.App, action: moss.EditorAction) -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+pub fn App.apply_action(mut app: moss.App, action: moss.EditorAction) -> Option<str> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
     match action {
         .None => ()
         .Redraw => app.dirty_frame = true
@@ -5778,9 +6517,36 @@ pub fn App.apply_action(mut app: moss.App, action: moss.EditorAction) -> Option<
         .TodoPicker => app.open_picker(.Todos)
         .ToggleTodos => {
             app.show_sidebar = true
+            app.git_commit_focused = false
+            app.close_git_branch_dropdown()
             app.sidebar_tab = if app.sidebar_tab == 1u64 { 0u64 } else { 1u64 }
             if app.sidebar_tab == 1u64 { app.ensure_ws_todos() }
         }
+        .ToggleGit => {
+            app.show_sidebar = true
+            app.close_git_branch_dropdown()
+            if app.sidebar_tab == 2u64 {
+                app.sidebar_tab = 0u64
+                app.git_commit_focused = false
+            } else {
+                app.sidebar_tab = 2u64
+                app.refresh_git_status()
+            }
+        }
+        .GitCommit => {
+            app.show_sidebar = true
+            app.sidebar_tab = 2u64
+            app.term_focused = false
+            app.sidebar_focused = false
+            app.close_git_branch_dropdown()
+            app.refresh_git_status()
+            app.git_commit_focused = true
+        }
+        .NextHunk => app.jump_hunk(true)
+        .PrevHunk => app.jump_hunk(false)
+        .PeekHunk => { let _ = app.peek_hunk_at_cursor() }
+        .RevertHunk => { let _ = app.revert_hunk_at_cursor() }
+        .StageFile => { let _ = app.stage_active_file() }
         .LineDiag => {
             if app.active_buf < app.buffers.len() {
                 let cur_line = app.buffers[app.active_buf].cursor.line
@@ -6103,7 +6869,7 @@ priv fn App.jump_diag(mut app: moss.App, forward: bool) {
 }
 
 /// Processes an editor `KeyEvent` through completion interceptors and `vim.handle_key`.
-pub fn App.handle_editor_key(mut app: moss.App, ev: moss.KeyEvent) -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+pub fn App.handle_editor_key(mut app: moss.App, ev: moss.KeyEvent) -> Option<str> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
     if app.install_sheet is .Some(_) {
         if ev.code == moss.VIM_KEY_ESCAPE {
             app.install_sheet = .None
@@ -6119,6 +6885,13 @@ pub fn App.handle_editor_key(mut app: moss.App, ev: moss.KeyEvent) -> Option<str
         return .None
     }
     if app.handle_dropdown_key(ev) {
+        return .None
+    }
+    if app.handle_git_commit_key(ev) {
+        return .None
+    }
+    if app.hunk_peek is .Some(_) && ev.code == moss.VIM_KEY_ESCAPE {
+        app.close_hunk_peek()
         return .None
     }
     if app.ctx_menu_active && ev.code == moss.VIM_KEY_ESCAPE {
@@ -6251,6 +7024,7 @@ pub fn App.handle_editor_key(mut app: moss.App, ev: moss.KeyEvent) -> Option<str
     }
     if bi < app.buffers.len() && app.buffers[bi].edit_version != before_ver {
         app.ensure_cache(bi)
+        app.recompute_git_diff_from_cache(bi)
         if app.buffers[bi].lang_hint == "blood" {
             app.ws_index.index_file(app.buffers[bi].path, app.buffers[bi].to_text())
             if app.vim.mode == moss.EditorMode.Insert {
@@ -6371,6 +7145,7 @@ priv fn active_meta_status(app: moss.App) -> moss.StatusView {
     }
     let (_, _, st_counts) = merged_todos_for_app(app)
     moss.StatusView {
+        mode: if app.term_focused { moss.EditorMode.Terminal } else { app.vim.mode }
         lang: lang_label(lang)
         indent_label
         line_ending
@@ -6383,6 +7158,8 @@ priv fn active_meta_status(app: moss.App) -> moss.StatusView {
         todo_count: st_counts[1u64]
         todo_hack: st_counts[2u64]
         todo_note: st_counts[3u64]
+        git_summary: git_summary_for_app(app)
+        vim_mode: app.cfg.vim_mode
     }
 }
 
@@ -6398,6 +7175,7 @@ priv fn build_code_line_views(
     if bi >= app.buffers.len() { return out }
     app.ensure_cache(bi)
     let b = app.buffers[bi]
+    let git_diff_opt = app.git_diff_for_path(b.path)
     let start = scroll_line
     let end = if start + vis < b.line_count() { start + vis } else { b.line_count() }
 
@@ -6482,6 +7260,10 @@ priv fn build_code_line_views(
         let line_hints: Vec<moss.InlayHint> = if app.cfg.inlay_hints {
             app_inlay_hints_for_line(app, b.path, ln)
         } else { [] }
+        let line_git_mark: Option<moss.DiffMarkKind> = match git_diff_opt {
+            .Some(ref_diff) => moss.mark_for_line(ref_diff.marks.view_of(), ln)
+            .None => .None
+        }
         out.push(moss.CodeLineView {
             line_num: ln
             text
@@ -6495,6 +7277,7 @@ priv fn build_code_line_views(
             diag_ranges: move diags
             tag_hits: move line_tags
             inlay_hints: move line_hints
+            git_mark: line_git_mark
         })
     }
     move out
@@ -6589,8 +7372,7 @@ pub fn render_app_frame(mut app: moss.App, win_w: f32, win_h: f32) -> moss.DrawL
         else { ":" }
     let rel_label = relative_display_path(app.project_root, active_path)
     let file_label = if rel_label.len() > 0u64 { rel_label } else { "untitled" }
-    let dirty_n = dirty_buffer_count(app.buffers.view_of())
-    let git_summary = if dirty_n > 0u64 { "main  ·  $dirty_n modified" } else { "main" }
+    let git_summary = git_summary_for_app(app)
     let bc_meta = if app.active_buf < app.buffers.len() {
         let b = app.buffers[app.active_buf]
         let (tw, exp) = b.effective_indent(app.cfg.tab_width, app.cfg.blood_tab_width, app.cfg.expand_tab)
@@ -6875,6 +7657,10 @@ pub fn render_app_frame(mut app: moss.App, win_w: f32, win_h: f32) -> moss.DrawL
         .None
     }
 
+    let git_view = app.build_git_sidebar_view()
+    let branch_dropdown_view = app.build_branch_dropdown_view(layout)
+    let hunk_peek_view = app.hunk_peek.clone()
+
     let scene = moss.RenderScene {
         tabs: move tabs
         tab_scroll_x: app.tab_scroll_x
@@ -6883,6 +7669,11 @@ pub fn render_app_frame(mut app: moss.App, win_w: f32, win_h: f32) -> moss.DrawL
         tree_title: "FILES"
         sidebar_tab: app.sidebar_tab
         sidebar_tab_widths: app.sidebar_tab_widths
+        sidebar_changes_tab_w: app.sidebar_changes_tab_w
+        git_view: move git_view
+        git_changes_count: app.git_status.total_changes()
+        hunk_peek: move hunk_peek_view
+        branch_dropdown: move branch_dropdown_view
         sidebar_focused: app.sidebar_focused
         sidebar_selected: app.sidebar_selected
         todo_filter: app.todo_filter
@@ -9031,8 +9822,10 @@ priv fn drain_fs_watcher(mut app: moss.App, mut watches: Vec<watch.Watch>) needs
         }
         if need_tree {
             app.refresh_tree()
+            app.git_dirty = true
         } else if saw_update {
             app.ws_todos_dirty = true
+            app.git_dirty = true
         }
         watches.push_linear(move w)
     } else {
@@ -9363,12 +10156,27 @@ pub fn run_gui(args: moss.CliArgs) -> u8 needs { std.sys.Host, std.os.Libc, ui.W
                     sh.measure_text("Files", 11.5, 1u8, ""),
                     sh.measure_text("Todos", 11.5, 1u8, ""),
                 ]
+                app.sidebar_changes_tab_w = sh.measure_text("Changes", 11.5, 1u8, "")
+            }
+            if !(app.sidebar_changes_tab_w > 0.0) {
+                app.sidebar_changes_tab_w = sh.measure_text("Changes", 11.5, 1u8, "")
             }
             if !(app.settings_scope_widths[0u64] > 0.0) {
                 app.settings_scope_widths = [
                     sh.measure_text("Global", 12.0, 1u8, ""),
                     sh.measure_text("Project", 12.0, 1u8, ""),
                 ]
+            }
+            if app.git_repo_root.len() > 0u64 {
+                app.ensure_git_diff_for_buf(app.active_buf)
+                if app.editor_split_tree.leaf_count() > 1u64 && !app.editor_maximized {
+                    for epi in 0u64..app.editor_panes.len() {
+                        let ep = app.editor_panes[epi]
+                        if ep.active_tab < ep.tabs.len() {
+                            app.ensure_git_diff_for_buf(ep.tabs[ep.active_tab])
+                        }
+                    }
+                }
             }
             sync_nerd_fallbacks(mut app)
             let dl = moss.render_app_frame(mut app, app.win_w, app.win_h)
@@ -9406,6 +10214,15 @@ pub fn run_gui(args: moss.CliArgs) -> u8 needs { std.sys.Host, std.os.Libc, ui.W
                     if nh != app.ws_dropdown_selected {
                         app.ws_dropdown_selected = nh
                         app.dirty_frame = true
+                    }
+                } else if app.git_branch_dropdown_open {
+                    let cur_l = app_layout(app)
+                    if app.build_branch_dropdown_view(cur_l) is .Some(bv) {
+                        let nh = moss.hit_dropdown_row(app.metrics(), bv, app.pointer_x, app.pointer_y)
+                        if nh != app.git_branch_dropdown_selected {
+                            app.git_branch_dropdown_selected = nh
+                            app.dirty_frame = true
+                        }
                     }
                 } else if app.term_menu_open {
                     let cur_l = app_layout(app)
@@ -9499,6 +10316,23 @@ pub fn run_gui(args: moss.CliArgs) -> u8 needs { std.sys.Host, std.os.Libc, ui.W
                     } else if app.editor_dragging {
                         app.handle_code_drag_move(app.pointer_x, app.pointer_y)
                     } else {
+                        let cur_l = app_layout(app)
+                        if app.show_sidebar && app.sidebar_tab == 2u64 && cur_l.sidebar.contains(app.pointer_x, app.pointer_y) {
+                            let gv = app.build_git_sidebar_view()
+                            let nh: Option<u64> = match moss.hit_git_row(cur_l, gv, app.pointer_x, app.pointer_y) {
+                                .Some((is_staged, ridx, _)) => {
+                                    if is_staged { .Some(ridx) } else { .Some(app.git_status.staged.len() + ridx) }
+                                }
+                                .None => .None
+                            }
+                            if nh != app.git_hover_row {
+                                app.git_hover_row = nh
+                                app.dirty_frame = true
+                            }
+                        } else if app.git_hover_row.is_some() {
+                            app.git_hover_row = .None
+                            app.dirty_frame = true
+                        }
                         app.handle_sidebar_drag_move(app.pointer_x, app.pointer_y)
                     }
                 }
@@ -9541,6 +10375,39 @@ pub fn run_gui(args: moss.CliArgs) -> u8 needs { std.sys.Host, std.os.Libc, ui.W
                         app.execute_ws_dropdown_item(ri)
                     } else if !moss.dropdown_rect(m, dv).contains(px, py) {
                         app.close_ws_dropdown()
+                    }
+                } else if app.git_branch_dropdown_open {
+                    if app.build_branch_dropdown_view(layout) is .Some(bv) {
+                        if moss.hit_dropdown_row(m, bv, px, py) is .Some(ri) {
+                            app.execute_branch_dropdown_item(ri)
+                        } else if !moss.dropdown_rect(m, bv).contains(px, py) {
+                            app.close_git_branch_dropdown()
+                        }
+                    } else {
+                        app.close_git_branch_dropdown()
+                    }
+                } else if app.hunk_peek is .Some(hp) {
+                    if moss.hit_hunk_peek_btn(m, hp, px, py) is .Some(act) {
+                        if act == "close" {
+                            app.close_hunk_peek()
+                        } else if act == "revert" {
+                            let hh_opt = app.hunk_peek_hunk.clone()
+                            if hh_opt is .Some(hh) {
+                                let _ = app.revert_specific_hunk(hh)
+                            } else {
+                                app.close_hunk_peek()
+                            }
+                        } else if act == "stage" {
+                            if app.active_buf < app.buffers.len()
+                                && app.buffers[app.active_buf].path.len() > 0u64
+                                && app.buffers[app.active_buf].dirty {
+                                let _ = app.save_active()
+                            }
+                            let _ = app.stage_active_file()
+                            app.close_hunk_peek()
+                        }
+                    } else {
+                        app.close_hunk_peek()
                     }
                 } else if app.term_menu_open {
                     if build_term_dropdown_view(app, layout) is .Some(tv) {
@@ -9914,6 +10781,17 @@ pub fn run_gui(args: moss.CliArgs) -> u8 needs { std.sys.Host, std.os.Libc, ui.W
                         if moss.status_lsp_rect(layout, meta_st).contains(px, py) {
                             app.lsp_popover_open = !app.lsp_popover_open
                             app.dirty_frame = true
+                        } else if moss.hit_status_git(layout, px, py, meta_st) {
+                            app.show_sidebar = true
+                            app.close_git_branch_dropdown()
+                            if app.sidebar_tab == 2u64 {
+                                app.sidebar_tab = 0u64
+                                app.git_commit_focused = false
+                            } else {
+                                app.sidebar_tab = 2u64
+                                app.refresh_git_status()
+                            }
+                            app.dirty_frame = true
                         } else if !is_welcome && moss.hit_status_todos(layout, px, py, meta_st) {
                             app.show_sidebar = true
                             app.sidebar_tab = if app.sidebar_tab == 1u64 { 0u64 } else { 1u64 }
@@ -9976,18 +10854,32 @@ pub fn run_gui(args: moss.CliArgs) -> u8 needs { std.sys.Host, std.os.Libc, ui.W
                                     } else {
                                         app.focus_editor_pane(pid)
                                         let (_, p_code) = app.active_editor_pane_and_code_rects()
-                                        let shift_held = (ev.mods & 2u32) != 0u32
-                                        let alt_held = (ev.mods & 4u32) != 0u32
-                                        let _ = app.handle_code_click_in_rect(pr, p_code, px, py, shift_held, alt_held)
+                                        let p_lc = if app.active_buf < app.buffers.len() { app.buffers[app.active_buf].line_count() } else { 1u64 }
+                                        let (_, p_gutter, _) = moss.pane_sub_rects(pr, p_lc, m.cell_w, true)
+                                        let gutter_handled = false
+                                        if moss.hit_diff_gutter_line(p_gutter, p_code, m, app.scroll_line, px, py) is .Some(gline) {
+                                            gutter_handled = app.open_hunk_peek_for_line(pr, p_code, gline)
+                                        }
+                                        if !gutter_handled {
+                                            let shift_held = (ev.mods & 2u32) != 0u32
+                                            let alt_held = (ev.mods & 4u32) != 0u32
+                                            let _ = app.handle_code_click_in_rect(pr, p_code, px, py, shift_held, alt_held)
+                                        }
                                     }
                                 }
                             }
                         }
                         app.dirty_frame = true
                     } else if !app.settings_active {
-                        let shift_held = (ev.mods & 2u32) != 0u32
-                        let alt_held = (ev.mods & 4u32) != 0u32
-                        let _ = app.handle_code_click_mods(px, py, shift_held, alt_held)
+                        let gutter_handled = false
+                        if !is_welcome && moss.hit_diff_gutter_line(layout.gutter, layout.code_area, m, app.scroll_line, px, py) is .Some(gline) {
+                            gutter_handled = app.open_hunk_peek_for_line(layout.editor_pane, layout.code_area, gline)
+                        }
+                        if !gutter_handled {
+                            let shift_held = (ev.mods & 2u32) != 0u32
+                            let alt_held = (ev.mods & 4u32) != 0u32
+                            let _ = app.handle_code_click_mods(px, py, shift_held, alt_held)
+                        }
                     }
                 }
             } else if ev.kind == ui.engine.EV_SCROLL {
@@ -10050,6 +10942,8 @@ pub fn run_gui(args: moss.CliArgs) -> u8 needs { std.sys.Host, std.os.Libc, ui.W
                     else if kev.code == moss.VIM_KEY_ENTER { app.resolve_confirm(2u64) }
                     else if !is_del && (kev.text == "d" || kev.text == "D") { app.resolve_confirm(1u64) }
                 } else if app.handle_dropdown_key(kev) {
+                } else if app.hunk_peek is .Some(_) && kev.code == moss.VIM_KEY_ESCAPE {
+                    app.close_hunk_peek()
                 } else if app.ctx_menu_active && kev.code == moss.VIM_KEY_ESCAPE {
                     app.close_ctx_menu()
                 } else if kev.mods.super && kev.mods.shift && (kev.text == "n" || kev.text == "N") {
@@ -10077,7 +10971,7 @@ pub fn run_gui(args: moss.CliArgs) -> u8 needs { std.sys.Host, std.os.Libc, ui.W
                     app.vim.cmd_buf = ""
                     app.vim.cmd_cursor = 0u64
                     app.dirty_frame = true
-                } else if !app.settings_active && !app.sidebar_focused && !app.picker_active && kev.mods.super && kev.text == "s" {
+                } else if !app.settings_active && !app.sidebar_focused && !app.picker_active && !app.git_commit_focused && kev.mods.super && kev.text == "s" {
                     let _ = app.save_active()
                 } else if kev.mods.super && kev.text == "w" {
                     if app.settings_active {
@@ -10102,6 +10996,12 @@ pub fn run_gui(args: moss.CliArgs) -> u8 needs { std.sys.Host, std.os.Libc, ui.W
                             paste_to_term_leaf(mut term_handle_ids, mut term_panes, lid, clip)
                             app.dirty_frame = true
                         }
+                    } else if app.git_commit_focused {
+                        let clip = sh.clipboard_read() ?? ""
+                        if clip.len() > 0u64 {
+                            app.git_commit_msg.push(clip)
+                            app.dirty_frame = true
+                        }
                     } else if !app.settings_active && !app.sidebar_focused && !app.picker_active {
                         let clip = sh.clipboard_read() ?? ""
                         handle_paste_text(mut app, clip)
@@ -10113,18 +11013,18 @@ pub fn run_gui(args: moss.CliArgs) -> u8 needs { std.sys.Host, std.os.Libc, ui.W
                         app.status_is_err = false
                         app.dirty_frame = true
                     }
-                } else if !app.term_focused && !app.settings_active && !app.sidebar_focused && !app.picker_active && kev.mods.super && kev.text == "c" {
+                } else if !app.term_focused && !app.settings_active && !app.sidebar_focused && !app.picker_active && !app.git_commit_focused && kev.mods.super && kev.text == "c" {
                     let _ = sh.clipboard_write(copy_active_selection_or_line(app))
                     app.status_msg = "Copied"
                     app.dirty_frame = true
-                } else if !app.term_focused && !app.settings_active && !app.sidebar_focused && !app.picker_active && kev.mods.super && kev.text == "x" {
+                } else if !app.term_focused && !app.settings_active && !app.sidebar_focused && !app.picker_active && !app.git_commit_focused && kev.mods.super && kev.text == "x" {
                     let txt = cut_active_selection_or_line(mut app)
                     let _ = sh.clipboard_write(txt)
-                } else if !app.term_focused && !app.settings_active && !app.sidebar_focused && !app.picker_active && kev.mods.super && kev.text == "z" {
+                } else if !app.term_focused && !app.settings_active && !app.sidebar_focused && !app.picker_active && !app.git_commit_focused && kev.mods.super && kev.text == "z" {
                     undo_or_redo_active(mut app, kev.mods.shift)
-                } else if !app.term_focused && !app.settings_active && !app.sidebar_focused && !app.picker_active && kev.mods.super && kev.text == "a" {
+                } else if !app.term_focused && !app.settings_active && !app.sidebar_focused && !app.picker_active && !app.git_commit_focused && kev.mods.super && kev.text == "a" {
                     select_all_active(mut app)
-                } else if !app.term_focused && !app.settings_active && !app.sidebar_focused && !app.picker_active && kev.mods.super && (kev.text == "d" || kev.text == "D") {
+                } else if !app.term_focused && !app.settings_active && !app.sidebar_focused && !app.picker_active && !app.git_commit_focused && kev.mods.super && (kev.text == "d" || kev.text == "D") {
                     if app.active_buf < app.buffers.len() {
                         if app.buffers[app.active_buf].add_next_occurrence_cursor() {
                             app.vim.mode = moss.EditorMode.Insert
@@ -10132,7 +11032,7 @@ pub fn run_gui(args: moss.CliArgs) -> u8 needs { std.sys.Host, std.os.Libc, ui.W
                         }
                         app.dirty_frame = true
                     }
-                } else if !app.term_focused && !app.settings_active && !app.sidebar_focused && !app.picker_active && kev.mods.super && kev.mods.alt && !kev.mods.shift && (kev.code == moss.VIM_KEY_UP || kev.code == moss.VIM_KEY_DOWN) {
+                } else if !app.term_focused && !app.settings_active && !app.sidebar_focused && !app.picker_active && !app.git_commit_focused && kev.mods.super && kev.mods.alt && !kev.mods.shift && (kev.code == moss.VIM_KEY_UP || kev.code == moss.VIM_KEY_DOWN) {
                     if app.active_buf < app.buffers.len() {
                         if app.buffers[app.active_buf].add_cursor_vertical(kev.code == moss.VIM_KEY_DOWN) {
                             app.vim.mode = moss.EditorMode.Insert
@@ -10189,6 +11089,17 @@ pub fn run_gui(args: moss.CliArgs) -> u8 needs { std.sys.Host, std.os.Libc, ui.W
         }
         if !app.editor_dragging && !app.drag_active {
             drain_fs_watcher(mut app, mut fs_watches)
+        }
+        app.git_poll_ticks += 1u64
+        let git_due_dirty = app.git_dirty && (app.git_poll_ticks >= 15u64 || !app.git_status.is_repo)
+        let git_due_periodic = app.git_poll_ticks >= 180u64 && app.git_repo_root.len() > 0u64
+        if (git_due_dirty || git_due_periodic) && !app.editor_dragging && !app.drag_active {
+            app.git_poll_ticks = 0u64
+            let prev_git = app.git_status.clone()
+            app.refresh_git_status()
+            if prev_git != app.git_status {
+                app.dirty_frame = true
+            }
         }
         app.todos_poll_ticks += 1u64
         if app.todos_poll_ticks >= 120u64 && !app.editor_dragging && !app.drag_active {

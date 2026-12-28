@@ -1289,3 +1289,222 @@ test "pkg/watch detects external file create, mkdir, and delete without polling"
         assert !test_tree_has_path(app.tree_rows.view_of(), f2)
     }
 }
+
+priv fn init_test_git_repo(root: str) needs { std.sys.Process } {
+    let init_cmd = std.sys.command("git")
+    init_cmd.args.push("-C")
+    init_cmd.args.push(root.clone())
+    init_cmd.args.push("init")
+    init_cmd.args.push("-b")
+    init_cmd.args.push("main")
+    let _ = std.sys.Process.run(init_cmd) catch { _ => return }
+
+    let name_cmd = std.sys.command("git")
+    name_cmd.args.push("-C")
+    name_cmd.args.push(root.clone())
+    name_cmd.args.push("config")
+    name_cmd.args.push("user.name")
+    name_cmd.args.push("Moss Test")
+    let _ = std.sys.Process.run(name_cmd) catch { _ => return }
+
+    let email_cmd = std.sys.command("git")
+    email_cmd.args.push("-C")
+    email_cmd.args.push(root.clone())
+    email_cmd.args.push("config")
+    email_cmd.args.push("user.email")
+    email_cmd.args.push("test@moss.dev")
+    let _ = std.sys.Process.run(email_cmd) catch { _ => return }
+}
+
+priv fn run_test_git(root: str, args: [str]) needs { std.sys.Process } {
+    let cmd = std.sys.command("git")
+    cmd.args.push("-C")
+    cmd.args.push(root.clone())
+    for i in 0u64..args.len() {
+        cmd.args.push(args[i].clone())
+    }
+    let _ = std.sys.Process.run(cmd) catch { _ => return }
+}
+
+test "phase 5 git diff marks populate code views and hunk actions work" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("moss-p5-diff-")?
+        defer td.close() catch { std.sys.IoError { .. } => () }
+        let root = td.path()
+        init_test_git_repo(root)
+
+        let fpath = std.path.join(root, "sample.txt")
+        moss.write_file_text(fpath, "line0\nline1\nline2\nline3\nline4\nline5\nline6\n")?
+        run_test_git(root, ["add", "sample.txt"])
+        run_test_git(root, ["commit", "-m", "initial"])
+
+        let app = moss.App.new(moss.default_config(), moss.theme_moss_dark(), root)
+        app.refresh_git_status()
+        assert app.git_status.is_repo
+        assert app.git_status.branch == "main"
+        assert app.git_status.total_changes() == 0u64
+
+        app.open_file_at(fpath, 0u64, 0u64)
+        // Modify line 1, add line after line 6 (two separate hunks).
+        app.buffers[0u64].lines = moss.split_lines_preserve_empty("line0\nline1_mod\nline2\nline3\nline4\nline5\nline6\nline7_added\n")
+        app.buffers[0u64].edit_version += 1u64
+        app.buffers[0u64].dirty = true
+        app.ensure_git_diff_for_buf(0u64)
+
+        let diff_opt = app.git_diff_for_path(app.buffers[0u64].path)
+        assert diff_opt is .Some(_)
+        if diff_opt is .Some(d) {
+            assert d.hunks.len() == 2u64
+            assert moss.mark_for_line(d.marks.view_of(), 1u64) == .Some(moss.DiffMarkKind.Modified)
+            assert moss.mark_for_line(d.marks.view_of(), 7u64) == .Some(moss.DiffMarkKind.Added)
+        }
+
+        // Render frame headlessly to verify build_code_line_views emits gutter bar quads + Changes sidebar.
+        app.sidebar_tab = 2u64
+        let dl = moss.render_app_frame(mut app, 1440.0, 900.0)
+        let raw = dl.text.to_str()?
+        assert raw.contains("main")
+        assert raw.contains("Changes")
+        let theme = moss.theme_moss_dark()
+        let m = app.metrics()
+        let layout = moss.compute_layout_ex(m, false, app.buffers[0u64].line_count(), app.term_maximized)
+        let mod_col = ui.Color.srgb(moss.color_r(theme.git_change), moss.color_g(theme.git_change), moss.color_b(theme.git_change), moss.color_a(theme.git_change).to_f32() / 255.0)
+        let add_col = ui.Color.srgb(moss.color_r(theme.git_add), moss.color_g(theme.git_add), moss.color_b(theme.git_add), moss.color_a(theme.git_add).to_f32() / 255.0)
+        let z_r = ui.Rect.new(0.0, 0.0, 2.0, 2.0)
+        let mod_f = std.simd.f16x4.to_array(ui.engine.quad(z_r, z_r, ui.engine.QUAD_RECT, 0u32, 0.0, 0.0, mod_col, ui.Color.srgb(0u8, 0u8, 0u8, 0.0), 0.0, 0.0, 0.0, 1.0).fill)
+        let add_f = std.simd.f16x4.to_array(ui.engine.quad(z_r, z_r, ui.engine.QUAD_RECT, 0u32, 0.0, 0.0, add_col, ui.Color.srgb(0u8, 0u8, 0u8, 0.0), 0.0, 0.0, 0.0, 1.0).fill)
+        let saw_mod_bar = false
+        let saw_add_bar = false
+        for qi in 0u64..dl.quads.len() {
+            let q = dl.quads[qi]
+            let arr = std.simd.f32x4.to_array(q.rect)
+            let f = std.simd.f16x4.to_array(q.fill)
+            if arr[0u64] >= layout.gutter.x + 2.0 && arr[0u64] <= layout.gutter.x + 10.0 && arr[1u64] >= layout.code_area.y && arr[2u64] == 2.0 && arr[3u64] == m.line_h {
+                if f[0u64] == mod_f[0u64] && f[1u64] == mod_f[1u64] && f[2u64] == mod_f[2u64] && f[3u64] == mod_f[3u64] { saw_mod_bar = true }
+                if f[0u64] == add_f[0u64] && f[1u64] == add_f[1u64] && f[2u64] == add_f[2u64] && f[3u64] == add_f[3u64] { saw_add_bar = true }
+            }
+        }
+        assert saw_mod_bar
+        assert saw_add_bar
+
+        // Hunk navigation: NextHunk / PrevHunk wrap cleanly across the two hunks.
+        app.buffers[0u64].cursor = moss.Pos.new(0u64, 0u64)
+        let _ = app.apply_action(.NextHunk)
+        assert app.buffers[0u64].cursor.line == 1u64
+        let _ = app.apply_action(.NextHunk)
+        assert app.buffers[0u64].cursor.line == 7u64
+        let _ = app.apply_action(.NextHunk)
+        assert app.buffers[0u64].cursor.line == 1u64
+        let _ = app.apply_action(.PrevHunk)
+        assert app.buffers[0u64].cursor.line == 7u64
+
+        // PeekHunk opens popover on hunk line and Escape closes it.
+        let _ = app.apply_action(.PeekHunk)
+        assert app.hunk_peek is .Some(_)
+        if app.hunk_peek is .Some(hp) {
+            assert hp.hunk_total == 2u64
+            assert hp.hunk_idx == 1u64
+        }
+        let _ = app.handle_editor_key(moss.KeyEvent { code: moss.VIM_KEY_ESCAPE })
+        assert app.hunk_peek.is_none()
+
+        // RevertHunk restores line 7 removal immediately and leaves hunk 1 intact.
+        let _ = app.apply_action(.RevertHunk)
+        assert !app.buffers[0u64].to_text().contains("line7_added")
+        assert app.buffers[0u64].to_text().contains("line1_mod")
+        if app.git_diff_for_path(app.buffers[0u64].path) is .Some(d2) {
+            assert d2.hunks.len() == 1u64
+        }
+
+        // Revert deleted line case: delete line 4, ensure Deleted mark and revert restores it.
+        app.buffers[0u64].lines = moss.split_lines_preserve_empty("line0\nline1_mod\nline2\nline3\nline5\nline6\n")
+        app.buffers[0u64].edit_version += 1u64
+        app.ensure_git_diff_for_buf(0u64)
+        if app.git_diff_for_path(app.buffers[0u64].path) is .Some(d3) {
+            assert moss.mark_for_line(d3.marks.view_of(), 4u64) == .Some(moss.DiffMarkKind.Deleted)
+        }
+        app.buffers[0u64].cursor = moss.Pos.new(4u64, 0u64)
+        let _ = app.apply_action(.RevertHunk)
+        assert app.buffers[0u64].to_text().contains("line4")
+    }
+}
+
+test "phase 5 git commit key, branch dropdown nav, toggle actions, and cmd suggestions" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("moss-p5-ui-")?
+        defer td.close() catch { std.sys.IoError { .. } => () }
+        let root = td.path()
+        init_test_git_repo(root)
+
+        let fpath = std.path.join(root, "notes.txt")
+        moss.write_file_text(fpath, "hello\n")?
+        run_test_git(root, ["add", "notes.txt"])
+        run_test_git(root, ["commit", "-m", "init"])
+        run_test_git(root, ["branch", "feat/ui"])
+
+        let app = moss.App.new(moss.default_config(), moss.theme_moss_dark(), root)
+        app.refresh_git_status()
+        app.open_file_at(fpath, 0u64, 0u64)
+
+        // ToggleGit switches sidebar between Changes (2) and Files (0).
+        let _ = app.apply_action(.ToggleGit)
+        assert app.show_sidebar && app.sidebar_tab == 2u64
+        let _ = app.apply_action(.ToggleGit)
+        assert app.sidebar_tab == 0u64
+
+        // GitCommit opens Changes tab and focuses the commit message box.
+        let _ = app.apply_action(.GitCommit)
+        assert app.sidebar_tab == 2u64 && app.git_commit_focused
+
+        // handle_git_commit_key types, backspaces, consumes unrelated keys, and Escape unfocuses.
+        assert app.handle_git_commit_key(moss.KeyEvent { code: 102u32, text: "f" })
+        assert app.handle_git_commit_key(moss.KeyEvent { code: 105u32, text: "i" })
+        assert app.handle_git_commit_key(moss.KeyEvent { code: 120u32, text: "x" })
+        assert app.handle_git_commit_key(moss.KeyEvent { code: 33u32, text: "!" })
+        assert app.git_commit_msg == "fix!"
+        assert app.handle_git_commit_key(moss.KeyEvent { code: moss.VIM_KEY_BACKSPACE })
+        assert app.git_commit_msg == "fix"
+        // Key with ctrl modifier is consumed without altering commit msg or leaking to editor.
+        assert app.handle_git_commit_key(moss.KeyEvent { code: 106u32, text: "j", mods: moss.KeyMod { ctrl: true } })
+        assert app.git_commit_msg == "fix"
+        // Escape unfocuses commit input.
+        assert app.handle_git_commit_key(moss.KeyEvent { code: moss.VIM_KEY_ESCAPE })
+        assert !app.git_commit_focused
+        assert !app.handle_git_commit_key(moss.KeyEvent { code: 97u32, text: "a" })
+
+        // Branch dropdown opens with local branches and supports Up/Down/Escape navigation.
+        app.open_git_branch_dropdown()
+        assert app.git_branch_dropdown_open
+        assert app.git_branch_dropdown_items.len() >= 4u64
+        let first_sel = app.git_branch_dropdown_selected
+        assert first_sel is .Some(_)
+        assert app.handle_dropdown_key(moss.KeyEvent { code: moss.VIM_KEY_DOWN })
+        assert app.git_branch_dropdown_selected != first_sel
+        assert app.handle_dropdown_key(moss.KeyEvent { code: moss.VIM_KEY_UP })
+        assert app.git_branch_dropdown_selected == first_sel
+        assert app.handle_dropdown_key(moss.KeyEvent { code: moss.VIM_KEY_ESCAPE })
+        assert !app.git_branch_dropdown_open
+
+        // StageFile stages modified active file and updates status.
+        moss.write_file_text(fpath, "hello world\n")?
+        app.refresh_git_status()
+        assert app.git_status.unstaged.len() == 1u64
+        let _ = app.apply_action(.StageFile)
+        assert app.git_status.staged.len() == 1u64
+
+        // Commit via Enter in focused commit box clears message and repo becomes clean.
+        app.git_commit_focused = true
+        assert app.handle_git_commit_key(moss.KeyEvent { code: moss.VIM_KEY_ENTER })
+        assert app.git_commit_msg.is_empty()
+        assert app.git_status.total_changes() == 0u64
+
+        // Command palette ex-command suggestions include git and commit.
+        app.vim.mode = moss.EditorMode.Command
+        app.vim.cmd_buf = "git"
+        let gdl = moss.render_app_frame(mut app, 1440.0, 900.0)
+        assert gdl.text.to_str()?.contains("Toggle Git changes panel")
+        app.vim.cmd_buf = "commit"
+        let cdl = moss.render_app_frame(mut app, 1440.0, 900.0)
+        assert cdl.text.to_str()?.contains("Focus Git commit message")
+    }
+}
