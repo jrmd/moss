@@ -1067,6 +1067,8 @@ pub struct RenderScene {
     ctx_menu: Option<moss.ContextMenuView> = .None
     confirm: Option<moss.ConfirmModalView> = .None
     install_sheet: Option<moss.InstallSheetInfo> = .None
+    projects_modal: Option<moss.ProjectsModalView> = .None
+    tab_drag: Option<moss.TabDragView> = .None
     lsp_servers: Vec<moss.LspServerInfo> = []
     lsp_popover_open: bool = false
     inlay_hints_enabled: bool = true
@@ -2393,6 +2395,148 @@ pub fn hit_install_sheet(m: moss.LayoutMetrics, info: moss.InstallSheetInfo, x: 
     if r.copy_btn.contains(x, y) { return .Some("copy_primary") }
     if r.run_btn.contains(x, y) { return .Some("run_primary") }
     .None
+}
+
+// ============================================================================
+// Phase 5a: Manage Projects Modal Geometry & Hit-Testing
+// ============================================================================
+
+priv const PROJ_HDR_H: f32 = 48.0
+priv const PROJ_FTR_H: f32 = 30.0
+priv const PROJ_ROW_H: f32 = 38.0
+priv const PROJ_ACTIONS_H: f32 = 30.0
+priv const PROJ_ROOT_H: f32 = 26.0
+priv const PROJ_PAD_Y: f32 = 8.0
+priv const PROJ_EXPAND_GAP: f32 = 6.0
+
+/// Centered Night Canopy card rect (`560×440`, clamped inside window) for Manage Projects.
+pub fn projects_modal_rect(m: moss.LayoutMetrics) -> moss.Rect {
+    let w = min_f32(560.0, max_f32(m.win_w - 32.0, 260.0))
+    let h = min_f32(440.0, max_f32(m.win_h - 48.0, 220.0))
+    moss.Rect.new(max_f32((m.win_w - w) * 0.5, 16.0), max_f32((m.win_h - h) * 0.44, 24.0), w, h)
+}
+
+priv fn projects_header_rects(card: moss.Rect) -> (moss.Rect, moss.Rect) {
+    let close_btn = moss.Rect.new(card.right() - 36.0, card.y + 12.0, 24.0, 24.0)
+    let new_btn = moss.Rect.new(close_btn.x - 10.0 - 108.0, card.y + 11.0, 108.0, 26.0)
+    (new_btn, close_btn)
+}
+
+priv fn projects_body_rect(card: moss.Rect) -> moss.Rect {
+    moss.Rect.new(card.x, card.y + PROJ_HDR_H, card.w, max_f32(card.h - PROJ_HDR_H - PROJ_FTR_H, 0.0))
+}
+
+priv fn projects_open_pill_rect(card: moss.Rect, ry: f32) -> moss.Rect {
+    moss.Rect.new(card.right() - 18.0 - 54.0, ry + 7.0, 54.0, 24.0)
+}
+
+priv fn projects_action_rects(card: moss.Rect, ay: f32) -> (moss.Rect, moss.Rect, moss.Rect) {
+    let rename_r = moss.Rect.new(card.x + 36.0, ay + 4.0, 68.0, 22.0)
+    let add_r = moss.Rect.new(rename_r.right() + 8.0, ay + 4.0, 96.0, 22.0)
+    let del_r = moss.Rect.new(card.right() - 18.0 - 62.0, ay + 4.0, 62.0, 22.0)
+    (rename_r, add_r, del_r)
+}
+
+priv fn projects_root_remove_rect(card: moss.Rect, root_y: f32) -> moss.Rect {
+    moss.Rect.new(card.right() - 18.0 - 22.0, root_y + 2.0, 22.0, 22.0)
+}
+
+priv fn projects_modal_content_h(pm: moss.ProjectsModalView) -> f32 {
+    let h: f32 = PROJ_PAD_Y * 2.0
+    for i in 0u64..pm.projects.len() {
+        h += PROJ_ROW_H
+        if pm.expanded_idx == .Some(i) {
+            h += PROJ_ACTIONS_H + pm.projects[i].roots.len().to_f32() * PROJ_ROOT_H + PROJ_EXPAND_GAP
+        }
+    }
+    h
+}
+
+/// Maximum vertical scroll offset for the Manage Projects modal body.
+pub fn projects_modal_max_scroll_y(m: moss.LayoutMetrics, pm: moss.ProjectsModalView) -> f32 {
+    let card = moss.projects_modal_rect(m)
+    let body = projects_body_rect(card)
+    max_f32(projects_modal_content_h(pm) - body.h, 0.0)
+}
+
+/// Hit-tests the Manage Projects modal. Returns `Some((action, proj_idx, root_idx))` where
+/// `action` is `"outside"`, `"close"`, `"new_project"`, `"toggle"`, `"open"`, `"rename"`,
+/// `"add_folder"`, `"delete"`, or `"remove_root"`.
+pub fn hit_projects_modal(m: moss.LayoutMetrics, pm: moss.ProjectsModalView, x: f32, y: f32) -> Option<(str, u64, u64)> {
+    let card = moss.projects_modal_rect(m)
+    if !card.contains(x, y) { return .Some(("outside", 0u64, 0u64)) }
+    let (new_btn, close_btn) = projects_header_rects(card)
+    if close_btn.contains(x, y) { return .Some(("close", 0u64, 0u64)) }
+    if new_btn.contains(x, y) { return .Some(("new_project", 0u64, 0u64)) }
+    let body = projects_body_rect(card)
+    if !body.contains(x, y) { return .None }
+    let max_scroll = moss.projects_modal_max_scroll_y(m, pm)
+    let scroll = clamp_f32(pm.scroll_y, 0.0, max_scroll)
+    let cur_y = body.y + PROJ_PAD_Y - scroll
+    for i in 0u64..pm.projects.len() {
+        let ry = cur_y
+        if y >= ry && y < ry + PROJ_ROW_H {
+            let open_r = projects_open_pill_rect(card, ry)
+            if open_r.contains(x, y) { return .Some(("open", i, 0u64)) }
+            return .Some(("toggle", i, 0u64))
+        }
+        cur_y += PROJ_ROW_H
+        if pm.expanded_idx == .Some(i) {
+            let ay = cur_y
+            if y >= ay && y < ay + PROJ_ACTIONS_H {
+                let (rename_r, add_r, del_r) = projects_action_rects(card, ay)
+                if rename_r.contains(x, y) { return .Some(("rename", i, 0u64)) }
+                if add_r.contains(x, y) { return .Some(("add_folder", i, 0u64)) }
+                if del_r.contains(x, y) { return .Some(("delete", i, 0u64)) }
+                return .None
+            }
+            cur_y += PROJ_ACTIONS_H
+            let n_roots = pm.projects[i].roots.len()
+            for ri in 0u64..n_roots {
+                let root_y = cur_y
+                if y >= root_y && y < root_y + PROJ_ROOT_H {
+                    if n_roots > 1u64 {
+                        let rm_r = projects_root_remove_rect(card, root_y)
+                        if rm_r.contains(x, y) { return .Some(("remove_root", i, ri)) }
+                    }
+                    return .None
+                }
+                cur_y += PROJ_ROOT_H
+            }
+            cur_y += PROJ_EXPAND_GAP
+        }
+    }
+    .None
+}
+
+/// Classifies a dragged editor tab drop position inside `pane_rect`.
+/// Outer 22% strips produce split half-rect previews; middle region returns `.Center`.
+pub fn compute_tab_drop_preview(pane_rect: moss.Rect, x: f32, y: f32) -> (moss.TabDropKind, moss.Rect) {
+    if !pane_rect.contains(x, y) {
+        return (.None, moss.Rect.zero())
+    }
+    let fx = (x - pane_rect.x) / pane_rect.w
+    let fy = (y - pane_rect.y) / pane_rect.h
+    let dl = fx
+    let dr = 1.0 - fx
+    let dt = fy
+    let db = 1.0 - fy
+    let best = min_f32(min_f32(dl, dr), min_f32(dt, db))
+    if best >= 0.22 {
+        return (.Center, pane_rect)
+    }
+    let hw = pane_rect.w * 0.5
+    let hh = pane_rect.h * 0.5
+    if dl == best {
+        return (.Left, moss.Rect.new(pane_rect.x, pane_rect.y, hw, pane_rect.h))
+    }
+    if dr == best {
+        return (.Right, moss.Rect.new(pane_rect.x + hw, pane_rect.y, hw, pane_rect.h))
+    }
+    if dt == best {
+        return (.Top, moss.Rect.new(pane_rect.x, pane_rect.y, pane_rect.w, hh))
+    }
+    (.Bottom, moss.Rect.new(pane_rect.x, pane_rect.y + hh, pane_rect.w, hh))
 }
 
 pub fn hit_status_lang(layout: moss.EditorLayout, x: f32, y: f32, st: moss.StatusView) -> bool {
@@ -5077,6 +5221,171 @@ priv fn draw_install_sheet(
     dl.text_run_overlay(moss.Rect.new(r.run_btn.x + 31.0, r.run_btn.y, r.run_btn.w - 36.0, r.run_btn.h), r.run_btn, "Run in Terminal", 11.5, moss.FACE_UI_SEMIBOLD, on_accent)
 }
 
+priv fn draw_projects_modal(
+    mut dl: moss.DrawList,
+    m: moss.LayoutMetrics,
+    theme: moss.Theme,
+    px: moss.PaletteExt,
+    pm: moss.ProjectsModalView,
+    code_face: u32,
+) {
+    let is_nc = theme.name == "night-canopy"
+    let sheet_bg = if is_nc { 0x070B08FFu32 } else { theme.bg_sidebar }
+    let sub_bg = if is_nc { 0x0A100CFFu32 } else { theme.bg_dark }
+    let hairline = if is_nc { 0x152018FFu32 } else { theme.border }
+    let border_strong = if is_nc { 0x1F2E23FFu32 } else { px.border_strong }
+    let accent = if is_nc { 0x8CC092FFu32 } else { theme.accent }
+
+    let full = moss.Rect.new(0.0, 0.0, m.win_w, m.win_h)
+    rect_ov(mut dl, full, px.scrim, full)
+
+    let card = moss.projects_modal_rect(m)
+    dl.quad_overlay(card, sheet_bg, border_strong, 1.0, 10.0, 56.0, 24.0, 0.72, full)
+
+    // Header (48px)
+    let (new_btn, close_btn) = projects_header_rects(card)
+    dl.text_run_overlay(moss.Rect.new(card.x + 18.0, card.y, max_f32(new_btn.x - card.x - 28.0, 0.0), PROJ_HDR_H), card, "Manage Projects", 14.5, moss.FACE_UI_BOLD, theme.fg)
+    dl.quad_overlay(new_btn, px.bg_surface, border_strong, 1.0, 6.0, 0.0, 0.0, 0.0, card)
+    dl.text_run_overlay(moss.Rect.new(new_btn.x + 11.0, new_btn.y, max_f32(new_btn.w - 16.0, 0.0), new_btn.h), new_btn, "+ New Project", 11.0, moss.FACE_UI_MEDIUM, theme.fg_muted)
+    dl.icon(moss.Rect.new(close_btn.x + 6.0, close_btn.y + 6.0, 12.0, 12.0), close_btn, "xmark", 11.0, 1u8, theme.fg_gutter, true)
+    rect_ov(mut dl, moss.Rect.new(card.x, card.y + PROJ_HDR_H - 1.0, card.w, 1.0), hairline, card)
+
+    // Scrollable body
+    let body = projects_body_rect(card)
+    let max_scroll = moss.projects_modal_max_scroll_y(m, pm)
+    let scroll = clamp_f32(pm.scroll_y, 0.0, max_scroll)
+    if pm.projects.len() == 0u64 {
+        let msg = "No saved projects yet — click + New Project"
+        let mw = min_f32(est_ui_text_w(msg, 12.5) + 12.0, max_f32(body.w - 32.0, 0.0))
+        let mx = body.x + max_f32((body.w - mw) * 0.5, 16.0)
+        let my = body.y + max_f32((body.h - 24.0) * 0.5, 0.0)
+        dl.text_run_overlay(moss.Rect.new(mx, my, mw, 24.0), body, msg, 12.5, moss.FACE_UI_REGULAR, theme.fg_gutter)
+    } else {
+        let cur_y = body.y + PROJ_PAD_Y - scroll
+        for i in 0u64..pm.projects.len() {
+            let expanded = pm.expanded_idx == .Some(i)
+            let is_active = pm.active_name.len() > 0u64 && pm.projects[i].name == pm.active_name
+            let n_roots = pm.projects[i].roots.len()
+            let ry = cur_y
+            if ry + PROJ_ROW_H >= body.y && ry <= body.bottom() {
+                let row_r = moss.Rect.new(body.x + 8.0, ry + 2.0, max_f32(body.w - 16.0, 0.0), PROJ_ROW_H - 4.0)
+                if expanded {
+                    dl.quad_overlay(row_r, color_with_alpha(theme.bg_cursor_line, 180u8), 0u32, 0.0, 6.0, 0.0, 0.0, 0.0, body)
+                } else if is_active {
+                    dl.quad_overlay(row_r, color_with_alpha(accent, 18u8), 0u32, 0.0, 6.0, 0.0, 0.0, 0.0, body)
+                }
+                let chev = if expanded { "chevron.down" } else { "chevron.right" }
+                dl.icon(moss.Rect.new(card.x + 16.0, ry + 13.0, 12.0, 12.0), body, chev, 10.0, 1u8, theme.fg_gutter, true)
+                let ficon = if expanded { "folder.fill" } else { "folder" }
+                dl.icon(moss.Rect.new(card.x + 34.0, ry + 12.0, 14.0, 14.0), body, ficon, 12.0, 1u8, if is_active { accent } else { theme.fg_muted }, true)
+
+                let open_r = projects_open_pill_rect(card, ry)
+                let count_lbl = if n_roots == 1u64 { "1 root" } else { "${n_roots} roots" }
+                let count_w = est_ui_text_w(count_lbl, 11.0) + 12.0
+                let count_x = open_r.x - count_w - 10.0
+                let name_x = card.x + 56.0
+                let check_w: f32 = if is_active { 18.0 } else { 0.0 }
+                let name_w = max_f32(count_x - name_x - check_w - 6.0, 0.0)
+                let pname = pm.projects[i].name
+                let name_col = if is_active { accent } else { theme.fg }
+                dl.text_run_overlay(moss.Rect.new(name_x, ry, name_w, PROJ_ROW_H), body, pname, 12.5, if is_active { moss.FACE_UI_SEMIBOLD } else { moss.FACE_UI_MEDIUM }, name_col)
+                if is_active {
+                    let est_nw = min_f32(est_ui_text_w(pname, 12.5) + 6.0, name_w)
+                    dl.icon(moss.Rect.new(name_x + est_nw, ry + 13.0, 12.0, 12.0), body, "checkmark", 10.0, 2u8, accent, true)
+                }
+                dl.text_run_overlay(moss.Rect.new(count_x, ry, count_w, PROJ_ROW_H), body, count_lbl, 11.0, code_face, theme.fg_gutter)
+
+                dl.quad_overlay(open_r, px.bg_surface, if is_active { color_with_alpha(accent, 96u8) } else { border_strong }, 1.0, 5.0, 0.0, 0.0, 0.0, body)
+                dl.text_run_overlay(moss.Rect.new(open_r.x + 12.0, open_r.y, max_f32(open_r.w - 16.0, 0.0), open_r.h), open_r, "Open", 11.0, moss.FACE_UI_MEDIUM, if is_active { accent } else { theme.fg_muted })
+            }
+            cur_y += PROJ_ROW_H
+            if expanded {
+                let ay = cur_y
+                if ay + PROJ_ACTIONS_H >= body.y && ay <= body.bottom() {
+                    let strip_r = moss.Rect.new(body.x + 8.0, ay, max_f32(body.w - 16.0, 0.0), PROJ_ACTIONS_H)
+                    rect_ov(mut dl, strip_r, sub_bg, body)
+                    let (rename_r, add_r, del_r) = projects_action_rects(card, ay)
+                    dl.quad_overlay(rename_r, px.bg_surface, border_strong, 1.0, 5.0, 0.0, 0.0, 0.0, body)
+                    dl.text_run_overlay(moss.Rect.new(rename_r.x + 12.0, rename_r.y, max_f32(rename_r.w - 16.0, 0.0), rename_r.h), rename_r, "Rename", 10.5, moss.FACE_UI_MEDIUM, theme.fg_muted)
+                    dl.quad_overlay(add_r, px.bg_surface, border_strong, 1.0, 5.0, 0.0, 0.0, 0.0, body)
+                    dl.text_run_overlay(moss.Rect.new(add_r.x + 11.0, add_r.y, max_f32(add_r.w - 16.0, 0.0), add_r.h), add_r, "+ Add Folder", 10.5, moss.FACE_UI_MEDIUM, theme.fg_muted)
+                    dl.quad_overlay(del_r, color_with_alpha(theme.diag_error, 26u8), color_with_alpha(theme.diag_error, 96u8), 1.0, 5.0, 0.0, 0.0, 0.0, body)
+                    dl.text_run_overlay(moss.Rect.new(del_r.x + 14.0, del_r.y, max_f32(del_r.w - 18.0, 0.0), del_r.h), del_r, "Delete", 10.5, moss.FACE_UI_MEDIUM, theme.diag_error)
+                }
+                cur_y += PROJ_ACTIONS_H
+                for ri in 0u64..n_roots {
+                    let root_y = cur_y
+                    if root_y + PROJ_ROOT_H >= body.y && root_y <= body.bottom() {
+                        rect_ov(mut dl, moss.Rect.new(body.x + 8.0, root_y, max_f32(body.w - 16.0, 0.0), PROJ_ROOT_H), sub_bg, body)
+                        let rm_r = projects_root_remove_rect(card, root_y)
+                        let show_rm = n_roots > 1u64
+                        let path_right = if show_rm { rm_r.x - 8.0 } else { card.right() - 20.0 }
+                        let path_clip = moss.Rect.new(card.x + 36.0, max_f32(root_y, body.y), max_f32(path_right - (card.x + 36.0), 0.0), max_f32(min_f32(root_y + PROJ_ROOT_H, body.bottom()) - max_f32(root_y, body.y), 0.0))
+                        if path_clip.h > 0.0 && path_clip.w > 0.0 {
+                            dl.text_run_overlay(moss.Rect.new(card.x + 36.0, root_y, max_f32(path_right - (card.x + 36.0), 0.0), PROJ_ROOT_H), path_clip, pm.projects[i].roots[ri], 11.0, code_face, theme.fg_gutter)
+                        }
+                        if show_rm {
+                            dl.icon(moss.Rect.new(rm_r.x + 6.0, rm_r.y + 6.0, 10.0, 10.0), body, "xmark", 9.5, 1u8, theme.fg_gutter, true)
+                        }
+                    }
+                    cur_y += PROJ_ROOT_H
+                }
+                if cur_y >= body.y && cur_y <= body.bottom() {
+                    rect_ov(mut dl, moss.Rect.new(body.x + 16.0, cur_y + 2.0, max_f32(body.w - 32.0, 0.0), 1.0), hairline, body)
+                }
+                cur_y += PROJ_EXPAND_GAP
+            }
+        }
+        if max_scroll > 0.0 {
+            let content_h = projects_modal_content_h(pm)
+            let thumb_h = max_f32(body.h * (body.h / max_f32(content_h, 1.0)), 28.0)
+            let ratio = clamp_f32(scroll / max_scroll, 0.0, 1.0)
+            let thumb_y = body.y + ratio * max_f32(body.h - thumb_h, 0.0)
+            dl.quad_overlay(moss.Rect.new(card.right() - 6.0, thumb_y, 3.5, thumb_h), color_with_alpha(theme.fg_gutter, 110u8), 0u32, 0.0, 2.0, 0.0, 0.0, 0.0, body)
+        }
+    }
+
+    // Footer (30px)
+    let ftr_y = card.bottom() - PROJ_FTR_H
+    rect_ov(mut dl, moss.Rect.new(card.x, ftr_y, card.w, PROJ_FTR_H), sub_bg, card)
+    rect_ov(mut dl, moss.Rect.new(card.x, ftr_y, card.w, 1.0), hairline, card)
+    dl.text_run_overlay(moss.Rect.new(card.x + 16.0, ftr_y, max_f32(card.w - 32.0, 0.0), PROJ_FTR_H), card, "Click a project to switch · saved to ~/.config/moss/projects.json", 10.5, code_face, theme.fg_gutter)
+}
+
+priv fn draw_tab_drag_overlay(
+    mut dl: moss.DrawList,
+    m: moss.LayoutMetrics,
+    theme: moss.Theme,
+    px: moss.PaletteExt,
+    td: moss.TabDragView,
+) {
+    let full = moss.Rect.new(0.0, 0.0, m.win_w, m.win_h)
+    match td.kind {
+        .None => {}
+        .Reorder => {
+            if td.insert_h > 0.0 {
+                rect_ov(mut dl, moss.Rect.new(td.insert_x, td.insert_y, 2.0, td.insert_h), theme.accent, full)
+                dl.quad_overlay(moss.Rect.new(td.insert_x - 1.0, td.insert_y - 2.0, 4.0, 4.0), theme.accent, 0u32, 0.0, 2.0, 0.0, 0.0, 0.0, full)
+                dl.quad_overlay(moss.Rect.new(td.insert_x - 1.0, td.insert_y + td.insert_h - 2.0, 4.0, 4.0), theme.accent, 0u32, 0.0, 2.0, 0.0, 0.0, 0.0, full)
+            }
+        }
+        .Center | .Left | .Right | .Top | .Bottom => {
+            if td.target_rect.w > 0.0 && td.target_rect.h > 0.0 {
+                dl.quad_overlay(td.target_rect, color_with_alpha(theme.accent, 36u8), theme.accent, 1.5, 4.0, 0.0, 0.0, 0.0, full)
+            }
+        }
+    }
+    if td.label.len() > 0u64 {
+        let gw = clamp_f32(est_ui_text_w(td.label, 11.5) + 28.0, 72.0, 240.0)
+        let gh: f32 = 26.0
+        let gx = clamp_f32(td.x + 12.0, 4.0, max_f32(m.win_w - gw - 4.0, 4.0))
+        let gy = clamp_f32(td.y + 10.0, 4.0, max_f32(m.win_h - gh - 4.0, 4.0))
+        let gr = moss.Rect.new(gx, gy, gw, gh)
+        dl.quad_overlay(gr, px.bg_surface, px.border_accent, 1.0, 6.0, 16.0, 6.0, 0.55, full)
+        dl.text_run_overlay(moss.Rect.new(gr.x + 12.0, gr.y, max_f32(gr.w - 20.0, 0.0), gr.h), gr, td.label, 11.5, moss.FACE_UI_MEDIUM, theme.fg)
+    }
+}
+
 // ============================================================================
 // Overlays (ALL use QUAD_OVERLAY + TEXT_ALIGN_OVERLAY + icon overlay=true!)
 // ============================================================================
@@ -5646,6 +5955,37 @@ priv fn draw_setting_row_action(
     }
 }
 
+priv fn draw_setting_row_stepper_sub(
+    mut dl: moss.DrawList,
+    col: moss.Rect,
+    y: f32,
+    label: str,
+    sub: str,
+    val_str: str,
+    has_border: bool,
+    theme: moss.Theme,
+    code_face: u32,
+    clip: moss.Rect,
+) {
+    dl.text_run(moss.Rect.new(col.x, y, col.w * 0.48, SETTINGS_ROW_H), clip, label, 12.5, moss.FACE_UI_MEDIUM, theme.fg)
+    if sub.len() > 0u64 {
+        let sx = col.x + label.len().to_f32() * 7.0 + 16.0
+        dl.text_run(moss.Rect.new(sx, y, max_f32(col.right() - 114.0 - sx, 0.0), SETTINGS_ROW_H), clip, sub, 11.0, code_face, theme.fg_gutter)
+    }
+    dl.text_run(moss.Rect.new(col.right() - 94.0, y, 22.0, SETTINGS_ROW_H), clip, "−", 13.5, code_face, theme.fg_gutter)
+    dl.text_run(moss.Rect.new(col.right() - 68.0, y, 42.0, SETTINGS_ROW_H), clip, val_str, 12.0, code_face, theme.fg)
+    dl.text_run(moss.Rect.new(col.right() - 22.0, y, 20.0, SETTINGS_ROW_H), clip, "+", 13.5, code_face, theme.fg_gutter)
+    if has_border {
+        dl.rect(moss.Rect.new(col.x, y + SETTINGS_ROW_H - 1.0, col.w, 1.0), theme.border, clip)
+    }
+}
+
+priv fn format_scale_pct(v: f32) -> str {
+    let clamped = if v < 0.0 { 0.0 } else { v }
+    let pct = (clamped * 100.0 + 0.5).to_i64()
+    "${pct}%"
+}
+
 priv fn format_f32_1dp(v: f32) -> str {
     let scaled = (v * 10.0 + 0.5).to_i64()
     let whole = scaled / 10i64
@@ -5740,7 +6080,8 @@ priv fn draw_settings(
         draw_setting_row_stepper(mut dl, col, ty_y + SETTINGS_ROW_H * 2.0, "Line height", format_f32_1dp(sv.cfg.line_height), true, theme, code_face, area)
         draw_setting_row_bool(mut dl, col, ty_y + SETTINGS_ROW_H * 3.0, "Font ligatures", "->  =>  !=  <=", sv.cfg.ligatures, true, theme, px, code_face, area)
         let tp_lbl = if sv.cfg.theme_path.len() > 0u64 { sv.cfg.theme_path } else { "None  (.json / .jsonc)" }
-        draw_setting_row_val(mut dl, col, ty_y + SETTINGS_ROW_H * 4.0, "Custom VS Code theme", tp_lbl, false, theme, code_face, area)
+        draw_setting_row_val(mut dl, col, ty_y + SETTINGS_ROW_H * 4.0, "Custom VS Code theme", tp_lbl, true, theme, code_face, area)
+        draw_setting_row_stepper_sub(mut dl, col, ty_y + SETTINGS_ROW_H * 5.0, "UI Scale", "⌘+ / ⌘− / ⌘0", format_scale_pct(sv.cfg.ui_scale), false, theme, code_face, area)
     } else if sv.category == 1u64 {
         let y0 = col.y + 92.0
         draw_setting_row_bool(mut dl, col, y0, "Vim keybindings", "default on", sv.cfg.vim_mode, true, theme, px, code_face, area)
@@ -5959,6 +6300,9 @@ pub fn build_frame(
     if scene.term_menu is .Some(tm) {
         draw_dropdown(mut dl, m, theme, px, tm, code_face)
     }
+    if scene.projects_modal is .Some(pm) {
+        draw_projects_modal(mut dl, m, theme, px, pm, code_face)
+    }
     if scene.confirm is .Some(cf) {
         draw_confirm_modal(mut dl, m, theme, px, cf)
     }
@@ -5981,6 +6325,9 @@ pub fn build_frame(
         let fc = if scene.drag_hover_remove && scene.drag_is_root { theme.diag_warning } else { theme.fg }
         dl.quad_overlay(gr, px.bg_surface, bc, 1.0, 6.0, 16.0, 6.0, 0.55, full)
         dl.text_run_overlay(moss.Rect.new(gr.x + 10.0, gr.y, max_f32(gr.w - 16.0, 0.0), gr.h), gr, txt, 11.5, moss.FACE_UI_MEDIUM, fc)
+    }
+    if scene.tab_drag is .Some(td) {
+        draw_tab_drag_overlay(mut dl, m, theme, px, td)
     }
     move dl
 }
