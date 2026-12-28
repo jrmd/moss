@@ -415,3 +415,991 @@ test "lsp poll_messages detects EOF on exited process" {
         assert got_eof2
     }
 }
+
+test "lsp multi-language registry overrides disabled and install cmds" {
+    let cfg = moss.default_config()
+
+    let b = moss.lsp_server_spec_for_lang("blood", cfg)
+    assert b is .Some(bs) && bs.binary == "blood" && bs.args == ["lsp"]
+
+    let php = moss.lsp_server_spec_for_lang("php", cfg)
+    assert php is .Some(ps) && ps.binary == "intelephense" && ps.args == ["--stdio"] && ps.install_cmd == "npm install -g intelephense"
+
+    let cfg_actor = cfg.clone()
+    cfg_actor.php_server = "phpactor"
+    let php2 = moss.lsp_server_spec_for_lang("php", cfg_actor)
+    assert php2 is .Some(p2) && p2.binary == "phpactor" && p2.args == ["language-server"] && p2.install_cmd == "composer global require phpactor/phpactor"
+
+    let sw = moss.lsp_server_spec_for_lang("swift", cfg)
+    assert sw is .Some(ss) && ss.binary == "sourcekit-lsp" && ss.install_cmd == "xcode-select --install"
+
+    let cfg_sw = cfg.clone()
+    cfg_sw.swift_lsp_path = "/custom/bin/sourcekit-lsp"
+    let sw2 = moss.lsp_server_spec_for_lang("swift", cfg_sw)
+    assert sw2 is .Some(s2) && s2.binary == "/custom/bin/sourcekit-lsp"
+
+    let ts = moss.lsp_server_spec_for_lang("typescript", cfg)
+    assert ts is .Some(tss) && tss.binary == "typescript-language-server" && tss.install_cmd.contains("typescript-language-server")
+    assert moss.lsp_server_spec_for_lang("javascript", cfg) is .Some(jss) && jss.binary == "typescript-language-server"
+    assert moss.lsp_server_spec_for_lang("html", cfg) is .Some(hs) && hs.binary == "vscode-html-language-server"
+    assert moss.lsp_server_spec_for_lang("css", cfg) is .Some(cs) && cs.binary == "vscode-css-language-server"
+    assert moss.lsp_server_spec_for_lang("scss", cfg) is .Some(scs) && scs.binary == "vscode-css-language-server"
+    assert moss.lsp_server_spec_for_lang("json", cfg) is .Some(js) && js.binary == "vscode-json-language-server"
+    assert moss.lsp_server_spec_for_lang("rust", cfg) is .Some(rs) && rs.binary == "rust-analyzer" && rs.install_cmd == "rustup component add rust-analyzer"
+    assert moss.lsp_server_spec_for_lang("go", cfg) is .Some(gs) && gs.binary == "gopls" && gs.install_cmd.contains("gopls@latest")
+    assert moss.lsp_server_spec_for_lang("zig", cfg) is .Some(zs) && zs.binary == "zls" && zs.install_cmd == "brew install zls"
+    assert moss.lsp_server_spec_for_lang("python", cfg) is .Some(pys) && pys.binary == "pyright-langserver" && pys.install_cmd == "npm install -g pyright"
+    assert moss.lsp_server_spec_for_lang("unknownlang", cfg).is_none()
+
+    // Disabled & command overrides
+    let cfg_ov = cfg.clone()
+    cfg_ov.disabled_lsps = ["rust"]
+    cfg_ov.lsp_command_overrides = [moss.LspCommandOverride { lang: "php", command: "\"/opt/my tools/intelephense\" --stdio --log-level 1" }]
+    assert moss.lsp_server_spec_for_lang("rust", cfg_ov).is_none()
+    let php_ov = moss.lsp_server_spec_for_lang("php", cfg_ov)
+    assert php_ov is .Some(pov) && pov.binary == "/opt/my tools/intelephense" && pov.args.len() == 3u64 && pov.args[0u64] == "--stdio"
+
+    // Multi-server slot metadata
+    let slot = moss.LspServerSlot.new("PHP", "intelephense", "/tmp/wp/", "intelephense --stdio", "npm install -g intelephense")
+    assert slot.key == "php:/tmp/wp"
+    let info = slot.to_info()
+    assert info.lang == "php" && info.server_id == "intelephense" && info.state == moss.LspStatus.Idle
+    assert moss.slot_key("ts", "/proj/a") == "typescript:/proj/a"
+}
+
+test "lsp init opts intelephense stubs and workspace config reply" {
+    let extra: Vec<str> = ["/proj/vendor/php-stubs/wordpress-stubs"]
+    let init_opts = moss.build_intelephense_init_options("/tmp/intelephense-cache", true, extra.view_of())
+    assert init_opts.contains("\"storagePath\":\"/tmp/intelephense-cache\"")
+    assert init_opts.contains("\"wordpress\"")
+    assert init_opts.contains("\"includePaths\":[\"/proj/vendor/php-stubs/wordpress-stubs\"]")
+
+    let no_wp = moss.build_intelephense_init_options("", false, [])
+    assert !no_wp.contains("\"wordpress\"")
+    assert no_wp.contains("\"Core\"")
+
+    let init_req = moss.build_initialize_req_with_opts(7u64, "file:///proj", "php", init_opts)
+    assert init_req.contains("\"inlayHint\"")
+    assert init_req.contains("\"formatting\"")
+    assert init_req.contains("\"workspaceFolders\"")
+    assert init_req.contains("\"initializationOptions\"")
+    assert init_req.contains("\"documentSymbol\"")
+    assert init_req.contains("\"symbol\"")
+    assert init_req.contains("\"foldingRange\"")
+
+    let cfg = moss.default_config()
+    let reply_php = moss.build_workspace_config_reply(12u64, "php", "/proj", cfg, true)
+    assert reply_php.contains("\"id\":12")
+    assert reply_php.contains("\"wordpress\"")
+    assert reply_php.contains("vendor/php-stubs/wordpress-stubs")
+
+    let reply_ts = moss.build_workspace_config_reply(13u64, "typescript", "/proj", cfg, false)
+    assert reply_ts.contains("\"includeInlayParameterNameHints\":\"all\"")
+
+    let did_open = moss.build_did_open_notif_lang("file:///proj/index.php", "php", 1u64, "<?php\n")
+    assert did_open.contains("\"languageId\":\"php\"")
+    assert did_open.contains("\"uri\":\"file:///proj/index.php\"")
+}
+
+test "lsp is_server_request and empty result reply" {
+    let req_num = r#"{"jsonrpc":"2.0","id":42,"method":"client/registerCapability","params":{}}"#
+    assert moss.is_server_request(req_num) == .Some((42u64, "client/registerCapability"))
+    assert moss.is_server_request_raw(req_num) == .Some(("42", "client/registerCapability"))
+
+    let req_str = r#"{"jsonrpc":"2.0","id":"req-9","method":"workspace/inlayHint/refresh"}"#
+    assert moss.is_server_request(req_str).is_none()
+    assert moss.is_server_request_raw(req_str) == .Some(("\"req-9\"", "workspace/inlayHint/refresh"))
+
+    let notif = r#"{"jsonrpc":"2.0","method":"textDocument/publishDiagnostics","params":{}}"#
+    assert moss.is_server_request(notif).is_none()
+    assert moss.is_server_request_raw(notif).is_none()
+
+    let resp = r#"{"jsonrpc":"2.0","id":42,"result":null}"#
+    assert moss.is_server_request(resp).is_none()
+
+    assert moss.build_empty_result_reply("42") == r#"{"jsonrpc":"2.0","id":42,"result":null}"#
+    assert moss.build_empty_result_reply("\"req-9\"") == r#"{"jsonrpc":"2.0","id":"req-9","result":null}"#
+}
+
+test "lsp inlay hints request and parsing with utf16 and label parts" {
+    let req = moss.build_inlay_hint_req(5u64, "/proj/main.swift", 10u64, 50u64)
+    assert req.contains("\"method\":\"textDocument/inlayHint\"")
+    assert req.contains("\"line\":10")
+    assert req.contains("\"line\":50")
+
+    // Line: "let 🚀 = f(1)" -> '🚀' starts at UTF-8 byte 4 / UTF-16 unit 4, ends at UTF-8 byte 8 / UTF-16 unit 6
+    let lines: Vec<str> = ["let 🚀 = f(1)"]
+    let msg = r#"{"jsonrpc":"2.0","id":5,"result":[
+        {"position":{"line":0,"character":6},"label":": Int","kind":1,"paddingLeft":false,"paddingRight":true},
+        {"position":{"line":0,"character":11},"label":[{"value":"value"},{"value":":"}],"kind":2,"paddingLeft":true,"paddingRight":true}
+    ]}"#
+    let hints = moss.parse_inlay_hints_response(msg, lines.view_of())?
+    assert hints.len() == 2u64
+    assert hints[0u64].line == 0u64
+    assert hints[0u64].col == 8u64 // after '🚀' in UTF-8 bytes!
+    assert hints[0u64].label == ": Int"
+    assert hints[0u64].kind == moss.InlayHintKind.Type
+    assert !hints[0u64].padding_left && hints[0u64].padding_right
+
+    assert hints[1u64].col == 13u64 // after "let 🚀 = f(" in UTF-8 bytes (8 + 5)
+    assert hints[1u64].label == "value:"
+    assert hints[1u64].kind == moss.InlayHintKind.Parameter
+    assert hints[1u64].padding_left && hints[1u64].padding_right
+}
+
+test "lsp formatting request parse text edits and apply_text_edits" {
+    let req = moss.build_formatting_req(9u64, "/proj/a.ts", 2u64, true)
+    assert req.contains("\"method\":\"textDocument/formatting\"")
+    assert req.contains("\"tabSize\":2")
+    assert req.contains("\"insertSpaces\":true")
+
+    let lines: Vec<str> = ["const 🚀 = 1", "const b = 2", "const c = 3"]
+    // Edit UTF-16 col 11..12 on line 0 ("1") -> UTF-8 col 13..14
+    let resp = r#"{"jsonrpc":"2.0","id":9,"result":[
+        {"range":{"start":{"line":0,"character":11},"end":{"line":0,"character":12}},"newText":"100"},
+        {"range":{"start":{"line":1,"character":10},"end":{"line":2,"character":11}},"newText":"20\r\nconst c = 30"}
+    ]}"#
+    let edits = moss.parse_text_edits_response(resp, lines.view_of())?
+    assert edits.len() == 2u64
+    assert edits[0u64].range.start.col == 13u64
+    assert edits[0u64].range.end.col == 14u64
+
+    let applied = moss.apply_text_edits(lines, edits)
+    assert applied.len() == 3u64
+    assert applied[0u64] == "const 🚀 = 100"
+    assert applied[1u64] == "const b = 20"
+    assert applied[2u64] == "const c = 30"
+
+    // Reverse-order multi-edit on same line + empty doc insert
+    let same_line: Vec<str> = ["abcdef"]
+    let rev_edits: Vec<moss.TextEdit> = [
+        moss.TextEdit { range: moss.Range.new(moss.Pos.new(0u64, 1u64), moss.Pos.new(0u64, 2u64)), new_text: "BB" },
+        moss.TextEdit { range: moss.Range.new(moss.Pos.new(0u64, 4u64), moss.Pos.new(0u64, 5u64)), new_text: "EE" },
+    ]
+    let res_same = moss.apply_text_edits(same_line, rev_edits)
+    assert res_same == ["aBBcdEEf"]
+
+    let ins_empty = moss.apply_text_edits([], [
+        moss.TextEdit { range: moss.Range.empty(moss.Pos.zero()), new_text: "line1\nline2" }
+    ])
+    assert ins_empty == ["line1", "line2"]
+}
+
+test "lsp detect wordpress project and find lsp root for lang" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("moss-wp-")?
+        defer td.close_quiet()
+        let root = td.path()
+
+        let plain = std.path.join(root, "plain-php")
+        moss.create_dir(plain)?
+        moss.write_file_text(std.path.join(plain, "composer.json"), r#"{"require": {"monolog/monolog": "^3.0"}}"#)?
+        assert !moss.detect_wordpress_project(plain)
+
+        let wp1 = std.path.join(root, "wp-site")
+        moss.create_dir(wp1)?
+        moss.write_file_text(std.path.join(wp1, "wp-config.php"), "<?php\n")?
+        assert moss.detect_wordpress_project(wp1)
+
+        let wp2 = std.path.join(root, "wp-composer")
+        moss.create_dir(wp2)?
+        moss.write_file_text(std.path.join(wp2, "composer.json"), r#"{"require-dev": {"php-stubs/wordpress-stubs": "^6.0"}}"#)?
+        assert moss.detect_wordpress_project(wp2)
+
+        // WordPress stubs auto-detection
+        let wp_stubs = std.path.join(wp2, "vendor/php-stubs/wordpress-stubs")
+        moss.create_dir(wp_stubs)?
+        let cfg = moss.default_config()
+        cfg.php_stubs_path = ""
+        let resolved_stubs = moss.resolve_php_stubs_paths(wp2, cfg)
+        assert resolved_stubs.len() == 1u64
+        assert resolved_stubs[0u64] == std.path.normalize(wp_stubs)
+
+        // find_lsp_root_for_lang with Swift .xcodeproj suffix
+        let ios = std.path.join(root, "ios-app")
+        let xcodeproj = std.path.join(ios, "MyApp.xcodeproj")
+        let ios_src = std.path.join(ios, "Sources/App")
+        moss.create_dir(xcodeproj)?
+        moss.create_dir(ios_src)?
+        let swift_file = std.path.join(ios_src, "ContentView.swift")
+        moss.write_file_text(swift_file, "struct ContentView {}\n")?
+        assert moss.find_lsp_root_for_lang("swift", swift_file, root) == std.path.normalize(ios)
+
+        // find_lsp_root_for_lang with PHP composer.json
+        let php_sub = std.path.join(plain, "src")
+        moss.create_dir(php_sub)?
+        let php_file = std.path.join(php_sub, "App.php")
+        moss.write_file_text(php_file, "<?php\n")?
+        assert moss.find_lsp_root_for_lang("php", php_file, root) == std.path.normalize(plain)
+    }
+}
+
+test "lsp formatter registry pint preference and runner" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("moss-fmt-")?
+        defer td.close_quiet()
+        let root = td.path()
+        let cfg = moss.default_config()
+
+        let html_fmt = moss.formatter_spec_for_lang("html", root, cfg)
+        assert html_fmt is .Some(hf) && hf.binary == "prettier" && hf.stdin
+        assert moss.formatter_spec_for_lang("swift", root, cfg) is .Some(sf) && sf.binary == "swift-format"
+        assert moss.formatter_spec_for_lang("go", root, cfg) is .Some(gf) && gf.binary == "gofmt"
+        assert moss.formatter_spec_for_lang("rust", root, cfg) is .Some(rf) && rf.binary == "rustfmt"
+        assert moss.formatter_spec_for_lang("python", root, cfg) is .Some(pf) && pf.binary == "ruff"
+        assert moss.formatter_spec_for_lang("zig", root, cfg) is .Some(zf) && zf.binary == "zig"
+        assert moss.formatter_spec_for_lang("sql", root, cfg) is .Some(sqf) && sqf.binary == "sql-formatter"
+
+        // PHP prefers <root>/vendor/bin/pint when present
+        let php_default = moss.formatter_spec_for_lang("php", root, cfg)
+        assert php_default is .Some(pd) && pd.binary == "pint" && !pd.stdin
+        let local_pint = std.path.join(root, "vendor/bin/pint")
+        moss.create_dir(std.path.join(root, "vendor/bin"))?
+        moss.write_file_text(local_pint, "#!/bin/sh\n")?
+        let php_local = moss.formatter_spec_for_lang("php", root, cfg)
+        assert php_local is .Some(pl) && pl.binary == std.path.normalize(local_pint)
+
+        // Override wins
+        let cfg_ov = cfg.clone()
+        cfg_ov.formatter_overrides = [moss.FormatterOverride { lang: "rust", command: "my-rustfmt --check" }]
+        let rust_ov = moss.formatter_spec_for_lang("rust", root, cfg_ov)
+        assert rust_ov is .Some(ro) && ro.binary == "my-rustfmt" && ro.args == ["--check"]
+
+        // Run stdin formatter via /bin/sh
+        let sh_spec = moss.FormatterSpec {
+            lang: "txt",
+            binary: "/bin/sh",
+            args: ["-c", "tr a-z A-Z"],
+            stdin: true,
+        }
+        let formatted = moss.run_external_formatter(sh_spec, "/bin/sh", "demo.txt", root, "hello world\n", 5_000_000_000u64)
+        assert formatted == .Some("HELLO WORLD\n")
+
+        // Non-zero exit returns .None
+        let fail_spec = moss.FormatterSpec {
+            lang: "txt",
+            binary: "/bin/sh",
+            args: ["-c", "exit 1"],
+            stdin: true,
+        }
+        assert moss.run_external_formatter(fail_spec, "/bin/sh", "demo.txt", root, "hi", 5_000_000_000u64).is_none()
+
+        // Run non-stdin formatter via temp file
+        let file_spec = moss.FormatterSpec {
+            lang: "txt",
+            binary: "/bin/sh",
+            args: ["-c", "printf formatted > \"$1\"", "--", "{file}"],
+            stdin: false,
+        }
+        let file_out = moss.run_external_formatter(file_spec, "/bin/sh", "demo.txt", root, "raw", 5_000_000_000u64)
+        assert file_out == .Some("formatted")
+    }
+}
+
+test "lsp oxfmt vs prettier project-aware formatter detection" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("moss-oxfmt-")?
+        defer td.close_quiet()
+        let root = td.path()
+        let cfg = moss.default_config()
+
+        // Default with no config files -> prettier with dev install cmd
+        let empty = std.path.join(root, "empty")
+        moss.create_dir(empty)?
+        let dflt = moss.formatter_spec_for_lang("typescript", empty, cfg)
+        assert dflt is .Some(d) && d.binary == "prettier" && d.display_name == "Prettier" && d.install_cmd == "npm install -D prettier" && d.stdin
+
+        // .oxfmtrc.json triggers oxfmt
+        let ox_cfg = std.path.join(root, "ox-cfg")
+        moss.create_dir(ox_cfg)?
+        moss.write_file_text(std.path.join(ox_cfg, ".oxfmtrc.json"), "{}")?
+        let ox1 = moss.formatter_spec_for_lang("tsx", ox_cfg, cfg)
+        assert ox1 is .Some(o1) && o1.binary == "oxfmt" && o1.display_name == "oxfmt" && o1.install_cmd == "npm install -D oxfmt"
+
+        // package.json mentioning oxfmt + local node_modules/.bin/oxfmt
+        let ox_pkg = std.path.join(root, "ox-pkg")
+        moss.create_dir(std.path.join(ox_pkg, "node_modules/.bin"))?
+        moss.write_file_text(std.path.join(ox_pkg, "package.json"), r#"{"devDependencies":{"oxfmt":"^0.1.0"}}"#)?
+        let local_oxfmt = std.path.join(ox_pkg, "node_modules/.bin/oxfmt")
+        moss.write_file_text(local_oxfmt, "#!/bin/sh\n")?
+        let ox2 = moss.formatter_spec_for_lang("json", ox_pkg, cfg)
+        assert ox2 is .Some(o2) && o2.binary == std.path.normalize(local_oxfmt) && o2.display_name == "oxfmt"
+
+        // .prettierrc + local node_modules/.bin/prettier
+        let pr_proj = std.path.join(root, "pr-proj")
+        moss.create_dir(std.path.join(pr_proj, "node_modules/.bin"))?
+        moss.write_file_text(std.path.join(pr_proj, ".prettierrc"), "{}")?
+        let local_prettier = std.path.join(pr_proj, "node_modules/.bin/prettier")
+        moss.write_file_text(local_prettier, "#!/bin/sh\n")?
+        let pr1 = moss.formatter_spec_for_lang("javascript", pr_proj, cfg)
+        assert pr1 is .Some(p1) && p1.binary == std.path.normalize(local_prettier) && p1.display_name == "Prettier"
+
+        // package.json mentioning prettier
+        let pr_pkg = std.path.join(root, "pr-pkg")
+        moss.create_dir(pr_pkg)?
+        moss.write_file_text(std.path.join(pr_pkg, "package.json"), r#"{"devDependencies":{"prettier":"^3.0.0"}}"#)?
+        let pr2 = moss.formatter_spec_for_lang("yaml", pr_pkg, cfg)
+        assert pr2 is .Some(p2) && p2.binary == "prettier" && p2.install_cmd == "npm install -D prettier"
+
+        // formatter_overrides beats auto-detection (even with .oxfmtrc.json)
+        let cfg_ov = cfg.clone()
+        cfg_ov.formatter_overrides = [moss.FormatterOverride { lang: "typescript", command: "biome format --stdin-file-path {file}" }]
+        let ov = moss.formatter_spec_for_lang("typescript", ox_cfg, cfg_ov)
+        assert ov is .Some(ovf) && ovf.binary == "biome" && ovf.args == ["format", "--stdin-file-path", "{file}"]
+
+        // Helper checks
+        assert moss.package_json_mentions(ox_pkg, "oxfmt")
+        assert !moss.package_json_mentions(ox_pkg, "prettier")
+        assert moss.has_any_file(pr_proj, [".oxfmtrc.json", ".prettierrc"])
+        assert !moss.has_any_file(empty, [".oxfmtrc.json", ".prettierrc"])
+        assert moss.resolve_local_node_bin(ox_pkg, "oxfmt") == .Some(std.path.normalize(local_oxfmt))
+        assert moss.resolve_local_node_bin(empty, "oxfmt").is_none()
+    }
+}
+
+test "lsp oxlint and eslint dual detection and override" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("moss-lint-")?
+        defer td.close_quiet()
+        let root = td.path()
+        let cfg = moss.default_config()
+
+        // Empty JS project -> no linters detected
+        let empty = std.path.join(root, "empty")
+        moss.create_dir(empty)?
+        assert moss.detect_linters_for_lang("typescript", empty, cfg).is_empty()
+
+        // Dual detection: both oxlint and eslint configured + local bins
+        let dual = std.path.join(root, "dual")
+        moss.create_dir(std.path.join(dual, "node_modules/.bin"))?
+        moss.write_file_text(std.path.join(dual, ".oxlintrc.json"), "{}")?
+        moss.write_file_text(std.path.join(dual, "eslint.config.js"), "export default []")?
+        let bin_ox = std.path.join(dual, "node_modules/.bin/oxlint")
+        let bin_es = std.path.join(dual, "node_modules/.bin/eslint")
+        moss.write_file_text(bin_ox, "#!/bin/sh\n")?
+        moss.write_file_text(bin_es, "#!/bin/sh\n")?
+
+        let linters = moss.detect_linters_for_lang("tsx", dual, cfg)
+        assert linters.len() == 2u64
+        assert linters[0u64].linter_id == "oxlint"
+        assert linters[0u64].binary == std.path.normalize(bin_ox)
+        assert linters[0u64].args == ["--format", "json", "{file}"]
+        assert linters[0u64].install_cmd == "npm install -D oxlint"
+        assert linters[1u64].linter_id == "eslint"
+        assert linters[1u64].binary == std.path.normalize(bin_es)
+        assert linters[1u64].args == ["--format", "json", "{file}"]
+        assert linters[1u64].install_cmd == "npm install -D eslint"
+
+        // package.json-only detection
+        let pkg_only = std.path.join(root, "pkg-only")
+        moss.create_dir(pkg_only)?
+        moss.write_file_text(std.path.join(pkg_only, "package.json"), r#"{"devDependencies":{"oxlint":"^1.0.0"}}"#)?
+        let ox_only = moss.detect_linters_for_lang("javascript", pkg_only, cfg)
+        assert ox_only.len() == 1u64 && ox_only[0u64].linter_id == "oxlint" && ox_only[0u64].binary == "oxlint"
+
+        // Python defaults to ruff
+        let py = moss.detect_linters_for_lang("python", empty, cfg)
+        assert py.len() == 1u64 && py[0u64].linter_id == "ruff" && py[0u64].install_cmd == "brew install ruff"
+
+        // Override returns single custom spec
+        let cfg_ov = cfg.clone()
+        cfg_ov.linter_overrides = [moss.LinterOverride { lang: "typescript", command: "/custom/bin/biome lint {file}" }]
+        let ov = moss.detect_linters_for_lang("typescript", dual, cfg_ov)
+        assert ov.len() == 1u64 && ov[0u64].binary == "/custom/bin/biome" && ov[0u64].args == ["lint", "{file}"]
+    }
+}
+
+test "lsp eslint oxlint ruff json parsers and external runner" {
+    // Line 0: "const a = 1" (11 bytes, '\n' at 11 -> line 1 starts at offset 12)
+    // Line 1: "let 🚀 = 2" (4 + 4 + 4 = 12 bytes)
+    let lines: Vec<str> = ["const a = 1", "let 🚀 = 2"]
+
+    let eslint_json = r#"[{"filePath":"/a.ts","messages":[
+        {"ruleId":"no-unused-vars","severity":1,"message":"'a' is unused","line":1,"column":7,"endLine":1,"endColumn":8},
+        {"ruleId":"no-undef","severity":2,"message":"bad 🚀","line":2,"column":8,"endLine":2,"endColumn":9}
+    ]}]"#
+    let es_diags = moss.parse_eslint_json_diagnostics(eslint_json, lines.view_of())
+    assert es_diags.len() == 2u64
+    assert es_diags[0u64].source == "eslint"
+    assert es_diags[0u64].severity == moss.DiagSeverity.Warning
+    assert es_diags[0u64].code == "no-unused-vars"
+    assert es_diags[0u64].range.start == moss.Pos.new(0u64, 6u64)
+    assert es_diags[0u64].range.end == moss.Pos.new(0u64, 7u64)
+    assert es_diags[1u64].severity == moss.DiagSeverity.Error
+    // UTF-16 col 7 (1-based 8) after "let 🚀 " -> UTF-8 byte 9
+    assert es_diags[1u64].range.start == moss.Pos.new(1u64, 9u64)
+
+    // oxlint offset/length + line/col variant
+    let oxlint_json = r#"{"diagnostics":[
+        {"code":"eslint(no-unused-vars)","message":"unused a","severity":"warning","labels":[{"span":{"offset":6,"length":1}}]},
+        {"code":"typescript(bad)","message":"err on line 2","severity":"error","labels":[{"span":{"offset":16,"length":4}}]},
+        {"code":"oxc(advice)","message":"hint msg","severity":"advice","line":2,"column":1}
+    ]}"#
+    let ox_diags = moss.parse_oxlint_json_diagnostics(oxlint_json, lines.view_of())
+    assert ox_diags.len() == 3u64
+    assert ox_diags[0u64].source == "oxlint"
+    assert ox_diags[0u64].severity == moss.DiagSeverity.Warning
+    assert ox_diags[0u64].range.start == moss.Pos.new(0u64, 6u64)
+    assert ox_diags[0u64].range.end == moss.Pos.new(0u64, 7u64)
+    assert ox_diags[1u64].severity == moss.DiagSeverity.Error
+    assert ox_diags[1u64].range.start == moss.Pos.new(1u64, 4u64)
+    assert ox_diags[1u64].range.end == moss.Pos.new(1u64, 8u64)
+    assert ox_diags[2u64].severity == moss.DiagSeverity.Info
+    assert ox_diags[2u64].range.start == moss.Pos.new(1u64, 0u64)
+
+    // ruff json
+    let ruff_json = r#"[{"code":"F401","message":"unused import","location":{"row":1,"column":1},"end_location":{"row":1,"column":6}}]"#
+    let rf_diags = moss.parse_ruff_json_diagnostics(ruff_json, lines.view_of())
+    assert rf_diags.len() == 1u64
+    assert rf_diags[0u64].source == "ruff"
+    assert rf_diags[0u64].code == "F401"
+    assert rf_diags[0u64].range.start == moss.Pos.new(0u64, 0u64)
+    assert rf_diags[0u64].range.end == moss.Pos.new(0u64, 5u64)
+
+    // run_external_linter captures stdout even when exit status is 1
+    provide { std.sys.Host } {
+        let sh_spec = moss.LinterSpec {
+            lang: "typescript",
+            linter_id: "eslint",
+            binary: "/bin/sh",
+            args: ["-c", "printf '[{\"messages\":[{\"ruleId\":\"semi\",\"severity\":2,\"message\":\"missing\",\"line\":1,\"column\":1}]}]'; exit 1"],
+        }
+        let ran = moss.run_external_linter(sh_spec, "/bin/sh", "/tmp/demo.ts", "/tmp", lines.view_of(), 5_000_000_000u64)
+        assert ran.len() == 1u64
+        assert ran[0u64].source == "eslint"
+        assert ran[0u64].code == "semi"
+    }
+}
+
+test "lsp merge_diagnostics_by_source and strip_linter_diagnostics" {
+    let lsp_d = moss.Diagnostic { range: moss.Range.empty(moss.Pos.zero()), severity: moss.DiagSeverity.Error, code: "TS1", message: "lsp", source: "typescript" }
+    let ox_old = moss.Diagnostic { range: moss.Range.empty(moss.Pos.zero()), severity: moss.DiagSeverity.Warning, code: "OX1", message: "old", source: "oxlint" }
+    let es_d = moss.Diagnostic { range: moss.Range.empty(moss.Pos.zero()), severity: moss.DiagSeverity.Warning, code: "ES1", message: "es", source: "eslint" }
+    let ox_new = moss.Diagnostic { range: moss.Range.empty(moss.Pos.new(1u64, 0u64)), severity: moss.DiagSeverity.Error, code: "OX2", message: "new", source: "oxlint" }
+
+    let existing: Vec<moss.Diagnostic> = [lsp_d, ox_old, es_d]
+    let merged = moss.merge_diagnostics_by_source(existing.view_of(), [ox_new], "oxlint")
+    assert merged.len() == 3u64
+    assert merged[0u64].source == "typescript"
+    assert merged[1u64].source == "eslint"
+    assert merged[2u64].source == "oxlint" && merged[2u64].code == "OX2"
+
+    let stripped = moss.strip_linter_diagnostics(merged.view_of(), "oxlint")
+    assert stripped.len() == 2u64
+    assert stripped[0u64].source == "typescript"
+    assert stripped[1u64].source == "eslint"
+}
+
+test "lsp install_sheet_for_tool covers lsps formatters and linters" {
+    let ip_wp = moss.install_sheet_for_tool("intelephense", true)
+    assert ip_wp.primary_cmd == "npm install -g intelephense"
+    assert ip_wp.optional_cmd == "composer require --dev php-stubs/wordpress-stubs"
+
+    let ip_no_wp = moss.install_sheet_for_tool("intelephense", false)
+    assert ip_no_wp.primary_cmd == "npm install -g intelephense"
+    assert ip_no_wp.optional_cmd.is_empty()
+
+    let tools: [str; 22] = [
+        "blood", "intelephense", "phpactor", "sourcekit-lsp",
+        "typescript-language-server", "vscode-html-language-server",
+        "vscode-css-language-server", "vscode-json-language-server",
+        "rust-analyzer", "gopls", "zls", "pyright",
+        "oxfmt", "prettier", "pint", "swift-format",
+        "gofmt", "rustfmt", "ruff", "zig", "sql-formatter",
+        "oxlint",
+    ]
+    for i in 0..22 {
+        let info = moss.install_sheet_for_tool(tools[i], false)
+        assert !info.title.is_empty()
+        assert !info.primary_cmd.is_empty()
+    }
+    let es = moss.install_sheet_for_tool("eslint", false)
+    assert es.primary_cmd == "npm install -D eslint"
+    let ox = moss.install_sheet_for_tool("oxlint", false)
+    assert ox.primary_cmd == "npm install -D oxlint"
+    let ofmt = moss.install_sheet_for_tool("oxfmt", false)
+    assert ofmt.primary_cmd == "npm install -D oxfmt"
+}
+
+test "lsp doc lang id for tsx jsx ts js and didOpen" {
+    assert moss.lsp_doc_lang_id("/proj/App.tsx", "") == "typescriptreact"
+    assert moss.lsp_doc_lang_id("/proj/App.TSX", "typescript") == "typescriptreact"
+    assert moss.lsp_doc_lang_id("/proj/Comp.txt", "tsx") == "typescriptreact"
+    assert moss.lsp_doc_lang_id("/proj/Comp.ts", "typescriptreact") == "typescriptreact"
+
+    assert moss.lsp_doc_lang_id("/proj/App.jsx", "") == "javascriptreact"
+    assert moss.lsp_doc_lang_id("/proj/App.JSX", "javascript") == "javascriptreact"
+    assert moss.lsp_doc_lang_id("/proj/Comp.txt", "jsx") == "javascriptreact"
+    assert moss.lsp_doc_lang_id("/proj/Comp.js", "javascriptreact") == "javascriptreact"
+
+    assert moss.lsp_doc_lang_id("/proj/util.ts", "") == "typescript"
+    assert moss.lsp_doc_lang_id("/proj/util.ts", "ts") == "typescript"
+    assert moss.lsp_doc_lang_id("/proj/util.js", "") == "javascript"
+    assert moss.lsp_doc_lang_id("/proj/util.js", "js") == "javascript"
+    assert moss.lsp_doc_lang_id("/proj/mod.mts", "") == "typescript"
+    assert moss.lsp_doc_lang_id("/proj/mod.mjs", "") == "javascript"
+    assert moss.lsp_doc_lang_id("/proj/main.rs", "") == "rust"
+
+    let open_tsx = moss.build_did_open_notif_lang("file:///proj/App.tsx", "typescriptreact", 1u64, "export const A = () => <div/>\n")
+    assert open_tsx.contains("\"languageId\":\"typescriptreact\"")
+    let open_jsx = moss.build_did_open_notif_lang("file:///proj/App.jsx", "javascriptreact", 1u64, "export const B = () => <div/>\n")
+    assert open_jsx.contains("\"languageId\":\"javascriptreact\"")
+    let open_tsx_hint = moss.build_did_open_notif_lang("file:///proj/App.tsx", "typescript", 1u64, "")
+    assert open_tsx_hint.contains("\"languageId\":\"typescriptreact\"")
+}
+
+test "lsp init capabilities advertise resolveSupport and codeAction" {
+    let init_req = moss.build_initialize_req_with_opts(1u64, "file:///proj", "typescript", "")
+    assert init_req.contains("\"resolveSupport\"")
+    assert init_req.contains("\"additionalTextEdits\"")
+    assert init_req.contains("\"codeAction\"")
+    assert init_req.contains("\"codeActionLiteralSupport\"")
+    assert init_req.contains("\"quickfix\"")
+    assert init_req.contains("\"source.organizeImports\"")
+}
+
+test "lsp parse_completion_response_with_lines auto-import textEdit and data" {
+    // "const 🚀 = 1" -> '🚀' is UTF-8 bytes 6..10, UTF-16 units 6..8
+    let lines: Vec<str> = ["const 🚀 = 1", "useState"]
+    let resp = r#"{"jsonrpc":"2.0","id":3,"result":{"isIncomplete":false,"items":[
+        {
+            "label":"useState",
+            "kind":3,
+            "textEdit":{"range":{"start":{"line":1,"character":0},"end":{"line":1,"character":8}},"newText":"useState"},
+            "additionalTextEdits":[{"range":{"start":{"line":0,"character":0},"end":{"line":0,"character":0}},"newText":"import { useState } from 'react';\n"}]
+        },
+        {
+            "label":"useEffect",
+            "kind":3,
+            "textEdit":{"range":{"start":{"line":0,"character":11},"end":{"line":0,"character":12}},"newText":"useEffect()"},
+            "additionalTextEdits":[{"range":{"start":{"line":0,"character":11},"end":{"line":0,"character":12}},"newText":"2"}]
+        },
+        {
+            "label":"useMemo",
+            "kind":3,
+            "insertText":"useMemo",
+            "data":{"file":"/proj/App.tsx","entryName":"useMemo","source":"react"}
+        },
+        {
+            "label":"plainFn",
+            "kind":3,
+            "data":null
+        }
+    ]}}"#
+    let items = moss.parse_completion_response_with_lines(resp, lines.view_of())?
+    assert items.len() == 4u64
+
+    // Item 0: additionalTextEdits populated, raw_item_json empty, insert_text from textEdit.newText
+    assert items[0u64].label == "useState"
+    assert items[0u64].insert_text == "useState"
+    assert items[0u64].additional_text_edits.len() == 1u64
+    assert items[0u64].additional_text_edits[0u64].new_text == "import { useState } from 'react';\n"
+    assert items[0u64].raw_item_json.is_empty()
+
+    // Item 1: UTF-16 -> UTF-8 conversion on additionalTextEdits (col 11..12 -> byte 13..14)
+    assert items[1u64].insert_text == "useEffect()"
+    assert items[1u64].additional_text_edits.len() == 1u64
+    assert items[1u64].additional_text_edits[0u64].range.start == moss.Pos.new(0u64, 13u64)
+    assert items[1u64].additional_text_edits[0u64].range.end == moss.Pos.new(0u64, 14u64)
+
+    // Item 2: no additionalTextEdits + non-null data -> raw_item_json preserved
+    assert items[2u64].additional_text_edits.is_empty()
+    assert !items[2u64].raw_item_json.is_empty()
+    assert items[2u64].raw_item_json.contains("\"useMemo\"")
+    assert items[2u64].raw_item_json.contains("\"entryName\":\"useMemo\"")
+
+    // Item 3: null data -> raw_item_json stays empty
+    assert items[3u64].raw_item_json.is_empty()
+    assert items[3u64].insert_text == "plainFn"
+
+    // Backward-compatible wrapper still works
+    let compat = moss.parse_completion_response(resp)?
+    assert compat.len() == 4u64
+    assert compat[1u64].additional_text_edits[0u64].range.start == moss.Pos.new(0u64, 11u64)
+}
+
+test "lsp completionItem/resolve request and response parsing" {
+    let raw_item = r#"{"label":"useMemo","kind":3,"data":{"entryName":"useMemo","source":"react"}}"#
+    let req = moss.build_completion_resolve_req(42u64, raw_item)
+    assert req.contains("\"jsonrpc\":\"2.0\"")
+    assert req.contains("\"id\":42")
+    assert req.contains("\"method\":\"completionItem/resolve\"")
+    assert req.contains("\"params\":{\"label\":\"useMemo\"")
+
+    let lines: Vec<str> = ["const 🚀 = 1"]
+    let resp = r#"{"jsonrpc":"2.0","id":42,"result":{
+        "label":"useMemo",
+        "additionalTextEdits":[
+            {"range":{"start":{"line":0,"character":0},"end":{"line":0,"character":0}},"newText":"import { useMemo } from 'react';\n"},
+            {"range":{"start":{"line":0,"character":11},"end":{"line":0,"character":12}},"newText":"2"}
+        ]
+    }}"#
+    let edits = moss.parse_completion_resolve_response(resp, lines.view_of())
+    assert edits.len() == 2u64
+    assert edits[0u64].new_text == "import { useMemo } from 'react';\n"
+    assert edits[1u64].range.start == moss.Pos.new(0u64, 13u64)
+    assert edits[1u64].range.end == moss.Pos.new(0u64, 14u64)
+
+    // Invalid / empty response returns empty Vec
+    assert moss.parse_completion_resolve_response("", lines.view_of()).is_empty()
+    assert moss.parse_completion_resolve_response(r#"{"jsonrpc":"2.0","id":42,"result":null}"#, lines.view_of()).is_empty()
+}
+
+test "lsp codeAction request and response parsing for changes and documentChanges" {
+    let lines: Vec<str> = ["const 🚀 = foo()"]
+    // UTF-8 byte 11..14 ("foo") -> UTF-16 units 9..12
+    let req_range = moss.Range.new(moss.Pos.new(0u64, 11u64), moss.Pos.new(0u64, 14u64))
+    let diags: Vec<moss.Diagnostic> = [
+        moss.Diagnostic {
+            range: req_range,
+            severity: moss.DiagSeverity.Error,
+            code: "2304",
+            message: "Cannot find name 'foo'.",
+            source: "ts",
+        }
+    ]
+    let req = moss.build_code_action_req(77u64, "/proj/App.tsx", req_range, diags.view_of(), lines.view_of())
+    assert req.contains("\"method\":\"textDocument/codeAction\"")
+    assert req.contains("\"uri\":\"file:///proj/App.tsx\"")
+    assert req.contains("\"character\":9")
+    assert req.contains("\"character\":12")
+    assert req.contains("\"severity\":1")
+    assert req.contains("\"code\":\"2304\"")
+    assert req.contains("\"source\":\"ts\"")
+
+    let resp = r#"{"jsonrpc":"2.0","id":77,"result":[
+        {
+            "title":"Add import from './foo'",
+            "kind":"quickfix",
+            "edit":{
+                "changes":{
+                    "file:///proj/App.tsx":[
+                        {"range":{"start":{"line":0,"character":0},"end":{"line":0,"character":0}},"newText":"import { foo } from './foo';\n"}
+                    ],
+                    "file:///proj/Other.tsx":[
+                        {"range":{"start":{"line":0,"character":0},"end":{"line":0,"character":0}},"newText":"ignored"}
+                    ]
+                }
+            }
+        },
+        {
+            "title":"Organize Imports",
+            "kind":"source.organizeImports",
+            "edit":{
+                "documentChanges":[
+                    {"kind":"create","uri":"file:///proj/new.ts"},
+                    {
+                        "textDocument":{"uri":"file:///proj/App.tsx","version":1},
+                        "edits":[
+                            {"range":{"start":{"line":0,"character":9},"end":{"line":0,"character":12}},"newText":"bar"}
+                        ]
+                    },
+                    {
+                        "textDocument":{"uri":"file:///proj/Other.tsx","version":1},
+                        "edits":[
+                            {"range":{"start":{"line":0,"character":0},"end":{"line":0,"character":1}},"newText":"x"}
+                        ]
+                    }
+                ]
+            }
+        },
+        {
+            "title":"Only edits another file",
+            "kind":"quickfix",
+            "edit":{
+                "changes":{
+                    "file:///proj/Other.tsx":[
+                        {"range":{"start":{"line":0,"character":0},"end":{"line":0,"character":0}},"newText":"skip"}
+                    ]
+                }
+            }
+        }
+    ]}"#
+    let actions = moss.parse_code_action_response(resp, "/proj/App.tsx", lines.view_of())
+    assert actions.len() == 2u64
+
+    assert actions[0u64].title == "Add import from './foo'"
+    assert actions[0u64].kind == "quickfix"
+    assert actions[0u64].target_path == "/proj/App.tsx"
+    assert actions[0u64].edits.len() == 1u64
+    assert actions[0u64].edits[0u64].new_text == "import { foo } from './foo';\n"
+
+    assert actions[1u64].title == "Organize Imports"
+    assert actions[1u64].kind == "source.organizeImports"
+    assert actions[1u64].target_path == "/proj/App.tsx"
+    assert actions[1u64].edits.len() == 1u64
+    // UTF-16 col 9..12 -> UTF-8 byte 11..14
+    assert actions[1u64].edits[0u64].range.start == moss.Pos.new(0u64, 11u64)
+    assert actions[1u64].edits[0u64].range.end == moss.Pos.new(0u64, 14u64)
+    assert actions[1u64].edits[0u64].new_text == "bar"
+}
+
+
+test "lsp blood check json parser extracts code location severity and hint" {
+    let sample = r#"{"route":"query-v2","stage":"check","packages":["demo"],"ok":false,"diagnostics":["[check] rejected service_wiring: this call needs `std.sys.Fs`, which the enclosing definition does not hold (bad) at src/main.blood:4:13 (expr 2)\n --> src/main.blood:4:13\n  |\n4 |     let z = std.sys.Fs.read_text(\"foo\")?\n  hint: add `needs { std.sys.Fs }` after the return type","[load] rejected old_syntax: `let mut` was removed; write `let` instead (src/lib.blood) at src/lib.blood:2:5\n --> src/lib.blood:2:5\n  |\n2 |     let mut x = 1"]}"#
+    let diags = moss.parse_blood_check_json(sample, "/workspace")
+    assert diags.len() == 2u64
+
+    assert diags[0u64].path == "/workspace/src/main.blood"
+    assert diags[0u64].diag.code == "service_wiring"
+    assert diags[0u64].diag.source == "blood"
+    assert diags[0u64].diag.severity == moss.DiagSeverity.Error
+    assert diags[0u64].diag.range.start.line == 3u64
+    assert diags[0u64].diag.range.start.col == 12u64
+    assert diags[0u64].hint.contains("needs { std.sys.Fs }")
+
+    assert diags[1u64].path == "/workspace/src/lib.blood"
+    assert diags[1u64].diag.code == "old_syntax"
+    assert diags[1u64].diag.range.start.line == 1u64
+    assert diags[1u64].diag.range.start.col == 4u64
+
+    // Forward-compatible structured JSON diagnostic object format
+    let struct_sample = r#"{"diagnostics":[{"file":"src/a.blood","line":5,"col":3,"code":"unused_var","severity":"warning","message":"unused variable `k`","hint":"prefix with `_k`"}]}"#
+    let sdiags = moss.parse_blood_check_json(struct_sample, "/workspace")
+    assert sdiags.len() == 1u64
+    assert sdiags[0u64].path == "/workspace/src/a.blood"
+    assert sdiags[0u64].diag.severity == moss.DiagSeverity.Warning
+    assert sdiags[0u64].diag.range.start.line == 4u64
+    assert sdiags[0u64].diag.range.start.col == 2u64
+}
+
+test "lsp references rename signature help inlay hints and code actions" {
+    let file_a = """
+/// Computes weighted sum.
+pub fn weighted_sum(base: u64, scale: u64, offset: u64) -> u64 {
+    let total = base * scale + offset
+    // comment mentioning weighted_sum and total should be ignored
+    let note = "weighted_sum total"
+    total
+}
+
+pub fn demo(s: str) -> u64 {
+    let trimmed = s.trim()
+    let val = weighted_sum(10u64, 2u64, 5u64)
+    val
+}
+"""
+    let file_b = """
+pub fn other() -> u64 {
+    weighted_sum(1u64, 2u64, 3u64)
+}
+"""
+    let idx = moss.WorkspaceIndex.new()
+    idx.index_file("/proj/a.blood", file_a)
+    idx.index_file("/proj/b.blood", file_b)
+
+    // 1. Workspace-wide references on `weighted_sum` (skips comment & string!)
+    let refs = moss.find_references(idx, "/proj/a.blood", file_a, moss.Pos.new(1u64, 10u64), true)
+    assert refs.len() == 3u64 // def in a.blood, call in a.blood, call in b.blood
+
+    let refs_no_decl = moss.find_references(idx, "/proj/a.blood", file_a, moss.Pos.new(1u64, 10u64), false)
+    assert refs_no_decl.len() == 2u64
+
+    // 2. Local variable references on `total` stay scoped inside `weighted_sum` and skip comments/strings
+    let loc_refs = moss.find_references(idx, "/proj/a.blood", file_a, moss.Pos.new(2u64, 9u64), true)
+    assert loc_refs.len() == 2u64
+
+    // 3. prepareRename & rename across both files
+    let prep = moss.prepare_rename(idx, "/proj/a.blood", file_a, moss.Pos.new(1u64, 10u64))
+    assert prep is .Some((_, nm)) && nm == "weighted_sum"
+    assert moss.prepare_rename(idx, "/proj/a.blood", file_a, moss.Pos.new(1u64, 1u64)).is_none() // `pub` keyword rejected
+
+    let ren = moss.compute_rename(idx, "/proj/a.blood", file_a, moss.Pos.new(1u64, 10u64), "calc_score")
+    assert ren.len() == 2u64
+    let ea = ren.lookup("/proj/a.blood") ?? []
+    let eb = ren.lookup("/proj/b.blood") ?? []
+    assert ea.len() == 2u64
+    assert eb.len() == 1u64
+    assert ea[0u64].new_text == "calc_score"
+
+    // 4. Signature help inside `weighted_sum(10u64, 2u64, ` -> active_param == 2
+    let sh_src = "fn t() { weighted_sum(10u64, 2u64, "
+    let sh = moss.compute_signature_help(idx, "/proj/a.blood", sh_src, moss.Pos.new(0u64, sh_src.len()))
+    assert sh.is_some()
+    let .Some(sinfo) = sh else { assert false; return }
+    assert sinfo.label.contains("weighted_sum(base: u64, scale: u64, offset: u64)")
+    assert sinfo.params.len() == 3u64
+    assert sinfo.active_param == 2u64
+
+    // 5. Inlay hints: type hint on `let trimmed = s.trim()` + param hints on `weighted_sum(10u64, 2u64, 5u64)`
+    let hints = moss.compute_inlay_hints(idx, "/proj/a.blood", file_a, 0u64, 14u64)
+    let saw_type_hint = false
+    let saw_param_base = false
+    let saw_param_scale = false
+    for i in 0..hints.len() {
+        let h = hints[i]
+        if h.kind == moss.InlayHintKind.Type && h.label == ": str" && h.line == 9u64 { saw_type_hint = true }
+        if h.kind == moss.InlayHintKind.Parameter && h.label == "base:" && h.line == 10u64 { saw_param_base = true }
+        if h.kind == moss.InlayHintKind.Parameter && h.label == "scale:" && h.line == 10u64 { saw_param_scale = true }
+    }
+    assert saw_type_hint
+    assert saw_param_base
+    assert saw_param_scale
+
+    // 6. Code actions: missing `needs { std.sys.Fs }`, missing `fails { std.sys.IoError }`, `let mut`, trailing `;`
+    let fix_src = """
+pub fn broken() -> str {
+    let mut x = 1u64;
+    std.sys.Fs.read_text("a")?
+}
+"""
+    let d_needs = moss.Diagnostic {
+        range: moss.Range.new(moss.Pos.new(2u64, 4u64), moss.Pos.new(2u64, 15u64))
+        severity: moss.DiagSeverity.Error
+        code: "service_wiring"
+        message: "this call needs `std.sys.Fs`, which the enclosing definition does not hold"
+        source: "blood"
+    }
+    let d_fails = moss.Diagnostic {
+        range: moss.Range.new(moss.Pos.new(2u64, 4u64), moss.Pos.new(2u64, 15u64))
+        severity: moss.DiagSeverity.Error
+        code: "unhandled_failure"
+        message: "`std.sys.IoError` is not handled here — add `std.sys.IoError` to this function's `fails { ... }` clause"
+        source: "blood"
+    }
+    let acts_eff = moss.compute_code_actions("/proj/fix.blood", fix_src, moss.Range.empty(moss.Pos.new(2u64, 5u64)), [d_needs, d_fails])
+    assert acts_eff.len() >= 2u64
+    let patched_needs = moss.apply_text_edits(fix_src.lines(), acts_eff[0u64].edits.clone())
+    assert patched_needs[0u64].contains("needs { std.sys.Fs }")
+    let patched_fails = moss.apply_text_edits(fix_src.lines(), acts_eff[1u64].edits.clone())
+    assert patched_fails[0u64].contains("fails { std.sys.IoError }")
+
+    let acts_line1 = moss.compute_code_actions("/proj/fix.blood", fix_src, moss.Range.empty(moss.Pos.new(1u64, 6u64)), [])
+    let has_semi_fix = false
+    let has_let_mut_fix = false
+    for i in 0..acts_line1.len() {
+        if acts_line1[i].title.contains("semicolon") { has_semi_fix = true }
+        if acts_line1[i].title.contains("let mut") { has_let_mut_fix = true }
+    }
+    assert has_semi_fix
+    assert has_let_mut_fix
+}
+
+test "lsp server json-rpc handles references rename signatureHelp inlayHint codeAction" {
+    let st = moss.LspServerState.new()
+    let path = "/proj/app.blood"
+    let doc = """
+pub fn combine(left: u64, right: u64) -> u64 {
+    left + right
+}
+
+pub fn run(s: str) -> u64 {
+    let clean = s.trim()
+    let mut tmp = combine(10u64, 20u64);
+    tmp
+}
+"""
+    // Initialize and verify upgraded capabilities advertised
+    let r_init = moss.handle_lsp_message(mut st, moss.build_initialize_req(1u64, "/proj"))
+    assert r_init.len() == 1u64
+    assert r_init[0u64].contains("\"referencesProvider\":true")
+    assert r_init[0u64].contains("\"renameProvider\"")
+    assert r_init[0u64].contains("\"signatureHelpProvider\"")
+    assert r_init[0u64].contains("\"inlayHintProvider\":true")
+    assert r_init[0u64].contains("\"codeActionProvider\"")
+
+    // didOpen emits diagnostics for `let mut` and trailing `;`
+    let r_open = moss.handle_lsp_message(mut st, moss.build_did_open_notif(path, "blood", 1u64, doc))
+    assert r_open.len() == 1u64
+    let (_, open_diags) = moss.parse_publish_diagnostics(r_open[0u64], doc)?
+    assert open_diags.len() >= 2u64
+
+    // textDocument/references on `combine`
+    let ref_req = r#"{"jsonrpc":"2.0","id":2,"method":"textDocument/references","params":{"textDocument":{"uri":"file:///proj/app.blood"},"position":{"line":0,"character":9},"context":{"includeDeclaration":true}}}"#
+    let r_ref = moss.handle_lsp_message(mut st, ref_req)
+    assert r_ref.len() == 1u64
+    let ref_locs = moss.parse_definition_response(r_ref[0u64])?
+    assert ref_locs.len() == 2u64
+
+    // textDocument/prepareRename + textDocument/rename
+    let prep_req = r#"{"jsonrpc":"2.0","id":3,"method":"textDocument/prepareRename","params":{"textDocument":{"uri":"file:///proj/app.blood"},"position":{"line":0,"character":9}}}"#
+    let r_prep = moss.handle_lsp_message(mut st, prep_req)
+    assert r_prep.len() == 1u64
+    assert r_prep[0u64].contains("\"placeholder\":\"combine\"")
+
+    let ren_req = r#"{"jsonrpc":"2.0","id":4,"method":"textDocument/rename","params":{"textDocument":{"uri":"file:///proj/app.blood"},"position":{"line":0,"character":9},"newName":"sum_pair"}}"#
+    let r_ren = moss.handle_lsp_message(mut st, ren_req)
+    assert r_ren.len() == 1u64
+    assert r_ren[0u64].contains("\"newText\":\"sum_pair\"")
+
+    // textDocument/signatureHelp inside `combine(10u64, 20u64)`
+    let sh_req = r#"{"jsonrpc":"2.0","id":5,"method":"textDocument/signatureHelp","params":{"textDocument":{"uri":"file:///proj/app.blood"},"position":{"line":6,"character":35}}}"#
+    let r_sh = moss.handle_lsp_message(mut st, sh_req)
+    assert r_sh.len() == 1u64
+    assert r_sh[0u64].contains("\"activeParameter\":1")
+    assert r_sh[0u64].contains("right: u64")
+
+    // textDocument/inlayHint
+    let ih_req = moss.build_inlay_hint_req(6u64, path, 0u64, 8u64)
+    let r_ih = moss.handle_lsp_message(mut st, ih_req)
+    assert r_ih.len() == 1u64
+    let ih_list = moss.parse_inlay_hints_response(r_ih[0u64], doc.lines().view_of())?
+    assert ih_list.len() >= 3u64
+
+    // textDocument/codeAction on line 6 (`let mut tmp = combine(10u64, 20u64);`)
+    let ca_req = moss.build_code_action_req(7u64, path, moss.Range.empty(moss.Pos.new(6u64, 8u64)), open_diags.view_of(), doc.lines().view_of())
+    let r_ca = moss.handle_lsp_message(mut st, ca_req)
+    assert r_ca.len() == 1u64
+    let actions = moss.parse_code_action_response(r_ca[0u64], path, doc.lines().view_of())
+    assert actions.len() >= 2u64
+
+    // apply_blood_check_diagnostics publishes & later clears compiler diagnostics
+    let chk = moss.BloodCheckDiag {
+        path: path.clone()
+        diag: moss.Diagnostic {
+            range: moss.Range.new(moss.Pos.new(1u64, 4u64), moss.Pos.new(1u64, 8u64))
+            severity: moss.DiagSeverity.Error
+            code: "type_mismatch"
+            message: "expected `u64`, found `str`"
+            source: "blood"
+        }
+        hint: ""
+    }
+    let pub1 = moss.apply_blood_check_diagnostics(mut st, path, [chk])
+    assert pub1.len() == 1u64
+    assert pub1[0u64].contains("type_mismatch")
+    let pub2 = moss.apply_blood_check_diagnostics(mut st, path, [])
+    assert pub2.len() == 1u64
+    assert !pub2[0u64].contains("type_mismatch")
+}
+
+test "lsp tsserver init opts, mise shim skip, and leading dot strip" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("moss-tsls-")?
+        defer td.close_quiet()
+        let root = td.path()
+        let ts_lib = std.path.join(root, "node_modules/typescript/lib")
+        std.sys.Fs.make_dir_all(ts_lib)?
+        std.sys.write_text(std.path.join(ts_lib, "tsserver.js"), "// stub")?
+        let opts = moss.build_tsserver_init_options(root)
+        assert opts.contains("includeCompletionsForModuleExports")
+        assert opts.contains(ts_lib)
+
+        // Ensure resolve_binary_on_path skips mise shims if typescript-language-server exists
+        if moss.resolve_binary_on_path("typescript-language-server", false) is .Some(resolved) {
+            assert !resolved.contains("mise/shims")
+        }
+
+        // Ensure leading dot on `textEdit.newText: ".charAt"` is stripped for `label: "charAt"`
+        let ts_comp = "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"isIncomplete\":false,\"items\":[{\"label\":\"charAt\",\"kind\":2,\"sortText\":\"11\",\"data\":{\"cacheId\":1},\"filterText\":\".charAt\",\"textEdit\":{\"range\":{\"start\":{\"line\":1,\"character\":3},\"end\":{\"line\":1,\"character\":4}},\"newText\":\".charAt\"}}]}}"
+        let parsed = moss.parse_completion_response_with_lines(ts_comp, ["const msg = 'hi';", "msg.;"])?
+        assert parsed.len() == 1u64
+        assert parsed[0u64].label == "charAt"
+        assert parsed[0u64].insert_text == "charAt"
+
+        // Ensure snippetSupport + jsxAttributeCompletionStyle: "auto" and tabstop stripping for JSX props
+        assert opts.contains("jsxAttributeCompletionStyle")
+        let init_req = moss.build_initialize_req_with_opts(1u64, root, "typescriptreact", opts)
+        assert init_req.contains("snippetSupport")
+        let (s1, c1) = moss.strip_snippet_placeholders("title=\"$1\"")
+        assert s1 == "title=\"\""
+        assert c1 == .Some(7u64)
+        let (s2, c2) = moss.strip_snippet_placeholders("onPress={$1}")
+        assert s2 == "onPress={}"
+        assert c2 == .Some(9u64)
+        let (s3, c3) = moss.strip_snippet_placeholders(r"foo(${1:bar})")
+        assert s3 == "foo(bar)"
+        assert c3 == .Some(4u64)
+    }
+}
+

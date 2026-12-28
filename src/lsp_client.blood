@@ -69,6 +69,50 @@ pub fn uri_to_path(uri: str) -> str {
     out.into_str_lossy()
 }
 
+fn ensure_file_uri(path_or_uri: str) -> str {
+    if path_or_uri.starts_with("file://") {
+        path_or_uri.clone()
+    } else {
+        path_to_uri(path_or_uri)
+    }
+}
+
+fn lsp_ascii_lower(s: str) -> str {
+    std.text.lower(s)
+}
+
+fn lsp_base_name(path: str) -> str {
+    let norm = std.path.normalize(path)
+    if norm.is_empty() || norm == "/" { return norm }
+    let n = norm.len()
+    let i = n
+    loop {
+        if i == 0u64 { return norm }
+        let idx = i - 1u64
+        if norm.byte(idx) == '/' {
+            return norm[i..n].clone()
+        }
+        i = idx
+    }
+}
+
+/// Checks if a file or directory marker exists in `dir`.
+/// `.xcodeproj` and `.xcworkspace` also match any directory entry ending with that suffix.
+fn marker_in_dir(dir: str, marker: str) -> bool needs { std.sys.Fs } {
+    if marker.is_empty() { return false }
+    let direct = std.path.join(dir, marker)
+    if try { std.sys.Fs.exists(direct)? } catch { _ => false } { return true }
+    if marker == ".xcodeproj" || marker == ".xcworkspace" {
+        let entries = try { std.sys.Fs.list(dir)? } catch { _ => { return false } }
+        for i in 0..entries.len() {
+            if entries[i].name.ends_with(marker) {
+                return true
+            }
+        }
+    }
+    false
+}
+
 /// Walks upward from `path` looking for `workspace.blood` or `package.blood`.
 /// Resolves relative paths against `cwd` when `cwd` is non-empty.
 pub fn find_blood_root_in(path: str, cwd: str) -> Option<str> needs { std.sys.Fs } {
@@ -107,6 +151,1673 @@ fn manifest_in_dir(dir: str) -> bool needs { std.sys.Fs } {
     if try { std.sys.Fs.exists(ws)? } catch { _ => false } { return true }
     let pkg = std.path.join(dir, "package.blood")
     try { std.sys.Fs.exists(pkg)? } catch { _ => false }
+}
+
+// ============================================================================
+// Multi-Language LSP Spec & Easy Install Registry
+// ============================================================================
+
+/// Declarative specification for a language server and its easy-install recipe.
+@derive(Eq, Show)
+pub struct LspServerSpec {
+    lang: str = ""
+    server_id: str = ""
+    binary: str = ""
+    args: Vec<str> = []
+    markers: Vec<str> = []
+    display_name: str = ""
+    install_cmd: str = ""
+    install_label: str = ""
+    docs_url: str = ""
+}
+
+/// Maps an internal language identifier to its standard LSP `languageId`.
+pub fn lsp_language_id(lang: str) -> str {
+    let l = lsp_ascii_lower(lang.trim())
+    match l {
+        "ts" => "typescript"
+        "tsx" => "typescriptreact"
+        "typescriptreact" => "typescriptreact"
+        "js" => "javascript"
+        "jsx" => "javascriptreact"
+        "javascriptreact" => "javascriptreact"
+        "py" => "python"
+        "rs" => "rust"
+        "md" => "markdown"
+        "yml" => "yaml"
+        _ => l
+    }
+}
+
+/// Resolves the LSP `languageId` for a document using both its path and language hint.
+/// Ensures `.tsx` / `"tsx"` / `"typescriptreact"` map to `"typescriptreact"` and
+/// `.jsx` / `"jsx"` / `"javascriptreact"` map to `"javascriptreact"`.
+pub fn lsp_doc_lang_id(path: str, lang_hint: str) -> str {
+    let hint = lsp_ascii_lower(lang_hint.trim())
+    let lp = lsp_ascii_lower(path.trim())
+    if hint == "tsx" || hint == "typescriptreact" || lp.ends_with(".tsx") {
+        return "typescriptreact"
+    }
+    if hint == "jsx" || hint == "javascriptreact" || lp.ends_with(".jsx") {
+        return "javascriptreact"
+    }
+    if !hint.is_empty() {
+        return lsp_language_id(hint)
+    }
+    if lp.ends_with(".ts") || lp.ends_with(".mts") || lp.ends_with(".cts") {
+        return "typescript"
+    }
+    if lp.ends_with(".js") || lp.ends_with(".mjs") || lp.ends_with(".cjs") {
+        return "javascript"
+    }
+    let base = lsp_base_name(lp)
+    let dot_opt: Option<u64> = .None
+    if (try { base.find(".")? }) is .Ok(idx) {
+        let last = idx
+        loop (pos: u64 = idx + 1u64) {
+            if (try { base.find_from(".", pos)? }) is .Ok(next) {
+                last = next
+                continue(next + 1u64)
+            }
+            break
+        }
+        if last + 1u64 < base.len() {
+            dot_opt = .Some(last)
+        }
+    }
+    if dot_opt is .Some(dot) {
+        return lsp_language_id(base[dot + 1u64..base.len()].clone())
+    }
+    lsp_language_id(hint)
+}
+
+/// Canonical registry key for grouping language specs.
+fn lsp_registry_lang(lang: str) -> str {
+    let l = lsp_ascii_lower(lang.trim())
+    match l {
+        "ts" => "typescript"
+        "tsx" => "typescript"
+        "typescriptreact" => "typescript"
+        "js" => "javascript"
+        "jsx" => "javascript"
+        "javascriptreact" => "javascript"
+        "py" => "python"
+        "rs" => "rust"
+        "sass" => "scss"
+        "md" => "markdown"
+        "yml" => "yaml"
+        _ => l
+    }
+}
+
+pub fn blood_lsp_spec() -> moss.LspServerSpec {
+    moss.LspServerSpec {
+        lang: "blood"
+        server_id: "blood-lsp"
+        binary: "blood"
+        args: ["lsp"]
+        markers: ["package.blood", "workspace.blood"]
+        display_name: "Blood LSP"
+        install_cmd: "blood update"
+        install_label: "Install Blood"
+        docs_url: "https://github.com/anomalyco/blood"
+    }
+}
+
+pub fn intelephense_lsp_spec() -> moss.LspServerSpec {
+    moss.LspServerSpec {
+        lang: "php"
+        server_id: "intelephense"
+        binary: "intelephense"
+        args: ["--stdio"]
+        markers: ["composer.json", "wp-config.php", "wp-content", "style.css"]
+        display_name: "Intelephense"
+        install_cmd: "npm install -g intelephense"
+        install_label: "Install via npm"
+        docs_url: "https://intelephense.com"
+    }
+}
+
+pub fn phpactor_lsp_spec() -> moss.LspServerSpec {
+    moss.LspServerSpec {
+        lang: "php"
+        server_id: "phpactor"
+        binary: "phpactor"
+        args: ["language-server"]
+        markers: ["composer.json", "wp-config.php", "wp-content", "style.css"]
+        display_name: "Phpactor"
+        install_cmd: "composer global require phpactor/phpactor"
+        install_label: "Install via Composer"
+        docs_url: "https://phpactor.readthedocs.io"
+    }
+}
+
+pub fn swift_lsp_spec() -> moss.LspServerSpec {
+    moss.LspServerSpec {
+        lang: "swift"
+        server_id: "sourcekit-lsp"
+        binary: "sourcekit-lsp"
+        args: []
+        markers: ["Package.swift", "compile_commands.json", "buildServer.json", ".xcodeproj", ".xcworkspace"]
+        display_name: "SourceKit-LSP"
+        install_cmd: "xcode-select --install"
+        install_label: "Install Xcode CLI Tools"
+        docs_url: "https://github.com/swiftlang/sourcekit-lsp"
+    }
+}
+
+pub fn typescript_lsp_spec(lang: str) -> moss.LspServerSpec {
+    moss.LspServerSpec {
+        lang: lang.clone()
+        server_id: "typescript-language-server"
+        binary: "typescript-language-server"
+        args: ["--stdio"]
+        markers: ["tsconfig.json", "jsconfig.json", "package.json"]
+        display_name: "TypeScript Language Server"
+        install_cmd: "npm install -g typescript-language-server typescript"
+        install_label: "Install via npm"
+        docs_url: "https://github.com/typescript-language-server/typescript-language-server"
+    }
+}
+
+pub fn html_lsp_spec() -> moss.LspServerSpec {
+    moss.LspServerSpec {
+        lang: "html"
+        server_id: "vscode-html-language-server"
+        binary: "vscode-html-language-server"
+        args: ["--stdio"]
+        markers: ["package.json", "index.html", ".git"]
+        display_name: "HTML Language Server"
+        install_cmd: "npm install -g vscode-langservers-extracted"
+        install_label: "Install via npm"
+        docs_url: "https://github.com/hrsh7th/vscode-langservers-extracted"
+    }
+}
+
+pub fn css_lsp_spec(lang: str) -> moss.LspServerSpec {
+    moss.LspServerSpec {
+        lang: lang.clone()
+        server_id: "vscode-css-language-server"
+        binary: "vscode-css-language-server"
+        args: ["--stdio"]
+        markers: ["package.json", ".git"]
+        display_name: "CSS Language Server"
+        install_cmd: "npm install -g vscode-langservers-extracted"
+        install_label: "Install via npm"
+        docs_url: "https://github.com/hrsh7th/vscode-langservers-extracted"
+    }
+}
+
+pub fn json_lsp_spec() -> moss.LspServerSpec {
+    moss.LspServerSpec {
+        lang: "json"
+        server_id: "vscode-json-language-server"
+        binary: "vscode-json-language-server"
+        args: ["--stdio"]
+        markers: ["package.json", ".git"]
+        display_name: "JSON Language Server"
+        install_cmd: "npm install -g vscode-langservers-extracted"
+        install_label: "Install via npm"
+        docs_url: "https://github.com/hrsh7th/vscode-langservers-extracted"
+    }
+}
+
+pub fn rust_lsp_spec() -> moss.LspServerSpec {
+    moss.LspServerSpec {
+        lang: "rust"
+        server_id: "rust-analyzer"
+        binary: "rust-analyzer"
+        args: []
+        markers: ["Cargo.toml"]
+        display_name: "rust-analyzer"
+        install_cmd: "rustup component add rust-analyzer"
+        install_label: "Install via rustup"
+        docs_url: "https://rust-analyzer.github.io"
+    }
+}
+
+pub fn go_lsp_spec() -> moss.LspServerSpec {
+    moss.LspServerSpec {
+        lang: "go"
+        server_id: "gopls"
+        binary: "gopls"
+        args: []
+        markers: ["go.work", "go.mod"]
+        display_name: "gopls"
+        install_cmd: "go install golang.org/x/tools/gopls@latest"
+        install_label: "Install via go install"
+        docs_url: "https://pkg.go.dev/golang.org/x/tools/gopls"
+    }
+}
+
+pub fn zig_lsp_spec() -> moss.LspServerSpec {
+    moss.LspServerSpec {
+        lang: "zig"
+        server_id: "zls"
+        binary: "zls"
+        args: []
+        markers: ["build.zig.zon", "build.zig"]
+        display_name: "ZLS"
+        install_cmd: "brew install zls"
+        install_label: "Install via Homebrew"
+        docs_url: "https://github.com/zigtools/zls"
+    }
+}
+
+pub fn python_lsp_spec() -> moss.LspServerSpec {
+    moss.LspServerSpec {
+        lang: "python"
+        server_id: "pyright"
+        binary: "pyright-langserver"
+        args: ["--stdio"]
+        markers: ["pyproject.toml", "pyrightconfig.json", "setup.py", "requirements.txt"]
+        display_name: "Pyright"
+        install_cmd: "npm install -g pyright"
+        install_label: "Install via npm"
+        docs_url: "https://github.com/microsoft/pyright"
+    }
+}
+
+/// Returns all built-in LSP server specifications (including both PHP options).
+pub fn all_lsp_server_specs() -> Vec<moss.LspServerSpec> {
+    [
+        blood_lsp_spec(),
+        intelephense_lsp_spec(),
+        phpactor_lsp_spec(),
+        swift_lsp_spec(),
+        typescript_lsp_spec("typescript"),
+        typescript_lsp_spec("javascript"),
+        html_lsp_spec(),
+        css_lsp_spec("css"),
+        css_lsp_spec("scss"),
+        json_lsp_spec(),
+        rust_lsp_spec(),
+        go_lsp_spec(),
+        zig_lsp_spec(),
+        python_lsp_spec(),
+    ]
+}
+
+/// Returns `true` if `lang` (or its canonical registry key) is listed in `cfg.disabled_lsps`.
+pub fn is_lsp_disabled(lang: str, cfg: moss.Config) -> bool {
+    let key = lsp_registry_lang(lang)
+    let raw = lsp_ascii_lower(lang.trim())
+    for i in 0..cfg.disabled_lsps.len() {
+        let d = lsp_ascii_lower(cfg.disabled_lsps[i].trim())
+        if d == key || d == raw { return true }
+    }
+    false
+}
+
+/// Looks up a configured LSP command override for `lang` (case-insensitive).
+pub fn lsp_command_override_for(lang: str, cfg: moss.Config) -> Option<str> {
+    let key = lsp_registry_lang(lang)
+    let raw = lsp_ascii_lower(lang.trim())
+    for i in 0..cfg.lsp_command_overrides.len() {
+        let ov = cfg.lsp_command_overrides[i].clone()
+        let ov_lang = lsp_ascii_lower(ov.lang.trim())
+        if (ov_lang == key || ov_lang == raw) && !ov.command.trim().is_empty() {
+            return .Some(ov.command.trim())
+        }
+    }
+    .None
+}
+
+/// Splits a command string into `(binary, args)`, honoring single and double quotes.
+pub fn split_command_line(cmd: str) -> (str, Vec<str>) {
+    let parts: Vec<str> = []
+    let cur = std.bytes.Bytes.new()
+    let in_single = false
+    let in_double = false
+    let esc = false
+    let has_tok = false
+    let n = cmd.len()
+    for i in 0..n {
+        let b = cmd.byte(i)
+        if esc {
+            cur.push_byte(b)
+            esc = false
+            has_tok = true
+            continue
+        }
+        if b == '\\' && !in_single {
+            esc = true
+            has_tok = true
+            continue
+        }
+        if b == '\'' && !in_double {
+            in_single = !in_single
+            has_tok = true
+            continue
+        }
+        if b == '"' && !in_single {
+            in_double = !in_double
+            has_tok = true
+            continue
+        }
+        if (b == ' ' || b == '\t' || b == '\n' || b == '\r') && !in_single && !in_double {
+            if has_tok {
+                parts.push(cur.into_str_lossy())
+                cur = std.bytes.Bytes.new()
+                has_tok = false
+            }
+            continue
+        }
+        cur.push_byte(b)
+        has_tok = true
+    }
+    if has_tok {
+        parts.push(cur.into_str_lossy())
+    }
+    if parts.is_empty() { return ("", []) }
+    let bin = parts[0u64].clone()
+    let args: Vec<str> = []
+    for i in 1..parts.len() {
+        args.push(parts[i].clone())
+    }
+    (bin, args)
+}
+
+/// Resolves the effective `LspServerSpec` for `lang`, respecting `cfg.disabled_lsps`,
+/// `cfg.php_server`, `cfg.swift_lsp_path`, and `cfg.lsp_command_overrides`.
+pub fn lsp_server_spec_for_lang(lang: str, cfg: moss.Config) -> Option<moss.LspServerSpec> {
+    if is_lsp_disabled(lang, cfg) { return .None }
+    let key = lsp_registry_lang(lang)
+    let spec_opt: Option<moss.LspServerSpec> = match key {
+        "blood" => .Some(blood_lsp_spec())
+        "php" => {
+            if lsp_ascii_lower(cfg.php_server.trim()) == "phpactor" {
+                .Some(phpactor_lsp_spec())
+            } else {
+                .Some(intelephense_lsp_spec())
+            }
+        }
+        "swift" => .Some(swift_lsp_spec())
+        "typescript" => .Some(typescript_lsp_spec("typescript"))
+        "javascript" => .Some(typescript_lsp_spec("javascript"))
+        "html" => .Some(html_lsp_spec())
+        "css" => .Some(css_lsp_spec("css"))
+        "scss" => .Some(css_lsp_spec("scss"))
+        "json" => .Some(json_lsp_spec())
+        "rust" => .Some(rust_lsp_spec())
+        "go" => .Some(go_lsp_spec())
+        "zig" => .Some(zig_lsp_spec())
+        "python" => .Some(python_lsp_spec())
+        _ => .None
+    }
+    let .Some(spec) = spec_opt else { return .None }
+    let out = spec.clone()
+    if key == "swift" && !cfg.swift_lsp_path.trim().is_empty() {
+        out.binary = cfg.swift_lsp_path.trim()
+    }
+    if lsp_command_override_for(lang, cfg) is .Some(ov_cmd) {
+        let (bin, args) = split_command_line(ov_cmd)
+        if !bin.is_empty() {
+            out.binary = bin
+            out.args = args
+        }
+    }
+    .Some(out)
+}
+
+/// Looks up a built-in LSP server spec by its `server_id`.
+pub fn lsp_server_spec_by_id(server_id: str) -> Option<moss.LspServerSpec> {
+    let target = lsp_ascii_lower(server_id.trim())
+    let specs = all_lsp_server_specs()
+    for i in 0..specs.len() {
+        if lsp_ascii_lower(specs[i].server_id) == target {
+            return .Some(specs[i].clone())
+        }
+    }
+    .None
+}
+
+/// Walks upward from `file_path` looking for markers belonging to `lang`'s LSP spec
+/// (including `*.xcodeproj` / `*.xcworkspace` suffix matches for Swift).
+/// Falls back to `fallback_root` (or the file's parent directory if `fallback_root` is empty).
+pub fn find_lsp_root_for_lang(lang: str, file_path: str, fallback_root: str) -> str needs { std.sys.Fs } {
+    let key = lsp_registry_lang(lang)
+    let markers: Vec<str> = match key {
+        "blood" => ["workspace.blood", "package.blood"]
+        "php" => ["composer.json", "wp-config.php", "wp-content", "style.css"]
+        "swift" => ["Package.swift", "compile_commands.json", "buildServer.json", ".xcodeproj", ".xcworkspace"]
+        "typescript" => ["tsconfig.json", "jsconfig.json", "package.json"]
+        "javascript" => ["jsconfig.json", "tsconfig.json", "package.json"]
+        "html" => ["package.json", "index.html", ".git"]
+        "css" => ["package.json", ".git"]
+        "scss" => ["package.json", ".git"]
+        "json" => ["package.json", ".git"]
+        "rust" => ["Cargo.toml"]
+        "go" => ["go.work", "go.mod"]
+        "zig" => ["build.zig.zon", "build.zig"]
+        "python" => ["pyproject.toml", "pyrightconfig.json", "setup.py", "requirements.txt"]
+        _ => [".git"]
+    }
+
+    let start_dir = if file_path.is_empty() {
+        fallback_root.clone()
+    } else {
+        let norm = std.path.normalize(file_path)
+        let is_dir = try {
+            let st = std.sys.Fs.stat(norm)?
+            st.kind == .Dir
+        } catch { _ => false }
+        if is_dir {
+            norm
+        } else {
+            try { std.path.parent(norm)? } catch { _ => norm }
+        }
+    }
+
+    if !start_dir.is_empty() {
+        let cur = std.path.normalize(start_dir)
+        loop {
+            for mi in 0..markers.len() {
+                if marker_in_dir(cur, markers[mi]) {
+                    return cur
+                }
+            }
+            let parent = try { std.path.parent(cur)? } catch { _ => { break } }
+            if parent.is_empty() || parent == cur { break }
+            cur = parent
+        }
+    }
+    if !fallback_root.is_empty() {
+        std.path.normalize(fallback_root)
+    } else if !start_dir.is_empty() {
+        std.path.normalize(start_dir)
+    } else {
+        ""
+    }
+}
+
+/// Detects WordPress projects by inspecting common WP files/folders or `composer.json`.
+pub fn detect_wordpress_project(root: str) -> bool needs { std.sys.Fs } {
+    if root.trim().is_empty() { return false }
+    let norm = std.path.normalize(root)
+    let checks: [str; 3] = ["wp-config.php", "wp-content", "vendor/php-stubs/wordpress-stubs"]
+    for i in 0..3 {
+        let p = std.path.join(norm, checks[i])
+        if try { std.sys.Fs.exists(p)? } catch { _ => false } {
+            return true
+        }
+    }
+    let composer = std.path.join(norm, "composer.json")
+    if try { std.sys.Fs.exists(composer)? } catch { _ => false } {
+        let text = try { std.sys.Fs.read_text(composer)? } catch { _ => "" }
+        let lower = lsp_ascii_lower(text)
+        if lower.contains("wordpress-stubs") || lower.contains("roots/wordpress") || lower.contains("wp-cli") {
+            return true
+        }
+    }
+    false
+}
+
+/// Expands a leading `~` or `~/` using `$HOME`.
+priv fn lsp_expand_tilde(path: str) -> str needs { std.sys.Env } {
+    let trimmed = path.trim()
+    if trimmed == "~" {
+        return std.sys.Env.var("HOME") ?? "~"
+    }
+    if trimmed.starts_with("~/") {
+        if std.sys.Env.var("HOME") is .Some(home) {
+            if !home.trim().is_empty() {
+                return std.path.join(home, trimmed[2u64..trimmed.len()].clone())
+            }
+        }
+    }
+    trimmed
+}
+
+/// Standard Intelephense built-in stubs list, adding `"wordpress"` when `wp_enabled` is true.
+pub fn default_intelephense_stubs(wp_enabled: bool) -> Vec<str> {
+    let stubs: Vec<str> = [
+        "apache", "bcmath", "bz2", "calendar", "com_dotnet", "Core", "ctype", "curl",
+        "date", "dba", "dom", "enchant", "exif", "FFI", "fileinfo", "filter", "fpm",
+        "ftp", "gd", "gettext", "gmp", "hash", "iconv", "imap", "intl", "json", "ldap",
+        "libxml", "mbstring", "meta", "mysqli", "oci8", "odbc", "openssl", "pcntl",
+        "pcre", "PDO", "pdo_ibm", "pdo_mysql", "pdo_pgsql", "pdo_sqlite", "pgsql",
+        "Phar", "posix", "pspell", "random", "readline", "Reflection", "session",
+        "shmop", "SimpleXML", "snmp", "soap", "sockets", "sodium", "SPL", "sqlite3",
+        "standard", "superglobals", "sysvmsg", "sysvsem", "sysvshm", "tidy",
+        "tokenizer", "xml", "xmlreader", "xmlrpc", "xmlwriter", "xsl",
+        "Zend OPcache", "zip", "zlib",
+    ]
+    if wp_enabled {
+        stubs.push("wordpress")
+    }
+    stubs
+}
+
+/// Resolves existing PHP/WordPress stub directories (project `vendor/php-stubs/wordpress-stubs`
+/// and expanded `cfg.php_stubs_path`).
+pub fn resolve_php_stubs_paths(root: str, cfg: moss.Config) -> Vec<str> needs { std.sys.Fs, std.sys.Env } {
+    let out: Vec<str> = []
+    if !root.trim().is_empty() {
+        let vendor_wp = std.path.join(std.path.normalize(root), "vendor/php-stubs/wordpress-stubs")
+        if try { std.sys.Fs.exists(vendor_wp)? } catch { _ => false } {
+            out.push(vendor_wp)
+        }
+    }
+    if !cfg.php_stubs_path.trim().is_empty() {
+        let expanded = lsp_expand_tilde(cfg.php_stubs_path)
+        if !expanded.is_empty() && !out.contains(expanded) {
+            if try { std.sys.Fs.exists(expanded)? } catch { _ => false } {
+                out.push(expanded)
+            }
+        }
+    }
+    out
+}
+
+fn lsp_is_existing_file(path: str) -> bool needs { std.sys.Fs } {
+    let st_opt: Option<std.sys.Stat> = try {
+        .Some(std.sys.Fs.stat(path)?)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+    let .Some(st) = st_opt else { return false }
+    st.kind == .File || st.kind == .Symlink
+}
+
+/// Picks the newest versioned bin directory under `parent` (e.g. `~/.local/share/mise/installs/node`).
+fn find_in_versioned_bins(parent: str, bin: str) -> Option<str> needs { std.sys.Fs } {
+    let entries: Vec<std.sys.DirEntry> = try {
+        std.sys.Fs.list(parent)?
+    } catch {
+        std.sys.IoError { .. } => return .None
+    }
+    let best_name = ""
+    let best_path = ""
+    for i in 0..entries.len() {
+        let e = entries[i]
+        let cand = std.path.join(std.path.join(parent, e.name), std.path.join("bin", bin))
+        if lsp_is_existing_file(cand) && e.name > best_name {
+            best_name = e.name.clone()
+            best_path = cand
+        }
+    }
+    if best_path.is_empty() { .None } else { .Some(best_path) }
+}
+
+/// Resolves a binary across explicit path, real mise/nvm installs (avoiding unset shims),
+/// `$PATH`, `~/.cargo/bin`, `/opt/homebrew/bin`, `/usr/local/bin`, `~/.blood/bin`, and `xcrun --find`.
+pub fn resolve_binary_on_path(binary: str, allow_xcrun: bool) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let bin = lsp_expand_tilde(binary)
+    if bin.is_empty() { return .None }
+    if bin.contains("/") {
+        return if lsp_is_existing_file(bin) { .Some(bin) } else { .None }
+    }
+    // Prefer real versioned node installs over bare mise shims (which exit 1 if no global version is set).
+    let home = std.sys.Env.var("HOME") ?? ""
+    if !home.is_empty() {
+        if find_in_versioned_bins(std.path.join(home, ".local/share/mise/installs/node"), bin) is .Some(p) {
+            return .Some(p)
+        }
+        if find_in_versioned_bins(std.path.join(home, ".nvm/versions/node"), bin) is .Some(p) {
+            return .Some(p)
+        }
+    }
+    let path_env = std.sys.Env.var("PATH") ?? ""
+    if !path_env.is_empty() {
+        let dirs = path_env.split(":")
+        for i in 0..dirs.len() {
+            let dir = dirs[i].trim()
+            if dir.is_empty() || dir.contains("mise/shims") { continue }
+            let cand = std.path.join(dir, bin)
+            if lsp_is_existing_file(cand) { return .Some(cand) }
+        }
+    }
+    let fixed: [str; 2] = ["/opt/homebrew/bin", "/usr/local/bin"]
+    for i in 0..2 {
+        let cand = std.path.join(fixed[i], bin)
+        if lsp_is_existing_file(cand) { return .Some(cand) }
+    }
+    if std.sys.Env.var("HOME") is .Some(home) {
+        if !home.trim().is_empty() {
+            let home_dirs: [str; 2] = [
+                std.path.join(home, ".cargo/bin"),
+                std.path.join(home, ".blood/bin"),
+            ]
+            for i in 0..2 {
+                let cand = std.path.join(home_dirs[i], bin)
+                if lsp_is_existing_file(cand) { return .Some(cand) }
+            }
+        }
+    }
+    if allow_xcrun {
+        let cmd = std.sys.command("xcrun")
+        cmd.args = ["--find", bin.clone()]
+        cmd.timeout_ns = 3_000_000_000u64
+        let out_opt: Option<std.sys.Output> = try {
+            .Some(std.sys.Process.run(cmd)?)
+        } catch {
+            _ => .None
+        }
+        if out_opt is .Some(out) {
+            let found = out.stdout.trim()
+            if !found.is_empty() && lsp_is_existing_file(found) {
+                return .Some(found)
+            }
+        }
+    }
+    .None
+}
+
+// ============================================================================
+// Formatter Spec Registry & CLI Runner
+// ============================================================================
+
+/// Declarative specification for an external code formatter and its install recipe.
+@derive(Eq, Show)
+pub struct FormatterSpec {
+    lang: str = ""
+    binary: str = ""
+    args: Vec<str> = []
+    stdin: bool = true
+    display_name: str = ""
+    install_cmd: str = ""
+    install_label: str = ""
+}
+
+/// Looks up a configured formatter command override for `lang` (case-insensitive).
+pub fn formatter_override_for(lang: str, cfg: moss.Config) -> Option<str> {
+    let key = lsp_registry_lang(lang)
+    let raw = lsp_ascii_lower(lang.trim())
+    for i in 0..cfg.formatter_overrides.len() {
+        let ov = cfg.formatter_overrides[i].clone()
+        let ov_lang = lsp_ascii_lower(ov.lang.trim())
+        if (ov_lang == key || ov_lang == raw) && !ov.command.trim().is_empty() {
+            return .Some(ov.command.trim())
+        }
+    }
+    .None
+}
+
+/// Checks whether `<root>/package.json` contains `"\"<dep_name>\""`.
+pub fn package_json_mentions(root: str, dep_name: str) -> bool needs { std.sys.Fs } {
+    if root.trim().is_empty() || dep_name.trim().is_empty() { return false }
+    let pkg_path = std.path.join(std.path.normalize(root), "package.json")
+    if !(try { std.sys.Fs.exists(pkg_path)? } catch { _ => false }) { return false }
+    let text = try { std.sys.Fs.read_text(pkg_path)? } catch { _ => "" }
+    let needle = "\"$dep_name\""
+    text.contains(needle)
+}
+
+/// Checks whether any of `names` exists directly under `root`.
+pub fn has_any_file(root: str, names: [str]) -> bool needs { std.sys.Fs } {
+    if root.trim().is_empty() { return false }
+    let norm = std.path.normalize(root)
+    for i in 0..names.len() {
+        let name = names[i]
+        if name.is_empty() { continue }
+        let p = std.path.join(norm, name)
+        if try { std.sys.Fs.exists(p)? } catch { _ => false } {
+            return true
+        }
+    }
+    false
+}
+
+/// Resolves `<root>/node_modules/.bin/<bin_name>` if it exists.
+pub fn resolve_local_node_bin(root: str, bin_name: str) -> Option<str> needs { std.sys.Fs } {
+    if root.trim().is_empty() || bin_name.trim().is_empty() { return .None }
+    let cand = std.path.join(std.path.normalize(root), "node_modules/.bin/$bin_name")
+    if try { std.sys.Fs.exists(cand)? } catch { _ => false } {
+        .Some(cand)
+    } else {
+        .None
+    }
+}
+
+/// Returns all built-in external formatter specs.
+pub fn all_formatter_specs() -> Vec<moss.FormatterSpec> {
+    [
+        moss.FormatterSpec {
+            lang: "oxfmt",
+            binary: "oxfmt",
+            args: ["--stdin-filepath", "{file}"],
+            stdin: true,
+            display_name: "oxfmt",
+            install_cmd: "npm install -D oxfmt",
+            install_label: "Install via npm",
+        },
+        moss.FormatterSpec {
+            lang: "prettier",
+            binary: "prettier",
+            args: ["--stdin-filepath", "{file}"],
+            stdin: true,
+            display_name: "Prettier",
+            install_cmd: "npm install -D prettier",
+            install_label: "Install via npm",
+        },
+        moss.FormatterSpec {
+            lang: "php",
+            binary: "pint",
+            args: ["--quiet", "{file}"],
+            stdin: false,
+            display_name: "Laravel Pint",
+            install_cmd: "composer global require laravel/pint",
+            install_label: "Install via Composer",
+        },
+        moss.FormatterSpec {
+            lang: "swift",
+            binary: "swift-format",
+            args: ["format"],
+            stdin: true,
+            display_name: "swift-format",
+            install_cmd: "brew install swift-format",
+            install_label: "Install via Homebrew",
+        },
+        moss.FormatterSpec {
+            lang: "go",
+            binary: "gofmt",
+            args: [],
+            stdin: true,
+            display_name: "gofmt",
+            install_cmd: "brew install go",
+            install_label: "Install Go",
+        },
+        moss.FormatterSpec {
+            lang: "rust",
+            binary: "rustfmt",
+            args: ["--edition", "2021"],
+            stdin: true,
+            display_name: "rustfmt",
+            install_cmd: "rustup component add rustfmt",
+            install_label: "Install via rustup",
+        },
+        moss.FormatterSpec {
+            lang: "python",
+            binary: "ruff",
+            args: ["format", "--stdin-filename", "{file}", "-"],
+            stdin: true,
+            display_name: "Ruff Format",
+            install_cmd: "brew install ruff",
+            install_label: "Install via Homebrew",
+        },
+        moss.FormatterSpec {
+            lang: "zig",
+            binary: "zig",
+            args: ["fmt", "--stdin"],
+            stdin: true,
+            display_name: "zig fmt",
+            install_cmd: "brew install zig",
+            install_label: "Install via Homebrew",
+        },
+        moss.FormatterSpec {
+            lang: "sql",
+            binary: "sql-formatter",
+            args: [],
+            stdin: true,
+            display_name: "sql-formatter",
+            install_cmd: "npm install -g sql-formatter",
+            install_label: "Install via npm",
+        },
+    ]
+}
+
+fn is_prettier_lang(key: str) -> bool {
+    key == "html" || key == "css" || key == "scss" || key == "javascript" ||
+    key == "typescript" || key == "json" || key == "yaml" || key == "markdown"
+}
+
+/// Resolves the effective `FormatterSpec` for `lang`, honoring `cfg.formatter_overrides`
+/// first, auto-detecting `oxfmt` vs `prettier` for JS/TS/web files, and preferring
+/// `<root>/vendor/bin/pint` for PHP.
+pub fn formatter_spec_for_lang(lang: str, root: str, cfg: moss.Config) -> Option<moss.FormatterSpec> needs { std.sys.Fs } {
+    let key = lsp_registry_lang(lang)
+    let ov_opt = formatter_override_for(lang, cfg)
+    if is_prettier_lang(key) {
+        if ov_opt is .Some(ov_cmd) {
+            let (bin, args) = split_command_line(ov_cmd)
+            if !bin.is_empty() {
+                return .Some(moss.FormatterSpec {
+                    lang: key.clone(),
+                    binary: bin.clone(),
+                    args,
+                    stdin: true,
+                    display_name: lsp_base_name(bin),
+                    install_cmd: "",
+                    install_label: "",
+                })
+            }
+        }
+        let oxfmt_configs: [str; 5] = [
+            ".oxfmtrc.json", ".oxfmtrc.jsonc",
+            "oxfmt.config.ts", "oxfmt.config.js", "oxfmt.config.mjs",
+        ]
+        let local_oxfmt = resolve_local_node_bin(root, "oxfmt")
+        let use_oxfmt = has_any_file(root, oxfmt_configs) ||
+            package_json_mentions(root, "oxfmt") ||
+            local_oxfmt.is_some()
+        if use_oxfmt {
+            return .Some(moss.FormatterSpec {
+                lang: key.clone(),
+                binary: local_oxfmt ?? "oxfmt",
+                args: ["--stdin-filepath", "{file}"],
+                stdin: true,
+                display_name: "oxfmt",
+                install_cmd: "npm install -D oxfmt",
+                install_label: "Install via npm",
+            })
+        }
+        let local_prettier = resolve_local_node_bin(root, "prettier")
+        return .Some(moss.FormatterSpec {
+            lang: key.clone(),
+            binary: local_prettier ?? "prettier",
+            args: ["--stdin-filepath", "{file}"],
+            stdin: true,
+            display_name: "Prettier",
+            install_cmd: "npm install -D prettier",
+            install_label: "Install via npm",
+        })
+    }
+    let spec_opt: Option<moss.FormatterSpec> = if key == "php" {
+        let pint_bin = "pint"
+        if !root.trim().is_empty() {
+            let local_pint = std.path.join(std.path.normalize(root), "vendor/bin/pint")
+            if try { std.sys.Fs.exists(local_pint)? } catch { _ => false } {
+                pint_bin = local_pint
+            }
+        }
+        .Some(moss.FormatterSpec {
+            lang: "php",
+            binary: pint_bin,
+            args: ["--quiet", "{file}"],
+            stdin: false,
+            display_name: "Laravel Pint",
+            install_cmd: "composer global require laravel/pint",
+            install_label: "Install via Composer",
+        })
+    } else if key == "swift" {
+        .Some(moss.FormatterSpec {
+            lang: "swift",
+            binary: "swift-format",
+            args: ["format"],
+            stdin: true,
+            display_name: "swift-format",
+            install_cmd: "brew install swift-format",
+            install_label: "Install via Homebrew",
+        })
+    } else if key == "go" {
+        .Some(moss.FormatterSpec {
+            lang: "go",
+            binary: "gofmt",
+            args: [],
+            stdin: true,
+            display_name: "gofmt",
+            install_cmd: "brew install go",
+            install_label: "Install Go",
+        })
+    } else if key == "rust" {
+        .Some(moss.FormatterSpec {
+            lang: "rust",
+            binary: "rustfmt",
+            args: ["--edition", "2021"],
+            stdin: true,
+            display_name: "rustfmt",
+            install_cmd: "rustup component add rustfmt",
+            install_label: "Install via rustup",
+        })
+    } else if key == "python" {
+        .Some(moss.FormatterSpec {
+            lang: "python",
+            binary: "ruff",
+            args: ["format", "--stdin-filename", "{file}", "-"],
+            stdin: true,
+            display_name: "Ruff Format",
+            install_cmd: "brew install ruff",
+            install_label: "Install via Homebrew",
+        })
+    } else if key == "zig" {
+        .Some(moss.FormatterSpec {
+            lang: "zig",
+            binary: "zig",
+            args: ["fmt", "--stdin"],
+            stdin: true,
+            display_name: "zig fmt",
+            install_cmd: "brew install zig",
+            install_label: "Install via Homebrew",
+        })
+    } else if key == "sql" {
+        .Some(moss.FormatterSpec {
+            lang: "sql",
+            binary: "sql-formatter",
+            args: [],
+            stdin: true,
+            display_name: "sql-formatter",
+            install_cmd: "npm install -g sql-formatter",
+            install_label: "Install via npm",
+        })
+    } else {
+        .None
+    }
+    let .Some(spec) = spec_opt else { return .None }
+    let out = spec.clone()
+    if ov_opt is .Some(ov_cmd) {
+        let (bin, args) = split_command_line(ov_cmd)
+        if !bin.is_empty() {
+            out.binary = bin
+            out.args = args
+        }
+    }
+    .Some(out)
+}
+
+/// Resolves a formatter binary and effective args (with `xcrun swift format` fallback for Swift).
+pub fn resolve_formatter_invocation(spec: moss.FormatterSpec) -> Option<(str, Vec<str>)> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if resolve_binary_on_path(spec.binary, spec.lang == "swift") is .Some(bin) {
+        return .Some((bin, spec.args.clone()))
+    }
+    if spec.lang == "swift" {
+        if resolve_binary_on_path("xcrun", false) is .Some(xcrun_bin) {
+            return .Some((xcrun_bin, ["swift", "format"]))
+        }
+    }
+    .None
+}
+
+fn formatter_file_ext(file_path: str, lang: str) -> str {
+    let base = lsp_base_name(file_path)
+    if (try { base.find(".")? }) is .Ok(idx) {
+        let last = idx
+        loop (pos: u64 = idx + 1u64) {
+            if (try { base.find_from(".", pos)? }) is .Ok(next) {
+                last = next
+                continue(next + 1u64)
+            }
+            break
+        }
+        if last + 1u64 < base.len() {
+            return base[last..base.len()].clone()
+        }
+    }
+    let key = lsp_registry_lang(lang)
+    match key {
+        "php" => ".php"
+        "swift" => ".swift"
+        "typescript" => ".ts"
+        "javascript" => ".js"
+        "html" => ".html"
+        "css" => ".css"
+        "scss" => ".scss"
+        "json" => ".json"
+        "rust" => ".rs"
+        "go" => ".go"
+        "python" => ".py"
+        "zig" => ".zig"
+        "sql" => ".sql"
+        _ => ".txt"
+    }
+}
+
+/// Runs an external formatter safely with `std.sys.spawn_io` and timeout budget.
+/// For `spec.stdin == true`, pipes `text` via stdin and returns stdout on exit code 0.
+/// For `spec.stdin == false`, writes `text` to a temporary file preserving extension,
+/// runs the formatter on it, reads back the result, and removes the temp file.
+pub fn run_external_formatter(
+    spec: moss.FormatterSpec,
+    resolved_bin: str,
+    file_path: str,
+    cwd: str,
+    text: str,
+    timeout_ns: u64,
+) -> Option<str> needs { std.sys.Process, std.sys.Fs } {
+    if resolved_bin.is_empty() { return .None }
+    let tmp_path = ""
+    let target_file = file_path.clone()
+    if !spec.stdin {
+        let ext = formatter_file_ext(file_path, spec.lang)
+        let tag = text.len() ^ (file_path.len() * 131u64)
+        let chosen = ""
+        loop (n: u64 = 0u64) {
+            if n >= 1000u64 { break }
+            let cand = "/tmp/moss-fmt-$tag-$n$ext"
+            let exists = std.sys.Fs.exists(cand) catch { _ => false }
+            if !exists {
+                chosen = cand
+                break
+            }
+            continue(n + 1u64)
+        }
+        if chosen.is_empty() { return .None }
+        tmp_path = chosen
+        let wrote = try { std.sys.write_text(tmp_path, text)?; true } catch { _ => false }
+        if !wrote { return .None }
+        target_file = tmp_path.clone()
+    }
+    defer {
+        if !tmp_path.is_empty() {
+            let _ = try { std.sys.Fs.remove(tmp_path)?; true } catch { _ => false }
+        }
+    }
+
+    let args: Vec<str> = []
+    let replaced_file = false
+    for i in 0..spec.args.len() {
+        let a = spec.args[i]
+        if a.contains("{file}") {
+            let sub = if target_file.is_empty() { "buffer" } else { target_file }
+            args.push(a.replace("{file}", sub))
+            replaced_file = true
+        } else {
+            args.push(a.clone())
+        }
+    }
+    if !spec.stdin && !replaced_file && !target_file.is_empty() {
+        args.push(target_file.clone())
+    }
+
+    let cmd = std.sys.command(resolved_bin)
+    cmd.args = args
+    cmd.cwd = cwd.clone()
+    cmd.stdout = std.sys.Stream.Capture
+    cmd.stderr = std.sys.Stream.Capture
+    cmd.timeout_ns = timeout_ns
+    let opts = std.sys.SpawnOptions {
+        stdin: if spec.stdin { std.sys.StdinMode.Pipe } else { std.sys.StdinMode.Null }
+        stdout: std.sys.Stream.Capture
+        stderr: std.sys.Stream.Capture
+        own_group: false
+        reset_sigpipe: false
+        detached: false
+    }
+    let child = try { std.sys.spawn_io(cmd, opts)? } catch { _ => { return .None } }
+    if spec.stdin {
+        let input = std.bytes.of_str(text)
+        let write_ok = try { child.write_all(input.view_of())?; true } catch { _ => false }
+        if !write_ok {
+            child.abort()
+            return .None
+        }
+    }
+    let out = try { child.close()? } catch { _ => { return .None } }
+    if out.timed_out { return .None }
+    if out.status != (std.sys.Exit.Code { code: 0u8 }) { return .None }
+    if spec.stdin {
+        .Some(out.stdout)
+    } else {
+        try { .Some(std.sys.Fs.read_text(tmp_path)?) } catch { _ => .None }
+    }
+}
+
+// ============================================================================
+// Linter Registry, Auto-Detection, JSON Diagnostic Parsers & Runner
+// ============================================================================
+
+/// Declarative specification for an external linter and its install recipe.
+@derive(Eq, Show)
+pub struct LinterSpec {
+    lang: str = ""
+    linter_id: str = ""
+    binary: str = ""
+    args: Vec<str> = []
+    display_name: str = ""
+    install_cmd: str = ""
+    install_label: str = ""
+    docs_url: str = ""
+}
+
+/// Looks up a configured linter command override for `lang` (case-insensitive).
+pub fn linter_override_for(lang: str, cfg: moss.Config) -> Option<str> {
+    let key = lsp_registry_lang(lang)
+    let raw = lsp_ascii_lower(lang.trim())
+    for i in 0..cfg.linter_overrides.len() {
+        let ov = cfg.linter_overrides[i].clone()
+        let ov_lang = lsp_ascii_lower(ov.lang.trim())
+        if (ov_lang == key || ov_lang == raw) && !ov.command.trim().is_empty() {
+            return .Some(ov.command.trim())
+        }
+    }
+    .None
+}
+
+/// Detects applicable external linters for `lang` in `root`, honoring `cfg.linter_overrides`.
+/// For JS/TS projects using both `oxlint` and `eslint`, returns both specs.
+pub fn detect_linters_for_lang(lang: str, root: str, cfg: moss.Config) -> Vec<moss.LinterSpec> needs { std.sys.Fs } {
+    let key = lsp_registry_lang(lang)
+    if linter_override_for(lang, cfg) is .Some(ov_cmd) {
+        let (bin, args) = split_command_line(ov_cmd)
+        if !bin.is_empty() {
+            let id = lsp_base_name(bin)
+            return [moss.LinterSpec {
+                lang: key.clone(),
+                linter_id: id.clone(),
+                binary: bin,
+                args,
+                display_name: id,
+                install_cmd: "",
+                install_label: "",
+                docs_url: "",
+            }]
+        }
+    }
+    let out: Vec<moss.LinterSpec> = []
+    if key == "javascript" || key == "typescript" {
+        let oxlint_configs: [str; 5] = [
+            ".oxlintrc.json", ".oxlintrc.jsonc",
+            "oxlint.config.ts", "oxlint.config.js", "oxlint.config.mjs",
+        ]
+        let local_oxlint = resolve_local_node_bin(root, "oxlint")
+        let use_oxlint = has_any_file(root, oxlint_configs) ||
+            package_json_mentions(root, "oxlint") ||
+            local_oxlint.is_some()
+        if use_oxlint {
+            out.push(moss.LinterSpec {
+                lang: key.clone(),
+                linter_id: "oxlint",
+                binary: local_oxlint ?? "oxlint",
+                args: ["--format", "json", "{file}"],
+                display_name: "oxlint",
+                install_cmd: "npm install -D oxlint",
+                install_label: "Install via npm",
+                docs_url: "https://oxc.rs/docs/guide/usage/linter.html",
+            })
+        }
+        let eslint_configs: [str; 12] = [
+            "eslint.config.js", "eslint.config.mjs", "eslint.config.cjs",
+            "eslint.config.ts", "eslint.config.mts", "eslint.config.cts",
+            ".eslintrc", ".eslintrc.js", ".eslintrc.cjs",
+            ".eslintrc.json", ".eslintrc.yml", ".eslintrc.yaml",
+        ]
+        let local_eslint = resolve_local_node_bin(root, "eslint")
+        let use_eslint = has_any_file(root, eslint_configs) ||
+            package_json_mentions(root, "eslint") ||
+            local_eslint.is_some()
+        if use_eslint {
+            out.push(moss.LinterSpec {
+                lang: key.clone(),
+                linter_id: "eslint",
+                binary: local_eslint ?? "eslint",
+                args: ["--format", "json", "{file}"],
+                display_name: "ESLint",
+                install_cmd: "npm install -D eslint",
+                install_label: "Install via npm",
+                docs_url: "https://eslint.org",
+            })
+        }
+    } else if key == "python" {
+        out.push(moss.LinterSpec {
+            lang: "python",
+            linter_id: "ruff",
+            binary: "ruff",
+            args: ["check", "--output-format", "json", "{file}"],
+            display_name: "Ruff",
+            install_cmd: "brew install ruff",
+            install_label: "Install via Homebrew",
+            docs_url: "https://docs.astral.sh/ruff/",
+        })
+    }
+    out
+}
+
+fn byte_offset_to_pos(doc_lines: [str], offset: u64) -> moss.Pos {
+    if doc_lines.is_empty() { return moss.Pos.zero() }
+    let acc: u64 = 0u64
+    let n = doc_lines.len()
+    for i in 0..n {
+        let line = doc_lines[i]
+        let line_len = line.len()
+        if offset <= acc + line_len {
+            let col = clamp_utf8_col(line, offset - acc)
+            return moss.Pos.new(i, col)
+        }
+        acc += line_len + 1u64
+    }
+    let last_idx = n - 1u64
+    moss.Pos.new(last_idx, doc_lines[last_idx].len())
+}
+
+fn one_based_to_pos(doc_lines: [str], line_1: u64, col_1: u64) -> moss.Pos {
+    let line = if line_1 > 0u64 { line_1 - 1u64 } else { 0u64 }
+    let col0 = if col_1 > 0u64 { col_1 - 1u64 } else { 0u64 }
+    let col = if line < doc_lines.len() {
+        utf16_col_to_utf8(doc_lines[line], col0)
+    } else {
+        col0
+    }
+    moss.Pos.new(line, col)
+}
+
+/// Parses ESLint `--format json` output (`[{ "messages": [...] }]`) into 0-based UTF-8 diagnostics.
+pub fn parse_eslint_json_diagnostics(raw_json: str, doc_lines: [str]) -> Vec<moss.Diagnostic> {
+    let trimmed = raw_json.trim()
+    if trimmed.is_empty() { return [] }
+    let root = try { std.json.Value.parse(trimmed)? } catch { _ => { return [] } }
+    if !root.is_array() { return [] }
+    let out: Vec<moss.Diagnostic> = []
+    for fi in 0..root.len() {
+        let .Some(file_obj) = root.at_view(fi) else { continue }
+        let .Some(msgs) = file_obj.get_view("messages") else { continue }
+        if !msgs.is_array() { continue }
+        for mi in 0..msgs.len() {
+            let .Some(mv) = msgs.at_view(mi) else { continue }
+            let sev_n = lsp_val_u64(mv, "severity") ?? 2u64
+            let severity = match sev_n {
+                2u64 => moss.DiagSeverity.Error
+                1u64 => moss.DiagSeverity.Warning
+                _ => moss.DiagSeverity.Info
+            }
+            let code = lsp_val_str(mv, "ruleId") ?? ""
+            let message = lsp_val_str(mv, "message") ?? ""
+            let s_line_1 = lsp_val_u64(mv, "line") ?? 1u64
+            let s_col_1 = lsp_val_u64(mv, "column") ?? 1u64
+            let start = one_based_to_pos(doc_lines, s_line_1, s_col_1)
+            let end = if lsp_val_u64(mv, "endLine") is .Some(el) {
+                let ec = lsp_val_u64(mv, "endColumn") ?? s_col_1
+                one_based_to_pos(doc_lines, el, ec)
+            } else if lsp_val_u64(mv, "endColumn") is .Some(ec) {
+                one_based_to_pos(doc_lines, s_line_1, ec)
+            } else {
+                start
+            }
+            if end.line < start.line || (end.line == start.line && end.col < start.col) {
+                end = start
+            }
+            out.push(moss.Diagnostic {
+                range: moss.Range.new(start, end),
+                severity,
+                code,
+                message,
+                source: "eslint",
+            })
+        }
+    }
+    out
+}
+
+/// Parses oxlint `--format json` output (`{ "diagnostics": [...] }`) into 0-based UTF-8 diagnostics.
+/// Supports both byte `{ offset, length }` spans and 1-based `{ line, column }` spans.
+pub fn parse_oxlint_json_diagnostics(raw_json: str, doc_lines: [str]) -> Vec<moss.Diagnostic> {
+    let trimmed = raw_json.trim()
+    if trimmed.is_empty() { return [] }
+    let root = try { std.json.Value.parse(trimmed)? } catch { _ => { return [] } }
+    let arr_opt: Option<view std.json.Value> = if root.is_array() {
+        .Some(root)
+    } else {
+        root.get_view("diagnostics")
+    }
+    let .Some(arr) = arr_opt else { return [] }
+    if !arr.is_array() { return [] }
+    let out: Vec<moss.Diagnostic> = []
+    for i in 0..arr.len() {
+        let .Some(dv) = arr.at_view(i) else { continue }
+        let code = lsp_val_str(dv, "code") ?? ""
+        let message = lsp_val_str(dv, "message") ?? ""
+        let severity = if lsp_val_str(dv, "severity") is .Some(sev_s) {
+            let sl = lsp_ascii_lower(sev_s)
+            if sl == "error" { moss.DiagSeverity.Error }
+            else if sl == "warning" || sl == "warn" { moss.DiagSeverity.Warning }
+            else if sl == "hint" { moss.DiagSeverity.Hint }
+            else { moss.DiagSeverity.Info }
+        } else if lsp_val_u64(dv, "severity") is .Some(sev_n) {
+            if sev_n >= 2u64 { moss.DiagSeverity.Error } else { moss.DiagSeverity.Warning }
+        } else {
+            moss.DiagSeverity.Warning
+        }
+
+        let start = moss.Pos.zero()
+        let end = moss.Pos.zero()
+        let got_range = false
+        if dv.get_view("labels") is .Some(labels) {
+            if labels.is_array() && labels.len() > 0u64 {
+                if labels.at_view(0u64) is .Some(lbl) {
+                    if lbl.get_view("span") is .Some(span) {
+                        if !doc_lines.is_empty() && (lsp_val_u64(span, "offset") is .Some(off)) {
+                            let len = lsp_val_u64(span, "length") ?? 0u64
+                            start = byte_offset_to_pos(doc_lines, off)
+                            end = byte_offset_to_pos(doc_lines, off + len)
+                            got_range = true
+                        } else if lsp_val_u64(span, "line") is .Some(ln) {
+                            let cl = lsp_val_u64(span, "column") ?? 1u64
+                            start = one_based_to_pos(doc_lines, ln, cl)
+                            let len = lsp_val_u64(span, "length") ?? 0u64
+                            end = if len > 0u64 && start.line < doc_lines.len() {
+                                moss.Pos.new(start.line, clamp_utf8_col(doc_lines[start.line], start.col + len))
+                            } else {
+                                moss.Pos.new(start.line, start.col + len)
+                            }
+                            got_range = true
+                        }
+                    }
+                }
+            }
+        }
+        if !got_range {
+            if lsp_val_u64(dv, "line") is .Some(ln) {
+                let cl = lsp_val_u64(dv, "column") ?? 1u64
+                start = one_based_to_pos(doc_lines, ln, cl)
+                end = if lsp_val_u64(dv, "endLine") is .Some(el) {
+                    one_based_to_pos(doc_lines, el, lsp_val_u64(dv, "endColumn") ?? cl)
+                } else {
+                    start
+                }
+            }
+        }
+        if end.line < start.line || (end.line == start.line && end.col < start.col) {
+            end = start
+        }
+        out.push(moss.Diagnostic {
+            range: moss.Range.new(start, end),
+            severity,
+            code,
+            message,
+            source: "oxlint",
+        })
+    }
+    out
+}
+
+/// Parses Ruff `--output-format json` output (`[{ "code", "message", "location", "end_location" }]`).
+pub fn parse_ruff_json_diagnostics(raw_json: str, doc_lines: [str]) -> Vec<moss.Diagnostic> {
+    let trimmed = raw_json.trim()
+    if trimmed.is_empty() { return [] }
+    let root = try { std.json.Value.parse(trimmed)? } catch { _ => { return [] } }
+    if !root.is_array() { return [] }
+    let out: Vec<moss.Diagnostic> = []
+    for i in 0..root.len() {
+        let .Some(dv) = root.at_view(i) else { continue }
+        let code = lsp_val_str(dv, "code") ?? ""
+        let message = lsp_val_str(dv, "message") ?? ""
+        let severity = if code == "invalid-syntax" || code == "E999" || code.starts_with("E9") {
+            moss.DiagSeverity.Error
+        } else {
+            moss.DiagSeverity.Warning
+        }
+        let start = moss.Pos.zero()
+        if dv.get_view("location") is .Some(loc) {
+            let r = lsp_val_u64(loc, "row") ?? 1u64
+            let c = lsp_val_u64(loc, "column") ?? 1u64
+            start = one_based_to_pos(doc_lines, r, c)
+        }
+        let end = start
+        if dv.get_view("end_location") is .Some(eloc) {
+            let er = lsp_val_u64(eloc, "row") ?? (start.line + 1u64)
+            let ec = lsp_val_u64(eloc, "column") ?? (start.col + 1u64)
+            end = one_based_to_pos(doc_lines, er, ec)
+        }
+        if end.line < start.line || (end.line == start.line && end.col < start.col) {
+            end = start
+        }
+        out.push(moss.Diagnostic {
+            range: moss.Range.new(start, end),
+            severity,
+            code,
+            message,
+            source: "ruff",
+        })
+    }
+    out
+}
+
+/// Runs an external linter with `timeout_ns`, capturing stdout even on exit code `1`
+/// (standard for linters when diagnostics are reported).
+pub fn run_external_linter(
+    spec: moss.LinterSpec,
+    resolved_bin: str,
+    file_path: str,
+    cwd: str,
+    doc_lines: [str],
+    timeout_ns: u64,
+) -> Vec<moss.Diagnostic> needs { std.sys.Process, std.sys.Fs } {
+    if resolved_bin.is_empty() || file_path.is_empty() { return [] }
+    let _ = std.sys.Fs.exists(file_path) catch { _ => false }
+    let args: Vec<str> = []
+    let replaced_file = false
+    for i in 0..spec.args.len() {
+        let a = spec.args[i]
+        if a.contains("{file}") {
+            args.push(a.replace("{file}", file_path))
+            replaced_file = true
+        } else {
+            args.push(a.clone())
+        }
+    }
+    if !replaced_file {
+        args.push(file_path.clone())
+    }
+    let cmd = std.sys.command(resolved_bin)
+    cmd.args = args
+    cmd.cwd = cwd.clone()
+    cmd.stdout = std.sys.Stream.Capture
+    cmd.stderr = std.sys.Stream.Capture
+    cmd.timeout_ns = timeout_ns
+    let opts = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Null
+        stdout: std.sys.Stream.Capture
+        stderr: std.sys.Stream.Capture
+        own_group: false
+        reset_sigpipe: false
+        detached: false
+    }
+    let child = try { std.sys.spawn_io(cmd, opts)? } catch { _ => { return [] } }
+    let out = try { child.close()? } catch { _ => { return [] } }
+    if out.timed_out { return [] }
+    let ok_exit = out.status == (std.sys.Exit.Code { code: 0u8 }) ||
+        out.status == (std.sys.Exit.Code { code: 1u8 })
+    if !ok_exit { return [] }
+    let id = lsp_ascii_lower(spec.linter_id)
+    if id == "eslint" {
+        parse_eslint_json_diagnostics(out.stdout, doc_lines)
+    } else if id == "oxlint" {
+        parse_oxlint_json_diagnostics(out.stdout, doc_lines)
+    } else if id == "ruff" {
+        parse_ruff_json_diagnostics(out.stdout, doc_lines)
+    } else {
+        []
+    }
+}
+
+/// Replaces all diagnostics matching `source_tag` in `existing` with `incoming`,
+/// preserving diagnostics from every other source (LSP, other linters, etc.).
+pub fn merge_diagnostics_by_source(
+    existing: [moss.Diagnostic],
+    incoming: [moss.Diagnostic],
+    source_tag: str,
+) -> Vec<moss.Diagnostic> {
+    let out: Vec<moss.Diagnostic> = []
+    for i in 0..existing.len() {
+        if existing[i].source != source_tag {
+            out.push(existing[i].clone())
+        }
+    }
+    for i in 0..incoming.len() {
+        out.push(incoming[i].clone())
+    }
+    out
+}
+
+/// Removes all diagnostics whose `source` matches `source_tag`.
+pub fn strip_linter_diagnostics(existing: [moss.Diagnostic], source_tag: str) -> Vec<moss.Diagnostic> {
+    let out: Vec<moss.Diagnostic> = []
+    for i in 0..existing.len() {
+        if existing[i].source != source_tag {
+            out.push(existing[i].clone())
+        }
+    }
+    out
+}
+
+// ============================================================================
+// Missing-Tool Install Sheet Metadata Builder
+// ============================================================================
+
+/// Returns tailored install-sheet modal copy and commands for any built-in
+/// LSP server, formatter, or linter.
+pub fn install_sheet_for_tool(tool_id: str, wp_hint: bool) -> moss.InstallSheetInfo {
+    let id = lsp_ascii_lower(tool_id.trim())
+    match id {
+        "blood" => moss.InstallSheetInfo {
+            title: "Install Blood LSP",
+            description: "The Blood toolchain includes `blood lsp` for diagnostics, hover, completion, and go-to-definition.",
+            primary_label: "Update Blood",
+            primary_cmd: "blood update",
+        }
+        "blood-lsp" => moss.InstallSheetInfo {
+            title: "Install Blood LSP",
+            description: "The Blood toolchain includes `blood lsp` for diagnostics, hover, completion, and go-to-definition.",
+            primary_label: "Update Blood",
+            primary_cmd: "blood update",
+        }
+        "intelephense" => {
+            if wp_hint {
+                moss.InstallSheetInfo {
+                    title: "Install Intelephense",
+                    description: "PHP language server with WordPress stub support for completions, hover, and diagnostics.",
+                    primary_label: "Install via npm",
+                    primary_cmd: "npm install -g intelephense",
+                    optional_label: "Optional: WordPress stubs",
+                    optional_cmd: "composer require --dev php-stubs/wordpress-stubs",
+                }
+            } else {
+                moss.InstallSheetInfo {
+                    title: "Install Intelephense",
+                    description: "PHP language server for completions, hover, go-to-definition, and diagnostics.",
+                    primary_label: "Install via npm",
+                    primary_cmd: "npm install -g intelephense",
+                }
+            }
+        }
+        "phpactor" => moss.InstallSheetInfo {
+            title: "Install Phpactor",
+            description: "Open-source PHP language server and refactoring tool.",
+            primary_label: "Install via Composer",
+            primary_cmd: "composer global require phpactor/phpactor",
+        }
+        "sourcekit-lsp" => moss.InstallSheetInfo {
+            title: "Install SourceKit-LSP",
+            description: "Apple's Swift and C-family language server bundled with Xcode Command Line Tools.",
+            primary_label: "Install Xcode CLI Tools",
+            primary_cmd: "xcode-select --install",
+        }
+        "typescript-language-server" => moss.InstallSheetInfo {
+            title: "Install TypeScript Language Server",
+            description: "Provides LSP diagnostics, completion, hover, and inlay hints for JS/TS files.",
+            primary_label: "Install via npm",
+            primary_cmd: "npm install -g typescript-language-server typescript",
+        }
+        "vscode-html-language-server" => moss.InstallSheetInfo {
+            title: "Install HTML Language Server",
+            description: "Provides completions, hover, and validation for HTML documents.",
+            primary_label: "Install via npm",
+            primary_cmd: "npm install -g vscode-langservers-extracted",
+        }
+        "vscode-css-language-server" => moss.InstallSheetInfo {
+            title: "Install CSS Language Server",
+            description: "Provides completions, hover, and validation for CSS/SCSS stylesheets.",
+            primary_label: "Install via npm",
+            primary_cmd: "npm install -g vscode-langservers-extracted",
+        }
+        "vscode-json-language-server" => moss.InstallSheetInfo {
+            title: "Install JSON Language Server",
+            description: "Provides schema validation, hover, and completion for JSON files.",
+            primary_label: "Install via npm",
+            primary_cmd: "npm install -g vscode-langservers-extracted",
+        }
+        "rust-analyzer" => moss.InstallSheetInfo {
+            title: "Install rust-analyzer",
+            description: "Official Rust language server for diagnostics, inlay hints, completion, and navigation.",
+            primary_label: "Install via rustup",
+            primary_cmd: "rustup component add rust-analyzer",
+        }
+        "gopls" => moss.InstallSheetInfo {
+            title: "Install gopls",
+            description: "Official Go language server for diagnostics, completion, hover, and refactoring.",
+            primary_label: "Install via go install",
+            primary_cmd: "go install golang.org/x/tools/gopls@latest",
+        }
+        "zls" => moss.InstallSheetInfo {
+            title: "Install ZLS",
+            description: "Zig Language Server for completion, hover, formatting, and diagnostics.",
+            primary_label: "Install via Homebrew",
+            primary_cmd: "brew install zls",
+        }
+        "pyright" => moss.InstallSheetInfo {
+            title: "Install Pyright",
+            description: "Fast static type checker and language server for Python.",
+            primary_label: "Install via npm",
+            primary_cmd: "npm install -g pyright",
+        }
+        "pyright-langserver" => moss.InstallSheetInfo {
+            title: "Install Pyright",
+            description: "Fast static type checker and language server for Python.",
+            primary_label: "Install via npm",
+            primary_cmd: "npm install -g pyright",
+        }
+        "oxfmt" => moss.InstallSheetInfo {
+            title: "Install oxfmt",
+            description: "Fast Oxc formatter for JavaScript, TypeScript, JSON, CSS, and web files.",
+            primary_label: "Install devDependency",
+            primary_cmd: "npm install -D oxfmt",
+        }
+        "prettier" => moss.InstallSheetInfo {
+            title: "Install Prettier",
+            description: "Opinionated code formatter for JS/TS, HTML, CSS, JSON, YAML, and Markdown.",
+            primary_label: "Install devDependency",
+            primary_cmd: "npm install -D prettier",
+        }
+        "pint" => moss.InstallSheetInfo {
+            title: "Install Laravel Pint",
+            description: "Zero-config PHP code style fixer built on PHP-CS-Fixer.",
+            primary_label: "Install via Composer",
+            primary_cmd: "composer global require laravel/pint",
+        }
+        "swift-format" => moss.InstallSheetInfo {
+            title: "Install swift-format",
+            description: "Official Swift code formatter.",
+            primary_label: "Install via Homebrew",
+            primary_cmd: "brew install swift-format",
+        }
+        "gofmt" => moss.InstallSheetInfo {
+            title: "Install gofmt",
+            description: "Standard Go code formatter bundled with the Go toolchain.",
+            primary_label: "Install Go",
+            primary_cmd: "brew install go",
+        }
+        "rustfmt" => moss.InstallSheetInfo {
+            title: "Install rustfmt",
+            description: "Official Rust code formatter managed by rustup.",
+            primary_label: "Install via rustup",
+            primary_cmd: "rustup component add rustfmt",
+        }
+        "ruff" => moss.InstallSheetInfo {
+            title: "Install Ruff",
+            description: "Extremely fast Python linter and code formatter.",
+            primary_label: "Install via Homebrew",
+            primary_cmd: "brew install ruff",
+        }
+        "zig" => moss.InstallSheetInfo {
+            title: "Install Zig",
+            description: "Zig compiler and built-in `zig fmt` formatter.",
+            primary_label: "Install via Homebrew",
+            primary_cmd: "brew install zig",
+        }
+        "sql-formatter" => moss.InstallSheetInfo {
+            title: "Install sql-formatter",
+            description: "Configurable SQL pretty-printer.",
+            primary_label: "Install via npm",
+            primary_cmd: "npm install -g sql-formatter",
+        }
+        "oxlint" => moss.InstallSheetInfo {
+            title: "Install oxlint",
+            description: "Blazingly fast Rust-based linter for JavaScript and TypeScript.",
+            primary_label: "Install devDependency",
+            primary_cmd: "npm install -D oxlint",
+        }
+        "eslint" => moss.InstallSheetInfo {
+            title: "Install ESLint",
+            description: "Pluggable JavaScript and TypeScript linter.",
+            primary_label: "Install devDependency",
+            primary_cmd: "npm install -D eslint",
+        }
+        _ => moss.InstallSheetInfo {
+            title: "Install $tool_id",
+            description: "Install `$tool_id` to enable this editor feature.",
+            primary_label: "Check installation",
+            primary_cmd: tool_id.trim(),
+        }
+    }
 }
 
 // ============================================================================
@@ -267,23 +1978,57 @@ fn write_position(mut w: std.json.Writer, pos: moss.Pos) {
     w.end_object()
 }
 
-fn write_text_doc_id(mut w: std.json.Writer, path: str) {
+fn write_range(mut w: std.json.Writer, r: moss.Range) {
     w.begin_object()
-    w.field_str("uri", path_to_uri(path))
+    w.key("start")
+    write_position(mut w, r.start)
+    w.key("end")
+    write_position(mut w, r.end)
     w.end_object()
 }
 
-pub fn build_initialize_req(id: u64, root_path: str) -> str {
+fn diag_severity_to_lsp(s: moss.DiagSeverity) -> u64 {
+    match s {
+        .Error => 1u64
+        .Warning => 2u64
+        .Info => 3u64
+        .Hint => 4u64
+    }
+}
+
+fn write_text_doc_id(mut w: std.json.Writer, path: str) {
+    w.begin_object()
+    w.field_str("uri", ensure_file_uri(path))
+    w.end_object()
+}
+
+pub fn build_initialize_req_with_opts(
+    id: u64,
+    root_uri: str,
+    _lang: str,
+    init_options_json: str,
+) -> str {
     let w = std.json.Writer.new()
     w.begin_object()
     write_rpc_header(mut w, .Some(id), "initialize")
     w.key("params")
     w.begin_object()
     w.field_null("processId")
-    if root_path.is_empty() {
+    if root_uri.is_empty() {
         w.field_null("rootUri")
     } else {
-        w.field_str("rootUri", path_to_uri(root_path))
+        let uri = ensure_file_uri(root_uri)
+        w.field_str("rootUri", uri.clone())
+        w.key("workspaceFolders")
+        w.begin_array()
+        w.begin_object()
+        w.field_str("uri", uri)
+        w.field_str("name", lsp_base_name(uri_to_path(root_uri)))
+        w.end_object()
+        w.end_array()
+    }
+    if !init_options_json.trim().is_empty() {
+        let _ = try { w.field_raw("initializationOptions", init_options_json)?; true } catch { _ => false }
     }
     w.key("capabilities")
     w.begin_object()
@@ -294,17 +2039,55 @@ pub fn build_initialize_req(id: u64, root_path: str) -> str {
     w.str("utf-16")
     w.end_array()
     w.end_object()
+    w.key("workspace")
+    w.begin_object()
+    w.field_bool("configuration", true)
+    w.field_bool("workspaceFolders", true)
+    w.key("symbol")
+    w.begin_object()
+    w.field_bool("dynamicRegistration", false)
+    w.end_object()
+    w.key("inlayHint")
+    w.begin_object()
+    w.field_bool("refreshSupport", true)
+    w.end_object()
+    w.end_object()
     w.key("textDocument")
     w.begin_object()
     w.key("completion")
     w.begin_object()
     w.key("completionItem")
     w.begin_object()
+    w.field_bool("snippetSupport", true)
     w.key("documentationFormat")
     w.begin_array()
     w.str("markdown")
     w.str("plaintext")
     w.end_array()
+    w.key("resolveSupport")
+    w.begin_object()
+    w.key("properties")
+    w.begin_array()
+    w.str("documentation")
+    w.str("detail")
+    w.str("additionalTextEdits")
+    w.end_array()
+    w.end_object()
+    w.end_object()
+    w.end_object()
+    w.key("codeAction")
+    w.begin_object()
+    w.field_bool("dynamicRegistration", false)
+    w.key("codeActionLiteralSupport")
+    w.begin_object()
+    w.key("codeActionKind")
+    w.begin_object()
+    w.key("valueSet")
+    w.begin_array()
+    w.str("quickfix")
+    w.str("source.organizeImports")
+    w.end_array()
+    w.end_object()
     w.end_object()
     w.end_object()
     w.key("hover")
@@ -315,6 +2098,26 @@ pub fn build_initialize_req(id: u64, root_path: str) -> str {
     w.str("plaintext")
     w.end_array()
     w.end_object()
+    w.key("definition")
+    w.begin_object()
+    w.field_bool("linkSupport", true)
+    w.end_object()
+    w.key("documentSymbol")
+    w.begin_object()
+    w.field_bool("hierarchicalDocumentSymbolSupport", true)
+    w.end_object()
+    w.key("foldingRange")
+    w.begin_object()
+    w.field_bool("dynamicRegistration", false)
+    w.end_object()
+    w.key("formatting")
+    w.begin_object()
+    w.field_bool("dynamicRegistration", false)
+    w.end_object()
+    w.key("inlayHint")
+    w.begin_object()
+    w.field_bool("dynamicRegistration", false)
+    w.end_object()
     w.key("publishDiagnostics")
     w.begin_object()
     w.field_bool("relatedInformation", true)
@@ -322,6 +2125,277 @@ pub fn build_initialize_req(id: u64, root_path: str) -> str {
     w.end_object()
     w.end_object()
     w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+pub fn build_initialize_req(id: u64, root_path: str) -> str {
+    build_initialize_req_with_opts(id, root_path, "blood", "")
+}
+
+/// Resolves a valid `typescript/lib` directory containing `tsserver.js` for `root`
+/// (checks workspace `node_modules`, common `web/` subdir, and mise/nvm global installs).
+pub fn find_tsserver_lib(root: str) -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+    if !root.trim().is_empty() {
+        let nr = std.path.normalize(root)
+        let candidates: [str; 3] = [
+            std.path.join(nr, "node_modules/typescript/lib"),
+            std.path.join(nr, "web/node_modules/typescript/lib"),
+            std.path.join(nr, "frontend/node_modules/typescript/lib"),
+        ]
+        for i in 0..3 {
+            if lsp_is_existing_file(std.path.join(candidates[i], "tsserver.js")) {
+                return .Some(candidates[i].clone())
+            }
+        }
+    }
+    let home = std.sys.Env.var("HOME") ?? ""
+    if !home.is_empty() {
+        let parents: [str; 2] = [
+            std.path.join(home, ".local/share/mise/installs/node"),
+            std.path.join(home, ".nvm/versions/node"),
+        ]
+        for pi in 0..2 {
+            let entries: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(parents[pi])? } catch { std.sys.IoError { .. } => [] }
+            let best_name = ""
+            let best_lib = ""
+            for i in 0..entries.len() {
+                let cand_lib = std.path.join(std.path.join(parents[pi], entries[i].name), "lib/node_modules/typescript/lib")
+                if lsp_is_existing_file(std.path.join(cand_lib, "tsserver.js")) && entries[i].name > best_name {
+                    best_name = entries[i].name.clone()
+                    best_lib = cand_lib
+                }
+            }
+            if !best_lib.is_empty() {
+                return .Some(best_lib)
+            }
+        }
+    }
+    .None
+}
+
+/// Builds `initializationOptions` for `typescript-language-server`, enabling auto-import
+/// completions, JSX prop snippets, and pointing `tsserver.path` at a valid `typescript/lib`
+/// containing `tsserver.js` (avoids TypeScript 7 global installs lacking `tsserver.js`).
+pub fn build_tsserver_init_options(root: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    let ts_lib = find_tsserver_lib(root) ?? ""
+    let w = std.json.Writer.new()
+    w.begin_object()
+    if !ts_lib.is_empty() {
+        w.key("tsserver")
+        w.begin_object()
+        w.field_str("path", ts_lib)
+        w.end_object()
+    }
+    w.key("preferences")
+    w.begin_object()
+    w.field_bool("includeCompletionsForModuleExports", true)
+    w.field_bool("includeCompletionsWithInsertText", true)
+    w.field_bool("includeAutomaticOptionalChainCompletions", true)
+    w.field_str("jsxAttributeCompletionStyle", "auto")
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+/// Strips LSP snippet placeholders (`$1`, `$0`, `${1}`, `${1:default}`) from `insert_text`
+/// and returns `(plain_text, cursor_offset)` pointing at the first tabstop (`$1` or `$0`).
+pub fn strip_snippet_placeholders(raw: str) -> (str, Option<u64>) {
+    let n = raw.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let cursor_off: Option<u64> = .None
+    let i = 0u64
+    while i < n {
+        let ch = raw.byte(i)
+        if ch == 92u8 && i + 1u64 < n && (raw.byte(i + 1u64) == 36u8 || raw.byte(i + 1u64) == 125u8 || raw.byte(i + 1u64) == 92u8) {
+            out.push_byte(raw.byte(i + 1u64))
+            i += 2u64
+            continue
+        }
+        if ch == 36u8 && i + 1u64 < n {
+            let nx = raw.byte(i + 1u64)
+            if nx >= 48u8 && nx <= 57u8 {
+                if cursor_off is .None { cursor_off = .Some(out.len()) }
+                i += 2u64
+                while i < n && raw.byte(i) >= 48u8 && raw.byte(i) <= 57u8 { i += 1u64 }
+                continue
+            }
+            if nx == 123u8 {
+                let j = i + 2u64
+                while j < n && raw.byte(j) >= 48u8 && raw.byte(j) <= 57u8 { j += 1u64 }
+                if j > i + 2u64 && j < n {
+                    if raw.byte(j) == 125u8 {
+                        if cursor_off is .None { cursor_off = .Some(out.len()) }
+                        i = j + 1u64
+                        continue
+                    }
+                    if raw.byte(j) == 58u8 {
+                        let k = j + 1u64
+                        let d_start = out.len()
+                        while k < n && raw.byte(k) != 125u8 {
+                            out.push_byte(raw.byte(k))
+                            k += 1u64
+                        }
+                        if k < n && raw.byte(k) == 125u8 {
+                            if cursor_off is .None { cursor_off = .Some(d_start) }
+                            i = k + 1u64
+                            continue
+                        }
+                    }
+                }
+            }
+        }
+        out.push_byte(ch)
+        i += 1u64
+    }
+    let clean = out.to_str() catch { std.Malformed { .. } => raw.clone() }
+    (clean, cursor_off)
+}
+
+/// Builds Intelephense `initializationOptions` JSON with optional storage path,
+/// WordPress stub enablement, and extra stub/include directories.
+pub fn build_intelephense_init_options(
+    storage_path: str,
+    wp_enabled: bool,
+    extra_stubs: [str],
+) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    if !storage_path.trim().is_empty() {
+        w.field_str("storagePath", storage_path)
+    }
+    w.field_bool("clearCache", false)
+    w.key("stubs")
+    w.begin_array()
+    let stubs = default_intelephense_stubs(wp_enabled)
+    for i in 0..stubs.len() {
+        w.str(stubs[i])
+    }
+    w.end_array()
+    if extra_stubs.len() > 0u64 {
+        w.key("environment")
+        w.begin_object()
+        w.key("includePaths")
+        w.begin_array()
+        for i in 0..extra_stubs.len() {
+            w.str(extra_stubs[i])
+        }
+        w.end_array()
+        w.end_object()
+    }
+    w.end_object()
+    w.finish()
+}
+
+/// Replies to a server-initiated `workspace/configuration` request with per-language settings.
+pub fn build_workspace_config_reply_raw(
+    id_raw: str,
+    lang: str,
+    root: str,
+    cfg: moss.Config,
+    wp_detected: bool,
+) -> str {
+    let clean_id = if id_raw.trim().is_empty() { "null" } else { id_raw.trim() }
+    let key = lsp_registry_lang(lang)
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("jsonrpc", "2.0")
+    let _ = try { w.field_raw("id", clean_id)?; true } catch { _ => { w.field_null("id"); false } }
+    w.key("result")
+    w.begin_array()
+    w.begin_object()
+    if key == "php" {
+        let wp_on = cfg.php_wordpress_stubs || wp_detected
+        w.key("stubs")
+        w.begin_array()
+        let stubs = default_intelephense_stubs(wp_on)
+        for i in 0..stubs.len() {
+            w.str(stubs[i])
+        }
+        w.end_array()
+        w.key("environment")
+        w.begin_object()
+        w.key("includePaths")
+        w.begin_array()
+        if wp_on && !root.trim().is_empty() {
+            w.str(std.path.join(std.path.normalize(root), "vendor/php-stubs/wordpress-stubs"))
+        }
+        if wp_on && !cfg.php_stubs_path.trim().is_empty() {
+            w.str(cfg.php_stubs_path.trim())
+        }
+        w.end_array()
+        w.end_object()
+        w.key("files")
+        w.begin_object()
+        w.key("associations")
+        w.begin_array()
+        w.str("*.php")
+        w.str("*.phtml")
+        w.end_array()
+        w.end_object()
+    } else if key == "typescript" || key == "javascript" {
+        w.key("inlayHints")
+        w.begin_object()
+        w.field_str("includeInlayParameterNameHints", if cfg.inlay_hints { "all" } else { "none" })
+        w.field_bool("includeInlayVariableTypeHints", cfg.inlay_hints)
+        w.field_bool("includeInlayFunctionLikeReturnTypeHints", cfg.inlay_hints)
+        w.end_object()
+    } else if key == "python" {
+        w.key("analysis")
+        w.begin_object()
+        w.field_bool("autoSearchPaths", true)
+        w.field_bool("useLibraryCodeForTypes", true)
+        w.end_object()
+    }
+    w.end_object()
+    w.end_array()
+    w.end_object()
+    w.finish()
+}
+
+/// Replies to a server-initiated `workspace/configuration` request with a numeric `req_id`.
+pub fn build_workspace_config_reply(
+    req_id: u64,
+    lang: str,
+    root: str,
+    cfg: moss.Config,
+    wp_detected: bool,
+) -> str {
+    let id_str = ""
+    std.text.push_u64(mut id_str, req_id)
+    build_workspace_config_reply_raw(id_str, lang, root, cfg, wp_detected)
+}
+
+/// Returns `Some((id, method))` if `msg_json` is a server-to-client request with a numeric id.
+pub fn is_server_request(msg_json: str) -> Option<(u64, str)> {
+    let root = try { std.json.Value.parse(msg_json)? } catch { _ => { return .None } }
+    let .Some(id) = lsp_val_u64(root, "id") else { return .None }
+    let .Some(method) = lsp_val_str(root, "method") else { return .None }
+    if method.is_empty() { return .None }
+    .Some((id, method))
+}
+
+/// Returns `Some((id_raw_json, method))` if `msg_json` is a server-to-client request
+/// supporting both numeric and string JSON-RPC ids.
+pub fn is_server_request_raw(msg_json: str) -> Option<(str, str)> {
+    let root = try { std.json.Value.parse(msg_json)? } catch { _ => { return .None } }
+    let .Some(id_v) = root.get_view("id") else { return .None }
+    if id_v.is_null() { return .None }
+    let .Some(method) = lsp_val_str(root, "method") else { return .None }
+    if method.is_empty() { return .None }
+    let id_raw = id_v.encode()
+    .Some((id_raw, method))
+}
+
+/// Builds an empty `{"jsonrpc":"2.0","id":<id_raw>,"result":null}` reply for
+/// `client/registerCapability`, `window/workDoneProgress/create`, `workspace/inlayHint/refresh`, etc.
+pub fn build_empty_result_reply(id_raw: str) -> str {
+    let clean_id = if id_raw.trim().is_empty() { "null" } else { id_raw.trim() }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("jsonrpc", "2.0")
+    let _ = try { w.field_raw("id", clean_id)?; true } catch { _ => { w.field_null("id"); false } }
+    w.field_null("result")
     w.end_object()
     w.finish()
 }
@@ -338,6 +2412,10 @@ pub fn build_initialized_notif() -> str {
 }
 
 pub fn build_did_open_notif(path: str, language_id: str, version: u64, text: str) -> str {
+    build_did_open_notif_lang(path, language_id, version, text)
+}
+
+pub fn build_did_open_notif_lang(uri: str, lang_id: str, version: u64, text: str) -> str {
     let w = std.json.Writer.new()
     w.begin_object()
     write_rpc_header(mut w, .None, "textDocument/didOpen")
@@ -345,8 +2423,8 @@ pub fn build_did_open_notif(path: str, language_id: str, version: u64, text: str
     w.begin_object()
     w.key("textDocument")
     w.begin_object()
-    w.field_str("uri", path_to_uri(path))
-    w.field_str("languageId", language_id)
+    w.field_str("uri", ensure_file_uri(uri))
+    w.field_str("languageId", lsp_doc_lang_id(uri_to_path(uri), lang_id))
     w.field_u64("version", version)
     w.field_str("text", text)
     w.end_object()
@@ -490,6 +2568,102 @@ pub fn build_folding_range_req(id: u64, path: str) -> str {
     w.finish()
 }
 
+pub fn build_inlay_hint_req(id: u64, uri: str, start_line: u64, end_line: u64) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    write_rpc_header(mut w, .Some(id), "textDocument/inlayHint")
+    w.key("params")
+    w.begin_object()
+    w.key("textDocument")
+    write_text_doc_id(mut w, uri)
+    w.key("range")
+    w.begin_object()
+    w.key("start")
+    write_position(mut w, moss.Pos.new(start_line, 0u64))
+    w.key("end")
+    write_position(mut w, moss.Pos.new(end_line, 1000000u64))
+    w.end_object()
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+pub fn build_formatting_req(id: u64, uri: str, tab_size: u64, insert_spaces: bool) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    write_rpc_header(mut w, .Some(id), "textDocument/formatting")
+    w.key("params")
+    w.begin_object()
+    w.key("textDocument")
+    write_text_doc_id(mut w, uri)
+    w.key("options")
+    w.begin_object()
+    w.field_u64("tabSize", tab_size)
+    w.field_bool("insertSpaces", insert_spaces)
+    w.end_object()
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+pub fn build_completion_resolve_req(id: u64, raw_item_json: str) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    write_rpc_header(mut w, .Some(id), "completionItem/resolve")
+    let raw = raw_item_json.trim()
+    if !raw.is_empty() {
+        let _ = try { w.field_raw("params", raw)?; true } catch { _ => { w.field_null("params"); false } }
+    } else {
+        w.field_null("params")
+    }
+    w.end_object()
+    w.finish()
+}
+
+pub fn build_code_action_req(
+    id: u64,
+    file_path: str,
+    range: moss.Range,
+    diags: [moss.Diagnostic],
+    doc_lines: [str],
+) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    write_rpc_header(mut w, .Some(id), "textDocument/codeAction")
+    w.key("params")
+    w.begin_object()
+    w.key("textDocument")
+    write_text_doc_id(mut w, file_path)
+    w.key("range")
+    let lsp_range = if doc_lines.len() > 0u64 { utf8_range_to_lsp(range, doc_lines) } else { range }
+    write_range(mut w, lsp_range)
+    w.key("context")
+    w.begin_object()
+    w.key("diagnostics")
+    w.begin_array()
+    for i in 0..diags.len() {
+        let d = diags[i]
+        let d_range = if doc_lines.len() > 0u64 { utf8_range_to_lsp(d.range, doc_lines) } else { d.range }
+        w.begin_object()
+        w.key("range")
+        write_range(mut w, d_range)
+        w.field_u64("severity", diag_severity_to_lsp(d.severity))
+        if !d.code.is_empty() {
+            w.field_str("code", d.code)
+        }
+        if !d.source.is_empty() {
+            w.field_str("source", d.source)
+        }
+        w.field_str("message", d.message)
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
 pub fn build_shutdown_req(id: u64) -> str {
     let w = std.json.Writer.new()
     w.begin_object()
@@ -519,6 +2693,8 @@ pub struct LspCapabilities {
     doc_symbol: bool = false
     workspace_symbol: bool = false
     folding_range: bool = false
+    inlay_hint: bool = false
+    formatting: bool = false
     utf16: bool = true
     full_sync: bool = true
 }
@@ -572,6 +2748,42 @@ fn lsp_range_to_utf8(r: moss.Range, lines: [str]) -> moss.Range {
     moss.Range.new(moss.Pos.new(r.start.line, s_col), moss.Pos.new(r.end.line, e_col))
 }
 
+fn utf8_range_to_lsp(r: moss.Range, lines: [str]) -> moss.Range {
+    let s_col = if r.start.line < lines.len() { utf8_col_to_utf16(lines[r.start.line], r.start.col) } else { r.start.col }
+    let e_col = if r.end.line < lines.len() { utf8_col_to_utf16(lines[r.end.line], r.end.col) } else { r.end.col }
+    moss.Range.new(moss.Pos.new(r.start.line, s_col), moss.Pos.new(r.end.line, e_col))
+}
+
+fn parse_lsp_text_edit_array(arr: view std.json.Value, doc_lines: [str]) -> Vec<moss.TextEdit> {
+    let out: Vec<moss.TextEdit> = []
+    if !arr.is_array() { return out }
+    for i in 0..arr.len() {
+        let .Some(ev) = arr.at_view(i) else { continue }
+        let raw_range = if ev.get_view("range") is .Some(rv) {
+            parse_lsp_range(rv)
+        } else {
+            moss.Range.empty(moss.Pos.zero())
+        }
+        let range = if doc_lines.len() > 0u64 {
+            lsp_range_to_utf8(raw_range, doc_lines)
+        } else {
+            raw_range
+        }
+        let new_text = lsp_val_str(ev, "newText") ?? ""
+        out.push(moss.TextEdit { range, new_text })
+    }
+    out
+}
+
+/// Parsed LSP `CodeAction` item with document edits targeting a single file.
+@derive(Eq, Show)
+pub struct CodeActionItem {
+    title: str = ""
+    kind: str = ""
+    edits: Vec<moss.TextEdit> = []
+    target_path: str = ""
+}
+
 pub fn parse_lsp_envelope(json_text: str) -> moss.LspEnvelope fails { std.json.Bad } {
     let root = std.json.Value.parse(json_text)?
     let id = lsp_val_u64(root, "id")
@@ -596,6 +2808,8 @@ pub fn parse_initialize_caps(json_text: str) -> moss.LspCapabilities fails { std
     caps.doc_symbol = lsp_val_present(cv, "documentSymbolProvider")
     caps.workspace_symbol = lsp_val_present(cv, "workspaceSymbolProvider")
     caps.folding_range = lsp_val_present(cv, "foldingRangeProvider")
+    caps.inlay_hint = lsp_val_present(cv, "inlayHintProvider")
+    caps.formatting = lsp_val_present(cv, "documentFormattingProvider")
     if lsp_val_str(cv, "positionEncoding") is .Some(enc) {
         caps.utf16 = (enc == "utf-16")
     }
@@ -741,7 +2955,7 @@ pub fn completion_kind_to_lsp(k: moss.CompletionKind) -> u64 {
     }
 }
 
-pub fn parse_completion_response(json_text: str) -> Vec<moss.CompletionItem> fails { std.json.Bad } {
+pub fn parse_completion_response_with_lines(json_text: str, doc_lines: [str]) -> Vec<moss.CompletionItem> fails { std.json.Bad } {
     let root = std.json.Value.parse(json_text)?
     let out: Vec<moss.CompletionItem> = []
     let .Some(res) = root.get_view("result") else { return out }
@@ -758,7 +2972,20 @@ pub fn parse_completion_response(json_text: str) -> Vec<moss.CompletionItem> fai
         let label = lsp_val_str(iv, "label") ?? ""
         if label.is_empty() { continue }
         let detail = lsp_val_str(iv, "detail") ?? ""
-        let insert_text = lsp_val_str(iv, "insertText") ?? label.clone()
+        let insert_text = if lsp_val_str(iv, "insertText") is .Some(it) {
+            it
+        } else if iv.get_view("textEdit") is .Some(te) {
+            let nt = lsp_val_str(te, "newText") ?? label.clone()
+            // `typescript-language-server` emits `textEdit.newText: ".charAt"` for `label: "charAt"`.
+            // Strip the leading dot so prefix replacement after `.` does not produce `msg..charAt`.
+            if nt.starts_with(".") && !label.starts_with(".") {
+                nt[1u64..nt.len()].clone()
+            } else {
+                nt
+            }
+        } else {
+            label.clone()
+        }
         let kind = lsp_kind_to_completion_kind(lsp_val_u64(iv, "kind") ?? 1u64)
         let doc = ""
         if iv.get_view("documentation") is .Some(dv) {
@@ -766,7 +2993,116 @@ pub fn parse_completion_response(json_text: str) -> Vec<moss.CompletionItem> fai
             else if lsp_val_str(dv, "value") is .Some(ms) { doc = ms }
         }
         let sort_text = lsp_val_str(iv, "sortText") ?? ""
-        out.push(moss.CompletionItem { label, detail, insert_text, kind, doc, sort_text })
+        let additional_text_edits: Vec<moss.TextEdit> = if iv.get_view("additionalTextEdits") is .Some(edits_v) {
+            parse_lsp_text_edit_array(edits_v, doc_lines)
+        } else {
+            []
+        }
+        let raw_item_json = ""
+        if additional_text_edits.is_empty() {
+            if iv.get_view("data") is .Some(data_v) {
+                if !data_v.is_null() {
+                    raw_item_json = iv.encode()
+                }
+            }
+        }
+        out.push(moss.CompletionItem {
+            label,
+            detail,
+            insert_text,
+            kind,
+            doc,
+            sort_text,
+            additional_text_edits,
+            raw_item_json,
+        })
+    }
+    out
+}
+
+pub fn parse_completion_response(json_text: str) -> Vec<moss.CompletionItem> fails { std.json.Bad } {
+    parse_completion_response_with_lines(json_text, [])?
+}
+
+/// Parses `completionItem/resolve` response, extracting `additionalTextEdits` converted UTF-16 -> UTF-8.
+pub fn parse_completion_resolve_response(json_text: str, doc_lines: [str]) -> Vec<moss.TextEdit> {
+    let trimmed = json_text.trim()
+    if trimmed.is_empty() { return [] }
+    let root = try { std.json.Value.parse(trimmed)? } catch { _ => { return [] } }
+    let .Some(res) = root.get_view("result") else { return [] }
+    if res.is_null() { return [] }
+    let .Some(edits_v) = res.get_view("additionalTextEdits") else { return [] }
+    parse_lsp_text_edit_array(edits_v, doc_lines)
+}
+
+/// Parses `textDocument/codeAction` response, extracting edits targeting `active_path`
+/// from either `edit.changes` or `edit.documentChanges` (converted UTF-16 -> UTF-8).
+pub fn parse_code_action_response(
+    json_text: str,
+    active_path: str,
+    doc_lines: [str],
+) -> Vec<moss.CodeActionItem> {
+    let trimmed = json_text.trim()
+    if trimmed.is_empty() { return [] }
+    let root = try { std.json.Value.parse(trimmed)? } catch { _ => { return [] } }
+    let out: Vec<moss.CodeActionItem> = []
+    let .Some(res) = root.get_view("result") else { return out }
+    if !res.is_array() { return out }
+    let target_norm = if active_path.is_empty() { "" } else { std.path.normalize(uri_to_path(active_path)) }
+    for i in 0..res.len() {
+        let .Some(av) = res.at_view(i) else { continue }
+        let title = lsp_val_str(av, "title") ?? ""
+        if title.is_empty() { continue }
+        let kind = lsp_val_str(av, "kind") ?? ""
+        let .Some(edit_v) = av.get_view("edit") else { continue }
+        let edits: Vec<moss.TextEdit> = []
+        let matched_path = ""
+        if edit_v.get_view("changes") is .Some(changes_v) {
+            match changes_v {
+                .Object { keys, values } => {
+                    for ki in 0..keys.len() {
+                        let ch_path = std.path.normalize(uri_to_path(keys[ki]))
+                        if ch_path == target_norm {
+                            let parsed = parse_lsp_text_edit_array(values[ki], doc_lines)
+                            for pi in 0..parsed.len() {
+                                edits.push(parsed[pi].clone())
+                            }
+                            matched_path = ch_path
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        if edits.is_empty() {
+            if edit_v.get_view("documentChanges") is .Some(dc_v) {
+                if dc_v.is_array() {
+                    for di in 0..dc_v.len() {
+                        let .Some(entry) = dc_v.at_view(di) else { continue }
+                        let .Some(td) = entry.get_view("textDocument") else { continue }
+                        let .Some(uri_s) = lsp_val_str(td, "uri") else { continue }
+                        let entry_path = std.path.normalize(uri_to_path(uri_s))
+                        if entry_path == target_norm {
+                            if entry.get_view("edits") is .Some(ev) {
+                                let parsed = parse_lsp_text_edit_array(ev, doc_lines)
+                                for pi in 0..parsed.len() {
+                                    edits.push(parsed[pi].clone())
+                                }
+                                matched_path = entry_path
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if !edits.is_empty() {
+            out.push(moss.CodeActionItem {
+                title,
+                kind,
+                edits,
+                target_path: matched_path,
+            })
+        }
     }
     out
 }
@@ -846,6 +3182,216 @@ pub fn parse_folding_ranges_response(json_text: str) -> Vec<(u64, u64)> fails { 
         out.push((start, end))
     }
     out
+}
+
+/// Parses `textDocument/inlayHint` response into UTF-8 anchored `InlayHint` items.
+/// Handles both string labels and `InlayHintLabelPart[]` arrays.
+pub fn parse_inlay_hints_response(msg_json: str, doc_lines: [str]) -> Vec<moss.InlayHint> fails { std.json.Bad } {
+    let root = std.json.Value.parse(msg_json)?
+    let out: Vec<moss.InlayHint> = []
+    let .Some(res) = root.get_view("result") else { return out }
+    if !res.is_array() { return out }
+    for i in 0..res.len() {
+        let .Some(hv) = res.at_view(i) else { continue }
+        let raw_pos = if hv.get_view("position") is .Some(pv) { parse_lsp_pos(pv) } else { moss.Pos.zero() }
+        let col = if raw_pos.line < doc_lines.len() {
+            lsp_pos_to_utf8(doc_lines[raw_pos.line], raw_pos.col)
+        } else {
+            raw_pos.col
+        }
+        let label = ""
+        if hv.get_view("label") is .Some(lv) {
+            if lv.as_str() is .Some(ls) {
+                label = ls
+            } else if lv.is_array() {
+                for pi in 0..lv.len() {
+                    if lv.at_view(pi) is .Some(part) {
+                        if lsp_val_str(part, "value") is .Some(pv) {
+                            label.push(pv)
+                        }
+                    }
+                }
+            }
+        }
+        if label.is_empty() { continue }
+        let kind = match lsp_val_u64(hv, "kind") ?? 2u64 {
+            1u64 => moss.InlayHintKind.Type
+            _ => moss.InlayHintKind.Parameter
+        }
+        let padding_left = lsp_val_bool(hv, "paddingLeft") ?? false
+        let padding_right = lsp_val_bool(hv, "paddingRight") ?? false
+        out.push(moss.InlayHint {
+            line: raw_pos.line,
+            col,
+            label,
+            kind,
+            padding_left,
+            padding_right,
+        })
+    }
+    out
+}
+
+/// Parses `textDocument/formatting` (`TextEdit[]`) response into UTF-8 ranges.
+pub fn parse_text_edits_response(msg_json: str, doc_lines: [str]) -> Vec<moss.TextEdit> fails { std.json.Bad } {
+    let root = std.json.Value.parse(msg_json)?
+    let .Some(res) = root.get_view("result") else { return [] }
+    parse_lsp_text_edit_array(res, doc_lines)
+}
+
+fn split_edit_lines(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let cur = std.bytes.Bytes.new()
+    let n = text.len()
+    for i in 0..n {
+        let b = text.byte(i)
+        if b == '\r' {
+            if i + 1u64 < n && text.byte(i + 1u64) == '\n' {
+                continue
+            }
+            out.push(cur.into_str_lossy())
+            cur = std.bytes.Bytes.new()
+        } else if b == '\n' {
+            out.push(cur.into_str_lossy())
+            cur = std.bytes.Bytes.new()
+        } else {
+            cur.push_byte(b)
+        }
+    }
+    out.push(cur.into_str_lossy())
+    out
+}
+
+fn clamp_utf8_col(line: str, col: u64) -> u64 {
+    if col >= line.len() { line.len() } else { line.floor_char_boundary(col) }
+}
+
+/// Applies LSP `TextEdit`s cleanly to document lines (sorted bottom-to-top, UTF-8 safe).
+pub fn apply_text_edits(lines: Vec<str>, edits: Vec<moss.TextEdit>) -> Vec<str> {
+    let out = lines.clone()
+    if edits.is_empty() { return out }
+    if out.is_empty() { out.push("") }
+    let sorted = edits.clone()
+    sorted.sort_by { a, b =>
+        if a.range.start.line > b.range.start.line { return .Less }
+        if a.range.start.line < b.range.start.line { return .Greater }
+        if a.range.start.col > b.range.start.col { return .Less }
+        if a.range.start.col < b.range.start.col { return .Greater }
+        if a.range.end.line > b.range.end.line { return .Less }
+        if a.range.end.line < b.range.end.line { return .Greater }
+        if a.range.end.col > b.range.end.col { return .Less }
+        if a.range.end.col < b.range.end.col { return .Greater }
+        .Equal
+    }
+
+    for ei in 0..sorted.len() {
+        let ed = sorted[ei].clone()
+        if out.is_empty() { out.push("") }
+        let max_line = out.len() - 1u64
+        let s_line = if ed.range.start.line > max_line { max_line } else { ed.range.start.line }
+        let e_line = if ed.range.end.line > max_line { max_line } else { ed.range.end.line }
+        let s_col = clamp_utf8_col(out[s_line], ed.range.start.col)
+        let e_col = clamp_utf8_col(out[e_line], ed.range.end.col)
+        if e_line < s_line || (e_line == s_line && e_col < s_col) {
+            e_line = s_line
+            e_col = s_col
+        }
+        let prefix = out[s_line][0u64..s_col].clone()
+        let suffix = out[e_line][e_col..out[e_line].len()].clone()
+        let ins = split_edit_lines(ed.new_text)
+
+        let next: Vec<str> = []
+        for i in 0..s_line {
+            next.push(out[i].clone())
+        }
+        if ins.len() == 1u64 {
+            let merged = prefix
+            merged.push(ins[0u64])
+            merged.push(suffix)
+            next.push(merged)
+        } else {
+            let first = prefix
+            first.push(ins[0u64])
+            next.push(first)
+            for mid in 1..(ins.len() - 1u64) {
+                next.push(ins[mid].clone())
+            }
+            let last = ins[ins.len() - 1u64].clone()
+            last.push(suffix)
+            next.push(last)
+        }
+        for i in (e_line + 1u64)..out.len() {
+            next.push(out[i].clone())
+        }
+        out = move next
+    }
+    out
+}
+
+// ============================================================================
+// Multi-Server Registry Slot Helpers
+// ============================================================================
+
+/// Stable registry key for a `(lang, root)` server slot.
+pub fn slot_key(lang: str, root: str) -> str {
+    let l = lsp_registry_lang(lang)
+    let r = if root.trim().is_empty() { "" } else { std.path.normalize(root.trim()) }
+    "$l:$r"
+}
+
+/// Non-linear metadata & request-tracking slot paired with a linear `BloodLspProcess`.
+pub struct LspServerSlot {
+    key: str = ""
+    lang: str = ""
+    server_id: str = ""
+    root: str = ""
+    command: str = ""
+    state: moss.LspStatus = moss.LspStatus.Idle
+    bridge: moss.LspBridge = moss.LspBridge.new()
+    crash_count: u64 = 0u64
+    install_cmd: str = ""
+    message: str = ""
+    pending_ids: Map<u64, str> = Map.new()
+    pending_inlay_id: u64 = 0u64
+    pending_format_id: u64 = 0u64
+    pending_completion_id: u64 = 0u64
+}
+
+pub fn LspServerSlot.new(
+    lang: str,
+    server_id: str,
+    root: str,
+    command: str,
+    install_cmd: str,
+) -> moss.LspServerSlot {
+    moss.LspServerSlot {
+        key: slot_key(lang, root),
+        lang: lsp_registry_lang(lang),
+        server_id: server_id.clone(),
+        root: root.clone(),
+        command: command.clone(),
+        state: moss.LspStatus.Idle,
+        bridge: moss.LspBridge.new(),
+        crash_count: 0u64,
+        install_cmd: install_cmd.clone(),
+        message: "",
+        pending_ids: Map.new(),
+        pending_inlay_id: 0u64,
+        pending_format_id: 0u64,
+        pending_completion_id: 0u64,
+    }
+}
+
+pub fn LspServerSlot.to_info(s: moss.LspServerSlot) -> moss.LspServerInfo {
+    moss.LspServerInfo {
+        lang: s.lang.clone(),
+        server_id: s.server_id.clone(),
+        command: s.command.clone(),
+        root: s.root.clone(),
+        state: s.state,
+        message: s.message.clone(),
+        install_cmd: s.install_cmd.clone(),
+    }
 }
 
 // ============================================================================
