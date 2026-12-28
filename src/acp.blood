@@ -1,0 +1,1816 @@
+/// Phase 6 ACP (Agent Client Protocol) runtime for `moss`.
+/// Reuses JSON-RPC framing ideas from `src/lsp_client.blood` (newline-delimited JSON
+/// over stdio for ACP 1.x agents, with Content-Length framing tolerated transparently).
+///
+/// Covers:
+/// - Built-in provider registry: `claude`, `codex`, `agy` (Antigravity), `vibe` (Mistral Vibe), `opencode`
+/// - Honest PATH discovery + install/auth command hints (never silent installs)
+/// - Shared (`.moss/skills`, `~/.config/moss/skills`) + per-CLI Skills discovery & ACP live merge
+/// - `.moss/mcp.json` MCP server discovery & enable/disable toggles (shared & provider-scoped)
+/// - Enabled-only provider filtering, model search filtering, single-provider collapse helpers
+/// - Ordered rich prompt encoding (text + inline images + `$skill` chips + `@` context)
+/// - Per-turn file snapshot / revert-to-turn engine
+/// - Workspace-scoped JSON history persistence
+/// - Non-blocking `std.sys.spawn_io` stdio transport (`AcpProcess`)
+namespace moss
+
+// ============================================================================
+// Provider Registry & PATH Discovery
+// ============================================================================
+
+/// Returns all built-in ACP providers with their default CLI, models, install/auth hints,
+/// and local per-CLI skill directories.
+pub fn builtin_acp_providers(cfg: moss.Config) -> Vec<moss.AcpProviderDef> {
+    let out: Vec<moss.AcpProviderDef> = []
+
+    let claude = moss.AcpProviderDef {
+        id: "claude"
+        name: "Claude Code"
+        binary: "claude"
+        args: ["--acp"]
+        install_cmd: "npm i -g @anthropic-ai/claude-code"
+        auth_cmd: "claude auth login"
+        installed: false
+        enabled: cfg.acp_enabled_agents.contains("claude")
+        supports_images: true
+        models: []
+        skill_dirs: [".claude/skills", "~/.claude/skills"]
+    }
+    let codex = moss.AcpProviderDef {
+        id: "codex"
+        name: "Codex"
+        binary: "codex"
+        args: ["acp"]
+        install_cmd: "npm i -g @openai/codex"
+        auth_cmd: "codex login"
+        installed: false
+        enabled: cfg.acp_enabled_agents.contains("codex")
+        supports_images: true
+        models: []
+        skill_dirs: [".codex/skills", "~/.codex/skills"]
+    }
+    let agy = moss.AcpProviderDef {
+        id: "agy"
+        name: "Antigravity"
+        binary: "agy"
+        args: ["acp"]
+        install_cmd: "brew install antigravity"
+        auth_cmd: "agy auth login"
+        installed: false
+        enabled: cfg.acp_enabled_agents.contains("agy")
+        supports_images: true
+        models: []
+        skill_dirs: [".agy/skills", "~/.gemini/config/skills"]
+    }
+    let vibe = moss.AcpProviderDef {
+        id: "vibe"
+        name: "Mistral Vibe"
+        binary: "vibe-acp"
+        args: []
+        install_cmd: "pipx install mistral-vibe"
+        auth_cmd: "vibe --setup"
+        installed: false
+        enabled: cfg.acp_enabled_agents.contains("vibe")
+        supports_images: false
+        models: []
+        skill_dirs: [".vibe/skills", "~/.vibe/skills"]
+    }
+    let opencode = moss.AcpProviderDef {
+        id: "opencode"
+        name: "OpenCode"
+        binary: "opencode"
+        args: ["acp"]
+        install_cmd: "npm i -g opencode-ai"
+        auth_cmd: "opencode auth login"
+        installed: false
+        enabled: cfg.acp_enabled_agents.contains("opencode")
+        supports_images: true
+        models: []
+        skill_dirs: [".opencode/skills", "~/.config/opencode/skills"]
+    }
+
+    out.push(claude)
+    out.push(codex)
+    out.push(agy)
+    out.push(vibe)
+    out.push(opencode)
+
+    // Apply user custom command overrides (`lang` = provider id, `command` = cmd line).
+    for oi in 0u64..cfg.acp_custom_commands.len() {
+        let ov = cfg.acp_custom_commands[oi].clone()
+        let parts = ov.command.trim().split(" ")
+        let bin = if parts.len() > 0u64 { parts[0].trim() } else { "" }
+        let extra_args: Vec<str> = []
+        for ai in 1u64..parts.len() {
+            let a = parts[ai].trim()
+            if !a.is_empty() { extra_args.push(a) }
+        }
+        let matched = false
+        for pi in 0u64..out.len() {
+            if out[pi].id == ov.lang {
+                if !bin.is_empty() {
+                    out[pi].binary = bin.clone()
+                }
+                if extra_args.len() > 0u64 {
+                    out[pi].args = extra_args.clone()
+                }
+                matched = true
+                break
+            }
+        }
+        if !matched && !ov.lang.is_empty() && !bin.is_empty() {
+            out.push(moss.AcpProviderDef {
+                id: ov.lang.clone()
+                name: ov.lang.clone()
+                binary: bin
+                args: extra_args
+                install_cmd: ""
+                auth_cmd: ""
+                installed: false
+                enabled: cfg.acp_enabled_agents.contains(ov.lang)
+                supports_images: true
+                models: []
+                skill_dirs: []
+            })
+        }
+    }
+    move out
+}
+
+/// Checks if `binary` exists as an absolute path or on `$PATH`.
+pub fn acp_find_binary(binary: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    if binary.trim().is_empty() { return .None }
+    let b = binary.trim()
+    if b.contains("/") {
+        let ok = std.sys.Fs.exists(b) catch { std.sys.IoError { .. } => false }
+        return if ok { .Some(b.clone()) } else { .None }
+    }
+    let path_var = std.sys.Env.var("PATH") ?? ""
+    let parts = path_var.split(":")
+    for i in 0u64..parts.len() {
+        let dir = parts[i].trim()
+        if dir.is_empty() { continue }
+        let cand = std.path.join(dir, b)
+        let ok = std.sys.Fs.exists(cand) catch { std.sys.IoError { .. } => false }
+        if ok { return .Some(cand) }
+    }
+    // Check common Homebrew / npm / local bin dirs as well.
+    let home = std.sys.Env.var("HOME") ?? ""
+    let extras: Vec<str> = ["/opt/homebrew/bin", "/usr/local/bin"]
+    if !home.is_empty() {
+        extras.push(std.path.join(home, ".local/bin"))
+        extras.push(std.path.join(home, ".opencode/bin"))
+        extras.push(std.path.join(home, ".npm-global/bin"))
+    }
+    for i in 0u64..extras.len() {
+        let cand = std.path.join(extras[i], b)
+        let ok = std.sys.Fs.exists(cand) catch { std.sys.IoError { .. } => false }
+        if ok { return .Some(cand) }
+    }
+    .None
+}
+
+/// Discovers installed status across all configured ACP providers.
+pub fn discover_acp_providers(cfg: moss.Config) -> Vec<moss.AcpProviderDef> needs { std.sys.Env, std.sys.Fs } {
+    let list = moss.builtin_acp_providers(cfg)
+    for i in 0u64..list.len() {
+        list[i].installed = moss.acp_find_binary(list[i].binary).is_some()
+    }
+    move list
+}
+
+/// Returns ONLY enabled providers (rule: disabled/uninstalled providers do NOT appear in the picker).
+/// Falls back to enabled providers even when checking in unit tests where `installed` may be set explicitly.
+pub fn acp_visible_providers(providers: [moss.AcpProviderDef], require_installed: bool) -> Vec<moss.AcpProviderDef> {
+    let out: Vec<moss.AcpProviderDef> = []
+    for i in 0u64..providers.len() {
+        let p = providers[i].clone()
+        if !p.enabled { continue }
+        if require_installed && !p.installed { continue }
+        out.push(move p)
+    }
+    move out
+}
+
+/// True when the Model/Provider picker should hide the left provider rail and render models only.
+pub fn acp_single_provider_mode(providers: [moss.AcpProviderDef], require_installed: bool) -> bool {
+    moss.acp_visible_providers(providers, require_installed).len() <= 1u64
+}
+
+/// Case-insensitive substring filter over a provider's models (`Search models...`).
+pub fn acp_filter_models(models: [moss.AcpModelDef], query: str) -> Vec<moss.AcpModelDef> {
+    let q = std.text.ascii_lower_str(query.trim())
+    if q.is_empty() {
+        let all: Vec<moss.AcpModelDef> = []
+        for i in 0u64..models.len() { all.push(models[i].clone()) }
+        return all
+    }
+    let out: Vec<moss.AcpModelDef> = []
+    for i in 0u64..models.len() {
+        let m = models[i].clone()
+        let lbl = std.text.ascii_lower_str(m.label)
+        let id = std.text.ascii_lower_str(m.id)
+        if lbl.contains(q) || id.contains(q) {
+            out.push(move m)
+        }
+    }
+    move out
+}
+
+/// Looks up a provider definition by `id`.
+pub fn acp_find_provider(providers: [moss.AcpProviderDef], id: str) -> Option<moss.AcpProviderDef> {
+    for i in 0u64..providers.len() {
+        if providers[i].id == id {
+            return .Some(providers[i].clone())
+        }
+    }
+    .None
+}
+
+// ============================================================================
+// Skills Discovery (Shared Moss + Per-CLI + Live ACP Advertised)
+// ============================================================================
+
+priv fn expand_tilde(path: str, home: str) -> str {
+    if path.starts_with("~/") && !home.is_empty() {
+        return std.path.join(home, path[2..path.len()].clone())
+    }
+    path.clone()
+}
+
+/// Parses optional YAML frontmatter `name:` and `description:` from a `SKILL.md` file.
+pub fn parse_skill_frontmatter(fallback_name: str, text: str) -> (str, str) {
+    let name = fallback_name.clone()
+    let desc = ""
+    let lines = text.lines()
+    let in_fm = false
+    let first_nonempty = true
+    for i in 0u64..lines.len() {
+        let raw = lines[i].trim()
+        if first_nonempty {
+            first_nonempty = false
+            if raw == "---" {
+                in_fm = true
+                continue
+            }
+            if !raw.is_empty() && !raw.starts_with("#") {
+                desc = raw.clone()
+                break
+            }
+            continue
+        }
+        if in_fm {
+            if raw == "---" {
+                in_fm = false
+                continue
+            }
+            if raw.starts_with("name:") {
+                let v = raw[5..raw.len()].trim()
+                if !v.is_empty() { name = v.clone() }
+            } else if raw.starts_with("description:") {
+                let v = raw[12..raw.len()].trim()
+                if v.starts_with("\"") && v.ends_with("\"") && v.len() >= 2u64 {
+                    v = v[1..(v.len() - 1u64)].clone()
+                }
+                if !v.is_empty() { desc = v.clone() }
+            }
+        } else if desc.is_empty() && !raw.is_empty() && !raw.starts_with("#") {
+            desc = raw.clone()
+            break
+        }
+    }
+    (move name, move desc)
+}
+
+priv fn scan_skill_dir(dir: str, source: str, disabled: [str], mut out: Vec<moss.AcpSkillInfo>) needs { std.sys.Fs } {
+    let exists = std.sys.Fs.exists(dir) catch { std.sys.IoError { .. } => false }
+    if !exists { return }
+    let entries = try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => [] }
+    for i in 0u64..entries.len() {
+        let e = entries[i].clone()
+        if e.kind != .Dir { continue }
+        let skill_md = std.path.join(std.path.join(dir, e.name), "SKILL.md")
+        let md_exists = std.sys.Fs.exists(skill_md) catch { std.sys.IoError { .. } => false }
+        if !md_exists { continue }
+        let txt = try { std.sys.Fs.read_text(skill_md)? } catch { _ => "" }
+        let (name, desc) = moss.parse_skill_frontmatter(e.name, txt)
+        let dup = false
+        for j in 0u64..out.len() {
+            if out[j].name == name && out[j].source == source { dup = true; break }
+        }
+        if dup { continue }
+        out.push(moss.AcpSkillInfo {
+            name: name.clone()
+            description: desc
+            source: source.clone()
+            path: skill_md
+            enabled: !str_slice_has(disabled, name)
+            is_command: false
+        })
+    }
+}
+
+/// Discovers shared Moss skills (`.moss/skills`, `~/.config/moss/skills`) PLUS the active
+/// provider CLI's own skill directories (`claude`, `codex`, `agy`, `vibe`, `opencode`).
+pub fn discover_skills(
+    project_root: str,
+    provider: moss.AcpProviderDef,
+    disabled_skills: [str],
+) -> Vec<moss.AcpSkillInfo> needs { std.sys.Env, std.sys.Fs } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    let out: Vec<moss.AcpSkillInfo> = []
+    if !project_root.is_empty() {
+        scan_skill_dir(std.path.join(project_root, ".moss/skills"), "project", disabled_skills, mut out)
+    }
+    if !home.is_empty() {
+        scan_skill_dir(std.path.join(home, ".config/moss/skills"), "user", disabled_skills, mut out)
+    }
+    for i in 0u64..provider.skill_dirs.len() {
+        let raw_dir = provider.skill_dirs[i]
+        let full = if raw_dir.starts_with("~/") {
+            expand_tilde(raw_dir, home)
+        } else if !project_root.is_empty() {
+            std.path.join(project_root, raw_dir)
+        } else {
+            raw_dir.clone()
+        }
+        scan_skill_dir(full, provider.id, disabled_skills, mut out)
+    }
+    move out
+}
+
+/// Merges live ACP-advertised skills/commands for the active session onto locally discovered skills.
+pub fn merge_acp_skills(local: [moss.AcpSkillInfo], live: [moss.AcpSkillInfo]) -> Vec<moss.AcpSkillInfo> {
+    let out: Vec<moss.AcpSkillInfo> = []
+    for i in 0u64..local.len() {
+        out.push(local[i].clone())
+    }
+    for i in 0u64..live.len() {
+        let lv = live[i].clone()
+        let found = false
+        for j in 0u64..out.len() {
+            if out[j].name == lv.name && out[j].is_command == lv.is_command {
+                if !lv.description.is_empty() {
+                    out[j].description = lv.description.clone()
+                }
+                found = true
+                break
+            }
+        }
+        if !found {
+            out.push(move lv)
+        }
+    }
+    move out
+}
+
+/// Filters skills or slash commands by a prefix query (case-insensitive).
+pub fn filter_acp_skills(items: [moss.AcpSkillInfo], query: str, enabled_only: bool) -> Vec<moss.AcpSkillInfo> {
+    let q = std.text.ascii_lower_str(query.trim())
+    let out: Vec<moss.AcpSkillInfo> = []
+    for i in 0u64..items.len() {
+        let it = items[i].clone()
+        if enabled_only && !it.enabled { continue }
+        if q.is_empty() || std.text.ascii_lower_str(it.name).contains(q) || std.text.ascii_lower_str(it.description).contains(q) {
+            out.push(move it)
+        }
+    }
+    move out
+}
+
+// ============================================================================
+// MCP Server Config Discovery (`.moss/mcp.json`)
+// ============================================================================
+
+priv fn str_slice_has(list: [str], needle: str) -> bool {
+    for i in 0u64..list.len() {
+        if list[i] == needle { return true }
+    }
+    false
+}
+
+/// Parses standard `{ "mcpServers": { "name": { "command": ..., "args": [...], "provider": ... } } }` JSON.
+pub fn parse_mcp_config_json(json_text: str, disabled_mcps: [str]) -> Vec<moss.AcpMcpServer> {
+    let out: Vec<moss.AcpMcpServer> = []
+    let raw = std.bytes.of_str(json_text.trim())
+    let cur = std.json.Cursor.new(raw.view_of())
+    let root_ok = try { cur.kind()? == .Object } catch { _ => false }
+    if !root_ok { return out }
+    let root_iter = cur
+    loop {
+        let f_opt: Option<Option<std.json.Field>> = try { .Some(root_iter.next_field()?) } catch { _ => .None }
+        let .Some(mf) = f_opt else { break }
+        let .Some(field) = mf else { break }
+        let key = try { std.text.from_utf8_slice(field.key_raw)? } catch { _ => "" }
+        if key != "mcpServers" { continue }
+        let sv_ok = try { field.value.kind()? == .Object } catch { _ => false }
+        if !sv_ok { break }
+        let s_iter = field.value
+        loop {
+            let sf_opt: Option<Option<std.json.Field>> = try { .Some(s_iter.next_field()?) } catch { _ => .None }
+            let .Some(msf) = sf_opt else { break }
+            let .Some(sfield) = msf else { break }
+            let name = try { std.text.from_utf8_slice(sfield.key_raw)? } catch { _ => "" }
+            if name.is_empty() { continue }
+            let cmd = ""
+            let url = ""
+            let provider_only = ""
+            let cfg_ok = try { sfield.value.kind()? == .Object } catch { _ => false }
+            if cfg_ok {
+                let c_iter = sfield.value
+                loop {
+                    let cf_opt: Option<Option<std.json.Field>> = try { .Some(c_iter.next_field()?) } catch { _ => .None }
+                    let .Some(mcf) = cf_opt else { break }
+                    let .Some(cfield) = mcf else { break }
+                    let ck = try { std.text.from_utf8_slice(cfield.key_raw)? } catch { _ => "" }
+                    if ck == "command" {
+                        cmd = try { cfield.value.as_str()? } catch { _ => "" }
+                    } else if ck == "url" {
+                        url = try { cfield.value.as_str()? } catch { _ => "" }
+                    } else if ck == "provider" {
+                        provider_only = try { cfield.value.as_str()? } catch { _ => "" }
+                    }
+                }
+            }
+            let transport = if !url.is_empty() { "http" } else { "stdio" }
+            let display_cmd = if !url.is_empty() { url } else { cmd }
+            let is_disabled = str_slice_has(disabled_mcps, name)
+            let scope = if provider_only.is_empty() { "all agents" } else { "$provider_only only" }
+            out.push(moss.AcpMcpServer {
+                name: name.clone()
+                command: display_cmd
+                transport
+                scope
+                tool_count: 0u64
+                status: if is_disabled { moss.AcpMcpStatus.Disabled } else { moss.AcpMcpStatus.Connecting }
+                error_msg: ""
+                enabled: !is_disabled
+                provider_only
+            })
+        }
+        break
+    }
+    move out
+}
+
+/// Loads `.moss/mcp.json` from the active project root (returns empty vec if absent).
+pub fn load_mcp_servers(project_root: str, disabled_mcps: [str]) -> Vec<moss.AcpMcpServer> needs { std.sys.Fs } {
+    if project_root.is_empty() { return [] }
+    let p = std.path.join(project_root, ".moss/mcp.json")
+    let exists = std.sys.Fs.exists(p) catch { std.sys.IoError { .. } => false }
+    if !exists { return [] }
+    let txt = try { std.sys.Fs.read_text(p)? } catch { _ => "" }
+    moss.parse_mcp_config_json(txt, disabled_mcps)
+}
+
+// ============================================================================
+// ACP JSON-RPC Message Builders & Parsers (newline-delimited JSON)
+// ============================================================================
+
+/// Encodes one ACP message as a single newline-delimited JSON line.
+pub fn encode_acp_line(json_body: str) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(json_body.len() + 1u64)
+    b.push_str(json_body)
+    b.push_byte('\n')
+    std.bytes.Bytes.into_vec(move b)
+}
+
+pub fn build_acp_initialize_req(id: u64) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("jsonrpc", "2.0")
+    w.field_u64("id", id)
+    w.field_str("method", "initialize")
+    w.key("params")
+    w.begin_object()
+    w.field_u64("protocolVersion", 1u64)
+    w.key("clientCapabilities")
+    w.begin_object()
+    w.key("fs")
+    w.begin_object()
+    w.field_bool("readTextFile", true)
+    w.field_bool("writeTextFile", true)
+    w.end_object()
+    w.field_bool("terminal", true)
+    w.end_object()
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+pub fn build_acp_session_new_req(id: u64, cwd: str) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("jsonrpc", "2.0")
+    w.field_u64("id", id)
+    w.field_str("method", "session/new")
+    w.key("params")
+    w.begin_object()
+    w.field_str("cwd", cwd)
+    w.key("mcpServers")
+    w.begin_array()
+    w.end_array()
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+/// Builds a `session/prompt` request preserving exact inline order of text, image, `$skill`, and context parts.
+pub fn build_acp_prompt_req(id: u64, session_id: str, parts: [moss.AcpPromptPart]) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("jsonrpc", "2.0")
+    w.field_u64("id", id)
+    w.field_str("method", "session/prompt")
+    w.key("params")
+    w.begin_object()
+    w.field_str("sessionId", session_id)
+    w.key("prompt")
+    w.begin_array()
+    for i in 0u64..parts.len() {
+        let p = parts[i].clone()
+        match p.kind {
+            .Text => {
+                w.begin_object()
+                w.field_str("type", "text")
+                w.field_str("text", p.text)
+                w.end_object()
+            }
+            .Image => {
+                w.begin_object()
+                w.field_str("type", "image")
+                w.field_str("mimeType", if p.mime.is_empty() { "image/png" } else { p.mime })
+                w.field_str("data", p.text)
+                w.end_object()
+            }
+            .Skill => {
+                w.begin_object()
+                w.field_str("type", "text")
+                let nm = if p.text.starts_with("$") { p.text.clone() } else { let s = "$"; s.push(p.text); s }
+                w.field_str("text", nm)
+                w.end_object()
+            }
+            .Context => {
+                w.begin_object()
+                w.field_str("type", "resource_link")
+                w.field_str("uri", "file://${p.path}")
+                w.field_str("name", p.text)
+                w.end_object()
+            }
+        }
+    }
+    w.end_array()
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+pub fn build_acp_cancel_notif(session_id: str) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("jsonrpc", "2.0")
+    w.field_str("method", "session/cancel")
+    w.key("params")
+    w.begin_object()
+    w.field_str("sessionId", session_id)
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+/// Builds a JSON-RPC reply to `session/request_permission` with the chosen option ID (or cancel).
+pub fn build_acp_permission_response(id: u64, option_id: str) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("jsonrpc", "2.0")
+    w.field_u64("id", id)
+    w.key("result")
+    w.begin_object()
+    w.key("outcome")
+    w.begin_object()
+    if option_id.is_empty() || option_id == "cancel" {
+        w.field_str("outcome", "cancelled")
+    } else {
+        w.field_str("outcome", "selected")
+        w.field_str("optionId", option_id)
+    }
+    w.end_object()
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+/// Builds a `session/set_config_option` JSON-RPC request (model, mode, or thought_level).
+pub fn build_acp_set_config_option_req(id: u64, session_id: str, config_id: str, value: str) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("jsonrpc", "2.0")
+    w.field_u64("id", id)
+    w.field_str("method", "session/set_config_option")
+    w.key("params")
+    w.begin_object()
+    w.field_str("sessionId", session_id)
+    w.field_str("configId", config_id)
+    w.field_str("value", value)
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+/// Parsed ACP update notification event applied directly to an `AcpThread` / `AcpProviderDef`.
+pub enum AcpEvent {
+    None
+    Initialized
+    SessionCreated(str)
+    SessionConfig(moss.AcpSessionConfig)
+    CurrentMode(str)
+    AgentText(str)
+    AgentThought(str)
+    ToolStart(str, str, str, str, str)
+    ToolUpdate(str, str, moss.AcpTaskStatus, u64, bool)
+    SubagentStart(str, str, str)
+    SubagentUpdate(str, moss.AcpTaskStatus, str, u64)
+    CommandsUpdate(Vec<moss.AcpSkillInfo>)
+    PermissionReq(u64, moss.AcpApprovalReq)
+    TurnDone
+    Error(str, str)
+}
+
+/// Formats a raw thinking level value (e.g. `"xhigh"`, `"medium"`, `"off"`) cleanly if no label was provided.
+priv fn acp_format_thought_label(val: str) -> str {
+    let lo = std.text.ascii_lower_str(val.trim())
+    if lo == "off" || lo == "none" { return "Off" }
+    if lo == "minimal" { return "Min" }
+    if lo == "low" { return "Low" }
+    if lo == "medium" || lo == "med" { return "Med" }
+    if lo == "high" { return "High" }
+    if lo == "xhigh" || lo == "extra" { return "Extra" }
+    if lo == "max" { return "Max" }
+    val.trim().clone()
+}
+
+/// Parses ACP `configOptions[]` plus legacy `models`/`modes` from a `session/new`, `session/set_config_option`,
+/// or `config_option_update` JSON object.
+pub fn parse_acp_session_config(obj: view std.json.Value) -> moss.AcpSessionConfig {
+    let cfg = moss.AcpSessionConfig {}
+    if acp_json_str(obj, "sessionId") is .Some(sid) {
+        cfg.session_id = sid
+    }
+
+    // 1. Modern ACP `configOptions[]` (authoritative)
+    if obj.get_view("configOptions") is .Some(arr) {
+        if arr.is_array() {
+            for i in 0u64..arr.len() {
+                let .Some(opt) = arr.at_view(i) else { continue }
+                let id = acp_json_str(opt, "id") ?? ""
+                let cat = std.text.ascii_lower_str(acp_json_str(opt, "category") ?? "")
+                let cur = acp_json_str(opt, "currentValue") ?? ""
+                let .Some(choices) = opt.get_view("options") else { continue }
+                if !choices.is_array() { continue }
+                if cat == "model" || (cat.is_empty() && id == "model") {
+                    let models: Vec<moss.AcpModelDef> = []
+                    for ci in 0u64..choices.len() {
+                        let .Some(ch) = choices.at_view(ci) else { continue }
+                        let val = acp_json_str(ch, "value") ?? ""
+                        if val.is_empty() { continue }
+                        let lbl = acp_json_str(ch, "name") ?? val.clone()
+                        let desc = acp_json_str(ch, "description") ?? ""
+                        let tlevels: Vec<str> = []
+                        if ch.get_view("_meta") is .Some(meta) {
+                            if meta.get_view("thinking_levels") is .Some(tl_arr) {
+                                if tl_arr.is_array() {
+                                    for ti in 0u64..tl_arr.len() {
+                                        if tl_arr.at_view(ti) is .Some(tlv) {
+                                            if tlv.as_str() is .Some(tls) {
+                                                if !tls.trim().is_empty() { tlevels.push(tls.trim().clone()) }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        models.push(moss.AcpModelDef { id: val, label: lbl, description: desc, thinking_levels: tlevels })
+                    }
+                    if models.len() > 0u64 {
+                        cfg.models = move models
+                        cfg.model_config_id = id
+                        cfg.current_model_id = cur
+                        cfg.has_models = true
+                    }
+                } else if cat == "thought_level" || cat == "reasoning" || cat == "thinking" || id == "thought_level" || id == "thinking" || id == "reasoning_effort" {
+                    let levels: Vec<moss.AcpOptionChoice> = []
+                    for ci in 0u64..choices.len() {
+                        let .Some(ch) = choices.at_view(ci) else { continue }
+                        let val = acp_json_str(ch, "value") ?? ""
+                        if val.is_empty() { continue }
+                        let raw_lbl = acp_json_str(ch, "name") ?? ""
+                        let lbl = if !raw_lbl.is_empty() { acp_format_thought_label(raw_lbl) } else { acp_format_thought_label(val) }
+                        let desc = acp_json_str(ch, "description") ?? ""
+                        levels.push(moss.AcpOptionChoice { value: val, label: lbl, description: desc })
+                    }
+                    if levels.len() > 0u64 {
+                        cfg.thought_levels = move levels
+                        cfg.thought_config_id = id
+                        cfg.current_thought_id = cur
+                        cfg.has_thought_levels = true
+                    }
+                } else if cat == "mode" || (cat.is_empty() && id == "mode") {
+                    let modes: Vec<moss.AcpOptionChoice> = []
+                    for ci in 0u64..choices.len() {
+                        let .Some(ch) = choices.at_view(ci) else { continue }
+                        let val = acp_json_str(ch, "value") ?? ""
+                        if val.is_empty() { continue }
+                        let lbl = acp_json_str(ch, "name") ?? val.clone()
+                        let desc = acp_json_str(ch, "description") ?? ""
+                        modes.push(moss.AcpOptionChoice { value: val, label: lbl, description: desc })
+                    }
+                    if modes.len() > 0u64 {
+                        cfg.modes = move modes
+                        cfg.mode_config_id = id
+                        cfg.current_mode_id = cur
+                        cfg.has_modes = true
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Legacy ACP `models.availableModels` fallback (only if `configOptions` didn't provide models)
+    if !cfg.has_models {
+        if obj.get_view("models") is .Some(mobj) {
+            let cur = acp_json_str(mobj, "currentModelId") ?? ""
+            if mobj.get_view("availableModels") is .Some(arr) {
+                if arr.is_array() {
+                    let models: Vec<moss.AcpModelDef> = []
+                    for i in 0u64..arr.len() {
+                        let .Some(it) = arr.at_view(i) else { continue }
+                        let mid = acp_json_str(it, "modelId") ?? (acp_json_str(it, "id") ?? "")
+                        if mid.is_empty() { continue }
+                        let name = acp_json_str(it, "name") ?? mid.clone()
+                        let desc = acp_json_str(it, "description") ?? ""
+                        models.push(moss.AcpModelDef { id: mid, label: name, description: desc, thinking_levels: [] })
+                    }
+                    if models.len() > 0u64 {
+                        cfg.models = move models
+                        cfg.model_config_id = "model"
+                        cfg.current_model_id = cur
+                        cfg.has_models = true
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Legacy ACP `modes.availableModes` fallback
+    if !cfg.has_modes {
+        if obj.get_view("modes") is .Some(mobj) {
+            let cur = acp_json_str(mobj, "currentModeId") ?? ""
+            if mobj.get_view("availableModes") is .Some(arr) {
+                if arr.is_array() {
+                    let modes: Vec<moss.AcpOptionChoice> = []
+                    for i in 0u64..arr.len() {
+                        let .Some(it) = arr.at_view(i) else { continue }
+                        let mid = acp_json_str(it, "id") ?? ""
+                        if mid.is_empty() { continue }
+                        let name = acp_json_str(it, "name") ?? mid.clone()
+                        let desc = acp_json_str(it, "description") ?? ""
+                        modes.push(moss.AcpOptionChoice { value: mid, label: name, description: desc })
+                    }
+                    if modes.len() > 0u64 {
+                        cfg.modes = move modes
+                        cfg.mode_config_id = "mode"
+                        cfg.current_mode_id = cur
+                        cfg.has_modes = true
+                    }
+                }
+            }
+        }
+    }
+
+    move cfg
+}
+
+/// Applies parsed ACP session configuration onto a provider definition.
+pub fn apply_acp_session_config(mut provider: moss.AcpProviderDef, cfg: moss.AcpSessionConfig) {
+    if cfg.has_models {
+        provider.models = cfg.models.clone()
+        provider.model_config_id = cfg.model_config_id.clone()
+        if !cfg.current_model_id.is_empty() {
+            provider.current_model_id = cfg.current_model_id.clone()
+        }
+    }
+    if cfg.has_modes {
+        provider.modes = cfg.modes.clone()
+        provider.mode_config_id = cfg.mode_config_id.clone()
+        if !cfg.current_mode_id.is_empty() {
+            provider.current_mode_id = cfg.current_mode_id.clone()
+        }
+    }
+    if cfg.has_thought_levels {
+        provider.thought_levels = cfg.thought_levels.clone()
+        provider.thought_config_id = cfg.thought_config_id.clone()
+        if !cfg.current_thought_id.is_empty() {
+            provider.current_thought_id = cfg.current_thought_id.clone()
+        }
+    } else if !cfg.has_thought_levels && provider.acp_loaded == false {
+        provider.thought_levels = []
+        provider.thought_config_id = ""
+        provider.current_thought_id = ""
+    }
+    provider.acp_loaded = true
+    provider.acp_error = ""
+}
+
+/// Looks up the display label for `value` inside a choice list.
+pub fn acp_choice_label(choices: [moss.AcpOptionChoice], value: str) -> str {
+    for i in 0u64..choices.len() {
+        if choices[i].value == value { return choices[i].label.clone() }
+    }
+    value.clone()
+}
+
+/// Returns the active thinking/reasoning choices for a given `(provider, model_id)`.
+/// Honors per-model `_meta.thinking_levels` when advertised (e.g. `vibe-acp`),
+/// falls back to session `provider.thought_levels` (e.g. `agy acp`), or `[]` when unsupported (e.g. `opencode acp`).
+pub fn acp_effective_thought_levels(provider: moss.AcpProviderDef, model_id: str) -> Vec<moss.AcpOptionChoice> {
+    let target_id = if !model_id.is_empty() { model_id } else { provider.current_model_id }
+    for mi in 0u64..provider.models.len() {
+        if provider.models[mi].id == target_id && provider.models[mi].thinking_levels.len() > 0u64 {
+            let out: Vec<moss.AcpOptionChoice> = []
+            for ti in 0u64..provider.models[mi].thinking_levels.len() {
+                let raw = provider.models[mi].thinking_levels[ti].clone()
+                let lbl = acp_choice_label(provider.thought_levels.view_of(), raw)
+                let final_lbl = if lbl == raw { acp_format_thought_label(raw) } else { lbl }
+                out.push(moss.AcpOptionChoice { value: raw, label: final_lbl, description: "" })
+            }
+            return move out
+        }
+    }
+    provider.thought_levels.clone()
+}
+
+/// Normalizes a raw ACP tool kind string into a calm sentence-case display label.
+pub fn normalize_tool_kind(raw_kind: str, title: str) -> str {
+    let k = std.text.ascii_lower_str(raw_kind.trim())
+    if k == "subagent" || k == "task" || k == "agent" || k == "delegate" { return "Subagent" }
+    if k == "read" || k == "view" || k == "open" { return "Read" }
+    if k == "edit" || k == "write" || k == "patch" || k == "replace" { return "Edit" }
+    if k == "search" || k == "grep" || k == "find" || k == "glob" { return "Search" }
+    if k == "shell" || k == "bash" || k == "execute" || k == "command" || k == "run" { return "Shell" }
+    if k == "mcp" || k.starts_with("mcp") { return "MCP" }
+    let tlo = std.text.ascii_lower_str(title)
+    if tlo.starts_with("read ") || tlo.starts_with("view ") { return "Read" }
+    if tlo.starts_with("edit ") || tlo.starts_with("write ") || tlo.starts_with("patch ") { return "Edit" }
+    if tlo.starts_with("search ") || tlo.starts_with("grep ") || tlo.starts_with("find ") { return "Search" }
+    if tlo.starts_with("run ") || tlo.starts_with("ran ") || tlo.starts_with("exec ") || tlo.starts_with("blood ") || tlo.starts_with("git ") { return "Shell" }
+    if tlo.starts_with("mcp ") || tlo.contains("mcp__") { return "MCP" }
+    if tlo.starts_with("subagent") || tlo.starts_with("agent ") { return "Subagent" }
+    if !raw_kind.trim().is_empty() { return raw_kind.trim().clone() }
+    "Tool"
+}
+
+/// Maps an ACP status string to a typed `AcpTaskStatus`.
+pub fn parse_task_status(raw: str) -> moss.AcpTaskStatus {
+    let s = std.text.ascii_lower_str(raw.trim())
+    if s == "pending" || s == "queued" || s == "waiting" { return moss.AcpTaskStatus.Pending }
+    if s == "in_progress" || s == "running" || s == "active" || s == "streaming" { return moss.AcpTaskStatus.Running }
+    if s == "failed" || s == "error" || s == "errored" { return moss.AcpTaskStatus.Failed }
+    if s == "canceled" || s == "cancelled" || s == "aborted" || s == "stopped" { return moss.AcpTaskStatus.Canceled }
+    moss.AcpTaskStatus.Done
+}
+
+/// Quiet human label for `AcpTaskStatus`.
+pub fn acp_task_status_label(st: moss.AcpTaskStatus) -> str {
+    match st {
+        .Pending => "pending"
+        .Running => "running"
+        .Done => "done"
+        .Failed => "failed"
+        .Canceled => "canceled"
+    }
+}
+
+/// Formats tool elapsed duration concisely (`""`, `"42ms"`, `"1.4s"`, `"2m 05s"`).
+pub fn acp_tool_elapsed_label(ms: u64) -> str {
+    if ms == 0u64 { return "" }
+    if ms < 1000u64 { return "${ms}ms" }
+    if ms < 60000u64 {
+        let secs = ms / 1000u64
+        let tenths = (ms % 1000u64) / 100u64
+        if tenths == 0u64 { return "${secs}s" }
+        return "${secs}.${tenths}s"
+    }
+    let mins = ms / 60000u64
+    let secs = (ms % 60000u64) / 1000u64
+    let pad = if secs < 10u64 { "0" } else { "" }
+    "${mins}m ${pad}${secs}s"
+}
+
+/// Formats seconds concisely (`"12s"`, `"1m 05s"`).
+pub fn acp_secs_label(secs: u64) -> str {
+    if secs < 60u64 { return "${secs}s" }
+    let mins = secs / 60u64
+    let rem = secs % 60u64
+    let pad = if rem < 10u64 { "0" } else { "" }
+    "${mins}m ${pad}${rem}s"
+}
+
+/// Extracts a concise single-line input summary from an ACP `rawInput` JSON value.
+priv fn acp_format_raw_input(v: view std.json.Value) -> str {
+    if v.as_str() is .Some(s) { return acp_truncate_line(s, 140u64) }
+    let keys: [str; 7] = ["command", "cmd", "path", "file_path", "query", "pattern", "prompt"]
+    for i in 0u64..7u64 {
+        if acp_json_str(v, keys[i]) is .Some(val) {
+            if !val.trim().is_empty() {
+                return acp_truncate_line(val, 140u64)
+            }
+        }
+    }
+    if acp_json_str(v, "description") is .Some(desc) {
+        if !desc.trim().is_empty() { return acp_truncate_line(desc, 140u64) }
+    }
+    ""
+}
+
+priv fn acp_truncate_line(s: str, max_len: u64) -> str {
+    let t = s.trim()
+    if t.is_empty() { return "" }
+    let first = t.lines()[0].trim()
+    if first.len() <= max_len { return first.clone() }
+    let cut = first.floor_char_boundary(if max_len > 1u64 { max_len - 1u64 } else { max_len })
+    let out = first[0..cut].clone()
+    out.push("…")
+    out
+}
+
+/// True if a tool status is actively running or queued.
+pub fn acp_task_is_active(st: moss.AcpTaskStatus) -> bool {
+    st == moss.AcpTaskStatus.Running || st == moss.AcpTaskStatus.Pending
+}
+
+/// Classifies risk severity from a command string (`High` destructive, `Medium` shell/network, `Low` read/edit).
+pub fn classify_acp_risk(kind: str, cmd: str) -> moss.AcpRisk {
+    let lo = std.text.ascii_lower_str(cmd)
+    if lo.contains("rm -rf") || lo.contains("git push --force") || lo.contains("drop table") || lo.contains("sudo ") {
+        return moss.AcpRisk.High
+    }
+    let klo = std.text.ascii_lower_str(kind)
+    if klo.contains("read") || klo.contains("edit") || klo.contains("write") {
+        return moss.AcpRisk.Low
+    }
+    moss.AcpRisk.Medium
+}
+
+/// Helper to safely read an optional string field from a `std.json.Value`.
+priv fn acp_json_str(v: view std.json.Value, key: str) -> Option<str> {
+    if v.get_view(key) is .Some(sub) { sub.as_str() } else { .None }
+}
+
+/// Helper to safely read an optional u64 field from a `std.json.Value`.
+priv fn acp_json_u64(v: view std.json.Value, key: str) -> Option<u64> {
+    if v.get_view(key) is .Some(sub) { sub.as_u64() } else { .None }
+}
+
+/// Parses one incoming ACP JSON line into a typed `AcpEvent`.
+pub fn parse_acp_line(json_text: str, provider_id: str) -> moss.AcpEvent {
+    let parsed: Option<std.json.Value> = try { .Some(std.json.Value.parse(json_text)?) } catch { _ => .None }
+    let .Some(root) = parsed else { return moss.AcpEvent.None }
+
+    // Error response
+    if root.get_view("error") is .Some(err) {
+        let msg = acp_json_str(err, "message") ?? "ACP error"
+        return moss.AcpEvent.Error("Agent error", msg)
+    }
+
+    let method = acp_json_str(root, "method") ?? ""
+
+    // Permission request from agent
+    if method == "session/request_permission" {
+        let rid = acp_json_u64(root, "id") ?? 0u64
+        let cmd = ""
+        let kind = "Run command"
+        if root.get_view("params") is .Some(p) {
+            if p.get_view("toolCall") is .Some(tc) {
+                cmd = acp_json_str(tc, "title") ?? ""
+                let k = acp_json_str(tc, "kind") ?? ""
+                if !k.is_empty() { kind = k }
+            }
+        }
+        return moss.AcpEvent.PermissionReq(rid, moss.AcpApprovalReq {
+            id: "$rid"
+            kind
+            command: cmd.clone()
+            risk: moss.classify_acp_risk(kind, cmd)
+            pattern: cmd
+        })
+    }
+
+    // Streaming `session/update` notifications
+    if method == "session/update" {
+        let .Some(params) = root.get_view("params") else { return moss.AcpEvent.None }
+        let .Some(upd) = params.get_view("update") else { return moss.AcpEvent.None }
+        let tag = acp_json_str(upd, "sessionUpdate") ?? ""
+        if tag == "agent_message_chunk" {
+            let txt = if upd.get_view("content") is .Some(c) { acp_json_str(c, "text") ?? "" } else { "" }
+            if !txt.is_empty() { return moss.AcpEvent.AgentText(txt) }
+        } else if tag == "agent_thought_chunk" {
+            let txt = if upd.get_view("content") is .Some(c) { acp_json_str(c, "text") ?? "" } else { "" }
+            if !txt.is_empty() { return moss.AcpEvent.AgentThought(txt) }
+        } else if tag == "subagent_start" || tag == "task_started" {
+            let sid = acp_json_str(upd, "subagentId") ?? (acp_json_str(upd, "toolCallId") ?? "")
+            let name = acp_json_str(upd, "name") ?? (acp_json_str(upd, "title") ?? "Subagent")
+            let role = acp_json_str(upd, "role") ?? (acp_json_str(upd, "description") ?? "")
+            return moss.AcpEvent.SubagentStart(sid, name, role)
+        } else if tag == "subagent_update" || tag == "task_progress" || tag == "subagent_done" {
+            let sid = acp_json_str(upd, "subagentId") ?? (acp_json_str(upd, "toolCallId") ?? "")
+            let st_raw = if tag == "subagent_done" { "completed" } else { acp_json_str(upd, "status") ?? "running" }
+            let st = moss.parse_task_status(st_raw)
+            let summary = acp_json_str(upd, "summary") ?? (acp_json_str(upd, "rawOutput") ?? "")
+            let elapsed = acp_json_u64(upd, "elapsedSecs") ?? ((acp_json_u64(upd, "elapsedMs") ?? 0u64) / 1000u64)
+            return moss.AcpEvent.SubagentUpdate(sid, st, summary, elapsed)
+        } else if tag == "tool_call" {
+            let tid = acp_json_str(upd, "toolCallId") ?? ""
+            let title = acp_json_str(upd, "title") ?? "Tool call"
+            let raw_kind = acp_json_str(upd, "kind") ?? ""
+            let kind = moss.normalize_tool_kind(raw_kind, title)
+            let parent_id = acp_json_str(upd, "parentToolCallId") ?? (acp_json_str(upd, "parentId") ?? "")
+            let args = if upd.get_view("rawInput") is .Some(ri) {
+                acp_format_raw_input(ri)
+            } else if upd.get_view("input") is .Some(inp) {
+                acp_format_raw_input(inp)
+            } else if upd.get_view("args") is .Some(ag) {
+                acp_format_raw_input(ag)
+            } else {
+                ""
+            }
+            if kind == "Subagent" && parent_id.is_empty() {
+                return moss.AcpEvent.SubagentStart(tid, title, args)
+            }
+            return moss.AcpEvent.ToolStart(tid, title, kind, args, parent_id)
+        } else if tag == "tool_call_update" {
+            let tid = acp_json_str(upd, "toolCallId") ?? ""
+            let raw_kind = acp_json_str(upd, "kind") ?? ""
+            let st_raw = acp_json_str(upd, "status") ?? "completed"
+            let st = moss.parse_task_status(st_raw)
+            let out_txt = acp_json_str(upd, "rawOutput") ?? (acp_json_str(upd, "output") ?? "")
+            if out_txt.is_empty() {
+                if upd.get_view("content") is .Some(c) {
+                    if acp_json_str(c, "text") is .Some(ct) { out_txt = ct }
+                }
+            }
+            let elapsed_ms = acp_json_u64(upd, "elapsedMs") ?? (acp_json_u64(upd, "durationMs") ?? 0u64)
+            let ok = st != moss.AcpTaskStatus.Failed && st != moss.AcpTaskStatus.Canceled
+            if moss.normalize_tool_kind(raw_kind, "") == "Subagent" {
+                return moss.AcpEvent.SubagentUpdate(tid, st, out_txt, elapsed_ms / 1000u64)
+            }
+            return moss.AcpEvent.ToolUpdate(tid, out_txt, st, elapsed_ms, ok)
+        } else if tag == "config_option_update" {
+            let cfg = moss.parse_acp_session_config(upd)
+            return moss.AcpEvent.SessionConfig(move cfg)
+        } else if tag == "current_mode_update" {
+            let mid = acp_json_str(upd, "currentModeId") ?? ""
+            if !mid.is_empty() { return moss.AcpEvent.CurrentMode(mid) }
+        } else if tag == "available_commands_update" {
+            let cmds: Vec<moss.AcpSkillInfo> = []
+            if upd.get_view("availableCommands") is .Some(arr) {
+                if arr.is_array() {
+                    for i in 0u64..arr.len() {
+                        let .Some(it) = arr.at_view(i) else { continue }
+                        let name = acp_json_str(it, "name") ?? ""
+                        let desc = acp_json_str(it, "description") ?? ""
+                        if name.is_empty() { continue }
+                        let is_skill = name.starts_with("$")
+                        cmds.push(moss.AcpSkillInfo {
+                            name
+                            description: desc
+                            source: provider_id.clone()
+                            path: ""
+                            enabled: true
+                            is_command: !is_skill
+                        })
+                    }
+                }
+            }
+            return moss.AcpEvent.CommandsUpdate(move cmds)
+        }
+        return moss.AcpEvent.None
+    }
+
+    // Response to `initialize`, `session/new`, `session/set_config_option`, or `session/prompt`
+    if root.get_view("result") is .Some(res) {
+        if res.get_view("protocolVersion") is .Some(_) || res.get_view("agentInfo") is .Some(_) {
+            return moss.AcpEvent.Initialized
+        }
+        let cfg = moss.parse_acp_session_config(res)
+        if !cfg.session_id.is_empty() || cfg.has_models || cfg.has_modes || cfg.has_thought_levels {
+            return moss.AcpEvent.SessionConfig(move cfg)
+        }
+        if acp_json_str(res, "sessionId") is .Some(sid) {
+            if !sid.is_empty() { return moss.AcpEvent.SessionCreated(sid) }
+        }
+        if res.get_view("stopReason") is .Some(_) {
+            return moss.AcpEvent.TurnDone
+        }
+    }
+    moss.AcpEvent.None
+}
+
+// ============================================================================
+// Thread, Queue, Diff & Per-Turn Checkpoint Helpers
+// ============================================================================
+
+/// Creates a clean new thread bound to `provider` (no hardcoded fake model or mode names).
+pub fn acp_new_thread(id: str, provider: moss.AcpProviderDef) -> moss.AcpThread {
+    let m_id = if !provider.current_model_id.is_empty() {
+        provider.current_model_id.clone()
+    } else if provider.models.len() > 0u64 {
+        provider.models[0].id.clone()
+    } else {
+        ""
+    }
+    let m_lbl = if !m_id.is_empty() {
+        let found = ""
+        for i in 0u64..provider.models.len() {
+            if provider.models[i].id == m_id { found = provider.models[i].label.clone(); break }
+        }
+        if !found.is_empty() { found } else { m_id.clone() }
+    } else {
+        "Default"
+    }
+    let mode_id = if !provider.current_mode_id.is_empty() {
+        provider.current_mode_id.clone()
+    } else if provider.modes.len() > 0u64 {
+        provider.modes[0].value.clone()
+    } else {
+        ""
+    }
+    let mode_lbl = if !mode_id.is_empty() {
+        acp_choice_label(provider.modes.view_of(), mode_id)
+    } else {
+        "Default"
+    }
+    let levels = moss.acp_effective_thought_levels(provider, m_id)
+    let r_id = if !provider.current_thought_id.is_empty() {
+        provider.current_thought_id.clone()
+    } else if levels.len() > 0u64 {
+        levels[0].value.clone()
+    } else {
+        ""
+    }
+    let r_lbl = if !r_id.is_empty() {
+        acp_choice_label(levels.view_of(), r_id)
+    } else {
+        ""
+    }
+    moss.AcpThread {
+        id: id.clone()
+        title: "New thread"
+        provider_id: provider.id.clone()
+        model_id: m_id
+        model_label: m_lbl
+        mode_id
+        mode: mode_lbl
+        reasoning_id: r_id
+        reasoning: r_lbl
+        session_id: ""
+        status: moss.AcpThreadStatus.Idle
+        turns: []
+        queued: []
+        updated_at: 0u64
+        elapsed_secs: 0u64
+        popped_out: false
+        revert_turn_idx: .None
+    }
+}
+
+/// Encodes raw bytes to standard RFC 4648 base64 (used for inline ACP image attachments).
+pub fn acp_base64_encode(bytes: [u8]) -> str {
+    let alpha = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+    let out = std.bytes.Bytes.with_capacity((bytes.len() + 2u64) / 3u64 * 4u64)
+    let i: u64 = 0u64
+    while i < bytes.len() {
+        let b0 = bytes[i].to_u64()
+        let has1 = i + 1u64 < bytes.len()
+        let has2 = i + 2u64 < bytes.len()
+        let b1 = if has1 { bytes[i + 1u64].to_u64() } else { 0u64 }
+        let b2 = if has2 { bytes[i + 2u64].to_u64() } else { 0u64 }
+        let n = (b0 << 16u64) | (b1 << 8u64) | b2
+        out.push_byte(alpha.byte((n >> 18u64) & 63u64))
+        out.push_byte(alpha.byte((n >> 12u64) & 63u64))
+        out.push_byte(if has1 { alpha.byte((n >> 6u64) & 63u64) } else { '=' })
+        out.push_byte(if has2 { alpha.byte(n & 63u64) } else { '=' })
+        i += 3u64
+    }
+    try { out.to_str()? } catch { _ => "" }
+}
+
+// ============================================================================
+// Unified Inline Composer Flow (`[Text, Chip, Text, Chip, Text, ...]`)
+// ============================================================================
+
+/// Normalizes `parts` into strictly alternating `[Text, Chip, Text, ...]` and clamps `(seg, off)` onto a `.Text` slot.
+pub fn acp_comp_ensure_valid(mut parts: Vec<moss.AcpPromptPart>, mut seg: u64, mut off: u64) {
+    let norm: Vec<moss.AcpPromptPart> = []
+    let expect_text = true
+    for i in 0u64..parts.len() {
+        let p = parts[i].clone()
+        if p.kind == moss.AcpPromptPartKind.Text {
+            if expect_text {
+                norm.push(move p)
+                expect_text = false
+            } else {
+                let li = norm.len() - 1u64
+                norm[li].text.push(p.text)
+            }
+        } else {
+            if expect_text {
+                norm.push(moss.AcpPromptPart { kind: moss.AcpPromptPartKind.Text, text: "", path: "", mime: "" })
+            }
+            norm.push(move p)
+            expect_text = true
+        }
+    }
+    if expect_text || norm.len() == 0u64 {
+        norm.push(moss.AcpPromptPart { kind: moss.AcpPromptPartKind.Text, text: "", path: "", mime: "" })
+    }
+    parts.clear()
+    for i in 0u64..norm.len() { parts.push(norm[i].clone()) }
+    if seg >= parts.len() {
+        seg = parts.len() - 1u64
+        off = parts[seg].text.len()
+    }
+    if parts[seg].kind != moss.AcpPromptPartKind.Text {
+        seg = if seg + 1u64 < parts.len() { seg + 1u64 } else { seg - 1u64 }
+        off = 0u64
+    }
+    let slen = parts[seg].text.len()
+    if off > slen { off = slen }
+    off = parts[seg].text.floor_char_boundary(off)
+}
+
+/// Inserts text right at `(seg, off)` inside the active inline `.Text` segment.
+pub fn acp_comp_insert_text(mut parts: Vec<moss.AcpPromptPart>, mut seg: u64, mut off: u64, ins: str) {
+    moss.acp_comp_ensure_valid(mut parts, mut seg, mut off)
+    let t = parts[seg].text.clone()
+    let next = t[0..off].clone()
+    next.push(ins)
+    let new_off = next.len()
+    next.push(t[off..t.len()])
+    parts[seg].text = next
+    off = new_off
+}
+
+/// Splits the active `.Text` segment at `off`, inserts `chip` inline, and places cursor immediately after it.
+pub fn acp_comp_insert_chip(mut parts: Vec<moss.AcpPromptPart>, mut seg: u64, mut off: u64, move chip: moss.AcpPromptPart) {
+    moss.acp_comp_ensure_valid(mut parts, mut seg, mut off)
+    let out: Vec<moss.AcpPromptPart> = []
+    for i in 0u64..seg { out.push(parts[i].clone()) }
+    let t = parts[seg].text.clone()
+    let left_t = t[0..off].clone()
+    let right_t = t[off..t.len()].clone()
+    out.push(moss.AcpPromptPart { kind: moss.AcpPromptPartKind.Text, text: left_t, path: "", mime: "" })
+    out.push(move chip)
+    out.push(moss.AcpPromptPart { kind: moss.AcpPromptPartKind.Text, text: right_t, path: "", mime: "" })
+    for i in (seg + 1u64)..parts.len() { out.push(parts[i].clone()) }
+    parts.clear()
+    for i in 0u64..out.len() { parts.push(out[i].clone()) }
+    seg = seg + 2u64
+    off = 0u64
+}
+
+/// Removes the inline chip at `chip_idx`, merges its left and right `.Text` segments, and keeps cursor valid.
+pub fn acp_comp_remove_chip(mut parts: Vec<moss.AcpPromptPart>, mut seg: u64, mut off: u64, chip_idx: u64) {
+    if chip_idx >= parts.len() { return }
+    if parts[chip_idx].kind == moss.AcpPromptPartKind.Text { return }
+    moss.acp_comp_ensure_valid(mut parts, mut seg, mut off)
+    let out: Vec<moss.AcpPromptPart> = []
+    let left_len: u64 = 0u64
+    for i in 0u64..parts.len() {
+        if i + 1u64 == chip_idx {
+            let merged = parts[i].text.clone()
+            left_len = merged.len()
+            if i + 2u64 < parts.len() {
+                merged.push(parts[i + 2u64].text)
+            }
+            out.push(moss.AcpPromptPart { kind: moss.AcpPromptPartKind.Text, text: merged, path: "", mime: "" })
+        } else if i == chip_idx || i == chip_idx + 1u64 {
+            continue
+        } else {
+            out.push(parts[i].clone())
+        }
+    }
+    let old_seg = seg
+    let old_off = off
+    parts.clear()
+    for i in 0u64..out.len() { parts.push(out[i].clone()) }
+    if old_seg == chip_idx + 1u64 {
+        seg = chip_idx - 1u64
+        off = left_len + old_off
+    } else if old_seg > chip_idx + 1u64 {
+        seg = old_seg - 2u64
+    }
+    moss.acp_comp_ensure_valid(mut parts, mut seg, mut off)
+}
+
+/// Handles Backspace at `(seg, off)`: deletes char before cursor, or removes the inline chip immediately before cursor.
+pub fn acp_comp_backspace(mut parts: Vec<moss.AcpPromptPart>, mut seg: u64, mut off: u64) {
+    moss.acp_comp_ensure_valid(mut parts, mut seg, mut off)
+    if off > 0u64 {
+        let t = parts[seg].text.clone()
+        let cut = t.floor_char_boundary(off - 1u64)
+        let next = t[0..cut].clone()
+        next.push(t[off..t.len()])
+        parts[seg].text = next
+        off = cut
+    } else if seg >= 2u64 {
+        moss.acp_comp_remove_chip(mut parts, mut seg, mut off, seg - 1u64)
+    }
+}
+
+/// Moves cursor one character left (jumping cleanly over inline chips).
+pub fn acp_comp_move_left(parts: [moss.AcpPromptPart], mut seg: u64, mut off: u64) {
+    if seg >= parts.len() { return }
+    if off > 0u64 {
+        off = parts[seg].text.floor_char_boundary(off - 1u64)
+    } else if seg >= 2u64 {
+        seg -= 2u64
+        off = parts[seg].text.len()
+    }
+}
+
+/// Moves cursor one character right (jumping cleanly over inline chips).
+pub fn acp_comp_move_right(parts: [moss.AcpPromptPart], mut seg: u64, mut off: u64) {
+    if seg >= parts.len() { return }
+    let n = parts[seg].text.len()
+    if off < n {
+        let next = off + 1u64
+        while next < n && !parts[seg].text.is_char_boundary(next) {
+            next += 1u64
+        }
+        off = next
+    } else if seg + 2u64 < parts.len() {
+        seg += 2u64
+        off = 0u64
+    }
+}
+
+/// Returns `(active_text, cursor_off)` for trigger matching inside the current inline `.Text` segment.
+pub fn acp_comp_active_text(parts: [moss.AcpPromptPart], seg: u64, off: u64) -> (str, u64) {
+    if seg >= parts.len() { return ("", 0u64) }
+    if parts[seg].kind != moss.AcpPromptPartKind.Text { return ("", 0u64) }
+    let safe_off = if off <= parts[seg].text.len() { off } else { parts[seg].text.len() }
+    (parts[seg].text.clone(), safe_off)
+}
+
+/// Returns true if all `.Text` segments are whitespace-only and there are zero inline chips.
+pub fn acp_comp_is_empty(parts: [moss.AcpPromptPart]) -> bool {
+    for i in 0u64..parts.len() {
+        if parts[i].kind != moss.AcpPromptPartKind.Text { return false }
+        if !parts[i].text.trim().is_empty() { return false }
+    }
+    true
+}
+
+/// Flattens inline composer parts into a readable summary (used for thread auto-title).
+pub fn acp_comp_plain_text(parts: [moss.AcpPromptPart]) -> str {
+    let out = ""
+    for i in 0u64..parts.len() {
+        match parts[i].kind {
+            .Text => out.push(parts[i].text)
+            .Skill => {
+                if !parts[i].text.starts_with("$") { out.push("$") }
+                out.push(parts[i].text)
+            }
+            .Context => {
+                out.push("@")
+                out.push(parts[i].text)
+            }
+            .Image => out.push(parts[i].path)
+        }
+    }
+    out
+}
+
+/// Strips empty `.Text` segments while preserving exact inline order for ACP `session/prompt`.
+pub fn acp_comp_submit_parts(parts: [moss.AcpPromptPart]) -> Vec<moss.AcpPromptPart> {
+    let out: Vec<moss.AcpPromptPart> = []
+    for i in 0u64..parts.len() {
+        let p = parts[i].clone()
+        if p.kind == moss.AcpPromptPartKind.Text {
+            if p.text.is_empty() { continue }
+        }
+        out.push(move p)
+    }
+    move out
+}
+
+/// Extracts `(trigger_start_byte, query)` for the active `@` / `$` / `/` token immediately before `cursor`.
+/// Returns `.None` when no matching trigger is active on the current word.
+pub fn acp_active_trigger(text: str, cursor: u64, trigger: u8) -> Option<(u64, str)> {
+    let cur = if cursor <= text.len() { cursor } else { text.len() }
+    if cur == 0u64 { return .None }
+    let i = cur
+    while i > 0u64 {
+        let b = text.byte(i - 1u64)
+        if b == ' ' || b == '\n' || b == '\t' {
+            return .None
+        }
+        if b == trigger {
+            let start = i - 1u64
+            // Trigger must be at start of text or preceded by whitespace.
+            let ok_before = start == 0u64 || text.byte(start - 1u64) == ' ' || text.byte(start - 1u64) == '\n' || text.byte(start - 1u64) == '\t'
+            if !ok_before { return .None }
+            let q = text[i..cur].clone()
+            return .Some((start, q))
+        }
+        i -= 1u64
+    }
+    .None
+}
+
+/// Filters the 6 built-in `@` context items (`File`, `Selection`, `Symbol`, `Git diff`, `Terminal`, `Diagnostics`).
+pub fn acp_filter_at_items(query: str) -> Vec<(str, str)> {
+    let all: [(str, str); 6] = [
+        ("File", "active file"),
+        ("Selection", "selected lines"),
+        ("Symbol", "lookup symbol"),
+        ("Git diff", "working tree"),
+        ("Terminal", "last output"),
+        ("Diagnostics", "workspace"),
+    ]
+    let q = std.text.ascii_lower_str(query.trim())
+    let out: Vec<(str, str)> = []
+    for i in 0u64..6u64 {
+        let (nm, hint) = all[i]
+        if q.is_empty() || std.text.ascii_lower_str(nm).contains(q) || std.text.ascii_lower_str(hint).contains(q) {
+            out.push((nm.clone(), hint.clone()))
+        }
+    }
+    move out
+}
+
+/// Filters ACP skills or slash commands by case-insensitive substring match on name/description.
+pub fn acp_filter_commands(items: [moss.AcpSkillInfo], query: str) -> Vec<moss.AcpSkillInfo> {
+    let q = std.text.ascii_lower_str(query.trim())
+    let out: Vec<moss.AcpSkillInfo> = []
+    for i in 0u64..items.len() {
+        let it = items[i].clone()
+        let nm = std.text.ascii_lower_str(it.name)
+        let ds = std.text.ascii_lower_str(it.description)
+        if q.is_empty() || nm.contains(q) || ds.contains(q) {
+            out.push(move it)
+        }
+    }
+    move out
+}
+
+/// Derives a short human thread title from the first prompt text (max ~24 chars).
+pub fn acp_auto_title(prompt_text: str) -> str {
+    let t = prompt_text.trim()
+    if t.is_empty() { return "New thread" }
+    let first_line = t.lines()[0].trim()
+    if first_line.len() <= 22u64 { return first_line.clone() }
+    let cut = first_line.floor_char_boundary(21u64)
+    let out = first_line[0..cut].clone()
+    out.push("…")
+    out
+}
+
+/// Summarizes unreviewed diff items across a thread (`files, added, removed`).
+pub fn acp_pending_diff_totals(thread: moss.AcpThread) -> (u64, u64, u64) {
+    let files: u64 = 0u64
+    let added: u64 = 0u64
+    let removed: u64 = 0u64
+    for ti in 0u64..thread.turns.len() {
+        let turn = thread.turns[ti].clone()
+        for di in 0u64..turn.diffs.len() {
+            let d = turn.diffs[di].clone()
+            if !d.accepted && !d.rejected {
+                files += 1u64
+                added += d.added
+                removed += d.removed
+            }
+        }
+    }
+    (files, added, removed)
+}
+
+/// Collects all active/running tasks (streaming threads, running subagents, and running/pending tool calls)
+/// across all open threads in priority order (subagents & running tools first, then streaming threads).
+pub fn acp_running_tasks(threads: [moss.AcpThread]) -> Vec<moss.AcpTaskInfo> {
+    let out: Vec<moss.AcpTaskInfo> = []
+    for ti in 0u64..threads.len() {
+        let th = threads[ti].clone()
+        for tni in 0u64..th.turns.len() {
+            let turn = th.turns[tni].clone()
+            for si in 0u64..turn.subagents.len() {
+                let sa = turn.subagents[si].clone()
+                if moss.acp_task_is_active(sa.status) {
+                    out.push(moss.AcpTaskInfo {
+                        id: sa.id
+                        title: sa.name
+                        kind: "Subagent"
+                        status: sa.status
+                        elapsed_secs: sa.elapsed_secs
+                        output_tail: sa.summary
+                        thread_idx: ti
+                        turn_idx: tni
+                        sub_idx: .Some(si)
+                        can_stop: true
+                    })
+                }
+                for stci in 0u64..sa.tools.len() {
+                    let tc = sa.tools[stci].clone()
+                    if moss.acp_task_is_active(tc.status) {
+                        out.push(moss.AcpTaskInfo {
+                            id: tc.id
+                            title: tc.title
+                            kind: if tc.kind.is_empty() { "Tool" } else { tc.kind }
+                            status: tc.status
+                            elapsed_secs: tc.elapsed_ms / 1000u64
+                            output_tail: if !tc.output.is_empty() { acp_truncate_line(tc.output, 90u64) } else { acp_truncate_line(tc.args, 90u64) }
+                            thread_idx: ti
+                            turn_idx: tni
+                            sub_idx: .Some(si)
+                            can_stop: false
+                        })
+                    }
+                }
+            }
+            for tci in 0u64..turn.tools.len() {
+                let tc = turn.tools[tci].clone()
+                if moss.acp_task_is_active(tc.status) {
+                    let is_shell = tc.kind == "Shell"
+                    out.push(moss.AcpTaskInfo {
+                        id: tc.id
+                        title: tc.title
+                        kind: if tc.kind.is_empty() { "Tool" } else { tc.kind }
+                        status: tc.status
+                        elapsed_secs: tc.elapsed_ms / 1000u64
+                        output_tail: if !tc.output.is_empty() { acp_truncate_line(tc.output, 90u64) } else { acp_truncate_line(tc.args, 90u64) }
+                        thread_idx: ti
+                        turn_idx: tni
+                        sub_idx: .None
+                        can_stop: is_shell
+                    })
+                }
+            }
+        }
+        if th.status == moss.AcpThreadStatus.Streaming {
+            out.push(moss.AcpTaskInfo {
+                id: th.id
+                title: th.title
+                kind: "Thread"
+                status: moss.AcpTaskStatus.Running
+                elapsed_secs: th.elapsed_secs
+                output_tail: if th.turns.len() > 0u64 { acp_truncate_line(th.turns[th.turns.len() - 1u64].thinking, 90u64) } else { "" }
+                thread_idx: ti
+                turn_idx: if th.turns.len() > 0u64 { th.turns.len() - 1u64 } else { 0u64 }
+                sub_idx: .None
+                can_stop: true
+            })
+        }
+    }
+    move out
+}
+
+/// Counts actively running or pending tasks across all open threads.
+pub fn acp_running_count(threads: [moss.AcpThread]) -> u64 {
+    let tasks = moss.acp_running_tasks(threads)
+    tasks.len()
+}
+
+/// Computes aggregate titlebar attention state across all open threads.
+pub fn acp_attention_status(threads: [moss.AcpThread]) -> Option<(moss.AcpThreadStatus, str)> {
+    let approvals: u64 = 0u64
+    for i in 0u64..threads.len() {
+        if threads[i].status == moss.AcpThreadStatus.WaitingApproval {
+            approvals += 1u64
+        }
+    }
+    if approvals > 0u64 {
+        let lbl = if approvals == 1u64 { "1 approval" } else { "${approvals} approvals" }
+        return .Some((moss.AcpThreadStatus.WaitingApproval, lbl))
+    }
+    for i in 0u64..threads.len() {
+        if threads[i].status == moss.AcpThreadStatus.Error {
+            return .Some((moss.AcpThreadStatus.Error, "error"))
+        }
+    }
+    let running = moss.acp_running_count(threads)
+    if running > 0u64 {
+        return .Some((moss.AcpThreadStatus.Streaming, "${running} running"))
+    }
+    for i in 0u64..threads.len() {
+        if threads[i].status == moss.AcpThreadStatus.DoneUnread {
+            return .Some((moss.AcpThreadStatus.DoneUnread, "done"))
+        }
+    }
+    .None
+}
+
+/// Captures snapshots of the given file paths before a turn runs (for safe revert-to-turn).
+pub fn acp_capture_checkpoints(paths: [str]) -> Vec<moss.AcpFileSnapshot> needs { std.sys.Fs } {
+    let out: Vec<moss.AcpFileSnapshot> = []
+    for i in 0u64..paths.len() {
+        let p = paths[i].clone()
+        let exists = std.sys.Fs.exists(p) catch { std.sys.IoError { .. } => false }
+        let content = if exists {
+            try { std.sys.Fs.read_text(p)? } catch { _ => "" }
+        } else {
+            ""
+        }
+        out.push(moss.AcpFileSnapshot { path: p, existed: exists, content })
+    }
+    move out
+}
+
+/// Restores files to their pre-turn snapshot state. Returns count of restored/removed files.
+pub fn acp_restore_checkpoints(snaps: [moss.AcpFileSnapshot]) -> u64 needs { std.sys.Fs } {
+    let restored: u64 = 0u64
+    for i in 0u64..snaps.len() {
+        let s = snaps[i].clone()
+        if s.existed {
+            let ok = try { std.sys.write_text(s.path, s.content)?; true } catch { _ => false }
+            if ok { restored += 1u64 }
+        } else {
+            let ok = try { std.sys.Fs.remove(s.path)?; true } catch { _ => false }
+            if ok { restored += 1u64 }
+        }
+    }
+    restored
+}
+
+/// Pops the next queued follow-up prompt (FIFO) from a thread.
+pub fn acp_dequeue_prompt(mut thread: moss.AcpThread) -> Option<str> {
+    if thread.queued.len() == 0u64 { return .None }
+    let first = thread.queued[0].clone()
+    let rest: Vec<str> = []
+    for i in 1u64..thread.queued.len() {
+        rest.push(thread.queued[i].clone())
+    }
+    thread.queued = rest
+    .Some(move first)
+}
+
+// ============================================================================
+// Workspace-Scoped Session History Persistence
+// ============================================================================
+
+priv fn acp_ws_slug(root: str) -> str {
+    let b = std.bytes.Bytes.new()
+    for i in 0u64..root.len() {
+        let c = root.byte(i)
+        let is_ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_'
+        b.push_byte(if is_ok { c } else { '_' })
+    }
+    let s = try { b.to_str()? } catch { _ => "default" }
+    if s.len() > 64u64 { s[(s.len() - 64u64)..s.len()].clone() } else { s }
+}
+
+pub fn acp_history_path(project_root: str) -> str needs { std.sys.Env } {
+    let base = if std.sys.Env.var("XDG_CONFIG_HOME") is .Some(xdg) {
+        if !xdg.trim().is_empty() { std.path.join(xdg, "moss/acp_history") } else { "" }
+    } else {
+        ""
+    }
+    let dir = if !base.is_empty() {
+        base
+    } else if std.sys.Env.var("HOME") is .Some(home) {
+        std.path.join(home, ".config/moss/acp_history")
+    } else {
+        ".config/moss/acp_history"
+    }
+    std.path.join(dir, "${acp_ws_slug(project_root)}.json")
+}
+
+pub fn load_acp_history(path: str) -> Vec<moss.AcpThread> needs { std.sys.Fs } {
+    if path.is_empty() { return [] }
+    let exists = std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false }
+    if !exists { return [] }
+    let txt = try { std.sys.Fs.read_text(path)? } catch { _ => "" }
+    if txt.trim().is_empty() { return [] }
+    try { std.json.decode<Vec<moss.AcpThread>>(txt)? } catch { _ => [] }
+}
+
+pub fn save_acp_history(threads: [moss.AcpThread], path: str) needs { std.sys.Fs } {
+    if path.is_empty() { return }
+    let parent_opt: Option<str> = try { .Some(std.path.parent(path)?) } catch { _ => .None }
+    if parent_opt is .Some(parent) {
+        if !parent.is_empty() {
+            let _ = try { std.sys.Fs.make_dir_all(parent)? } catch { _ => () }
+        }
+    }
+    let list: Vec<moss.AcpThread> = []
+    for i in 0u64..threads.len() {
+        if threads[i].turns.len() > 0u64 {
+            list.push(threads[i].clone())
+        }
+    }
+    let encoded = std.json.encode(list)
+    let _ = try { std.sys.write_text(path, encoded)? } catch { _ => () }
+}
+
+// ============================================================================
+// Live Non-Blocking ACP Stdio Process (`std.sys.spawn_io`)
+// ============================================================================
+
+/// Live stdio ACP agent process backed by Blood's `std.sys.spawn_io`.
+pub linear struct AcpProcess {
+    provider_id: str
+    child: std.sys.IoChild
+    line_buf: std.bytes.Bytes
+    stderr_buf: std.bytes.Bytes
+    next_id: u64
+}
+
+pub fn AcpProcess.start(
+    provider: moss.AcpProviderDef,
+    cwd: str,
+) -> moss.AcpProcess needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let bin = moss.acp_find_binary(provider.binary) ?? provider.binary.clone()
+    let cmd = std.sys.command(bin)
+    cmd.args = provider.args.clone()
+    cmd.cwd = cwd.clone()
+    cmd.stdout = std.sys.Stream.Capture
+    cmd.stderr = std.sys.Stream.Capture
+    let opts = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Pipe
+        stdout: std.sys.Stream.Capture
+        stderr: std.sys.Stream.Capture
+        own_group: false
+        reset_sigpipe: false
+        detached: false
+    }
+    let child = std.sys.spawn_io(cmd, opts)?
+    moss.AcpProcess {
+        provider_id: provider.id.clone()
+        child: move child
+        line_buf: std.bytes.Bytes.new()
+        stderr_buf: std.bytes.Bytes.new()
+        next_id: 1u64
+    }
+}
+
+pub fn AcpProcess.alloc_id(mut p: moss.AcpProcess) -> u64 {
+    let id = p.next_id
+    p.next_id += 1u64
+    id
+}
+
+pub fn AcpProcess.send_json(mut p: moss.AcpProcess, json_body: str) fails { std.sys.IoError } {
+    let line = encode_acp_line(json_body)
+    p.child.write_all(line.view_of())?
+}
+
+/// Non-blocking poll draining stdout lines and stderr buffer.
+pub fn AcpProcess.poll_lines(mut p: moss.AcpProcess) -> Vec<str> fails { std.sys.IoError } {
+    let chunk = std.bytes.Bytes.with_capacity(4096u64)
+    loop {
+        let res = try { p.child.read_stdout_within(mut chunk, 0u64)? }
+        match res {
+            .Ok(0u64) => { break }
+            .Ok(_) => {
+                p.line_buf.push_bytes(chunk.view_of())
+                chunk.clear()
+            }
+            .Err(std.sys.IoError { kind: .TimedOut, .. }) => { break }
+            .Err(std.sys.IoError { kind: .WouldBlock, .. }) => { break }
+            .Err(e) => { fail e }
+        }
+    }
+    let _ = try { p.child.read_stderr_within(mut p.stderr_buf, 0u64)? } catch { _ => 0u64 }
+    if p.stderr_buf.len() > 65536u64 { p.stderr_buf.clear() }
+
+    let out: Vec<str> = []
+    let raw = p.line_buf.view_of()
+    let start: u64 = 0u64
+    for i in 0u64..raw.len() {
+        if raw[i] == '\n' {
+            let line = try { std.text.from_utf8_slice(raw[start..i])? } catch { _ => "" }
+            let trimmed = line.trim()
+            if !trimmed.is_empty() {
+                out.push(trimmed)
+            }
+            start = i + 1u64
+        }
+    }
+    if start > 0u64 {
+        let rem: Vec<u8> = []
+        for i in start..raw.len() { rem.push(raw[i]) }
+        p.line_buf.clear()
+        p.line_buf.push_bytes(rem.view_of())
+    }
+    move out
+}
+
+pub fn AcpProcess.is_running(mut p: moss.AcpProcess) -> bool {
+    let st = try { p.child.try_wait()? } catch { _ => { return false } }
+    st.is_none()
+}
+
+pub fn AcpProcess.stop(move p: moss.AcpProcess) needs { std.sys.Process } {
+    let moss.AcpProcess { provider_id: _, child, line_buf: _, stderr_buf: _, next_id: _ } = move p
+    child.close_stdin()
+    child.abort()
+}

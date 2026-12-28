@@ -1,0 +1,323 @@
+/// Unit tests for `src/acp.blood` (Phase 6 ACP agent chat, provider rules, skills, MCP,
+/// prompt encoding, approvals, checkpoints, and signature help parsing).
+namespace moss
+
+test "acp visible providers hides disabled and collapses single provider" {
+    let cfg = moss.default_config()
+    cfg.acp_enabled_agents = ["claude", "codex", "agy", "vibe"]
+    let all = moss.builtin_acp_providers(cfg)
+    assert all.len() == 5u64
+    // Mark all installed except opencode (which is disabled anyway).
+    for i in 0u64..all.len() {
+        all[i].installed = all[i].id != "opencode"
+    }
+    let vis = moss.acp_visible_providers(all.view_of(), true)
+    assert vis.len() == 4u64
+    assert !moss.acp_single_provider_mode(all.view_of(), true)
+
+    // Enable only Claude -> single-provider collapse hides the left rail.
+    let single_cfg = moss.default_config()
+    single_cfg.acp_enabled_agents = ["claude"]
+    let s_all = moss.builtin_acp_providers(single_cfg)
+    s_all[0].installed = true
+    assert moss.acp_single_provider_mode(s_all.view_of(), true)
+    let s_vis = moss.acp_visible_providers(s_all.view_of(), true)
+    assert s_vis.len() == 1u64
+    assert s_vis[0].id == "claude"
+}
+
+test "acp model filter is case insensitive and preserves all on empty query" {
+    let models = [
+        moss.AcpModelDef { id: "sonnet-4.6", label: "Sonnet 4.6" },
+        moss.AcpModelDef { id: "opus-4.6", label: "Opus 4.6" },
+        moss.AcpModelDef { id: "haiku-4.5", label: "Haiku 4.5" },
+    ]
+    assert moss.acp_filter_models(models, "").len() == 3u64
+    let f = moss.acp_filter_models(models, "OPUS")
+    assert f.len() == 1u64
+    assert f[0].id == "opus-4.6"
+    assert moss.acp_filter_models(models, "devstral").len() == 0u64
+}
+
+test "acp skill frontmatter parsing and merging live per-cli skills" {
+    let md = "---\nname: blood-idioms\ndescription: \"Blood 0.0.25 idioms\"\n---\n# Body"
+    let (nm, desc) = moss.parse_skill_frontmatter("fallback", md)
+    assert nm == "blood-idioms"
+    assert desc == "Blood 0.0.25 idioms"
+
+    let local = [
+        moss.AcpSkillInfo { name: "blood-idioms", description: "Old", source: "project", path: "a", enabled: true, is_command: false }
+    ]
+    let live = [
+        moss.AcpSkillInfo { name: "blood-idioms", description: "New live desc", source: "claude", path: "", enabled: true, is_command: false },
+        moss.AcpSkillInfo { name: "$$review", description: "Review diff", source: "claude", path: "", enabled: true, is_command: false },
+    ]
+    let merged = moss.merge_acp_skills(local, live)
+    assert merged.len() == 2u64
+    assert merged[0].description == "New live desc"
+    assert moss.acp_active_trigger("Fix @fi", 7u64, '@') == .Some((4u64, "fi"))
+    assert moss.acp_active_trigger("Fix @file ", 10u64, '@') == .None
+    assert moss.acp_active_trigger("a@b", 3u64, '@') == .None
+    assert moss.acp_active_trigger("$$bl", 4u64, '$') == .Some((0u64, "bl"))
+    assert moss.acp_active_trigger("/rev", 4u64, '/') == .Some((0u64, "rev"))
+    assert moss.acp_filter_at_items("git").len() == 1u64
+    let f_sk = moss.acp_filter_commands(merged.view_of(), "BLOOD")
+    assert f_sk.len() == 1u64
+    assert f_sk[0].name == "blood-idioms"
+}
+
+test "acp inline composer flow preserves order, removes chips, and encodes base64" {
+    assert moss.acp_base64_encode(std.bytes.of_str("Man").view_of()) == "TWFu"
+    assert moss.acp_base64_encode(std.bytes.of_str("Ma").view_of()) == "TWE="
+    assert moss.acp_base64_encode(std.bytes.of_str("M").view_of()) == "TQ=="
+
+    let parts: Vec<moss.AcpPromptPart> = []
+    let seg: u64 = 0u64
+    let off: u64 = 0u64
+    moss.acp_comp_insert_text(mut parts, mut seg, mut off, "Compare ")
+    moss.acp_comp_insert_chip(mut parts, mut seg, mut off, moss.AcpPromptPart { kind: moss.AcpPromptPartKind.Image, text: "B64", path: "image-1.png", mime: "image/png" })
+    moss.acp_comp_insert_text(mut parts, mut seg, mut off, " with ")
+    moss.acp_comp_insert_chip(mut parts, mut seg, mut off, moss.AcpPromptPart { kind: moss.AcpPromptPartKind.Skill, text: "blood-idioms", path: "", mime: "" })
+    moss.acp_comp_insert_text(mut parts, mut seg, mut off, " now")
+    assert parts.len() == 5u64
+    assert parts[0].text == "Compare "
+    assert parts[1].kind == moss.AcpPromptPartKind.Image
+    assert parts[2].text == " with "
+    assert parts[3].kind == moss.AcpPromptPartKind.Skill
+    assert parts[4].text == " now"
+    assert moss.acp_comp_submit_parts(parts.view_of()).len() == 5u64
+
+    // Remove the middle image chip (index 1) -> merges "Compare " + " with ".
+    moss.acp_comp_remove_chip(mut parts, mut seg, mut off, 1u64)
+    assert parts.len() == 3u64
+    assert parts[0].text == "Compare  with "
+    assert parts[1].kind == moss.AcpPromptPartKind.Skill
+    assert seg == 2u64 && off == 4u64
+
+    // Move left over " now" into chip boundary and backspace deletes the skill chip.
+    moss.acp_comp_move_left(parts.view_of(), mut seg, mut off)
+    moss.acp_comp_move_left(parts.view_of(), mut seg, mut off)
+    moss.acp_comp_move_left(parts.view_of(), mut seg, mut off)
+    moss.acp_comp_move_left(parts.view_of(), mut seg, mut off)
+    assert seg == 2u64 && off == 0u64
+    moss.acp_comp_backspace(mut parts, mut seg, mut off)
+    assert parts.len() == 1u64
+    assert parts[0].text == "Compare  with  now"
+}
+
+test "acp mcp config parses shared and provider-scoped servers" {
+    let raw = r#"{"mcpServers":{"tern":{"command":"npx","args":["@tern/mcp"]},"claude-browser":{"command":"cb","provider":"claude"},"pg":{"url":"http://localhost:8080"}}}"#
+    let disabled = ["pg"]
+    let list = moss.parse_mcp_config_json(raw, disabled)
+    assert list.len() == 3u64
+    assert list[0].name == "tern"
+    assert list[0].scope == "all agents"
+    assert list[0].enabled
+    assert list[1].name == "claude-browser"
+    assert list[1].scope == "claude only"
+    assert list[2].name == "pg"
+    assert list[2].transport == "http"
+    assert !list[2].enabled
+    assert list[2].status == moss.AcpMcpStatus.Disabled
+}
+
+test "acp prompt request preserves inline image and skill order" {
+    let parts = [
+        moss.AcpPromptPart { kind: moss.AcpPromptPartKind.Text, text: "Compare ", path: "", mime: "" },
+        moss.AcpPromptPart { kind: moss.AcpPromptPartKind.Image, text: "BASE64A", path: "before.png", mime: "image/png" },
+        moss.AcpPromptPart { kind: moss.AcpPromptPartKind.Skill, text: "blood-idioms", path: "", mime: "" },
+    ]
+    let json = moss.build_acp_prompt_req(7u64, "sess-1", parts)
+    assert json.contains("\"method\":\"session/prompt\"")
+    assert json.contains("\"type\":\"image\"")
+    assert json.contains("\"data\":\"BASE64A\"")
+    assert json.contains("$$blood-idioms")
+}
+
+test "acp parse_acp_line handles updates, permissions, commands, and done" {
+    let chunk = r#"{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Hello"}}}}"#
+    match moss.parse_acp_line(chunk, "claude") {
+        .AgentText(t) => assert t == "Hello"
+        _ => assert false
+    }
+
+    let perm = r#"{"jsonrpc":"2.0","id":42,"method":"session/request_permission","params":{"toolCall":{"title":"rm -rf build","kind":"shell"}}}"#
+    match moss.parse_acp_line(perm, "claude") {
+        .PermissionReq(rid, req) => {
+            assert rid == 42u64
+            assert req.risk == moss.AcpRisk.High
+        }
+        _ => assert false
+    }
+
+    let done = r#"{"jsonrpc":"2.0","id":7,"result":{"stopReason":"end_turn"}}"#
+    match moss.parse_acp_line(done, "claude") {
+        .TurnDone => assert true
+        _ => assert false
+    }
+}
+
+test "acp thread queue, diff totals, auto title, and attention status" {
+    let p = moss.AcpProviderDef {
+        id: "claude", name: "Claude Code", binary: "claude", args: [],
+        install_cmd: "", auth_cmd: "", installed: true, enabled: true,
+        supports_images: true, models: [moss.AcpModelDef { id: "sonnet-4.6", label: "Sonnet 4.6" }], skill_dirs: [],
+    }
+    let th = moss.acp_new_thread("t1", p)
+    th.queued.push("First")
+    th.queued.push("Second")
+    assert moss.acp_dequeue_prompt(mut th) == .Some("First")
+    assert th.queued.len() == 1u64
+    assert moss.acp_auto_title("Fix sidebar folder toggle for relative roots") == "Fix sidebar folder to…"
+
+    th.turns.push(moss.AcpTurn {
+        id: 1u64, parts: [], refs: [], thinking: "", thinking_secs: 0u64, thinking_expanded: false,
+        tools: [], subagents: [], response: "",
+        diffs: [moss.AcpDiffItem { path: "a.blood", added: 4u64, removed: 2u64, old_lines: [], new_lines: [], accepted: false, rejected: false }],
+        approval: .None, error_title: "", error_detail: "", checkpoints: [],
+    })
+    let (f, a, r) = moss.acp_pending_diff_totals(th)
+    assert f == 1u64 && a == 4u64 && r == 2u64
+
+    th.status = moss.AcpThreadStatus.WaitingApproval
+    let att = moss.acp_attention_status([th])
+    assert att.is_some()
+}
+
+test "acp parses live configOptions, per-model thinking levels, and set_config_option" {
+    // 1. Real agy-style configOptions with model + thought_level + mode
+    let agy_resp = r#"{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s-agy","configOptions":[{"id":"model","name":"Model","category":"model","currentValue":"gemini-4-neon","options":[{"value":"gemini-4-neon","name":"Gemini Neon"},{"value":"gemini-4-carbon","name":"Gemini Carbon"}]},{"id":"thought_level","name":"Thinking Level","category":"thought_level","currentValue":"high","options":[{"value":"low","name":"Low"},{"value":"medium","name":"Medium"},{"value":"high","name":"High"},{"value":"xhigh","name":"Extra"}]},{"id":"mode","name":"Mode","category":"mode","currentValue":"auto","options":[{"value":"default","name":"Default","description":"Ask first"},{"value":"auto","name":"Auto","description":"Safe edits"}]}]}}"#
+    match moss.parse_acp_line(agy_resp, "agy") {
+        .SessionConfig(cfg) => {
+            assert cfg.session_id == "s-agy"
+            assert cfg.has_models && cfg.models.len() == 2u64
+            assert cfg.current_model_id == "gemini-4-neon"
+            assert cfg.has_thought_levels && cfg.thought_levels.len() == 4u64
+            assert cfg.thought_config_id == "thought_level"
+            assert cfg.thought_levels[3].value == "xhigh"
+            assert cfg.has_modes && cfg.modes.len() == 2u64
+        }
+        _ => assert false
+    }
+
+    // 2. Real vibe-acp-style per-model `_meta.thinking_levels` override + `id: "thinking"`
+    let vibe_resp = r#"{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s-vibe","configOptions":[{"id":"model","category":"model","currentValue":"deepseek","options":[{"value":"mistral-large-4-0","name":"Mistral Large 4","_meta":{"thinking_levels":["low","medium","high"]}},{"value":"deepseek","name":"DeepSeek V4.1 Flash","_meta":{"thinking_levels":["off","low","high","xhigh","max"]}}]},{"id":"thinking","category":"thought_level","currentValue":"max","options":[{"value":"low","name":"Low"},{"value":"high","name":"High"},{"value":"max","name":"Max"}]}]}}"#
+    let vibe_prov = moss.AcpProviderDef { id: "vibe", name: "Mistral Vibe", binary: "vibe-acp", installed: true, enabled: true }
+    match moss.parse_acp_line(vibe_resp, "vibe") {
+        .SessionConfig(cfg) => {
+            moss.apply_acp_session_config(mut vibe_prov, cfg)
+            assert vibe_prov.acp_loaded
+            assert vibe_prov.thought_config_id == "thinking"
+            let ds_levels = moss.acp_effective_thought_levels(vibe_prov.clone(), "deepseek")
+            assert ds_levels.len() == 5u64
+            assert ds_levels[0].value == "off"
+            assert ds_levels[4].value == "max"
+            let ml_levels = moss.acp_effective_thought_levels(vibe_prov, "mistral-large-4-0")
+            assert ml_levels.len() == 3u64
+        }
+        _ => assert false
+    }
+
+    // 3. Real opencode-style: NO thought_level -> empty list (never fabricate fake Low/Med/High)
+    let oc_resp = r#"{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s-oc","configOptions":[{"id":"model","category":"model","currentValue":"opencode/big-pickle","options":[{"value":"opencode/big-pickle","name":"Big Pickle"}]},{"id":"mode","category":"mode","currentValue":"build","options":[{"value":"build","name":"Build"}]}]}}"#
+    let oc_prov = moss.AcpProviderDef { id: "opencode", name: "OpenCode", binary: "opencode", installed: true, enabled: true }
+    match moss.parse_acp_line(oc_resp, "opencode") {
+        .SessionConfig(cfg) => {
+            assert !cfg.has_thought_levels
+            moss.apply_acp_session_config(mut oc_prov, cfg)
+            assert moss.acp_effective_thought_levels(oc_prov, "opencode/big-pickle").len() == 0u64
+        }
+        _ => assert false
+    }
+
+    // 4. `session/set_config_option` encoding
+    let req = moss.build_acp_set_config_option_req(9u64, "s-agy", "thought_level", "xhigh")
+    assert req.contains("\"method\":\"session/set_config_option\"")
+    assert req.contains("\"configId\":\"thought_level\"")
+    assert req.contains("\"value\":\"xhigh\"")
+    assert req.contains("\"sessionId\":\"s-agy\"")
+}
+
+test "acp parses rich tool calls, nested subagents, and running tasks" {
+    assert moss.normalize_tool_kind("bash", "run tests") == "Shell"
+    assert moss.normalize_tool_kind("", "Read src/app.blood") == "Read"
+    assert moss.normalize_tool_kind("subagent", "Explore") == "Subagent"
+    assert moss.parse_task_status("in_progress") == moss.AcpTaskStatus.Running
+    assert moss.parse_task_status("failed") == moss.AcpTaskStatus.Failed
+    assert moss.parse_task_status("cancelled") == moss.AcpTaskStatus.Canceled
+    assert moss.acp_tool_elapsed_label(0u64) == ""
+    assert moss.acp_tool_elapsed_label(42u64) == "42ms"
+    assert moss.acp_tool_elapsed_label(1450u64) == "1.4s"
+    assert moss.acp_tool_elapsed_label(65000u64) == "1m 05s"
+
+    let sub_ev = r#"{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"subagent_start","subagentId":"sub-1","name":"Explorer","role":"Search callers"}}}"#
+    match moss.parse_acp_line(sub_ev, "claude") {
+        .SubagentStart(sid, name, role) => {
+            assert sid == "sub-1"
+            assert name == "Explorer"
+            assert role == "Search callers"
+        }
+        _ => assert false
+    }
+
+    let tc_ev = r#"{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"tool_call","toolCallId":"t-9","title":"Run unit tests","kind":"shell","parentToolCallId":"sub-1","rawInput":{"command":"blood test"}}}}"#
+    match moss.parse_acp_line(tc_ev, "claude") {
+        .ToolStart(tid, title, kind, args, parent_id) => {
+            assert tid == "t-9"
+            assert title == "Run unit tests"
+            assert kind == "Shell"
+            assert args == "blood test"
+            assert parent_id == "sub-1"
+        }
+        _ => assert false
+    }
+
+    let upd_ev = r#"{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"tool_call_update","toolCallId":"t-9","status":"completed","rawOutput":"47 passed","elapsedMs":1200}}}"#
+    match moss.parse_acp_line(upd_ev, "claude") {
+        .ToolUpdate(tid, out_txt, st, ms, ok) => {
+            assert tid == "t-9"
+            assert out_txt == "47 passed"
+            assert st == moss.AcpTaskStatus.Done
+            assert ms == 1200u64
+            assert ok
+        }
+        _ => assert false
+    }
+
+    let p = moss.AcpProviderDef {
+        id: "claude", name: "Claude Code", binary: "claude", args: [],
+        install_cmd: "", auth_cmd: "", installed: true, enabled: true,
+        supports_images: true, models: [moss.AcpModelDef { id: "sonnet-4.6", label: "Sonnet 4.6" }], skill_dirs: [],
+    }
+    let th = moss.acp_new_thread("t1", p)
+    th.status = moss.AcpThreadStatus.Streaming
+    th.elapsed_secs = 14u64
+    th.turns.push(moss.AcpTurn {
+        id: 1u64, parts: [], refs: [], thinking: "Checking callers", thinking_secs: 2u64, thinking_expanded: false,
+        tools: [moss.AcpToolCall {
+            id: "t-1", title: "blood check", kind: "Shell", detail: "", args: "blood check",
+            output: "checking...", status: moss.AcpTaskStatus.Running, ok: true, elapsed_ms: 3000u64,
+            parent_tool_id: "", is_subagent: false, expanded: false,
+        }],
+        subagents: [moss.AcpSubagent {
+            id: "sub-1", name: "Explorer", role: "Inspect ACP", status: moss.AcpTaskStatus.Running,
+            summary: "Reading render.blood", elapsed_secs: 9u64, tools: [], expanded: true,
+        }],
+        response: "", diffs: [], approval: .None, error_title: "", error_detail: "", checkpoints: [],
+    })
+    let tasks = moss.acp_running_tasks([th.clone()])
+    assert tasks.len() == 3u64
+    assert moss.acp_running_count([th.clone()]) == 3u64
+    let att = moss.acp_attention_status([th])
+    assert att == .Some((moss.AcpThreadStatus.Streaming, "3 running"))
+}
+
+test "moss-50 parse_signature_help_response locates active param span" {
+    let raw = r#"{"jsonrpc":"2.0","id":3,"result":{"activeSignature":0,"activeParameter":1,"signatures":[{"label":"fn draw_badge(dl: &mut DrawList, label: str)","documentation":{"kind":"markdown","value":"Draws a badge"},"parameters":[{"label":"dl: &mut DrawList"},{"label":"label: str"}]}]}}"#
+    let sh_opt = moss.parse_signature_help_response(raw, "moss --lsp", 10u64, 24u64) catch { _ => .None }
+    let .Some(sh) = sh_opt else { assert false; return }
+    assert sh.active_param == 1u64
+    assert sh.param_starts.len() == 2u64
+    assert sh.label[sh.param_starts[1]..sh.param_ends[1]] == "label: str"
+    assert sh.doc == "Draws a badge"
+}
