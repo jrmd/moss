@@ -1,0 +1,1461 @@
+/// Line-backed UTF-8 text buffer for `moss` with undo/redo grouping,
+/// safe UTF-8 char stepping, search, bracket matching, auto-indent, and commenting.
+namespace moss
+
+// ============================================================================
+// Safe UTF-8 & String Helpers
+// ============================================================================
+
+/// Clamps `col` down to a valid UTF-8 character boundary within `s`.
+pub fn clamp_char_col(s: str, col: u64) -> u64 {
+    let n = s.len()
+    if col >= n { return n }
+    s.floor_char_boundary(col)
+}
+
+/// Returns an owned slice `s[from..to]` clamped to valid UTF-8 boundaries.
+/// Never panics on out-of-bounds or mid-codepoint indices.
+pub fn str_slice(s: str, from: u64, to: u64) -> str {
+    let n = s.len()
+    if from >= n || from >= to { return "" }
+    let a = s.floor_char_boundary(from)
+    let b = if to >= n { n } else { s.floor_char_boundary(to) }
+    if a >= b { return "" }
+    let out = std.text.with_capacity(b - a)
+    let i: u64 = a
+    while i < b {
+        let d = std.text.decode_char(s, i)
+        if d.len == 0u64 { break }
+        out.push_char(d.c)
+        i += d.len
+    }
+    out
+}
+
+/// Returns the byte length of the UTF-8 character starting at `col` (clamped to char boundary),
+/// or `0` if `col >= line.len()`.
+pub fn char_len_at(line: str, col: u64) -> u64 {
+    let n = line.len()
+    if col >= n { return 0u64 }
+    let a = line.floor_char_boundary(col)
+    if a >= n { return 0u64 }
+    let d = std.text.decode_char(line, a)
+    d.len
+}
+
+/// Returns the byte offset of the previous UTF-8 character before `col`, or `0`.
+pub fn prev_char_col(line: str, col: u64) -> u64 {
+    if col == 0u64 { return 0u64 }
+    let n = line.len()
+    let cur = if col > n { n } else { line.floor_char_boundary(col) }
+    if cur == 0u64 { return 0u64 }
+    line.floor_char_boundary(cur - 1u64)
+}
+
+/// Returns the byte offset of the next UTF-8 character after `col`, or `line.len()`.
+pub fn next_char_col(line: str, col: u64) -> u64 {
+    let n = line.len()
+    if col >= n { return n }
+    let a = line.floor_char_boundary(col)
+    if a >= n { return n }
+    let d = std.text.decode_char(line, a)
+    if d.len == 0u64 { return n }
+    let next = a + d.len
+    if next > n { n } else { next }
+}
+
+/// Returns true if byte `b` is an ASCII word character (`[A-Za-z0-9_]`).
+pub fn is_word_byte(b: u8) -> bool {
+    (b >= 97u8 && b <= 122u8)
+        || (b >= 65u8 && b <= 90u8)
+        || (b >= 48u8 && b <= 57u8)
+        || b == 95u8
+}
+
+/// Returns true if byte `b` is horizontal ASCII whitespace (`' '` or `'\t'`).
+pub fn is_ws_byte(b: u8) -> bool {
+    b == 32u8 || b == 9u8
+}
+
+/// Returns true if byte `b` is ASCII whitespace including CR/LF.
+pub fn is_space_byte(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 13u8 || b == 10u8
+}
+
+/// Returns true if the Unicode scalar at `col` is a keyword/word character.
+/// Non-ASCII UTF-8 scalars are treated as word characters so identifiers/words work smoothly.
+pub fn is_word_char_at(line: str, col: u64) -> bool {
+    let n = line.len()
+    if col >= n { return false }
+    let b = line.byte(col)
+    if b < 128u8 { return moss.is_word_byte(b) }
+    true
+}
+
+/// Returns true if the byte at `col` is whitespace.
+pub fn is_ws_at(line: str, col: u64) -> bool {
+    if col >= line.len() { return false }
+    moss.is_ws_byte(line.byte(col))
+}
+
+/// Compares two ASCII bytes case-insensitively.
+fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+/// Returns true if `s` contains any ASCII uppercase letter (`A`-`Z`).
+pub fn has_uppercase(s: str) -> bool {
+    let n = s.len()
+    let i: u64 = 0u64
+    while i < n {
+        let b = s.byte(i)
+        if b >= 65u8 && b <= 90u8 { return true }
+        i += 1u64
+    }
+    false
+}
+
+/// Checks whether `line` matches `pat` at byte offset `at` with optional case sensitivity.
+/// Note: UTF-8 non-ASCII bytes are matched literally to preserve exact byte offsets.
+fn matches_pat_at(line: str, at: u64, pat: str, case_sensitive: bool) -> bool {
+    let ln = line.len()
+    let pn = pat.len()
+    if at + pn > ln { return false }
+    let i: u64 = 0u64
+    while i < pn {
+        let lb = line.byte(at + i)
+        let pb = pat.byte(i)
+        if case_sensitive {
+            if lb != pb { return false }
+        } else {
+            if moss.ascii_lower_byte(lb) != moss.ascii_lower_byte(pb) { return false }
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Returns the number of leading indentation columns (space = 1, tab = `tab_width`).
+pub fn line_leading_cols(line: str, tab_width: u64) -> u64 {
+    let tw = if tab_width == 0u64 { 1u64 } else { tab_width }
+    let n = line.len()
+    let i: u64 = 0u64
+    let cols: u64 = 0u64
+    while i < n {
+        let b = line.byte(i)
+        if b == 32u8 {
+            cols += 1u64
+        } else if b == 9u8 {
+            cols += tw
+        } else {
+            break
+        }
+        i += 1u64
+    }
+    cols
+}
+
+/// Returns the byte offset of the first non-whitespace character on `line`,
+/// or `line.len()` if the line is blank.
+pub fn first_non_ws_col(line: str) -> u64 {
+    let n = line.len()
+    let i: u64 = 0u64
+    while i < n {
+        if !moss.is_ws_byte(line.byte(i)) { return i }
+        i += 1u64
+    }
+    n
+}
+
+/// Returns true if `line` contains only spaces/tabs (or is empty).
+pub fn is_blank_line(line: str) -> bool {
+    moss.first_non_ws_col(line) >= line.len()
+}
+
+/// Returns `n` ASCII space characters.
+pub fn make_spaces(n: u64) -> str {
+    if n == 0u64 { return "" }
+    let s = std.text.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        s.push(" ")
+        i += 1u64
+    }
+    s
+}
+
+/// Extracts the basename from a path string.
+pub fn buf_basename(path: str) -> str {
+    if path.is_empty() { return "[No Name]" }
+    let n = path.len()
+    let last_slash: u64 = 0u64
+    let found = false
+    let i: u64 = 0u64
+    while i < n {
+        let b = path.byte(i)
+        if b == 47u8 || b == 92u8 {
+            last_slash = i + 1u64
+            found = true
+        }
+        i += 1u64
+    }
+    if found {
+        if last_slash >= n { return path.clone() }
+        moss.str_slice(path, last_slash, n)
+    } else {
+        path.clone()
+    }
+}
+
+/// Returns lowercase language hint from file path extension.
+pub fn detect_lang_hint(path: str) -> str {
+    let p = std.text.lower(path)
+    if p.ends_with(".blood") { return "blood" }
+    if p.ends_with(".rs") { return "rust" }
+    if p.ends_with(".py") { return "python" }
+    if p.ends_with(".ts") || p.ends_with(".tsx") || p.ends_with(".mts") || p.ends_with(".cts") { return "typescript" }
+    if p.ends_with(".js") || p.ends_with(".jsx") || p.ends_with(".mjs") || p.ends_with(".cjs") { return "javascript" }
+    if p.ends_with(".json") || p.ends_with(".jsonc") { return "json" }
+    if p.ends_with(".toml") { return "toml" }
+    if p.ends_with(".yaml") || p.ends_with(".yml") { return "yaml" }
+    if p.ends_with(".md") || p.ends_with(".markdown") { return "markdown" }
+    if p.ends_with(".c") || p.ends_with(".h") { return "c" }
+    if p.ends_with(".cpp") || p.ends_with(".cc") || p.ends_with(".cxx") || p.ends_with(".hpp") { return "cpp" }
+    if p.ends_with(".zig") { return "zig" }
+    if p.ends_with(".go") { return "go" }
+    if p.ends_with(".lua") { return "lua" }
+    if p.ends_with(".sh") || p.ends_with(".zsh") || p.ends_with(".bash") { return "shell" }
+    if p.ends_with(".html") || p.ends_with(".htm") { return "html" }
+    if p.ends_with(".css") { return "css" }
+    if p.ends_with(".vim") { return "vim" }
+    if p.ends_with(".sql") { return "sql" }
+    if p.ends_with(".elyx") { return "elyx" }
+    "text"
+}
+
+/// Returns the single-line comment prefix for `path` (e.g. `"// "` for Blood).
+pub fn comment_prefix(path: str) -> str {
+    let p = std.text.lower(path)
+    if p.ends_with(".blood") { return "// " }
+    if p.ends_with(".py") || p.ends_with(".sh") || p.ends_with(".zsh") || p.ends_with(".bash")
+        || p.ends_with(".toml") || p.ends_with(".yaml") || p.ends_with(".yml")
+        || p.ends_with(".rb") || p.ends_with(".conf") || p.ends_with(".ini")
+        || p.ends_with("makefile") || p.ends_with(".mk") {
+        return "# "
+    }
+    if p.ends_with(".lua") || p.ends_with(".sql") || p.ends_with(".hs") {
+        return "-- "
+    }
+    if p.ends_with(".vim") {
+        return "\" "
+    }
+    "// "
+}
+
+/// Strips a trailing `// ...` comment outside string literals from a single line.
+fn strip_line_comment(line: str) -> str {
+    let n = line.len()
+    let i: u64 = 0u64
+    let in_str = false
+    let escaped = false
+    while i < n {
+        let b = line.byte(i)
+        if in_str {
+            if escaped {
+                escaped = false
+            } else if b == 92u8 {
+                escaped = true
+            } else if b == 34u8 {
+                in_str = false
+            }
+        } else {
+            if b == 34u8 {
+                in_str = true
+            } else if b == 47u8 && i + 1u64 < n && line.byte(i + 1u64) == 47u8 {
+                return moss.str_slice(line, 0u64, i)
+            }
+        }
+        i += 1u64
+    }
+    line.clone()
+}
+
+/// Computes auto-indentation whitespace for a newly opened line after `line`,
+/// matching `docs/design-spec.md` §1.7.
+pub fn auto_indent_for_newline(line: str, tab_width: u64, is_blood: bool) -> str {
+    let tw = if tab_width == 0u64 { 2u64 } else { tab_width }
+    let base_indent = moss.line_leading_cols(line, tw)
+    let stripped = if is_blood {
+        moss.strip_line_comment(line)
+    } else {
+        moss.strip_line_comment(line)
+    }
+    let trimmed = std.text.trim_end(stripped)
+    let n = trimmed.len()
+    let start: u64 = moss.first_non_ws_col(trimmed)
+    // Skip leading closing delimiters already dedented on `line`.
+    while start < n {
+        let b = trimmed.byte(start)
+        if b == 125u8 || b == 93u8 || b == 41u8 {
+            start += 1u64
+        } else {
+            break
+        }
+    }
+    // Count net open delimiters outside double-quoted strings.
+    let delta: i64 = 0i64
+    let in_str = false
+    let escaped = false
+    let i: u64 = start
+    while i < n {
+        let b = trimmed.byte(i)
+        if in_str {
+            if escaped {
+                escaped = false
+            } else if b == 92u8 {
+                escaped = true
+            } else if b == 34u8 {
+                in_str = false
+            }
+        } else {
+            if b == 34u8 {
+                in_str = true
+            } else if b == 123u8 || b == 40u8 || b == 91u8 {
+                delta += 1i64
+            } else if b == 125u8 || b == 41u8 || b == 93u8 {
+                delta -= 1i64
+            }
+        }
+        i += 1u64
+    }
+    let add = if delta > 0i64 { delta.to_u64() * tw } else { 0u64 }
+    moss.make_spaces(base_indent + add)
+}
+
+/// Computes the adjusted indentation level when a closing delimiter (`}`, `)`, `]`)
+/// is typed as the first non-whitespace character on `cur_line` after `prev_line`.
+pub fn electric_dedent_spaces(prev_line: str, cur_line: str, tab_width: u64, is_blood: bool) -> str {
+    let tw = if tab_width == 0u64 { 2u64 } else { tab_width }
+    let base_s = moss.auto_indent_for_newline(prev_line, tw, is_blood)
+    let base = base_s.len()
+    let fnw = moss.first_non_ws_col(cur_line)
+    let n = cur_line.len()
+    let closes: u64 = 0u64
+    let i: u64 = fnw
+    while i < n {
+        let b = cur_line.byte(i)
+        if b == 125u8 || b == 93u8 || b == 41u8 {
+            closes += 1u64
+            i += 1u64
+        } else {
+            break
+        }
+    }
+    let dec = closes * tw
+    let target = if base >= dec { base - dec } else { 0u64 }
+    moss.make_spaces(target)
+}
+
+/// Splits `text` on `\n` (stripping a single trailing `\r` before `\n`), always returning >= 1 line.
+pub fn split_lines_preserve_empty(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = text.len()
+    if n == 0u64 {
+        out.push("")
+        return out
+    }
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        if text.byte(i) == 10u8 {
+            let end = if i > start && text.byte(i - 1u64) == 13u8 { i - 1u64 } else { i }
+            out.push(moss.str_slice(text, start, end))
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    let end = if n > start && text.byte(n - 1u64) == 13u8 { n - 1u64 } else { n }
+    out.push(moss.str_slice(text, start, end))
+    out
+}
+
+/// Compares two positions (`-1` if `a < b`, `0` if equal, `1` if `a > b`).
+pub fn pos_cmp(a: moss.Pos, b: moss.Pos) -> i64 {
+    if a.line < b.line { return -1i64 }
+    if a.line > b.line { return 1i64 }
+    if a.col < b.col { return -1i64 }
+    if a.col > b.col { return 1i64 }
+    0i64
+}
+
+/// Returns a range with `start <= end`.
+pub fn normalize_range(r: moss.Range) -> moss.Range {
+    if moss.pos_cmp(r.start, r.end) <= 0i64 {
+        r
+    } else {
+        moss.Range.new(r.end, r.start)
+    }
+}
+
+/// Clones a `Vec<str>`.
+fn clone_lines(lines: Vec<str>) -> Vec<str> {
+    let n = lines.len()
+    let out = Vec.with_capacity<str>(n)
+    for i in 0u64..n {
+        let s = lines.get_cloned(i) ?? ""
+        out.push(s)
+    }
+    out
+}
+
+// ============================================================================
+// Undo Entry & Buffer
+// ============================================================================
+
+const MAX_UNDO_ENTRIES: u64 = 500u64
+
+pub struct UndoEntry {
+    pub lines: Vec<str> = []
+    pub cursor: moss.Pos = moss.Pos {}
+    pub dirty: bool = false
+}
+
+fn clone_undo_entry(lines: Vec<str>, cursor: moss.Pos, dirty: bool) -> moss.UndoEntry {
+    moss.UndoEntry {
+        lines: moss.clone_lines(lines)
+        cursor
+        dirty
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct ExtraCursor {
+    pub pos: moss.Pos = moss.Pos {}
+    pub anchor: Option<moss.Pos> = .None
+}
+
+/// Line-backed UTF-8 document buffer with undo/redo grouping and editor helpers.
+pub struct Buffer {
+    pub lines: Vec<str> = [""]
+    pub path: str = ""
+    pub title: str = "[No Name]"
+    pub dirty: bool = false
+    pub line_ending: str = "\n"
+    pub lang_hint: str = "text"
+    pub indent_width: Option<u64> = .None
+    pub expand_tab: Option<bool> = .None
+    pub insert_final_newline: Option<bool> = .None
+    pub trim_trailing_ws: Option<bool> = .None
+    pub undo_stack: Vec<moss.UndoEntry> = []
+    pub redo_stack: Vec<moss.UndoEntry> = []
+    pub edit_version: u64 = 0u64
+    pub diagnostics: Vec<moss.Diagnostic> = []
+    pub cursor: moss.Pos = moss.Pos {}
+    pub extra_cursors: Vec<moss.ExtraCursor> = []
+    pub preferred_col: u64 = 0u64
+    pub selection_anchor: Option<moss.Pos> = .None
+    pub undo_group_depth: u64 = 0u64
+    pub undo_group_saved: bool = false
+}
+
+/// Creates a new empty buffer containing a single empty line.
+pub fn Buffer.new_empty() -> moss.Buffer {
+    let lines: Vec<str> = []
+    lines.push("")
+    moss.Buffer {
+        lines
+        path: ""
+        title: "[No Name]"
+        dirty: false
+        line_ending: "\n"
+        lang_hint: "text"
+        undo_stack: []
+        redo_stack: []
+        edit_version: 0u64
+        diagnostics: []
+        cursor: moss.Pos.zero()
+        preferred_col: 0u64
+        selection_anchor: .None
+        undo_group_depth: 0u64
+        undo_group_saved: false
+    }
+}
+
+/// Creates a buffer populated from `text` and metadata derived from `path`.
+pub fn Buffer.from_text(path: str, text: str) -> moss.Buffer {
+    let line_ending = if text.contains("\r\n") { "\r\n" } else { "\n" }
+    let lines = moss.split_lines_preserve_empty(text)
+    let title = moss.buf_basename(path)
+    let lang_hint = moss.detect_lang_hint(path)
+    moss.Buffer {
+        lines
+        path: path.clone()
+        title
+        dirty: false
+        line_ending
+        lang_hint
+        indent_width: .None
+        expand_tab: .None
+        insert_final_newline: .None
+        trim_trailing_ws: .None
+        undo_stack: []
+        redo_stack: []
+        edit_version: 0u64
+        diagnostics: []
+        cursor: moss.Pos.zero()
+        preferred_col: 0u64
+        selection_anchor: .None
+        undo_group_depth: 0u64
+        undo_group_saved: false
+    }
+}
+
+/// Resolves effective `(tab_width, expand_tab)` for `b` falling back to config defaults.
+pub fn Buffer.effective_indent(b: moss.Buffer, default_tw: u64, blood_tw: u64, default_expand: bool) -> (u64, bool) {
+    let fallback_tw = if b.lang_hint == "blood" { blood_tw } else { default_tw }
+    let tw = b.indent_width ?? fallback_tw
+    let safe_tw = if tw == 0u64 { 2u64 } else { tw }
+    let exp = b.expand_tab ?? default_expand
+    (safe_tw, exp)
+}
+
+/// Overrides the buffer's line ending (`"\n"` for LF, `"\r\n"` for CRLF). Returns true if changed.
+pub fn Buffer.set_line_ending(mut b: moss.Buffer, raw: str) -> bool {
+    let k = std.text.ascii_lower_str(raw.trim())
+    let target = if k == "crlf" || k == "dos" || raw == "\r\n" { "\r\n" } else { "\n" }
+    if b.line_ending == target { return false }
+    b.line_ending = target
+    b.dirty = true
+    b.edit_version += 1u64
+    true
+}
+
+/// Overrides the buffer's indentation mode and width without rewriting existing lines.
+pub fn Buffer.set_indent(mut b: moss.Buffer, expand_tab: bool, width: u64) {
+    let w = if width == 0u64 { 2u64 } else if width > 16u64 { 16u64 } else { width }
+    b.expand_tab = .Some(expand_tab)
+    b.indent_width = .Some(w)
+}
+
+/// Overrides the buffer's language hint and bumps `edit_version` so syntax caches re-lex.
+pub fn Buffer.set_lang_hint(mut b: moss.Buffer, hint: str) {
+    b.lang_hint = hint.clone()
+    b.edit_version += 1u64
+}
+
+/// Converts leading tabs on all lines into spaces using tab stops of `width`.
+/// Also sets `expand_tab = true` and `indent_width = width`. Returns modified line count.
+pub fn Buffer.convert_indent_to_spaces(mut b: moss.Buffer, width: u64) -> u64 {
+    let w = if width == 0u64 { 4u64 } else if width > 16u64 { 16u64 } else { width }
+    let changed: u64 = 0u64
+    let lc = b.line_count()
+    let has_change = false
+    for li in 0u64..lc {
+        let s = b.line(li)
+        let fnw = moss.first_non_ws_col(s)
+        let has_tab = false
+        for j in 0u64..fnw {
+            if s.byte(j) == 9u8 { has_tab = true; break }
+        }
+        if has_tab { has_change = true; break }
+    }
+    b.expand_tab = .Some(true)
+    b.indent_width = .Some(w)
+    if !has_change { return 0u64 }
+
+    b.begin_undo_group()
+    b.record_undo()
+    for li in 0u64..lc {
+        let s = b.line(li)
+        let fnw = moss.first_non_ws_col(s)
+        let col: u64 = 0u64
+        let has_tab = false
+        for j in 0u64..fnw {
+            if s.byte(j) == 9u8 {
+                has_tab = true
+                col += w - (col % w)
+            } else {
+                col += 1u64
+            }
+        }
+        if has_tab {
+            let updated = moss.make_spaces(col)
+            updated.push(moss.str_slice(s, fnw, s.len()))
+            b.set_line_raw(li, updated)
+            changed += 1u64
+        }
+    }
+    if changed > 0u64 {
+        b.dirty = true
+        b.edit_version += 1u64
+    }
+    b.end_undo_group()
+    changed
+}
+
+/// Converts leading space runs of `width` on all lines into `\t` characters (preserving remainders).
+/// Also sets `expand_tab = false` and `indent_width = width`. Returns modified line count.
+pub fn Buffer.convert_indent_to_tabs(mut b: moss.Buffer, width: u64) -> u64 {
+    let w = if width == 0u64 { 4u64 } else if width > 16u64 { 16u64 } else { width }
+    let changed: u64 = 0u64
+    let lc = b.line_count()
+    let has_change = false
+    for li in 0u64..lc {
+        let s = b.line(li)
+        let fnw = moss.first_non_ws_col(s)
+        if fnw >= w {
+            let col: u64 = 0u64
+            for j in 0u64..fnw {
+                if s.byte(j) == 9u8 { col += w - (col % w) } else { col += 1u64 }
+            }
+            if col >= w {
+                let desired_tabs = col / w
+                let existing_tabs: u64 = 0u64
+                for j in 0u64..fnw {
+                    if s.byte(j) == 9u8 { existing_tabs += 1u64 } else { break }
+                }
+                if existing_tabs != desired_tabs || (fnw > desired_tabs && col % w == 0u64) {
+                    has_change = true
+                    break
+                }
+            }
+        }
+    }
+    b.expand_tab = .Some(false)
+    b.indent_width = .Some(w)
+    if !has_change { return 0u64 }
+
+    b.begin_undo_group()
+    b.record_undo()
+    for li in 0u64..lc {
+        let s = b.line(li)
+        let fnw = moss.first_non_ws_col(s)
+        if fnw == 0u64 { continue }
+        let col: u64 = 0u64
+        for j in 0u64..fnw {
+            if s.byte(j) == 9u8 {
+                col += w - (col % w)
+            } else {
+                col += 1u64
+            }
+        }
+        let n_tabs = col / w
+        let rem = col % w
+        let lead = std.text.with_capacity(n_tabs + rem)
+        for _ in 0u64..n_tabs { lead.push("\t") }
+        for _ in 0u64..rem { lead.push(" ") }
+        let orig_lead = moss.str_slice(s, 0u64, fnw)
+        if lead != orig_lead {
+            lead.push(moss.str_slice(s, fnw, s.len()))
+            b.set_line_raw(li, lead)
+            changed += 1u64
+        }
+    }
+    if changed > 0u64 {
+        b.dirty = true
+        b.edit_version += 1u64
+    }
+    b.end_undo_group()
+    changed
+}
+
+/// Ensures the invariant `lines.len() >= 1` holds.
+fn Buffer.ensure_non_empty(mut b: moss.Buffer) {
+    if b.lines.len() == 0u64 {
+        b.lines.push("")
+    }
+}
+
+/// Returns the number of lines in the buffer (always >= 1).
+pub fn Buffer.line_count(b: moss.Buffer) -> u64 {
+    let n = b.lines.len()
+    if n == 0u64 { 1u64 } else { n }
+}
+
+/// Returns the text of line `i` without newline characters, or `""` if out of bounds.
+pub fn Buffer.line(b: moss.Buffer, i: u64) -> str {
+    b.lines.get_cloned(i) ?? ""
+}
+
+/// Replaces line `i` safely if `i < line_count`.
+fn Buffer.set_line_raw(mut b: moss.Buffer, i: u64, text: str) {
+    if i < b.lines.len() {
+        let _ = try { b.lines.set(i, text.clone())? } catch { _ => () }
+    }
+}
+
+/// Serializes the buffer contents using `b.line_ending`.
+pub fn Buffer.to_text(b: moss.Buffer) -> str {
+    let n = b.lines.len()
+    if n == 0u64 { return "" }
+    let out = std.text.with_capacity(n * 32u64)
+    for i in 0u64..n {
+        if i > 0u64 {
+            out.push(b.line_ending)
+        }
+        out.push(b.lines.get_cloned(i) ?? "")
+    }
+    out
+}
+
+/// Returns the total active cursor count (primary + extra cursors).
+pub fn Buffer.cursor_count(b: moss.Buffer) -> u64 {
+    1u64 + b.extra_cursors.len()
+}
+
+/// Clears all extra cursors, collapsing back to the single primary cursor.
+pub fn Buffer.clear_extra_cursors(mut b: moss.Buffer) {
+    b.extra_cursors.clear()
+}
+
+/// Adds or removes an extra cursor at `pos` (Option+Click).
+pub fn Buffer.toggle_extra_cursor(mut b: moss.Buffer, raw_pos: moss.Pos) {
+    let p = b.clamp_pos(raw_pos)
+    if p == b.cursor {
+        if b.extra_cursors.len() > 0u64 {
+            let last = b.extra_cursors.pop() catch { _ => return }
+            b.cursor = last.pos
+            b.selection_anchor = last.anchor
+        }
+        return
+    }
+    let next: Vec<moss.ExtraCursor> = []
+    let removed = false
+    for i in 0u64..b.extra_cursors.len() {
+        let ec = b.extra_cursors[i]
+        if ec.pos == p {
+            removed = true
+            continue
+        }
+        next.push(ec)
+    }
+    if removed {
+        b.extra_cursors = move next
+    } else {
+        next.push(moss.ExtraCursor { pos: p, anchor: .None })
+        b.extra_cursors = move next
+    }
+}
+
+/// Computes standard macOS word-left destination from `raw_pos` (skips whitespace, then word/punct run).
+pub fn Buffer.word_left_pos(b: moss.Buffer, raw_pos: moss.Pos) -> moss.Pos {
+    let p = b.clamp_pos(raw_pos)
+    if p.col == 0u64 {
+        if p.line == 0u64 { return moss.Pos.zero() }
+        let pl = p.line - 1u64
+        return moss.Pos.new(pl, b.line(pl).len())
+    }
+    let s = b.line(p.line)
+    let c = p.col
+    while c > 0u64 {
+        let prev = moss.prev_char_col(s, c)
+        if moss.is_ws_at(s, prev) { c = prev } else { break }
+    }
+    if c == 0u64 { return moss.Pos.new(p.line, 0u64) }
+    let target_is_word = moss.is_word_char_at(s, moss.prev_char_col(s, c))
+    while c > 0u64 {
+        let prev = moss.prev_char_col(s, c)
+        if moss.is_ws_at(s, prev) { break }
+        if moss.is_word_char_at(s, prev) != target_is_word { break }
+        c = prev
+    }
+    moss.Pos.new(p.line, c)
+}
+
+/// Computes standard macOS word-right destination from `raw_pos`.
+pub fn Buffer.word_right_pos(b: moss.Buffer, raw_pos: moss.Pos) -> moss.Pos {
+    let p = b.clamp_pos(raw_pos)
+    let s = b.line(p.line)
+    let n = s.len()
+    if p.col >= n {
+        if p.line + 1u64 < b.line_count() {
+            return moss.Pos.new(p.line + 1u64, 0u64)
+        }
+        return moss.Pos.new(p.line, n)
+    }
+    let c = p.col
+    let start_is_word = moss.is_word_char_at(s, c)
+    let start_is_ws = moss.is_ws_at(s, c)
+    if !start_is_ws {
+        while c < n {
+            if moss.is_ws_at(s, c) { break }
+            if moss.is_word_char_at(s, c) != start_is_word { break }
+            c = moss.next_char_col(s, c)
+        }
+    }
+    while c < n && moss.is_ws_at(s, c) {
+        c = moss.next_char_col(s, c)
+    }
+    moss.Pos.new(p.line, c)
+}
+
+/// Computes standard macOS paragraph-up destination (`Alt+Up` / `Shift+Alt+Up`).
+pub fn Buffer.para_up_pos(b: moss.Buffer, raw_pos: moss.Pos) -> moss.Pos {
+    let p = b.clamp_pos(raw_pos)
+    if p.line == 0u64 { return moss.Pos.zero() }
+    let li = p.line
+    // Skip any blank lines directly above.
+    while li > 0u64 && b.line(li - 1u64).trim().is_empty() {
+        li -= 1u64
+    }
+    if li == 0u64 { return moss.Pos.zero() }
+    // Move to the start of this paragraph block.
+    while li > 0u64 && !b.line(li - 1u64).trim().is_empty() {
+        li -= 1u64
+    }
+    moss.Pos.new(li, 0u64)
+}
+
+/// Computes standard macOS paragraph-down destination (`Alt+Down` / `Shift+Alt+Down`).
+pub fn Buffer.para_down_pos(b: moss.Buffer, raw_pos: moss.Pos) -> moss.Pos {
+    let p = b.clamp_pos(raw_pos)
+    let lc = b.line_count()
+    let last = if lc > 0u64 { lc - 1u64 } else { 0u64 }
+    if p.line >= last { return moss.Pos.new(last, b.line(last).len()) }
+    let li = p.line
+    // Skip blank lines starting from current line.
+    while li < last && b.line(li + 1u64).trim().is_empty() {
+        li += 1u64
+    }
+    if li >= last { return moss.Pos.new(last, b.line(last).len()) }
+    // Move to the end of the paragraph block.
+    while li < last && !b.line(li + 1u64).trim().is_empty() {
+        li += 1u64
+    }
+    moss.Pos.new(li, b.line(li).len())
+}
+
+priv fn Buffer.has_selection_at(b: moss.Buffer, rng: moss.Range) -> bool {
+    let nr = moss.normalize_range(rng)
+    if b.selection_anchor is .Some(anc) {
+        if moss.normalize_range(moss.Range.new(anc, b.cursor)) == nr { return true }
+    }
+    for i in 0u64..b.extra_cursors.len() {
+        let ec = b.extra_cursors[i]
+        if ec.anchor is .Some(ea) {
+            if moss.normalize_range(moss.Range.new(ea, ec.pos)) == nr { return true }
+        }
+    }
+    false
+}
+
+/// Adds a new extra cursor directly above (`down == false`) or below (`down == true`)
+/// the topmost/bottommost active cursor, preserving column when possible.
+pub fn Buffer.add_cursor_vertical(mut b: moss.Buffer, down: bool) -> bool {
+    let lc = b.line_count()
+    if lc <= 1u64 { return false }
+    let ref_pos = b.cursor
+    for i in 0u64..b.extra_cursors.len() {
+        let ep = b.extra_cursors[i].pos
+        if down {
+            if ep.line > ref_pos.line { ref_pos = ep }
+        } else {
+            if ep.line < ref_pos.line { ref_pos = ep }
+        }
+    }
+    let next_line = if down {
+        if ref_pos.line + 1u64 >= lc { return false }
+        ref_pos.line + 1u64
+    } else {
+        if ref_pos.line == 0u64 { return false }
+        ref_pos.line - 1u64
+    }
+    let col = b.preferred_col
+    let target = b.clamp_pos(moss.Pos.new(next_line, col))
+    if target == b.cursor { return false }
+    for i in 0u64..b.extra_cursors.len() {
+        if b.extra_cursors[i].pos == target { return false }
+    }
+    b.extra_cursors.push(moss.ExtraCursor { pos: target, anchor: .None })
+    true
+}
+
+/// Cmd+D: selects word under primary cursor if unselected (including when sitting right after a word),
+/// otherwise adds the next matching occurrence as an extra cursor.
+pub fn Buffer.add_next_occurrence_cursor(mut b: moss.Buffer) -> bool {
+    let has_sel = match b.selection_anchor {
+        .Some(anc) => anc != b.cursor
+        .None => false
+    }
+    if !has_sel {
+        let (wr, txt) = b.word_under_cursor(b.cursor)
+        if txt.is_empty() && b.cursor.col > 0u64 {
+            let s = b.line(b.cursor.line)
+            let prev_c = moss.prev_char_col(s, moss.clamp_char_col(s, b.cursor.col))
+            let (pwr, ptxt) = b.word_under_cursor(moss.Pos.new(b.cursor.line, prev_c))
+            wr = pwr
+            txt = ptxt
+        }
+        if txt.is_empty() { return false }
+        b.selection_anchor = .Some(wr.start)
+        b.cursor = wr.end
+        b.preferred_col = wr.end.col
+        return true
+    }
+    let .Some(anc) = b.selection_anchor else { return false }
+    let prim_rng = moss.normalize_range(moss.Range.new(anc, b.cursor))
+    let needle = b.slice_range(prim_rng)
+    if needle.is_empty() { return false }
+
+    let search_from = prim_rng.end
+    for i in 0u64..b.extra_cursors.len() {
+        let ec = b.extra_cursors[i]
+        let end_p = match ec.anchor {
+            .Some(ea) => moss.normalize_range(moss.Range.new(ea, ec.pos)).end
+            .None => ec.pos
+        }
+        if moss.pos_cmp(end_p, search_from) > 0i64 {
+            search_from = end_p
+        }
+    }
+    let cur_from = search_from
+    let max_tries = b.extra_cursors.len() + 4u64
+    for _ in 0u64..max_tries {
+        let .Some(found) = b.find_forward(needle, cur_from, false) else { return false }
+        if !b.has_selection_at(found) {
+            b.extra_cursors.push(moss.ExtraCursor { pos: found.end, anchor: .Some(found.start) })
+            return true
+        }
+        cur_from = found.end
+    }
+    false
+}
+
+/// Clamps `p` to a valid insert-mode position on a UTF-8 character boundary.
+pub fn Buffer.clamp_pos(b: moss.Buffer, p: moss.Pos) -> moss.Pos {
+    let lc = b.line_count()
+    let line = if p.line >= lc { lc - 1u64 } else { p.line }
+    let s = b.line(line)
+    let col = moss.clamp_char_col(s, p.col)
+    moss.Pos.new(line, col)
+}
+
+/// Returns the maximum valid Normal-mode column on `line_idx` (start of last UTF-8 char, or `0`).
+pub fn Buffer.normal_max_col(b: moss.Buffer, line_idx: u64) -> u64 {
+    let s = b.line(line_idx)
+    if s.len() == 0u64 { return 0u64 }
+    moss.prev_char_col(s, s.len())
+}
+
+/// Clamps `p` to a valid Normal-mode cursor position (strictly inside last char on non-empty line).
+pub fn Buffer.clamp_normal_pos(b: moss.Buffer, p: moss.Pos) -> moss.Pos {
+    let lc = b.line_count()
+    let line = if p.line >= lc { lc - 1u64 } else { p.line }
+    let s = b.line(line)
+    if s.len() == 0u64 { return moss.Pos.new(line, 0u64) }
+    let max_c = moss.prev_char_col(s, s.len())
+    let col = moss.clamp_char_col(s, p.col)
+    let final_c = if col > max_c { max_c } else { col }
+    moss.Pos.new(line, final_c)
+}
+
+/// Returns true if the buffer contains only a single empty line.
+pub fn Buffer.is_empty(b: moss.Buffer) -> bool {
+    b.line_count() == 1u64 && b.line(0u64).len() == 0u64
+}
+
+// ============================================================================
+// Undo / Redo Grouping
+// ============================================================================
+
+/// Begins an undo group; nested calls coalesce into a single undo entry.
+pub fn Buffer.begin_undo_group(mut b: moss.Buffer) {
+    if b.undo_group_depth == 0u64 {
+        b.undo_group_saved = false
+    }
+    b.undo_group_depth += 1u64
+}
+
+/// Ends an undo group.
+pub fn Buffer.end_undo_group(mut b: moss.Buffer) {
+    if b.undo_group_depth > 0u64 {
+        b.undo_group_depth -= 1u64
+    }
+    if b.undo_group_depth == 0u64 {
+        b.undo_group_saved = false
+    }
+}
+
+/// Captures an undo snapshot before mutating `b` (once per outermost undo group).
+fn Buffer.record_undo(mut b: moss.Buffer) {
+    if b.undo_group_depth > 0u64 && b.undo_group_saved {
+        return
+    }
+    if b.undo_stack.len() >= MAX_UNDO_ENTRIES {
+        let _ = try { b.undo_stack.remove(0u64)? } catch { _ => moss.UndoEntry {} }
+    }
+    let entry = moss.clone_undo_entry(b.lines, b.cursor, b.dirty)
+    b.undo_stack.push(entry)
+    b.redo_stack.clear()
+    if b.undo_group_depth > 0u64 {
+        b.undo_group_saved = true
+    }
+}
+
+/// Undoes the most recent edit group and returns the restored cursor position.
+pub fn Buffer.undo(mut b: moss.Buffer) -> Option<moss.Pos> {
+    if b.undo_stack.len() == 0u64 { return .None }
+    let cur = moss.clone_undo_entry(b.lines, b.cursor, b.dirty)
+    b.redo_stack.push(cur)
+    let entry = try { b.undo_stack.pop()? } catch { _ => return .None }
+    b.lines = entry.lines
+    b.ensure_non_empty()
+    b.cursor = b.clamp_pos(entry.cursor)
+    b.preferred_col = b.cursor.col
+    b.dirty = entry.dirty
+    b.edit_version += 1u64
+    .Some(b.cursor)
+}
+
+/// Redoes the most recently undone edit group and returns the restored cursor position.
+pub fn Buffer.redo(mut b: moss.Buffer) -> Option<moss.Pos> {
+    if b.redo_stack.len() == 0u64 { return .None }
+    let cur = moss.clone_undo_entry(b.lines, b.cursor, b.dirty)
+    b.undo_stack.push(cur)
+    let entry = try { b.redo_stack.pop()? } catch { _ => return .None }
+    b.lines = entry.lines
+    b.ensure_non_empty()
+    b.cursor = b.clamp_pos(entry.cursor)
+    b.preferred_col = b.cursor.col
+    b.dirty = entry.dirty
+    b.edit_version += 1u64
+    .Some(b.cursor)
+}
+
+// ============================================================================
+// Core Text Mutations & Slicing
+// ============================================================================
+
+/// Returns the text within `range` (normalized and clamped), joining lines with `\n`.
+pub fn Buffer.slice_range(b: moss.Buffer, range: moss.Range) -> str {
+    let nr = moss.normalize_range(range)
+    let s = b.clamp_pos(nr.start)
+    let e = b.clamp_pos(nr.end)
+    if moss.pos_cmp(s, e) >= 0i64 { return "" }
+    if s.line == e.line {
+        return moss.str_slice(b.line(s.line), s.col, e.col)
+    }
+    let out = std.text.with_capacity(64u64)
+    let first = b.line(s.line)
+    out.push(moss.str_slice(first, s.col, first.len()))
+    let li: u64 = s.line + 1u64
+    while li < e.line {
+        out.push("\n")
+        out.push(b.line(li))
+        li += 1u64
+    }
+    out.push("\n")
+    let last = b.line(e.line)
+    out.push(moss.str_slice(last, 0u64, e.col))
+    out
+}
+
+/// Inserts `text` at `pos` (clamped) and returns the position immediately after inserted text.
+pub fn Buffer.insert_text(mut b: moss.Buffer, pos: moss.Pos, text: str) -> moss.Pos {
+    b.ensure_non_empty()
+    let p = b.clamp_pos(pos)
+    if text.len() == 0u64 { return p }
+    b.record_undo()
+    let cur_line = b.line(p.line)
+    let before = moss.str_slice(cur_line, 0u64, p.col)
+    let after = moss.str_slice(cur_line, p.col, cur_line.len())
+    let parts = moss.split_lines_preserve_empty(text)
+    let k = parts.len()
+    let end_pos = if k == 1u64 {
+        let mid = parts.get_cloned(0u64) ?? ""
+        let combined = before
+        combined.push(mid)
+        let new_col = combined.len()
+        combined.push(after)
+        b.set_line_raw(p.line, combined)
+        moss.Pos.new(p.line, new_col)
+    } else {
+        let first_mid = parts.get_cloned(0u64) ?? ""
+        let first_line = before
+        first_line.push(first_mid)
+        b.set_line_raw(p.line, first_line)
+
+        let i: u64 = 1u64
+        while i + 1u64 < k {
+            let mid = parts.get_cloned(i) ?? ""
+            let _ = try { b.lines.insert(p.line + i, mid)? } catch { _ => () }
+            i += 1u64
+        }
+
+        let last_mid = parts.get_cloned(k - 1u64) ?? ""
+        let new_col = last_mid.len()
+        let last_line = last_mid
+        last_line.push(after)
+        let _ = try { b.lines.insert(p.line + k - 1u64, last_line)? } catch { _ => () }
+        moss.Pos.new(p.line + k - 1u64, new_col)
+    }
+    b.dirty = true
+    b.edit_version += 1u64
+    b.cursor = end_pos
+    b.preferred_col = end_pos.col
+    end_pos
+}
+
+/// Deletes text within `range` (normalized and clamped) and returns the deleted text.
+pub fn Buffer.delete_range(mut b: moss.Buffer, range: moss.Range) -> str {
+    b.ensure_non_empty()
+    let nr = moss.normalize_range(range)
+    let s = b.clamp_pos(nr.start)
+    let e = b.clamp_pos(nr.end)
+    if moss.pos_cmp(s, e) >= 0i64 { return "" }
+    let deleted = b.slice_range(moss.Range.new(s, e))
+    b.record_undo()
+    let start_line = b.line(s.line)
+    let end_line = b.line(e.line)
+    let joined = moss.str_slice(start_line, 0u64, s.col)
+    joined.push(moss.str_slice(end_line, e.col, end_line.len()))
+    b.set_line_raw(s.line, joined)
+    if e.line > s.line {
+        let count = e.line - s.line
+        let r: u64 = 0u64
+        while r < count {
+            let _ = try { b.lines.remove(s.line + 1u64)? } catch { _ => "" }
+            r += 1u64
+        }
+    }
+    b.ensure_non_empty()
+    b.dirty = true
+    b.edit_version += 1u64
+    b.cursor = b.clamp_pos(s)
+    b.preferred_col = b.cursor.col
+    deleted
+}
+
+/// Replaces `range` with `text` in a single undo group and returns the end position.
+pub fn Buffer.replace_range(mut b: moss.Buffer, range: moss.Range, text: str) -> moss.Pos {
+    let nr = moss.normalize_range(range)
+    let s = b.clamp_pos(nr.start)
+    let e = b.clamp_pos(nr.end)
+    if moss.pos_cmp(s, e) >= 0i64 && text.len() == 0u64 { return s }
+    b.begin_undo_group()
+    let _ = b.delete_range(moss.Range.new(s, e))
+    let end_pos = b.insert_text(s, text)
+    b.end_undo_group()
+    end_pos
+}
+
+// ============================================================================
+// Search
+// ============================================================================
+
+/// Finds the next occurrence of `pat` starting at or after `from`, wrapping around.
+/// When `smart_case` is true, search is case-sensitive iff `pat` contains ASCII uppercase.
+pub fn Buffer.find_forward(b: moss.Buffer, pat: str, from: moss.Pos, smart_case: bool) -> Option<moss.Range> {
+    if pat.len() == 0u64 { return .None }
+    let case_sens = !smart_case || moss.has_uppercase(pat)
+    let lc = b.line_count()
+    let start = b.clamp_pos(from)
+    let pn = pat.len()
+    // First pass: start.line..lc
+    let li: u64 = start.line
+    while li < lc {
+        let s = b.line(li)
+        let n = s.len()
+        if pn <= n {
+            let col0 = if li == start.line { start.col } else { 0u64 }
+            let last = n - pn
+            let ci: u64 = col0
+            while ci <= last {
+                if moss.matches_pat_at(s, ci, pat, case_sens) {
+                    return .Some(moss.Range.new(moss.Pos.new(li, ci), moss.Pos.new(li, ci + pn)))
+                }
+                ci += 1u64
+            }
+        }
+        li += 1u64
+    }
+    // Second pass (wrap): 0..=start.line
+    let li2: u64 = 0u64
+    while li2 <= start.line {
+        let s = b.line(li2)
+        let n = s.len()
+        if pn <= n {
+            let last = n - pn
+            let limit = if li2 == start.line {
+                if start.col == 0u64 { 0u64 } else { std.num.min(last, start.col - 1u64) }
+            } else {
+                last
+            }
+            if li2 == start.line && start.col == 0u64 {
+                break
+            }
+            let ci: u64 = 0u64
+            while ci <= limit {
+                if moss.matches_pat_at(s, ci, pat, case_sens) {
+                    return .Some(moss.Range.new(moss.Pos.new(li2, ci), moss.Pos.new(li2, ci + pn)))
+                }
+                ci += 1u64
+            }
+        }
+        li2 += 1u64
+    }
+    .None
+}
+
+/// Finds the previous occurrence of `pat` strictly before or at `from`, wrapping around.
+pub fn Buffer.find_backward(b: moss.Buffer, pat: str, from: moss.Pos, smart_case: bool) -> Option<moss.Range> {
+    if pat.len() == 0u64 { return .None }
+    let case_sens = !smart_case || moss.has_uppercase(pat)
+    let lc = b.line_count()
+    let start = b.clamp_pos(from)
+    let pn = pat.len()
+    // First pass: start.line down to 0
+    let li_plus: u64 = start.line + 1u64
+    while li_plus > 0u64 {
+        li_plus -= 1u64
+        let s = b.line(li_plus)
+        let n = s.len()
+        if pn <= n {
+            let last = n - pn
+            let ci_plus: u64 = if li_plus == start.line {
+                std.num.min(last, start.col) + 1u64
+            } else {
+                last + 1u64
+            }
+            while ci_plus > 0u64 {
+                ci_plus -= 1u64
+                if moss.matches_pat_at(s, ci_plus, pat, case_sens) {
+                    return .Some(moss.Range.new(moss.Pos.new(li_plus, ci_plus), moss.Pos.new(li_plus, ci_plus + pn)))
+                }
+            }
+        }
+    }
+    // Second pass (wrap): lc-1 down to start.line
+    let li2_plus: u64 = lc
+    while li2_plus > start.line {
+        li2_plus -= 1u64
+        let s = b.line(li2_plus)
+        let n = s.len()
+        if pn <= n {
+            let last = n - pn
+            let min_c = if li2_plus == start.line { start.col + 1u64 } else { 0u64 }
+            if min_c <= last {
+                let ci_plus: u64 = last + 1u64
+                while ci_plus > min_c {
+                    ci_plus -= 1u64
+                    if moss.matches_pat_at(s, ci_plus, pat, case_sens) {
+                        return .Some(moss.Range.new(moss.Pos.new(li2_plus, ci_plus), moss.Pos.new(li2_plus, ci_plus + pn)))
+                    }
+                }
+            }
+        }
+    }
+    .None
+}
+
+/// Finds all occurrences of `pat` in the buffer (capped to `max_matches`).
+pub fn Buffer.find_all(b: moss.Buffer, pat: str, smart_case: bool, max_matches: u64) -> Vec<moss.Range> {
+    let out: Vec<moss.Range> = []
+    if pat.len() == 0u64 || max_matches == 0u64 { return out }
+    let case_sens = !smart_case || moss.has_uppercase(pat)
+    let lc = b.line_count()
+    let pn = pat.len()
+    for li in 0u64..lc {
+        let s = b.line(li)
+        let n = s.len()
+        if pn <= n {
+            let ci: u64 = 0u64
+            while ci + pn <= n {
+                if moss.matches_pat_at(s, ci, pat, case_sens) {
+                    out.push(moss.Range.new(moss.Pos.new(li, ci), moss.Pos.new(li, ci + pn)))
+                    if out.len() >= max_matches { return out }
+                    ci += pn
+                } else {
+                    ci += 1u64
+                }
+            }
+        }
+    }
+    out
+}
+
+// ============================================================================
+// Word Under Cursor & Bracket Matching
+// ============================================================================
+
+/// Returns `(range, text)` of the identifier word under `pos`, or empty if not on a word char.
+pub fn Buffer.word_under_cursor(b: moss.Buffer, pos: moss.Pos) -> (moss.Range, str) {
+    let p = b.clamp_pos(pos)
+    let s = b.line(p.line)
+    let n = s.len()
+    if n == 0u64 { return (moss.Range.empty(p), "") }
+    let col = if p.col >= n { moss.prev_char_col(s, n) } else { p.col }
+    if !moss.is_word_char_at(s, col) {
+        return (moss.Range.empty(p), "")
+    }
+    let start: u64 = col
+    while start > 0u64 {
+        let prev = moss.prev_char_col(s, start)
+        if moss.is_word_char_at(s, prev) {
+            start = prev
+        } else {
+            break
+        }
+    }
+    let end: u64 = moss.next_char_col(s, col)
+    while end < n {
+        if moss.is_word_char_at(s, end) {
+            end = moss.next_char_col(s, end)
+        } else {
+            break
+        }
+    }
+    let r = moss.Range.new(moss.Pos.new(p.line, start), moss.Pos.new(p.line, end))
+    (r, moss.str_slice(s, start, end))
+}
+
+fn pair_partner(b: u8) -> (u8, bool, bool) {
+    if b == 40u8 { return (41u8, true, true) }
+    if b == 41u8 { return (40u8, false, true) }
+    if b == 91u8 { return (93u8, true, true) }
+    if b == 93u8 { return (91u8, false, true) }
+    if b == 123u8 { return (125u8, true, true) }
+    if b == 125u8 { return (123u8, false, true) }
+    if b == 60u8 { return (62u8, true, true) }
+    if b == 62u8 { return (60u8, false, true) }
+    (0u8, true, false)
+}
+
+/// Finds the matching delimiter for `()[]{}` / `<>` at `pos` (or the next one on the same line).
+pub fn Buffer.matching_pair(b: moss.Buffer, pos: moss.Pos) -> Option<moss.Pos> {
+    let lc = b.line_count()
+    let p = b.clamp_pos(pos)
+    let cur_line = b.line(p.line)
+    let cur_len = cur_line.len()
+    if cur_len == 0u64 { return .None }
+    let start_col = p.col
+    let start_byte: u8 = if start_col < cur_len { cur_line.byte(start_col) } else { 0u8 }
+    let (_, _, is_delim0) = moss.pair_partner(start_byte)
+    if !is_delim0 {
+        // Scan forward on current line for the next delimiter (like Vim `%`).
+        let found = false
+        let ci: u64 = start_col
+        while ci < cur_len {
+            let cb = cur_line.byte(ci)
+            let (_, _, ok) = moss.pair_partner(cb)
+            if ok && cb != 60u8 && cb != 62u8 {
+                start_col = ci
+                start_byte = cb
+                found = true
+                break
+            }
+            ci += 1u64
+        }
+        if !found { return .None }
+    }
+    let (partner, forward, valid) = moss.pair_partner(start_byte)
+    if !valid { return .None }
+    if forward {
+        let depth: u64 = 0u64
+        let li: u64 = p.line
+        while li < lc {
+            let s = b.line(li)
+            let n = s.len()
+            let ci: u64 = if li == p.line { start_col } else { 0u64 }
+            while ci < n {
+                let cb = s.byte(ci)
+                if cb == start_byte {
+                    depth += 1u64
+                } else if cb == partner {
+                    if depth <= 1u64 {
+                        return .Some(moss.Pos.new(li, ci))
+                    }
+                    depth -= 1u64
+                }
+                ci += 1u64
+            }
+            li += 1u64
+        }
+    } else {
+        let depth: u64 = 0u64
+        let li_plus: u64 = p.line + 1u64
+        while li_plus > 0u64 {
+            li_plus -= 1u64
+            let s = b.line(li_plus)
+            let n = s.len()
+            let ci_plus: u64 = if li_plus == p.line { start_col + 1u64 } else { n }
+            while ci_plus > 0u64 {
+                ci_plus -= 1u64
+                let cb = s.byte(ci_plus)
+                if cb == start_byte {
+                    depth += 1u64
+                } else if cb == partner {
+                    if depth <= 1u64 {
+                        return .Some(moss.Pos.new(li_plus, ci_plus))
+                    }
+                    depth -= 1u64
+                }
+            }
+        }
+    }
+    .None
+}
+
+// ============================================================================
+// Line Comment Toggling
+// ============================================================================
+
+/// Toggles line comments across inclusive range `[start_line, end_line]` in a single undo group.
+pub fn Buffer.toggle_comment_lines(mut b: moss.Buffer, start_line: u64, end_line: u64) {
+    let lc = b.line_count()
+    let a = if start_line <= end_line { start_line } else { end_line }
+    let z_raw = if start_line <= end_line { end_line } else { start_line }
+    if a >= lc { return }
+    let z = if z_raw >= lc { lc - 1u64 } else { z_raw }
+
+    let prefix = moss.comment_prefix(b.path)
+    let prefix_trim = std.text.trim_end(prefix)
+
+    let has_non_blank = false
+    let all_commented = true
+    let min_indent: u64 = std.u64.MAX
+    for li in a..=z {
+        let s = b.line(li)
+        if !moss.is_blank_line(s) {
+            has_non_blank = true
+            let fnw = moss.first_non_ws_col(s)
+            if fnw < min_indent { min_indent = fnw }
+            let rest = moss.str_slice(s, fnw, s.len())
+            if !rest.starts_with(prefix_trim) {
+                all_commented = false
+            }
+        }
+    }
+    if !has_non_blank { return }
+
+    b.begin_undo_group()
+    b.record_undo()
+    for li in a..=z {
+        let s = b.line(li)
+        if moss.is_blank_line(s) { continue }
+        if all_commented {
+            let fnw = moss.first_non_ws_col(s)
+            let lead = moss.str_slice(s, 0u64, fnw)
+            let rest = moss.str_slice(s, fnw, s.len())
+            let after = if rest.starts_with(prefix) {
+                moss.str_slice(rest, prefix.len(), rest.len())
+            } else if rest.starts_with(prefix_trim) {
+                moss.str_slice(rest, prefix_trim.len(), rest.len())
+            } else {
+                rest
+            }
+            let updated = lead
+            updated.push(after)
+            b.set_line_raw(li, updated)
+        } else {
+            let cut = if min_indent <= s.len() { min_indent } else { s.len() }
+            let updated = moss.str_slice(s, 0u64, cut)
+            updated.push(prefix)
+            updated.push(moss.str_slice(s, cut, s.len()))
+            b.set_line_raw(li, updated)
+        }
+    }
+    b.dirty = true
+    b.edit_version += 1u64
+    b.end_undo_group()
+}

@@ -1,0 +1,877 @@
+/// Project root detection, directory tree scanning, fuzzy file finding, grep, path location parsing, and file I/O helpers.
+namespace moss;
+
+@derive(Eq, Show)
+pub struct FileEntry {
+    path: str
+    rel_path: str
+    name: str
+    is_dir: bool
+    depth: u64
+    expanded: bool
+    is_root: bool = false
+}
+
+pub struct ProjectTree {
+    root: str
+    extra_roots: Vec<str> = []
+    entries: Vec<moss.FileEntry> = []
+    expanded_dirs: Set<str> = Set.new()
+    ignored_dirs: Vec<str> = []
+    max_files: u64 = 5000u64
+    all_files: Vec<str> = []
+}
+
+@derive(Eq, Show)
+pub struct SearchHit {
+    path: str
+    line: u64
+    col: u64
+    preview: str
+}
+
+/// Default directory/entry names excluded from project tree scans and grep.
+pub fn default_ignored_dirs() -> Vec<str> {
+    [".git", ".build", ".swiftpm", ".wrangler", ".next", "target", "build", ".blood", "node_modules", ".DS_Store", "__pycache__", ".cache"]
+}
+
+/// Returns `true` if `name` appears in `ignored`.
+pub fn is_ignored_name(name: str, ignored: [str]) -> bool {
+    for ig in ignored {
+        if name == ig { return true }
+    }
+    false
+}
+
+priv fn proj_is_ascii_digit(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+priv fn proj_is_ascii_alpha(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+}
+
+priv fn proj_to_lower_ascii_byte(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+priv fn proj_has_upper_ascii(s: str) -> bool {
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b >= 65u8 && b <= 90u8 { return true }
+    }
+    false
+}
+
+priv fn proj_to_lower_ascii(s: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0u64..s.len() {
+        b.push_byte(proj_to_lower_ascii_byte(s.byte(i)))
+    }
+    b.to_str() catch { std.Malformed { .. } => s.clone() }
+}
+
+priv fn proj_cmp_str_ci(a: str, b: str) -> Ordering {
+    let al = a.len()
+    let bl = b.len()
+    let n = if al < bl { al } else { bl }
+    for i in 0u64..n {
+        let ab = proj_to_lower_ascii_byte(a.byte(i))
+        let bb = proj_to_lower_ascii_byte(b.byte(i))
+        if ab < bb { return .Less }
+        if ab > bb { return .Greater }
+    }
+    if al < bl { return .Less }
+    if al > bl { return .Greater }
+    std.text.cmp(a, b)
+}
+
+priv fn parse_pos_u64_strict(s: str) -> Option<u64> {
+    if s.is_empty() { return .None }
+    for i in 0u64..s.len() {
+        if !proj_is_ascii_digit(s.byte(i)) { return .None }
+    }
+    let parsed: Option<u64> = try {
+        .Some(std.num.parse_u64(s)?)
+    } catch {
+        Malformed { .. } => .None
+        std.Overflow { .. } => .None
+    }
+    let .Some(n) = parsed else { return .None }
+    if n == 0u64 { return .None }
+    .Some(n)
+}
+
+priv fn find_last_colon(s: str, before: u64) -> Option<u64> {
+    if before == 0u64 { return .None }
+    loop (i: u64 = before) {
+        if i == 0u64 { return .None }
+        let idx = i - 1u64
+        if s.byte(idx) == 58u8 { return .Some(idx) }
+        continue(idx)
+    }
+}
+
+priv fn is_win_drive_colon(s: str, colon_idx: u64) -> bool {
+    if colon_idx != 1u64 { return false }
+    if s.len() < 2u64 { return false }
+    proj_is_ascii_alpha(s.byte(0u64))
+}
+
+/// Parses `path`, `path:line`, or `path:line:col` without breaking on non-numeric colons or Windows drive prefixes.
+pub fn parse_path_location(raw: str) -> (str, u64, u64) {
+    let n = raw.len()
+    if n == 0u64 { return ("", 0u64, 0u64) }
+
+    let .Some(c1) = find_last_colon(raw, n) else { return (raw.clone(), 0u64, 0u64) }
+    if c1 == 0u64 || is_win_drive_colon(raw, c1) { return (raw.clone(), 0u64, 0u64) }
+
+    let tail1 = raw[c1 + 1u64..n].clone()
+    let .Some(n1) = parse_pos_u64_strict(tail1) else { return (raw.clone(), 0u64, 0u64) }
+
+    // Check whether there is a second numeric `:line` immediately before `:col`.
+    if find_last_colon(raw, c1) is .Some(c2) {
+        if c2 > 0u64 && !is_win_drive_colon(raw, c2) {
+            let tail2 = raw[c2 + 1u64..c1].clone()
+            if parse_pos_u64_strict(tail2) is .Some(n2) {
+                let p = raw[0u64..c2].clone()
+                return (p, n2, n1)
+            }
+        }
+    }
+
+    let p = raw[0u64..c1].clone()
+    (p, n1, 0u64)
+}
+
+priv fn path_exists_quiet(path: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false }
+}
+
+/// Returns `true` if `path` exists and is a directory (following directory symlinks reliably on macOS).
+pub fn is_dir(path: str) -> bool needs { std.sys.Fs } {
+    if path.is_empty() { return false }
+    let st_opt: Option<std.sys.Stat> = try {
+        .Some(std.sys.Fs.stat(path)?)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+    let .Some(st) = st_opt else { return false }
+    if st.kind == .Dir { return true }
+    if st.kind == .Symlink {
+        return try {
+            let _ = std.sys.Fs.list(path)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+    }
+    false
+}
+
+priv fn is_dir_quiet(path: str) -> bool needs { std.sys.Fs } {
+    moss.is_dir(path)
+}
+
+priv fn is_abs_path(p: str) -> bool {
+    if p.is_empty() { return false }
+    if p.byte(0u64) == 47u8 { return true }
+    if p.len() >= 3u64 && proj_is_ascii_alpha(p.byte(0u64)) && p.byte(1u64) == 58u8 {
+        let sep = p.byte(2u64)
+        return sep == 47u8 || sep == 92u8
+    }
+    false
+}
+
+/// Resolves `raw` (`.`, `..`, relative, or absolute) against `cwd` and normalizes it.
+pub fn resolve_path_abs(raw: str, cwd: str) -> str {
+    let r = raw.trim()
+    let base = cwd.trim()
+    if r.is_empty() {
+        return if base.is_empty() { "" } else { std.path.normalize(base) }
+    }
+    if is_abs_path(r) {
+        return std.path.normalize(r)
+    }
+    if base.is_empty() {
+        return std.path.normalize(r)
+    }
+    std.path.normalize(std.path.join(base, r))
+}
+
+priv fn parent_or_none(path: str) -> Option<str> {
+    let p_opt: Option<str> = try {
+        .Some(std.path.parent(path)?)
+    } catch {
+        NotFound { .. } => .None
+    }
+    let .Some(p) = p_opt else { return .None }
+    if p.is_empty() || p == path { return .None }
+    .Some(p)
+}
+
+priv fn find_ancestor_with_marker(start_dir: str, marker: str) -> Option<str> needs { std.sys.Fs } {
+    let cur = start_dir.clone()
+    loop (steps: u64 = 0u64) {
+        if steps > 128u64 { return .None }
+        let candidate = std.path.join(cur, marker)
+        if path_exists_quiet(candidate) { return .Some(cur) }
+        let .Some(parent) = parent_or_none(cur) else { return .None }
+        cur = parent
+        continue(steps + 1u64)
+    }
+}
+
+/// Detects project root by resolving `path` against `cwd` and walking up for
+/// `workspace.blood` -> `package.blood` -> `.git` -> directory of `path`.
+pub fn detect_project_root_in(path: str, cwd: str) -> str needs { std.sys.Fs } {
+    let clean = moss.resolve_path_abs(path, cwd)
+    let start_dir = if is_dir_quiet(clean) {
+        clean
+    } else if parent_or_none(clean) is .Some(p) {
+        p
+    } else if !cwd.trim().is_empty() {
+        std.path.normalize(cwd.trim())
+    } else {
+        "."
+    }
+    if find_ancestor_with_marker(start_dir, "workspace.blood") is .Some(r) { return r }
+    if find_ancestor_with_marker(start_dir, "package.blood") is .Some(r) { return r }
+    if find_ancestor_with_marker(start_dir, ".git") is .Some(r) { return r }
+    start_dir
+}
+
+/// Detects project root by resolving `path` against the process working directory and walking up for
+/// `workspace.blood` -> `package.blood` -> `.git` -> directory of `path`.
+pub fn detect_project_root(path: str) -> str needs { std.sys.Fs } {
+    let resolved = std.sys.Fs.resolve(path) catch { std.sys.IoError { .. } => std.path.normalize(path) }
+    moss.detect_project_root_in(resolved, "")
+}
+
+priv fn sort_dir_entries(mut items: Vec<std.sys.DirEntry>) {
+    items.sort_by { a, b =>
+        let a_dir = a.kind == .Dir
+        let b_dir = b.kind == .Dir
+        if a_dir && !b_dir { return .Less }
+        if !a_dir && b_dir { return .Greater }
+        proj_cmp_str_ci(a.name, b.name)
+    }
+}
+
+priv fn scan_dir_recursive(
+    dir: str,
+    rel_prefix: str,
+    depth: u64,
+    ignored: [str],
+    expanded_dirs: Set<str>,
+    max_files: u64,
+    mut file_count: u64,
+    mut entries: Vec<moss.FileEntry>,
+    mut all_files: Vec<str>
+) needs { std.sys.Fs } {
+    if file_count >= max_files || depth > 64u64 { return }
+    let listed_opt: Option<Vec<std.sys.DirEntry>> = try {
+        .Some(std.sys.Fs.list(dir)?)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+    let .Some(items) = listed_opt else { return }
+    sort_dir_entries(mut items)
+
+    for item in items {
+        if file_count >= max_files { break }
+        if moss.is_ignored_name(item.name, ignored) { continue }
+        let full_path = std.path.normalize(std.path.join(dir, item.name))
+        let rel_path = if rel_prefix.is_empty() {
+            item.name.clone()
+        } else {
+            let rp = rel_prefix.clone()
+            rp.push("/")
+            rp.push(item.name)
+            rp
+        }
+        let is_dir = item.kind == .Dir
+        let is_exp = is_dir && expanded_dirs.contains(full_path)
+        entries.push(moss.FileEntry {
+            path: full_path.clone()
+            rel_path: rel_path.clone()
+            name: item.name.clone()
+            is_dir
+            depth
+            expanded: is_exp
+        })
+        if is_dir {
+            scan_dir_recursive(
+                full_path,
+                rel_path,
+                depth + 1u64,
+                ignored,
+                expanded_dirs,
+                max_files,
+                mut file_count,
+                mut entries,
+                mut all_files
+            )
+        } else {
+            all_files.push(rel_path)
+            file_count += 1u64
+        }
+    }
+}
+
+priv fn scan_tree_with_state(
+    root: str,
+    ignored: Vec<str>,
+    expanded_dirs: Set<str>,
+    max_files: u64
+) -> moss.ProjectTree needs { std.sys.Fs } {
+    let entries: Vec<moss.FileEntry> = []
+    let all_files: Vec<str> = []
+    let file_count: u64 = 0u64
+    let clean_root = std.path.normalize(root)
+    scan_dir_recursive(
+        clean_root,
+        "",
+        0u64,
+        ignored.view_of(),
+        expanded_dirs,
+        max_files,
+        mut file_count,
+        mut entries,
+        mut all_files
+    )
+    moss.ProjectTree {
+        root: clean_root
+        entries
+        expanded_dirs: expanded_dirs.clone()
+        ignored_dirs: ignored.clone()
+        max_files
+        all_files
+    }
+}
+
+/// Returns `true` for filesystem-wide or user-home roots that should never be auto-scanned on launch.
+pub fn is_broad_auto_root(path: str, home: str) -> bool {
+    let trimmed = path.trim()
+    if trimmed.is_empty() { return true }
+    let norm = std.path.normalize(trimmed)
+    if norm.is_empty() || norm == "/" || norm == "/Users" || norm == "/Volumes" || norm == "/Applications" || norm == "/Library" || norm == "/System" {
+        return true
+    }
+    let h = home.trim()
+    if !h.is_empty() && norm == std.path.normalize(h) {
+        return true
+    }
+    false
+}
+
+/// Scans `root` recursively up to `max_files` non-ignored files, starting with top-level directories collapsed.
+pub fn scan_tree(root: str, max_files: u64) -> moss.ProjectTree needs { std.sys.Fs } {
+    let ignored = moss.default_ignored_dirs()
+    let expanded: Set<str> = Set.new()
+    let raw_root = root.trim()
+    let cap = if max_files == 0u64 { 1u64 } else { max_files }
+    if raw_root.is_empty() {
+        return moss.ProjectTree {
+            root: ""
+            entries: []
+            expanded_dirs: expanded
+            ignored_dirs: ignored
+            max_files: cap
+            all_files: []
+        }
+    }
+    let clean_root = std.path.normalize(raw_root)
+    if clean_root.is_empty() || clean_root == "/" {
+        return moss.ProjectTree {
+            root: ""
+            entries: []
+            expanded_dirs: expanded
+            ignored_dirs: ignored
+            max_files: cap
+            all_files: []
+        }
+    }
+    scan_tree_with_state(clean_root, ignored, expanded, cap)
+}
+
+priv fn scan_multi_tree_with_state(
+    roots: [str],
+    ignored: Vec<str>,
+    expanded_dirs: Set<str>,
+    max_files: u64,
+) -> moss.ProjectTree needs { std.sys.Fs } {
+    if roots.len() <= 1u64 {
+        let primary = if roots.len() == 1u64 { roots[0u64].clone() } else { "." }
+        return scan_tree_with_state(primary, ignored, expanded_dirs, max_files)
+    }
+    let entries: Vec<moss.FileEntry> = []
+    let all_files: Vec<str> = []
+    let primary = std.path.normalize(roots[0u64])
+    let extras: Vec<str> = []
+    let next_exp = expanded_dirs.clone()
+    for i in 0u64..roots.len() {
+        let r = std.path.normalize(roots[i])
+        if i > 0u64 { extras.push(r.clone()) }
+        let rname = moss.buf_basename(r)
+        let is_exp = next_exp.contains(r)
+        entries.push(moss.FileEntry {
+            path: r.clone()
+            rel_path: rname.clone()
+            name: rname.clone()
+            is_dir: true
+            depth: 0u64
+            expanded: is_exp
+            is_root: true
+        })
+        // Per-root file budget so one large repo cannot starve sibling roots.
+        let root_file_count: u64 = 0u64
+        scan_dir_recursive(
+            r,
+            rname,
+            1u64,
+            ignored.view_of(),
+            next_exp,
+            max_files,
+            mut root_file_count,
+            mut entries,
+            mut all_files,
+        )
+    }
+    moss.ProjectTree {
+        root: primary
+        extra_roots: extras
+        entries
+        expanded_dirs: next_exp
+        ignored_dirs: ignored.clone()
+        max_files
+        all_files
+    }
+}
+
+/// Scans one or more root directories into a unified `ProjectTree` (multi-root trees start with roots expanded).
+pub fn scan_multi_tree(roots: [str], max_files: u64) -> moss.ProjectTree needs { std.sys.Fs } {
+    let ignored = moss.default_ignored_dirs()
+    let expanded: Set<str> = Set.new()
+    let safe_roots: Vec<str> = []
+    for i in 0u64..roots.len() {
+        let raw = roots[i].trim()
+        if raw.is_empty() { continue }
+        let norm = std.path.normalize(raw)
+        if norm.is_empty() || norm == "/" { continue }
+        if !safe_roots.contains(norm) {
+            safe_roots.push(norm)
+        }
+    }
+    let cap = if max_files == 0u64 { 1u64 } else { max_files }
+    if safe_roots.len() == 0u64 {
+        return moss.ProjectTree {
+            root: ""
+            entries: []
+            expanded_dirs: expanded
+            ignored_dirs: ignored
+            max_files: cap
+            all_files: []
+        }
+    }
+    if safe_roots.len() > 1u64 {
+        for i in 0u64..safe_roots.len() {
+            let _ = expanded.insert(safe_roots[i].clone())
+        }
+    }
+    scan_multi_tree_with_state(safe_roots.view_of(), ignored, expanded, cap)
+}
+
+/// Returns only the tree entries whose ancestor directories are all expanded.
+pub fn visible_entries(tree: moss.ProjectTree) -> Vec<moss.FileEntry> {
+    let out: Vec<moss.FileEntry> = []
+    let collapsed_depth: Option<u64> = .None
+    for entry in tree.entries {
+        if collapsed_depth is .Some(cd) {
+            if entry.depth > cd {
+                continue
+            }
+            collapsed_depth = .None
+        }
+        out.push(moss.FileEntry {
+            path: entry.path.clone()
+            rel_path: entry.rel_path.clone()
+            name: entry.name.clone()
+            is_dir: entry.is_dir
+            depth: entry.depth
+            expanded: entry.expanded
+            is_root: entry.is_root
+        })
+        if entry.is_dir && !entry.expanded {
+            collapsed_depth = .Some(entry.depth)
+        }
+    }
+    out
+}
+
+/// Toggles the expanded state of directory `path` within `tree`.
+pub fn toggle_dir(mut tree: moss.ProjectTree, path: str) {
+    let target = std.path.normalize(path)
+    let now_expanded = if tree.expanded_dirs.contains(target) {
+        let _ = tree.expanded_dirs.remove(target)
+        false
+    } else {
+        let _ = tree.expanded_dirs.insert(target.clone())
+        true
+    }
+    for i in 0u64..tree.entries.len() {
+        let cur = tree.entries[i]
+        if cur.is_dir && std.path.normalize(cur.path) == target {
+            tree.entries[i] = moss.FileEntry {
+                path: cur.path.clone()
+                rel_path: cur.rel_path.clone()
+                name: cur.name.clone()
+                is_dir: true
+                depth: cur.depth
+                expanded: now_expanded
+                is_root: cur.is_root
+            }
+            break
+        }
+    }
+}
+
+/// Re-scans `tree` (single or multi-root) from disk while preserving expanded directories and ignore rules.
+pub fn refresh(mut tree: moss.ProjectTree) needs { std.sys.Fs } {
+    let ignored = tree.ignored_dirs.clone()
+    let expanded = tree.expanded_dirs.clone()
+    let max_files = tree.max_files
+    if tree.extra_roots.len() > 0u64 {
+        let all_roots: Vec<str> = [tree.root.clone()]
+        for i in 0u64..tree.extra_roots.len() {
+            all_roots.push(tree.extra_roots[i].clone())
+        }
+        tree = scan_multi_tree_with_state(all_roots.view_of(), ignored, expanded, max_files)
+    } else {
+        let root = tree.root.clone()
+        tree = scan_tree_with_state(root, ignored, expanded, max_files)
+    }
+}
+
+/// Ranks `all_files` against `query` using the `fuzzy` package (`Smart` case, `Fuzzy` mode).
+pub fn fuzzy_find_files(all_files: [str], query: str, limit: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    if limit == 0u64 || all_files.len() == 0u64 { return out }
+    let trimmed = query.trim()
+    if trimmed.is_empty() {
+        let take = if all_files.len() < limit { all_files.len() } else { limit }
+        for i in 0u64..take {
+            out.push(all_files[i].clone())
+        }
+        return out
+    }
+    let m = fuzzy.Matcher.new(fuzzy.CaseMode.Smart)
+    let ranked = m.rank_lines(trimmed, all_files, limit, fuzzy.QueryMode.Fuzzy)
+    for r in ranked {
+        if r.index < all_files.len() {
+            out.push(all_files[r.index].clone())
+        }
+    }
+    out
+}
+
+priv fn is_likely_binary(bytes: [u8]) -> bool {
+    let check_len = if bytes.len() < 8192u64 { bytes.len() } else { 8192u64 }
+    for i in 0u64..check_len {
+        if bytes[i] == 0u8 { return true }
+    }
+    false
+}
+
+priv fn make_preview(line: str, max_len: u64) -> str {
+    let trimmed = line.trim()
+    if trimmed.len() <= max_len { return trimmed }
+    let end = trimmed.floor_char_boundary(max_len)
+    trimmed[0u64..end].clone()
+}
+
+/// Recursively searches text files under `root` for `query` (0-based `line` and `col`).
+pub fn grep_project(root: str, query: str, smart_case: bool, max_results: u64) -> Vec<moss.SearchHit> needs { std.sys.Fs } {
+    let hits: Vec<moss.SearchHit> = []
+    if query.is_empty() || max_results == 0u64 { return hits }
+    let case_insensitive = smart_case && !proj_has_upper_ascii(query)
+    let needle = if case_insensitive { proj_to_lower_ascii(query) } else { query.clone() }
+    let tree = moss.scan_tree(root, 10000u64)
+
+    for rel in tree.all_files {
+        if hits.len() >= max_results { break }
+        let full = std.path.join(tree.root, rel)
+        let st_opt: Option<std.sys.Stat> = try {
+            .Some(std.sys.Fs.stat(full)?)
+        } catch {
+            std.sys.IoError { .. } => .None
+        }
+        let .Some(st) = st_opt else { continue }
+        if st.kind != .File || st.len > 2097152u64 { continue }
+
+        let bytes_opt: Option<Vec<u8>> = try {
+            .Some(std.sys.Fs.read(full)?)
+        } catch {
+            std.sys.IoError { .. } => .None
+        }
+        let .Some(bytes) = bytes_opt else { continue }
+        if is_likely_binary(bytes.view_of()) { continue }
+
+        let text_opt: Option<str> = try {
+            .Some(std.text.from_utf8_slice(bytes.view_of())?)
+        } catch {
+            std.Malformed { .. } => .None
+        }
+        let .Some(text) = text_opt else { continue }
+
+        let lines = text.lines()
+        for line_idx in 0u64..lines.len() {
+            if hits.len() >= max_results { break }
+            let line_str = lines[line_idx]
+            let hay = if case_insensitive { proj_to_lower_ascii(line_str) } else { line_str.clone() }
+            let col_opt: Option<u64> = try {
+                .Some(hay.find(needle)?)
+            } catch {
+                NotFound { .. } => .None
+            }
+            if col_opt is .Some(col) {
+                hits.push(moss.SearchHit {
+                    path: full.clone()
+                    line: line_idx
+                    col
+                    preview: make_preview(line_str, 200u64)
+                })
+            }
+        }
+    }
+    hits
+}
+
+priv fn scan_file_comment_tags(
+    full: str,
+    max_results: u64,
+    mut hits: Vec<moss.CommentTag>
+) needs { std.sys.Fs } {
+    if hits.len() >= max_results { return }
+    let lang = moss.detect_lang(full)
+    if lang == moss.Lang.Plain { return }
+
+    let st_opt: Option<std.sys.Stat> = try {
+        .Some(std.sys.Fs.stat(full)?)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+    let .Some(st) = st_opt else { return }
+    if st.kind != .File || st.len > 524288u64 { return }
+
+    let bytes_opt: Option<Vec<u8>> = try {
+        .Some(std.sys.Fs.read(full)?)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+    let .Some(bytes) = bytes_opt else { return }
+    if is_likely_binary(bytes.view_of()) { return }
+
+    let text_opt: Option<str> = try {
+        .Some(std.text.from_utf8_slice(bytes.view_of())?)
+    } catch {
+        std.Malformed { .. } => .None
+    }
+    let .Some(text) = text_opt else { return }
+    if !moss.text_has_any_comment_tag(text) { return }
+
+    let lines = text.lines()
+    let state = moss.LexState.initial()
+    for ln in 0u64..lines.len() {
+        if hits.len() >= max_results { break }
+        let line_str = lines[ln]
+        let (toks, next_state) = moss.lex_line(lang, line_str, state)
+        state = next_state
+        let line_tags = moss.scan_line_comment_tags(full, ln, line_str, toks.view_of())
+        for tg in line_tags {
+            if hits.len() >= max_results { break }
+            hits.push(tg.clone())
+        }
+    }
+}
+
+priv fn is_executable_file(path: str) -> bool needs { std.sys.Fs } {
+    let st_opt: Option<std.sys.Stat> = try {
+        .Some(std.sys.Fs.stat(path)?)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+    let .Some(st) = st_opt else { return false }
+    st.kind == .File || st.kind == .Symlink
+}
+
+/// Locates `rg` (ripgrep) on `PATH` or common macOS/Unix install prefixes.
+pub fn find_ripgrep() -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+    let path_env = std.sys.Env.var("PATH") ?? ""
+    if path_env.len() > 0u64 {
+        let dirs = path_env.split(":")
+        for d in dirs {
+            let dir = d.trim()
+            if dir.is_empty() { continue }
+            let cand = std.path.join(dir, "rg")
+            if is_executable_file(cand) { return .Some(cand) }
+        }
+    }
+    let fixed: [str; 2] = ["/opt/homebrew/bin/rg", "/usr/local/bin/rg"]
+    for i in 0u64..2u64 {
+        if is_executable_file(fixed[i]) { return .Some(fixed[i].clone()) }
+    }
+    if std.sys.Env.var("HOME") is .Some(home) {
+        if home.len() > 0u64 {
+            let home_cands: [str; 3] = [
+                std.path.join(home, ".local/share/mise/shims/rg"),
+                std.path.join(home, ".cargo/bin/rg"),
+                std.path.join(home, ".local/bin/rg"),
+            ]
+            for i in 0u64..3u64 {
+                if is_executable_file(home_cands[i]) { return .Some(home_cands[i].clone()) }
+            }
+        }
+    }
+    .None
+}
+
+/// Fast ripgrep-backed scan for comment annotation tags across `roots`.
+/// Uses `rg --files-with-matches` to narrow down candidate files, then lexes only those
+/// files with `moss.lex_line` so string literals never false-positive.
+/// Returns `.None` if `rg` fails to execute or errors out so callers can fall back to `scan_project_comment_tags`.
+pub fn scan_project_comment_tags_rg(
+    roots: [str],
+    max_results: u64,
+    rg_bin: str,
+) -> Option<Vec<moss.CommentTag>> needs { std.sys.Fs, std.sys.Process } {
+    if max_results == 0u64 || roots.len() == 0u64 || rg_bin.is_empty() {
+        return if max_results == 0u64 || roots.len() == 0u64 { .Some([]) } else { .None }
+    }
+    let valid_roots: Vec<str> = []
+    for i in 0u64..roots.len() {
+        let raw = roots[i].trim()
+        if raw.is_empty() { continue }
+        let r = std.path.normalize(raw)
+        if r.len() > 0u64 && r != "/" && is_dir_quiet(r) && !valid_roots.contains(r) {
+            valid_roots.push(r)
+        }
+    }
+    if valid_roots.len() == 0u64 { return .Some([]) }
+
+    let cmd = std.sys.command(rg_bin)
+    cmd.timeout_ns = 3_000_000_000u64
+    cmd.args.push("--files-with-matches")
+    cmd.args.push("--no-messages")
+    cmd.args.push("--color=never")
+    cmd.args.push("--max-filesize=512K")
+    cmd.args.push("--fixed-strings")
+    let ignored = moss.default_ignored_dirs()
+    for i in 0u64..ignored.len() {
+        cmd.args.push("--glob=!${ignored[i]}")
+    }
+    let markers: [str; 7] = ["TODO:", "FIXME:", "BUG:", "HACK:", "WARN:", "NOTE:", "INFO:"]
+    for i in 0u64..7u64 {
+        cmd.args.push("-e")
+        cmd.args.push(markers[i].clone())
+    }
+    cmd.args.push("--")
+    for i in 0u64..valid_roots.len() {
+        cmd.args.push(valid_roots[i].clone())
+    }
+
+    let out_opt: Option<std.sys.Output> = try {
+        .Some(std.sys.Process.run(cmd)?)
+    } catch {
+        std.sys.Nonzero { output } => {
+            if output.status == (std.sys.Exit.Code { code: 1u8 }) {
+                return .Some([])
+            }
+            return .None
+        }
+        std.sys.IoError { .. } => {
+            return .None
+        }
+    }
+    let .Some(out) = out_opt else { return .None }
+
+    let matched: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    let raw_lines = out.stdout.lines()
+    for i in 0u64..raw_lines.len() {
+        let p = raw_lines[i].trim()
+        if p.is_empty() { continue }
+        let full = std.path.normalize(p)
+        if seen.contains(full) { continue }
+        if moss.detect_lang(full) == moss.Lang.Plain { continue }
+        let _ = seen.insert(full.clone())
+        matched.push(full)
+    }
+    matched.sort()
+
+    let hits: Vec<moss.CommentTag> = []
+    for i in 0u64..matched.len() {
+        if hits.len() >= max_results { break }
+        scan_file_comment_tags(matched[i], max_results, mut hits)
+    }
+    .Some(hits)
+}
+
+/// Scans text files across `roots` for comment annotation tags (`TODO:`, `FIXME:`, `BUG:`, `HACK:`, `WARN:`, `NOTE:`, `INFO:`).
+/// Uses the real language lexer per file so string literals and non-comment code never false-positive.
+pub fn scan_project_comment_tags(roots: [str], max_results: u64) -> Vec<moss.CommentTag> needs { std.sys.Fs } {
+    let hits: Vec<moss.CommentTag> = []
+    if max_results == 0u64 { return hits }
+    let seen_paths: Set<str> = Set.new()
+
+    for ri in 0u64..roots.len() {
+        if hits.len() >= max_results { break }
+        let raw = roots[ri].trim()
+        if raw.is_empty() { continue }
+        let r = std.path.normalize(raw)
+        if r.is_empty() || r == "/" { continue }
+        let tree = moss.scan_tree(r, 2000u64)
+        for rel in tree.all_files {
+            if hits.len() >= max_results { break }
+            let full = std.path.normalize(std.path.join(tree.root, rel))
+            if seen_paths.contains(full) { continue }
+            let _ = seen_paths.insert(full.clone())
+            scan_file_comment_tags(full, max_results, mut hits)
+        }
+    }
+    hits
+}
+
+/// Reads a UTF-8 text file from disk.
+pub fn read_file_text(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Fs.read_text(path)?
+}
+
+/// Atomically writes UTF-8 text to disk.
+pub fn write_file_text(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.write_text(path, text)?
+}
+
+/// Creates an empty file (and missing parent directories) if it does not already exist.
+pub fn create_file(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if parent_or_none(path) is .Some(parent) {
+        std.sys.Fs.make_dir_all(parent)?
+    }
+    let exists = std.sys.Fs.exists(path)?
+    if !exists {
+        std.sys.write_text(path, "")?
+    }
+}
+
+/// Creates a directory and any missing parent directories.
+pub fn create_dir(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(path)?
+}
+
+/// Renames or moves a file or directory.
+pub fn rename_path(from: str, to: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if parent_or_none(to) is .Some(parent) {
+        std.sys.Fs.make_dir_all(parent)?
+    }
+    std.sys.Fs.rename(from, to)?
+}

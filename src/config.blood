@@ -1,0 +1,600 @@
+/// Configuration loading, partial JSON merging, clamping, persistence, and CLI override handling.
+namespace moss;
+
+pub const DEFAULT_LSP_REQUIRE_MANIFEST: bool = true
+
+pub const FONT_SIZE_MIN: f32 = 6.0
+pub const FONT_SIZE_MAX: f32 = 72.0
+pub const LINE_HEIGHT_MIN: f32 = 0.8
+pub const LINE_HEIGHT_MAX: f32 = 3.0
+pub const TAB_WIDTH_MIN: u64 = 1u64
+pub const TAB_WIDTH_MAX: u64 = 16u64
+pub const SCROLLOFF_MAX: u64 = 50u64
+pub const SCROLLBACK_MIN: u64 = 100u64
+pub const SCROLLBACK_MAX: u64 = 1000000u64
+
+/// Returns the default `moss` configuration matching `docs/design-spec.md`.
+pub fn default_config() -> moss.Config {
+    moss.Config {
+        font_family: "JetBrains Mono"
+        font_size: 15.0
+        line_height: 1.4
+        ligatures: true
+        theme: "night-canopy"
+        theme_path: ""
+        tab_width: 2u64
+        blood_tab_width: 4u64
+        expand_tab: true
+        relative_numbers: true
+        line_numbers: true
+        wrap: false
+        scrolloff: 4u64
+        cursor_line: true
+        auto_save: false
+        format_on_save: false
+        lsp_enabled: true
+        terminal_shell: "/bin/zsh"
+        terminal_font_family: ""
+        terminal_font_size: 14.0
+        terminal_scrollback: 10000u64
+        vim_mode: true
+        leader: " "
+        keymap_overrides: []
+    }
+}
+
+priv fn cfg_clamp_f32(val: f32, lo: f32, hi: f32, fallback: f32) -> f32 {
+    if val != val { return fallback }
+    if val < lo { return lo }
+    if val > hi { return hi }
+    val
+}
+
+priv fn cfg_clamp_u64(val: u64, lo: u64, hi: u64) -> u64 {
+    if val < lo { return lo }
+    if val > hi { return hi }
+    val
+}
+
+/// Clamps numeric config fields into safe ranges and restores defaults for NaN/empty critical strings.
+pub fn clamp_config(cfg: moss.Config) -> moss.Config {
+    let out = cfg.clone()
+    out.font_size = cfg_clamp_f32(out.font_size, moss.FONT_SIZE_MIN, moss.FONT_SIZE_MAX, 15.0)
+    out.terminal_font_size = cfg_clamp_f32(out.terminal_font_size, moss.FONT_SIZE_MIN, moss.FONT_SIZE_MAX, 14.0)
+    out.line_height = cfg_clamp_f32(out.line_height, moss.LINE_HEIGHT_MIN, moss.LINE_HEIGHT_MAX, 1.4)
+    out.tab_width = cfg_clamp_u64(out.tab_width, moss.TAB_WIDTH_MIN, moss.TAB_WIDTH_MAX)
+    out.blood_tab_width = cfg_clamp_u64(out.blood_tab_width, moss.TAB_WIDTH_MIN, moss.TAB_WIDTH_MAX)
+    out.scrolloff = cfg_clamp_u64(out.scrolloff, 0u64, moss.SCROLLOFF_MAX)
+    out.terminal_scrollback = cfg_clamp_u64(out.terminal_scrollback, moss.SCROLLBACK_MIN, moss.SCROLLBACK_MAX)
+    if out.font_family.trim().is_empty() {
+        out.font_family = "JetBrains Mono"
+    }
+    if out.theme.trim().is_empty() {
+        out.theme = "night-canopy"
+    }
+    if out.terminal_shell.trim().is_empty() {
+        out.terminal_shell = "/bin/zsh"
+    }
+    if out.leader.is_empty() {
+        out.leader = " "
+    }
+    out
+}
+
+/// Resolves the global config file path (`$XDG_CONFIG_HOME/moss/config.json` or `~/.config/moss/config.json`).
+pub fn config_path() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("XDG_CONFIG_HOME") is .Some(xdg) {
+        if !xdg.trim().is_empty() {
+            return std.path.join(xdg, "moss/config.json")
+        }
+    }
+    if std.sys.Env.var("HOME") is .Some(home) {
+        if !home.trim().is_empty() {
+            return std.path.join(home, ".config/moss/config.json")
+        }
+    }
+    ".config/moss/config.json"
+}
+
+/// Resolves the optional project-local config path (`<project_root>/.moss/config.json`).
+pub fn project_config_path(project_root: str) -> str {
+    std.path.join(project_root, ".moss/config.json")
+}
+
+priv fn cursor_try_str(c: std.json.Cursor) -> Option<str> {
+    try { .Some(c.as_str()?) } catch { std.json.Bad { .. } => .None }
+}
+
+priv fn cursor_try_bool(c: std.json.Cursor) -> Option<bool> {
+    try { .Some(c.as_bool()?) } catch { std.json.Bad { .. } => .None }
+}
+
+priv fn cursor_try_u64(c: std.json.Cursor) -> Option<u64> {
+    try { .Some(c.as_u64()?) } catch { std.json.Bad { .. } => .None }
+}
+
+priv fn cursor_try_f32(c: std.json.Cursor) -> Option<f32> {
+    try { .Some(c.as_f64()?.to_f32()) } catch { std.json.Bad { .. } => .None }
+}
+
+priv fn merge_config_field(mut cfg: moss.Config, key: str, val: std.json.Cursor) {
+    if key == "font_family" {
+        if cursor_try_str(val) is .Some(s) { cfg.font_family = s }
+    } else if key == "font_size" {
+        if cursor_try_f32(val) is .Some(v) { cfg.font_size = v }
+    } else if key == "line_height" {
+        if cursor_try_f32(val) is .Some(v) { cfg.line_height = v }
+    } else if key == "ligatures" {
+        if cursor_try_bool(val) is .Some(b) { cfg.ligatures = b }
+    } else if key == "theme" {
+        if cursor_try_str(val) is .Some(s) { cfg.theme = s }
+    } else if key == "theme_path" {
+        if cursor_try_str(val) is .Some(s) { cfg.theme_path = s }
+    } else if key == "tab_width" {
+        if cursor_try_u64(val) is .Some(n) { cfg.tab_width = n }
+    } else if key == "blood_tab_width" {
+        if cursor_try_u64(val) is .Some(n) { cfg.blood_tab_width = n }
+    } else if key == "expand_tab" {
+        if cursor_try_bool(val) is .Some(b) { cfg.expand_tab = b }
+    } else if key == "relative_numbers" {
+        if cursor_try_bool(val) is .Some(b) { cfg.relative_numbers = b }
+    } else if key == "line_numbers" {
+        if cursor_try_bool(val) is .Some(b) { cfg.line_numbers = b }
+    } else if key == "wrap" {
+        if cursor_try_bool(val) is .Some(b) { cfg.wrap = b }
+    } else if key == "scrolloff" {
+        if cursor_try_u64(val) is .Some(n) { cfg.scrolloff = n }
+    } else if key == "cursor_line" {
+        if cursor_try_bool(val) is .Some(b) { cfg.cursor_line = b }
+    } else if key == "auto_save" {
+        if cursor_try_bool(val) is .Some(b) { cfg.auto_save = b }
+    } else if key == "format_on_save" {
+        if cursor_try_bool(val) is .Some(b) { cfg.format_on_save = b }
+    } else if key == "lsp_enabled" {
+        if cursor_try_bool(val) is .Some(b) { cfg.lsp_enabled = b }
+    } else if key == "terminal_shell" {
+        if cursor_try_str(val) is .Some(s) { cfg.terminal_shell = s }
+    } else if key == "terminal_font_family" {
+        if cursor_try_str(val) is .Some(s) { cfg.terminal_font_family = s }
+    } else if key == "terminal_font_size" {
+        if cursor_try_f32(val) is .Some(v) { cfg.terminal_font_size = v }
+    } else if key == "terminal_scrollback" {
+        if cursor_try_u64(val) is .Some(n) { cfg.terminal_scrollback = n }
+    } else if key == "vim_mode" {
+        if cursor_try_bool(val) is .Some(b) { cfg.vim_mode = b }
+    } else if key == "leader" {
+        if cursor_try_str(val) is .Some(s) { cfg.leader = s }
+    } else if key == "keymap_overrides" {
+        let parsed: Option<Vec<moss.KeymapOverride>> = try {
+            .Some(val.decode<Vec<moss.KeymapOverride>>()?)
+        } catch {
+            std.json.Bad { .. } => .None
+        }
+        if parsed is .Some(overrides) {
+            cfg.keymap_overrides = overrides
+        }
+    }
+}
+
+/// Partially merges a JSON object string onto `base`, ignoring missing/unknown keys and invalid JSON.
+pub fn merge_config_json(base: moss.Config, json_text: str) -> moss.Config {
+    let trimmed = json_text.trim()
+    if trimmed.is_empty() { return moss.clamp_config(base) }
+    let raw = std.bytes.of_str(trimmed)
+    let cur = std.json.Cursor.new(raw.view_of())
+    let kind_opt: Option<std.json.Kind> = try {
+        .Some(cur.kind()?)
+    } catch {
+        std.json.Bad { .. } => .None
+    }
+    let .Some(kind) = kind_opt else { return moss.clamp_config(base) }
+    if kind != .Object { return moss.clamp_config(base) }
+
+    let out = base.clone()
+    let iter = cur
+    loop {
+        let next_opt: Option<Option<std.json.Field>> = try {
+            .Some(iter.next_field()?)
+        } catch {
+            std.json.Bad { .. } => .None
+        }
+        let .Some(maybe_field) = next_opt else { break }
+        let .Some(field) = maybe_field else { break }
+        let key_opt: Option<str> = try {
+            .Some(std.text.from_utf8_slice(field.key_raw)?)
+        } catch {
+            std.Malformed { .. } => .None
+        }
+        if key_opt is .Some(key) {
+            merge_config_field(mut out, key, field.value)
+        }
+    }
+    moss.clamp_config(out)
+}
+
+priv fn try_read_config_file(path: str) -> Option<str> needs { std.sys.Fs } {
+    if path.is_empty() { return .None }
+    let exists = std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false }
+    if !exists { return .None }
+    try {
+        .Some(std.sys.Fs.read_text(path)?)
+    } catch {
+        std.sys.IoError { .. } => .None
+        std.Malformed { .. } => .None
+    }
+}
+
+/// Loads global config from `global_path` and merges optional project config from `project_path`.
+pub fn load_config_from_paths(global_path: str, project_path: str) -> moss.Config needs { std.sys.Fs } {
+    let cfg = moss.default_config()
+    if try_read_config_file(global_path) is .Some(gtext) {
+        cfg = moss.merge_config_json(cfg, gtext)
+    }
+    if try_read_config_file(project_path) is .Some(ptext) {
+        cfg = moss.merge_config_json(cfg, ptext)
+    }
+    moss.clamp_config(cfg)
+}
+
+/// Loads `~/.config/moss/config.json` (respecting `$XDG_CONFIG_HOME`) and merges `<project_root>/.moss/config.json`.
+pub fn load_config(project_root: str) -> moss.Config needs { std.sys.Env, std.sys.Fs } {
+    let gpath = moss.config_path()
+    let ppath = if project_root.trim().is_empty() { "" } else { moss.project_config_path(project_root) }
+    moss.load_config_from_paths(gpath, ppath)
+}
+
+/// Saves `cfg` as pretty-printed JSON to `path`, creating parent directories as needed.
+pub fn save_config(cfg: moss.Config, path: str) needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad } {
+    let parent_opt: Option<str> = try {
+        .Some(std.path.parent(path)?)
+    } catch {
+        NotFound { .. } => .None
+    }
+    if parent_opt is .Some(parent) {
+        if !parent.is_empty() {
+            std.sys.Fs.make_dir_all(parent)?
+        }
+    }
+    let clean = moss.clamp_config(cfg)
+    let compact = std.json.encode(clean)
+    let pretty = std.json.format_pretty(compact)?
+    let out = pretty
+    out.push("\n")
+    std.sys.write_text(path, out)?
+}
+
+/// Creates the global default config file if missing and returns its path.
+pub fn ensure_default_config() -> str needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError, std.json.Bad } {
+    let path = moss.config_path()
+    let exists = std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false }
+    if !exists {
+        moss.save_config(moss.default_config(), path)?
+    }
+    path
+}
+
+/// Applies session CLI overrides on top of `cfg` and clamps the resulting values.
+pub fn apply_cli_overrides(cfg: moss.Config, args: moss.CliArgs) -> moss.Config {
+    let out = cfg.clone()
+    if args.theme is .Some(t) {
+        if !t.trim().is_empty() { out.theme = t.clone() }
+    }
+    if args.font is .Some(f) {
+        if !f.trim().is_empty() { out.font_family = f.clone() }
+    }
+    if args.font_size is .Some(sz) {
+        out.font_size = sz.to_f32()
+    }
+    if args.lsp is .Some(lsp_flag) {
+        out.lsp_enabled = lsp_flag
+    }
+    moss.clamp_config(out)
+}
+
+/// Returns the file's modification timestamp in nanoseconds (or `0` if missing/unreadable).
+pub fn config_mtime(path: str) -> u64 needs { std.sys.Fs } {
+    if path.is_empty() { return 0u64 }
+    let st_opt: Option<std.sys.Stat> = try {
+        .Some(std.sys.Fs.stat(path)?)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+    let .Some(st) = st_opt else { return 0u64 }
+    if st.modified.ns < 0 { return 0u64 }
+    st.modified.ns.to_u64()
+}
+
+/// Resolves the persisted recent-projects JSON list path next to `config.json`.
+pub fn recent_projects_path() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("XDG_CONFIG_HOME") is .Some(xdg) {
+        if !xdg.trim().is_empty() {
+            return std.path.join(xdg, "moss/recent_projects.json")
+        }
+    }
+    if std.sys.Env.var("HOME") is .Some(home) {
+        if !home.trim().is_empty() {
+            return std.path.join(home, ".config/moss/recent_projects.json")
+        }
+    }
+    ".config/moss/recent_projects.json"
+}
+
+/// Loads persisted recent project directories (empty list if missing/invalid).
+pub fn load_recent_projects(path: str) -> Vec<str> needs { std.sys.Fs } {
+    if path.is_empty() { return [] }
+    let exists = std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false }
+    if !exists { return [] }
+    let txt_opt: Option<str> = try {
+        .Some(std.sys.Fs.read_text(path)?)
+    } catch {
+        std.sys.IoError { .. } => .None
+        std.Malformed { .. } => .None
+    }
+    let .Some(txt) = txt_opt else { return [] }
+    try {
+        std.json.decode<Vec<str>>(txt)?
+    } catch {
+        std.json.Bad { .. } => []
+    }
+}
+
+/// Moves `dir` to the front of `list`, deduplicates, and caps to 20 entries.
+pub fn record_recent_project(list: [str], dir: str) -> Vec<str> {
+    let norm = if dir.trim().is_empty() { "" } else { std.path.normalize(dir.trim()) }
+    let out: Vec<str> = []
+    if norm.len() > 0u64 {
+        out.push(norm.clone())
+    }
+    for i in 0u64..list.len() {
+        let p = list[i].trim()
+        if p.is_empty() { continue }
+        let np = std.path.normalize(p)
+        if np == norm { continue }
+        if !out.contains(np) {
+            out.push(np)
+        }
+        if out.len() >= 20u64 { break }
+    }
+    move out
+}
+
+/// Persisted recent project directories as pretty JSON.
+pub fn save_recent_projects(list: [str], path: str) needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad } {
+    let parent_opt: Option<str> = try {
+        .Some(std.path.parent(path)?)
+    } catch {
+        NotFound { .. } => .None
+    }
+    if parent_opt is .Some(parent) {
+        if !parent.is_empty() {
+            std.sys.Fs.make_dir_all(parent)?
+        }
+    }
+    let items: Vec<str> = []
+    for i in 0u64..list.len() {
+        items.push(list[i].clone())
+    }
+    let compact = std.json.encode(items)
+    let pretty = std.json.format_pretty(compact)?
+    let out = pretty
+    out.push("\n")
+    std.sys.write_text(path, out)?
+}
+
+/// Explicit named project that starts with one folder and may contain multiple root folders.
+@derive(Eq, Show, std.Json)
+pub struct ProjectDef {
+    name: str = ""
+    roots: Vec<str> = []
+}
+
+/// Resolves the explicit projects JSON path (`~/.config/moss/projects.json`).
+pub fn projects_path() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("XDG_CONFIG_HOME") is .Some(xdg) {
+        if !xdg.trim().is_empty() {
+            return std.path.join(xdg, "moss/projects.json")
+        }
+    }
+    if std.sys.Env.var("HOME") is .Some(home) {
+        if !home.trim().is_empty() {
+            return std.path.join(home, ".config/moss/projects.json")
+        }
+    }
+    ".config/moss/projects.json"
+}
+
+/// Normalizes and deduplicates a list of directory paths.
+pub fn normalize_roots(roots: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0u64..roots.len() {
+        let raw = roots[i].trim()
+        if raw.is_empty() { continue }
+        let norm = std.path.normalize(raw)
+        if !out.contains(norm) {
+            out.push(norm)
+        }
+    }
+    move out
+}
+
+/// Loads explicitly saved projects from `path` (empty list if missing/invalid).
+pub fn load_projects(path: str) -> Vec<moss.ProjectDef> needs { std.sys.Fs } {
+    if path.is_empty() { return [] }
+    let exists = std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false }
+    if !exists { return [] }
+    let txt_opt: Option<str> = try {
+        .Some(std.sys.Fs.read_text(path)?)
+    } catch {
+        std.sys.IoError { .. } => .None
+        std.Malformed { .. } => .None
+    }
+    let .Some(txt) = txt_opt else { return [] }
+    let parsed: Vec<moss.ProjectDef> = try {
+        std.json.decode<Vec<moss.ProjectDef>>(txt)?
+    } catch {
+        std.json.Bad { .. } => []
+    }
+    let out: Vec<moss.ProjectDef> = []
+    for i in 0u64..parsed.len() {
+        let p = parsed[i].clone()
+        let roots = moss.normalize_roots(p.roots.view_of())
+        if p.name.trim().is_empty() || roots.len() == 0u64 { continue }
+        out.push(moss.ProjectDef { name: p.name.trim(), roots })
+    }
+    move out
+}
+
+/// Saves explicit project definitions as pretty JSON.
+pub fn save_projects(list: [moss.ProjectDef], path: str) needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad } {
+    let parent_opt: Option<str> = try {
+        .Some(std.path.parent(path)?)
+    } catch {
+        NotFound { .. } => .None
+    }
+    if parent_opt is .Some(parent) {
+        if !parent.is_empty() {
+            std.sys.Fs.make_dir_all(parent)?
+        }
+    }
+    let items: Vec<moss.ProjectDef> = []
+    for i in 0u64..list.len() {
+        items.push(list[i].clone())
+    }
+    let compact = std.json.encode(items)
+    let pretty = std.json.format_pretty(compact)?
+    let out = pretty
+    out.push("\n")
+    std.sys.write_text(path, out)?
+}
+
+/// Inserts or updates `proj` at the front of `list` (matched by case-insensitive name).
+pub fn upsert_project(list: [moss.ProjectDef], proj: moss.ProjectDef) -> Vec<moss.ProjectDef> {
+    let name = proj.name.trim()
+    let norm_name = std.text.ascii_lower_str(name)
+    let roots = moss.normalize_roots(proj.roots.view_of())
+    let out: Vec<moss.ProjectDef> = []
+    if !name.is_empty() && roots.len() > 0u64 {
+        out.push(moss.ProjectDef { name, roots })
+    }
+    for i in 0u64..list.len() {
+        let cur = list[i].clone()
+        if std.text.ascii_lower_str(cur.name.trim()) == norm_name { continue }
+        out.push(cur)
+        if out.len() >= 50u64 { break }
+    }
+    move out
+}
+
+/// Removes a project by name (case-insensitive) from `list`.
+pub fn remove_project_by_name(list: [moss.ProjectDef], name: str) -> Vec<moss.ProjectDef> {
+    let target = std.text.ascii_lower_str(name.trim())
+    let out: Vec<moss.ProjectDef> = []
+    for i in 0u64..list.len() {
+        let cur = list[i].clone()
+        if std.text.ascii_lower_str(cur.name.trim()) == target { continue }
+        out.push(cur)
+    }
+    move out
+}
+
+/// Adds a normalized root directory to `proj` if not already present. Returns true if added.
+pub fn add_root_to_project(mut proj: moss.ProjectDef, dir: str) -> bool {
+    let raw = dir.trim()
+    if raw.is_empty() { return false }
+    let norm = std.path.normalize(raw)
+    if proj.roots.contains(norm) { return false }
+    proj.roots.push(norm)
+    true
+}
+
+/// Removes a root directory from `proj` (refuses to remove the last remaining root).
+pub fn remove_root_from_project(mut proj: moss.ProjectDef, dir: str) -> bool {
+    if proj.roots.len() <= 1u64 { return false }
+    let norm = std.path.normalize(dir.trim())
+    let next: Vec<str> = []
+    let removed = false
+    for i in 0u64..proj.roots.len() {
+        let cur = std.path.normalize(proj.roots[i])
+        if cur == norm && !removed {
+            removed = true
+            continue
+        }
+        next.push(proj.roots[i].clone())
+    }
+    if removed {
+        proj.roots = move next
+    }
+    removed
+}
+
+/// Persisted tab entry inside `~/.config/moss/session.json`.
+@derive(Eq, Show, std.Json)
+pub struct SessionTab {
+    path: str = ""
+    line: u64 = 0u64
+    col: u64 = 0u64
+}
+
+/// Persisted workspace session state restored on launch when no file/directory argument is passed.
+@derive(Eq, Show, std.Json)
+pub struct SessionState {
+    project_name: str = ""
+    roots: Vec<str> = []
+    tabs: Vec<moss.SessionTab> = []
+    active_tab_path: str = ""
+    show_sidebar: bool = true
+    show_term: bool = true
+}
+
+/// Resolves the session JSON path (`~/.config/moss/session.json`).
+pub fn session_path() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("XDG_CONFIG_HOME") is .Some(xdg) {
+        if !xdg.trim().is_empty() {
+            return std.path.join(xdg, "moss/session.json")
+        }
+    }
+    if std.sys.Env.var("HOME") is .Some(home) {
+        if !home.trim().is_empty() {
+            return std.path.join(home, ".config/moss/session.json")
+        }
+    }
+    ".config/moss/session.json"
+}
+
+/// Loads persisted session state from `path` (`.None` if missing or invalid).
+pub fn load_session(path: str) -> Option<moss.SessionState> needs { std.sys.Fs } {
+    if path.is_empty() { return .None }
+    let exists = std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false }
+    if !exists { return .None }
+    let txt_opt: Option<str> = try {
+        .Some(std.sys.Fs.read_text(path)?)
+    } catch {
+        std.sys.IoError { .. } => .None
+        std.Malformed { .. } => .None
+    }
+    let .Some(txt) = txt_opt else { return .None }
+    try {
+        .Some(std.json.decode<moss.SessionState>(txt)?)
+    } catch {
+        std.json.Bad { .. } => .None
+    }
+}
+
+/// Persists session state as pretty JSON.
+pub fn save_session(state: moss.SessionState, path: str) needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad } {
+    let parent_opt: Option<str> = try {
+        .Some(std.path.parent(path)?)
+    } catch {
+        NotFound { .. } => .None
+    }
+    if parent_opt is .Some(parent) {
+        if !parent.is_empty() {
+            std.sys.Fs.make_dir_all(parent)?
+        }
+    }
+    let compact = std.json.encode(state)
+    let pretty = std.json.format_pretty(compact)?
+    let out = pretty
+    out.push("\n")
+    std.sys.write_text(path, out)?
+}

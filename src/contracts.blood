@@ -1,0 +1,523 @@
+/// Shared pure-Blood data contracts for `moss` (editor core, lexer, theme, config, LSP,
+/// Vim input engine, renderer, and Ghostty terminal integration).
+///
+/// ## Verified `pkg/ui` (Blood 0.0.25, macOS AppKit + Metal + CoreText) API notes
+///
+/// Manifest dep:
+///   `Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }`
+///
+/// Key low-level calls (all `needs { ui.WindowHost }`):
+/// - Open/close: `ui.Window.open(w, h, title, theme, ui.SurfaceMode.Standard { tabbed: true, min_w_pt, min_h_pt })`
+///   (`tabbed: true` routes `Cmd+W` to the app instead of closing the window).
+///   Check `sh.is_open()`; inspect `sh.host_handle()`.
+/// - Window chrome: `sh.set_title(title)`, `sh.set_theme(theme)`, `sh.set_cursor(ui.PointerCursor)`,
+///   `sh.set_visible(bool)`, `sh.set_min_size(w, h)`, `sh.set_logical_size(w, h)`.
+/// - Fonts (CoreText, `FACE_USER = 16u8..255u8`):
+///   `sh.font(face, spec, weight)` (family/PostScript name, or font file path if `spec` contains `/`).
+///   `sh.font_features(face, features)` (e.g. ligatures).
+///   `ui.Window.font_metrics(sh, size_pt, face) -> Option<ui.FontMetrics>`.
+///   `ui.WindowHost.field_offsets(host, text, size_pt, face, bytes, mut out)`.
+///   Built-in faces: `ui.FACE_REGULAR (0)`, `FACE_MEDIUM (1)`, `FACE_SEMIBOLD (2)`,
+///   `FACE_BOLD (3)`, `FACE_MONO (4)`, `FACE_LIGHT (5)`, `FACE_TABULAR_MONO (6)`, `FACE_USER (16)`.
+/// - Frame submission (`ui.WindowHost.present_frame`):
+///   `(host, quads: [QuadInst], tris: [TriInst], icons: [IconRun], runs: [TextRun], text_bytes: [u8],
+///     strokes: [StrokeInst], images: [ImageInst], clips: [ClipRect], flags: u64, sidebar_w_milli: u64) -> u64`
+///   - `ui.engine.QuadInst` (80B `@repr(C, nopad)`): `rect: simd<f32, 4>` (x,y,w,h pt),
+///     `clip: simd<f32, 4>`, `kind: u32` (`ui.QUAD_RECT=0`, `QUAD_VIBRANCY=1`, `QUAD_GLASS=2`,
+///     `QUAD_GLASS_PILL=3`, `QUAD_GLOW=4`, `QUAD_GRADIENT=5`, `QUAD_MATERIAL_BASE=64`),
+///     `flags: u32` (`QUAD_SQUIRCLE=1`, `QUAD_OVERLAY=4`, `QUAD_FROST=16`, `QUAD_CLIP_INDEX=32`),
+///     `radii/border/fill/second_ink/shadow: simd<f16, 4>` (fill/second_ink are linear-premultiplied sRGB).
+///   - `ui.engine.TextRun` (64B `@repr(C, nopad)`): `rect: simd<f32, 4>`, `clip: simd<f32, 4>`,
+///     `byte_off: u32`, `byte_len: u32`, `size_milli: u16` (size_pt * 16), `face: u8`, `align: u8`,
+///     `rgba: [u8; 4]` (sRGB 0..255), `shift: simd<f32, 2>`, `loose: f32`, `fade_y: f32`.
+/// - Event polling: `sh.poll(wait_ms, mut ev: [ui.engine.HostEvent]) -> u64`.
+///   `ui.engine.HostEvent`: `{ kind: u32, mods: u32, a: i32, b: i32, t_ns: u64 }` (24B C struct).
+///   `EV_TICK=1, EV_RESIZE=2, EV_MOVE=3, EV_DOWN=4, EV_UP=5, EV_SCROLL=6, EV_KEY=7, EV_TEXT=8,
+///    EV_MENU=9, EV_QUIT=10, EV_HOTKEY=11, EV_BLUR=12, EV_FOCUS=13, EV_MODS=14,
+///    EV_PREEDIT=15, EV_COMMIT=16, EV_A11Y_ACTION=17, EV_KEY_UP=18, EV_REOPEN=19`.
+///   `mods`: bit 0 Cmd, 1 Shift, 2 Alt, 3 Ctrl, 4 Repeat (`MOD_REPEAT=16`).
+///   `EV_KEY` / `EV_TEXT`: `a` = key code / x*16 / w*16, `b` = codepoint / y*16 / h*16.
+/// - Async FD wakeup (LSP pipes, PTY master fd):
+///   `sh.watch_fd(fd: i32, event_kind: u32 = 0u32) -> Option<ui.FdWake>` (one-shot; rearm after read).
+/// - Clipboard & IME:
+///   `sh.clipboard_read() -> Option<str>`, `sh.clipboard_write(text) -> bool`,
+///   `sh.set_ime_cursor(cursor)`, `sh.ime_preedit(mut out)`, `sh.ime_commit(mut out)`.
+/// - Custom macOS interop (if ever needed):
+///   `WindowHost.bind_external` (`MacUnsafeHost`: `blood_mac_set_external_texture` for
+///   `MTLTexture`/`IOSurface`/`CVPixelBuffer`), and C-only `blood_mac_nswindow(host)` /
+///   `blood_mac_set_post_pass(host, fn, ctx)` in `pkg/ui/mac/ui_abi.h`.
+namespace moss
+
+// ============================================================================
+// Positions & Ranges
+// ============================================================================
+
+/// Zero-based line and UTF-8 byte column within a document.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub struct Pos {
+    line: u64 = 0u64
+    col: u64 = 0u64
+}
+
+pub fn Pos.new(line: u64, col: u64) -> moss.Pos { moss.Pos { line, col } }
+pub fn Pos.zero() -> moss.Pos { moss.Pos { line: 0u64, col: 0u64 } }
+
+/// Half-open document range `[start, end)`.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub struct Range {
+    start: moss.Pos = moss.Pos {}
+    end: moss.Pos = moss.Pos {}
+}
+
+pub fn Range.new(start: moss.Pos, end: moss.Pos) -> moss.Range { moss.Range { start, end } }
+pub fn Range.empty(at: moss.Pos) -> moss.Range { moss.Range { start: at, end: at } }
+pub fn Range.is_empty(r: moss.Range) -> bool { r.start == r.end }
+
+// ============================================================================
+// Syntax Lexing & Highlighting
+// ============================================================================
+
+@derive(Copy, Eq, Hash, Show)
+pub enum TokenKind {
+    Plain
+    Keyword
+    KeywordControl
+    KeywordEffect
+    Type
+    Trait
+    Function
+    Method
+    Variable
+    Parameter
+    Field
+    Variant
+    String
+    StringInterp
+    Char
+    Number
+    Bool
+    Comment
+    DocComment
+    Attribute
+    Operator
+    Punctuation
+    Macro
+    Constant
+    Error
+    Warning
+}
+
+/// Highlight span within a single line (`[start, end)` in UTF-8 bytes).
+@derive(Copy, Eq, Show)
+pub struct SyntaxToken {
+    start: u64
+    end: u64
+    kind: moss.TokenKind
+}
+
+pub fn SyntaxToken.new(start: u64, end: u64, kind: moss.TokenKind) -> moss.SyntaxToken {
+    moss.SyntaxToken { start, end, kind }
+}
+
+/// Annotation tag category parsed inside comment and doc-comment tokens.
+@derive(Copy, Eq, Hash, Show)
+pub enum CommentTagKind {
+    Fixme
+    Todo
+    Hack
+    Note
+}
+
+/// Single annotation tag (`TODO:`, `FIXME:`, `BUG:`, `HACK:`, `WARN:`, `NOTE:`, `INFO:`)
+/// found inside a comment line. `[start, end)` spans the tag keyword including its `:`.
+@derive(Eq, Show)
+pub struct CommentTag {
+    path: str = ""
+    line: u64 = 0u64
+    start: u64 = 0u64
+    end: u64 = 0u64
+    kind: moss.CommentTagKind = moss.CommentTagKind.Todo
+    label: str = ""
+    message: str = ""
+}
+
+/// Maps a comment tag kind to its semantic theme color.
+pub fn CommentTagKind.color(k: moss.CommentTagKind, theme: moss.Theme) -> u32 {
+    match k {
+        .Fixme => theme.diag_error
+        .Todo => theme.diag_warning
+        .Hack => theme.syn_number
+        .Note => theme.diag_info
+    }
+}
+
+/// Lowercase filter key used by sidebar filtering and `⌘K` Todos search.
+pub fn CommentTagKind.key(k: moss.CommentTagKind) -> str {
+    match k {
+        .Fixme => "fixme"
+        .Todo => "todo"
+        .Hack => "hack"
+        .Note => "note"
+    }
+}
+
+// ============================================================================
+// Theme (RGBA u32 packed as 0xRRGGBBAA)
+// ============================================================================
+
+/// Packs 8-bit sRGB channels into `0xRRGGBBAA`.
+pub fn rgba(r: u8, g: u8, b: u8, a: u8) -> u32 {
+    (r.to_u32() << 24u32) | (g.to_u32() << 16u32) | (b.to_u32() << 8u32) | a.to_u32()
+}
+
+/// Packs opaque 8-bit sRGB channels into `0xRRGGBBFF`.
+pub fn rgb(r: u8, g: u8, b: u8) -> u32 {
+    moss.rgba(r, g, b, 255u8)
+}
+
+pub fn color_r(c: u32) -> u8 { ((c >> 24u32) & 0xFFu32).to_u8() }
+pub fn color_g(c: u32) -> u8 { ((c >> 16u32) & 0xFFu32).to_u8() }
+pub fn color_b(c: u32) -> u8 { ((c >> 8u32) & 0xFFu32).to_u8() }
+pub fn color_a(c: u32) -> u8 { (c & 0xFFu32).to_u8() }
+
+/// Unpacks `0xRRGGBBAA` into `[r, g, b, a]` suitable for `ui.engine.TextRun.rgba`.
+pub fn color_u8s(c: u32) -> [u8; 4] {
+    [moss.color_r(c), moss.color_g(c), moss.color_b(c), moss.color_a(c)]
+}
+
+/// Complete UI chrome + syntax color table using packed `0xRRGGBBAA` sRGB colors.
+pub struct Theme {
+    name: str
+    is_light: bool = false
+
+    // UI surfaces & chrome
+    bg: u32
+    bg_dark: u32
+    bg_sidebar: u32
+    bg_status: u32
+    bg_tab_bar: u32
+    bg_tab_active: u32
+    bg_popup: u32
+    bg_cursor_line: u32
+    bg_selection: u32
+    bg_search_match: u32
+    bg_search_current: u32
+    border: u32
+    accent: u32
+
+    // Text & gutter
+    fg: u32
+    fg_muted: u32
+    fg_gutter: u32
+    fg_gutter_active: u32
+    cursor: u32
+    cursor_insert: u32
+    cursor_visual: u32
+
+    // Diagnostics & git
+    diag_error: u32
+    diag_warning: u32
+    diag_info: u32
+    diag_hint: u32
+    git_add: u32
+    git_change: u32
+    git_delete: u32
+
+    // Terminal defaults & ANSI 16 palette (indices 0..15)
+    term_fg: u32
+    term_bg: u32
+    term_cursor: u32
+    term_palette: [u32; 16]
+
+    // Syntax colors mapped by `TokenKind`
+    syn_keyword: u32
+    syn_keyword_control: u32
+    syn_keyword_effect: u32
+    syn_type: u32
+    syn_trait: u32
+    syn_function: u32
+    syn_method: u32
+    syn_variable: u32
+    syn_parameter: u32
+    syn_field: u32
+    syn_variant: u32
+    syn_string: u32
+    syn_string_interp: u32
+    syn_char: u32
+    syn_number: u32
+    syn_bool: u32
+    syn_comment: u32
+    syn_doc_comment: u32
+    syn_attribute: u32
+    syn_operator: u32
+    syn_punctuation: u32
+    syn_macro: u32
+    syn_constant: u32
+    syn_error: u32
+    syn_warning: u32
+}
+
+/// Maps a syntax `TokenKind` to its `0xRRGGBBAA` foreground color in `theme`.
+pub fn Theme.token_color(theme: moss.Theme, kind: moss.TokenKind) -> u32 {
+    match kind {
+        .Plain => theme.fg
+        .Keyword => theme.syn_keyword
+        .KeywordControl => theme.syn_keyword_control
+        .KeywordEffect => theme.syn_keyword_effect
+        .Type => theme.syn_type
+        .Trait => theme.syn_trait
+        .Function => theme.syn_function
+        .Method => theme.syn_method
+        .Variable => theme.syn_variable
+        .Parameter => theme.syn_parameter
+        .Field => theme.syn_field
+        .Variant => theme.syn_variant
+        .String => theme.syn_string
+        .StringInterp => theme.syn_string_interp
+        .Char => theme.syn_char
+        .Number => theme.syn_number
+        .Bool => theme.syn_bool
+        .Comment => theme.syn_comment
+        .DocComment => theme.syn_doc_comment
+        .Attribute => theme.syn_attribute
+        .Operator => theme.syn_operator
+        .Punctuation => theme.syn_punctuation
+        .Macro => theme.syn_macro
+        .Constant => theme.syn_constant
+        .Error => theme.syn_error
+        .Warning => theme.syn_warning
+    }
+}
+
+// ============================================================================
+// Configuration (`~/.config/moss/config.json`)
+// ============================================================================
+
+/// User-facing keymap override entry (`mode`: `"normal"`, `"insert"`, `"visual"`, `"terminal"`, etc.).
+@derive(Eq, Show, std.Json)
+pub struct KeymapOverride {
+    mode: str = "normal"
+    lhs: str = ""
+    rhs: str = ""
+}
+
+/// Persisted editor configuration (`@derive(std.Json)`).
+@derive(std.Json)
+pub struct Config {
+    font_family: str = "JetBrains Mono"
+    font_size: f32 = 15.0
+    line_height: f32 = 1.4
+    ligatures: bool = true
+
+    theme: str = "night-canopy"
+    theme_path: str = ""
+
+    tab_width: u64 = 2u64
+    blood_tab_width: u64 = 4u64
+    expand_tab: bool = true
+    relative_numbers: bool = true
+    line_numbers: bool = true
+    wrap: bool = false
+    scrolloff: u64 = 4u64
+    cursor_line: bool = true
+
+    auto_save: bool = false
+    format_on_save: bool = false
+    lsp_enabled: bool = true
+
+    terminal_shell: str = "/bin/zsh"
+    terminal_font_family: str = ""
+    terminal_font_size: f32 = 14.0
+    terminal_scrollback: u64 = 10000u64
+
+    vim_mode: bool = true
+    leader: str = " "
+    keymap_overrides: Vec<moss.KeymapOverride> = []
+}
+
+// ============================================================================
+// LSP & Diagnostics
+// ============================================================================
+
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum DiagSeverity {
+    Error
+    Warning
+    Info
+    Hint
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Diagnostic {
+    range: moss.Range = moss.Range {}
+    severity: moss.DiagSeverity = moss.DiagSeverity.Error
+    code: str = ""
+    message: str = ""
+    source: str = ""
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum CompletionKind {
+    Text
+    Function
+    Method
+    Variable
+    Parameter
+    Field
+    Type
+    Trait
+    Enum
+    Variant
+    Module
+    Keyword
+    Snippet
+    Constant
+    Attribute
+}
+
+@derive(Eq, Show)
+pub struct CompletionItem {
+    label: str
+    detail: str = ""
+    insert_text: str = ""
+    kind: moss.CompletionKind = moss.CompletionKind.Text
+    doc: str = ""
+    sort_text: str = ""
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Location {
+    path: str
+    range: moss.Range = moss.Range {}
+}
+
+@derive(Eq, Show)
+pub struct SymbolInfo {
+    name: str
+    container: str = ""
+    detail: str = ""
+    kind: u64 = 0u64
+    range: moss.Range = moss.Range {}
+    selection: moss.Range = moss.Range {}
+}
+
+// ============================================================================
+// Modal Vim State & Keyboard Input
+// ============================================================================
+
+@derive(Copy, Eq, Hash, Show)
+pub enum EditorMode {
+    Normal
+    Insert
+    Visual
+    VisualLine
+    VisualBlock
+    Command
+    SearchFwd
+    SearchBwd
+    OperatorPending
+    SurroundAdd
+    SurroundDelete
+    SurroundReplace
+    SurroundFind
+    ReplaceChar
+    Terminal
+}
+
+/// Modifier flags matching `pkg/ui`'s `HostEvent.mods` bit layout (bits 0..3).
+@derive(Copy, Eq, Hash, Show)
+pub struct KeyMod {
+    ctrl: bool = false
+    alt: bool = false
+    shift: bool = false
+    super: bool = false
+}
+
+pub fn KeyMod.none() -> moss.KeyMod { moss.KeyMod {} }
+pub fn KeyMod.is_empty(m: moss.KeyMod) -> bool { !m.ctrl && !m.alt && !m.shift && !m.super }
+
+pub fn KeyMod.from_host_mods(mods: u32) -> moss.KeyMod {
+    moss.KeyMod {
+        super: (mods & 1u32) != 0u32
+        shift: (mods & 2u32) != 0u32
+        alt: (mods & 4u32) != 0u32
+        ctrl: (mods & 8u32) != 0u32
+    }
+}
+
+/// Normalized keyboard event routed through the Vim input engine or PTY writer.
+@derive(Eq, Show)
+pub struct KeyEvent {
+    code: u32 = 0u32
+    text: str = ""
+    mods: moss.KeyMod = moss.KeyMod {}
+    is_repeat: bool = false
+}
+
+// ============================================================================
+// Terminal Snapshot Contract (matches `libghostty-vt` C bridge flat cells)
+// ============================================================================
+
+pub const TERM_FLAG_BOLD: u32 = 1u32
+pub const TERM_FLAG_ITALIC: u32 = 2u32
+pub const TERM_FLAG_UNDERLINE: u32 = 4u32
+pub const TERM_FLAG_STRIKETHROUGH: u32 = 8u32
+pub const TERM_FLAG_DIM: u32 = 16u32
+pub const TERM_FLAG_INVERSE: u32 = 32u32
+pub const TERM_FLAG_BLINK: u32 = 64u32
+pub const TERM_FLAG_WIDE: u32 = 128u32
+pub const TERM_FLAG_WIDE_TAIL: u32 = 256u32
+pub const TERM_FLAG_SELECTED: u32 = 512u32
+
+/// Single terminal grid cell (16 bytes, matches flat C bridge struct layout).
+@repr(C, nopad) @derive(Copy, Eq, Show)
+pub struct TerminalCell {
+    cp: u32 = 32u32
+    fg: u32 = 0xC8D3F5FFu32
+    bg: u32 = 0x222436FFu32
+    flags: u32 = 0u32
+}
+
+/// Row-major snapshot of visible terminal cells for rendering with `TextRun` + `QuadInst`.
+pub struct TerminalSnapshot {
+    cols: u32 = 80u32
+    rows: u32 = 24u32
+    cells: Vec<moss.TerminalCell> = []
+    cursor_col: u32 = 0u32
+    cursor_row: u32 = 0u32
+    cursor_visible: bool = true
+    cursor_style: u32 = 0u32
+    title: str = ""
+    alive: bool = true
+    scroll_offset: u64 = 0u64
+}
+
+pub fn TerminalSnapshot.cell_at(snap: moss.TerminalSnapshot, col: u32, row: u32) -> Option<moss.TerminalCell> {
+    if col >= snap.cols || row >= snap.rows { return .None }
+    let idx = row.to_u64() * snap.cols.to_u64() + col.to_u64()
+    snap.cells.get_cloned(idx)
+}
+
+// ============================================================================
+// Scaffold Sanity Tests
+// ============================================================================
+
+test "contracts sanity" {
+    let r = moss.Range.new(moss.Pos.zero(), moss.Pos.new(0u64, 5u64))
+    assert !r.is_empty()
+    let c = moss.rgb(0x22u8, 0x24u8, 0x36u8)
+    assert moss.color_r(c) == 0x22u8
+    assert moss.color_g(c) == 0x24u8
+    assert moss.color_b(c) == 0x36u8
+    assert moss.color_a(c) == 0xFFu8
+    let cfg = moss.Config {}
+    let encoded = std.json.encode(cfg)
+    let decoded = std.json.decode<moss.Config>(encoded)?
+    assert decoded.font_family == "JetBrains Mono"
+    assert decoded.blood_tab_width == 4u64
+    let mods = moss.KeyMod.from_host_mods(11u32)
+    assert mods.super && mods.shift && !mods.alt && mods.ctrl
+    let _tok = moss.SyntaxToken.new(0u64, 3u64, moss.TokenKind.Keyword)
+    let _mode = moss.EditorMode.SurroundAdd
+    let _cell = moss.TerminalCell {}
+}

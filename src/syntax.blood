@@ -1,0 +1,1936 @@
+/// Multi-language line-by-line syntax lexer for `moss`, with full Blood 0.0.25 rules
+/// matching `docs/design-spec.md`, `blood-highlight/syntax/blood.vim`, and `bloodSyntax.ts`.
+namespace moss
+
+@derive(Copy, Eq, Hash, Show)
+pub enum Lang {
+    Blood
+    Json
+    Toml
+    Yaml
+    Markdown
+    Shell
+    C
+    Rust
+    Go
+    Python
+    JavaScript
+    TypeScript
+    Swift
+    Zig
+    Lua
+    Plain
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum MultiState {
+    None
+    BlockComment
+    BlockString
+    RawString
+    CodeFence
+}
+
+/// Cross-line lexer state carried from one line to the next.
+@derive(Copy, Eq, Hash, Show)
+pub struct LexState {
+    kind: moss.MultiState = moss.MultiState.None
+    hashes: u64 = 0u64
+    depth: u64 = 0u64
+}
+
+pub fn LexState.initial() -> moss.LexState {
+    moss.LexState {}
+}
+
+// ============================================================================
+// Language Detection
+// ============================================================================
+
+fn path_basename(path: str) -> str {
+    let n = path.len()
+    let cut: u64 = 0u64
+    for i in 0..n {
+        let b = path.byte(i)
+        if b == 47u8 || b == 92u8 {
+            cut = i + 1u64
+        }
+    }
+    if cut >= n { return path.clone() }
+    path[cut..n].clone()
+}
+
+fn path_extension(name: str) -> str {
+    let n = name.len()
+    let dot: u64 = n
+    for i in 0..n {
+        if name.byte(i) == 46u8 {
+            dot = i
+        }
+    }
+    if dot == 0u64 || dot >= n { return "" }
+    std.text.ascii_lower_str(name[(dot + 1u64)..n].clone())
+}
+
+pub fn detect_lang(path: str) -> moss.Lang {
+    let name = path_basename(path)
+    let lower_name = std.text.ascii_lower_str(name)
+    if lower_name == "makefile" || lower_name == "gnumakefile" || lower_name == "dockerfile"
+        || lower_name == ".zshrc" || lower_name == ".zprofile" || lower_name == ".bashrc"
+        || lower_name == ".bash_profile" || lower_name == ".profile" || lower_name == "justfile" {
+        return .Shell
+    }
+    if lower_name == "cargo.lock" || lower_name == "package.lock" {
+        return .Toml
+    }
+    let ext = path_extension(name)
+    match ext {
+        "blood" => .Blood
+        "json" => .Json
+        "jsonc" => .Json
+        "jsonl" => .Json
+        "toml" => .Toml
+        "yaml" => .Yaml
+        "yml" => .Yaml
+        "md" => .Markdown
+        "markdown" => .Markdown
+        "sh" => .Shell
+        "bash" => .Shell
+        "zsh" => .Shell
+        "fish" => .Shell
+        "c" => .C
+        "h" => .C
+        "m" => .C
+        "mm" => .C
+        "cc" => .C
+        "cpp" => .C
+        "cxx" => .C
+        "hpp" => .C
+        "hh" => .C
+        "rs" => .Rust
+        "go" => .Go
+        "py" => .Python
+        "pyi" => .Python
+        "js" => .JavaScript
+        "mjs" => .JavaScript
+        "cjs" => .JavaScript
+        "jsx" => .JavaScript
+        "ts" => .TypeScript
+        "mts" => .TypeScript
+        "cts" => .TypeScript
+        "tsx" => .TypeScript
+        "swift" => .Swift
+        "zig" => .Zig
+        "lua" => .Lua
+        _ => .Plain
+    }
+}
+
+/// Canonical lowercase language identifier string.
+pub fn lang_name(lang: moss.Lang) -> str {
+    match lang {
+        .Blood => "blood"
+        .Json => "json"
+        .Toml => "toml"
+        .Yaml => "yaml"
+        .Markdown => "markdown"
+        .Shell => "shell"
+        .C => "c"
+        .Rust => "rust"
+        .Go => "go"
+        .Python => "python"
+        .JavaScript => "javascript"
+        .TypeScript => "typescript"
+        .Swift => "swift"
+        .Zig => "zig"
+        .Lua => "lua"
+        .Plain => "plain"
+    }
+}
+
+/// Parses a language name or common extension alias into a `moss.Lang`.
+pub fn lang_from_name(raw: str) -> Option<moss.Lang> {
+    let k = std.text.ascii_lower_str(raw.trim())
+    match k {
+        "blood" => .Some(.Blood)
+        "json" | "jsonc" | "jsonl" => .Some(.Json)
+        "toml" => .Some(.Toml)
+        "yaml" | "yml" => .Some(.Yaml)
+        "markdown" | "md" => .Some(.Markdown)
+        "shell" | "sh" | "bash" | "zsh" | "fish" => .Some(.Shell)
+        "c" | "cpp" | "cc" | "h" | "hpp" | "objc" | "m" | "mm" => .Some(.C)
+        "rust" | "rs" => .Some(.Rust)
+        "go" | "golang" => .Some(.Go)
+        "python" | "py" | "pyi" => .Some(.Python)
+        "javascript" | "js" | "jsx" | "mjs" | "cjs" => .Some(.JavaScript)
+        "typescript" | "ts" | "tsx" | "mts" | "cts" => .Some(.TypeScript)
+        "swift" => .Some(.Swift)
+        "zig" => .Some(.Zig)
+        "lua" => .Some(.Lua)
+        "plain" | "text" | "txt" => .Some(.Plain)
+        _ => .None
+    }
+}
+
+/// Returns all built-in syntax languages in display order.
+pub fn all_langs() -> Vec<moss.Lang> {
+    [
+        .Blood, .Json, .Toml, .Yaml, .Markdown, .Shell,
+        .C, .Rust, .Go, .Python, .JavaScript, .TypeScript,
+        .Swift, .Zig, .Lua, .Plain,
+    ]
+}
+
+// ============================================================================
+// Byte & Token Helpers
+// ============================================================================
+
+fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+}
+
+fn is_ascii_upper(b: u8) -> bool {
+    b >= 65u8 && b <= 90u8
+}
+
+fn is_ascii_lower(b: u8) -> bool {
+    b >= 97u8 && b <= 122u8
+}
+
+fn is_ascii_digit(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+fn is_hex_digit(b: u8) -> bool {
+    is_ascii_digit(b) || (b >= 65u8 && b <= 70u8) || (b >= 97u8 && b <= 102u8)
+}
+
+fn is_ident_start(b: u8) -> bool {
+    is_ascii_alpha(b) || b == 95u8
+}
+
+fn is_ident_cont(b: u8) -> bool {
+    is_ascii_alpha(b) || is_ascii_digit(b) || b == 95u8
+}
+
+fn is_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 13u8
+}
+
+fn is_variant_prefix_char(b: u8) -> bool {
+    is_ws(b) || b == 40u8 || b == 44u8 || b == 61u8 || b == 59u8 || b == 58u8
+        || b == 33u8 || b == 124u8 || b == 38u8 || b == 63u8 || b == 60u8
+        || b == 62u8 || b == 123u8 || b == 91u8 || b == 93u8
+}
+
+fn is_punct_char(b: u8) -> bool {
+    b == 123u8 || b == 125u8 || b == 91u8 || b == 93u8 || b == 40u8 || b == 41u8
+        || b == 44u8 || b == 46u8 || b == 59u8 || b == 58u8
+}
+
+fn is_op_char(b: u8) -> bool {
+    b == 43u8 || b == 45u8 || b == 42u8 || b == 47u8 || b == 37u8 || b == 61u8
+        || b == 60u8 || b == 62u8 || b == 33u8 || b == 38u8 || b == 124u8
+        || b == 94u8 || b == 126u8 || b == 63u8
+}
+
+fn byte_at(line: str, idx: u64) -> u8 {
+    if idx >= line.len() { return 0u8 }
+    line.byte(idx)
+}
+
+fn match_at(line: str, pos: u64, lit: str) -> bool {
+    let ln = lit.len()
+    if pos + ln > line.len() { return false }
+    for i in 0..ln {
+        if line.byte(pos + i) != lit.byte(i) { return false }
+    }
+    true
+}
+
+fn push_tok(mut out: Vec<moss.SyntaxToken>, line_len: u64, start: u64, end: u64, kind: moss.TokenKind) {
+    let s = if start > line_len { line_len } else { start }
+    let e = if end > line_len { line_len } else { end }
+    if e <= s { return }
+    let n = out.len()
+    if n > 0u64 {
+        let prev = out[n - 1u64]
+        if s < prev.end {
+            let ns = prev.end
+            if e <= ns { return }
+            out.push(moss.SyntaxToken.new(ns, e, kind))
+            return
+        }
+        if s == prev.end && prev.kind == kind && kind != moss.TokenKind.Punctuation {
+            out.items[n - 1u64] = moss.SyntaxToken.new(prev.start, e, kind)
+            return
+        }
+    }
+    out.push(moss.SyntaxToken.new(s, e, kind))
+}
+
+/// Scans a number literal starting at `start` (where `line.byte(start)` is an ASCII digit).
+fn scan_number(line: str, start: u64, allow_float_dot: bool, allow_suffix: bool) -> u64 {
+    let n = line.len()
+    let i = start
+    if line.byte(i) == 48u8 && i + 1u64 < n {
+        let p = line.byte(i + 1u64)
+        if p == 120u8 || p == 88u8 {
+            i += 2u64
+            while i < n && (is_hex_digit(line.byte(i)) || line.byte(i) == 95u8) { i += 1u64 }
+            if allow_suffix { return scan_num_suffix(line, i, false) }
+            return i
+        }
+        if p == 98u8 || p == 66u8 {
+            i += 2u64
+            while i < n && (line.byte(i) == 48u8 || line.byte(i) == 49u8 || line.byte(i) == 95u8) { i += 1u64 }
+            if allow_suffix { return scan_num_suffix(line, i, false) }
+            return i
+        }
+        if p == 111u8 || p == 79u8 {
+            i += 2u64
+            while i < n && ((line.byte(i) >= 48u8 && line.byte(i) <= 55u8) || line.byte(i) == 95u8) { i += 1u64 }
+            if allow_suffix { return scan_num_suffix(line, i, false) }
+            return i
+        }
+    }
+    while i < n && (is_ascii_digit(line.byte(i)) || line.byte(i) == 95u8) { i += 1u64 }
+    let is_float = false
+    if allow_float_dot && i + 1u64 < n && line.byte(i) == 46u8 && is_ascii_digit(line.byte(i + 1u64)) {
+        is_float = true
+        i += 1u64
+        while i < n && (is_ascii_digit(line.byte(i)) || line.byte(i) == 95u8) { i += 1u64 }
+    }
+    if i < n && (line.byte(i) == 101u8 || line.byte(i) == 69u8) {
+        let j = i + 1u64
+        if j < n && (line.byte(j) == 43u8 || line.byte(j) == 45u8) { j += 1u64 }
+        if j < n && is_ascii_digit(line.byte(j)) {
+            is_float = true
+            i = j
+            while i < n && (is_ascii_digit(line.byte(i)) || line.byte(i) == 95u8) { i += 1u64 }
+        }
+    }
+    if allow_suffix { return scan_num_suffix(line, i, is_float) }
+    i
+}
+
+fn scan_num_suffix(line: str, pos: u64, is_float: bool) -> u64 {
+    let n = line.len()
+    if pos >= n { return pos }
+    let b = line.byte(pos)
+    if (b == 117u8 || b == 105u8) && !is_float {
+        if match_at(line, pos + 1u64, "64") || match_at(line, pos + 1u64, "32") || match_at(line, pos + 1u64, "16") {
+            let e = pos + 3u64
+            if e >= n || !is_ident_cont(line.byte(e)) { return e }
+        }
+        if match_at(line, pos + 1u64, "8") {
+            let e = pos + 2u64
+            if e >= n || !is_ident_cont(line.byte(e)) { return e }
+        }
+    }
+    if b == 102u8 {
+        if match_at(line, pos + 1u64, "64") || match_at(line, pos + 1u64, "32") || match_at(line, pos + 1u64, "16") {
+            let e = pos + 3u64
+            if e >= n || !is_ident_cont(line.byte(e)) { return e }
+        }
+    }
+    pos
+}
+
+fn scan_op(line: str, pos: u64) -> u64 {
+    if match_at(line, pos, "..=") || match_at(line, pos, "<<=") || match_at(line, pos, ">>=") {
+        return pos + 3u64
+    }
+    if match_at(line, pos, "??") || match_at(line, pos, "..") || match_at(line, pos, "->")
+        || match_at(line, pos, "=>") || match_at(line, pos, "+=") || match_at(line, pos, "-=")
+        || match_at(line, pos, "*=") || match_at(line, pos, "/=") || match_at(line, pos, "%=")
+        || match_at(line, pos, "|=") || match_at(line, pos, "&=") || match_at(line, pos, "^=")
+        || match_at(line, pos, "==") || match_at(line, pos, "!=") || match_at(line, pos, "<=")
+        || match_at(line, pos, ">=") || match_at(line, pos, "&&") || match_at(line, pos, "||")
+        || match_at(line, pos, "<<") || match_at(line, pos, ">>") {
+        return pos + 2u64
+    }
+    pos + 1u64
+}
+
+fn skip_ws(line: str, start: u64) -> u64 {
+    let n = line.len()
+    let i = start
+    while i < n && is_ws(line.byte(i)) { i += 1u64 }
+    i
+}
+
+fn scan_raw_string_end(line: str, start: u64, hashes: u64) -> (u64, bool) {
+    let n = line.len()
+    let i = start
+    while i < n {
+        if line.byte(i) == 34u8 {
+            let ok = true
+            let j = 0u64
+            while j < hashes {
+                if i + 1u64 + j >= n || line.byte(i + 1u64 + j) != 35u8 {
+                    ok = false
+                    break
+                }
+                j += 1u64
+            }
+            if ok {
+                return (i + 1u64 + hashes, true)
+            }
+        }
+        i += 1u64
+    }
+    (n, false)
+}
+
+fn scan_block_comment_end(line: str, start: u64, allow_nest: bool, init_depth: u64) -> (u64, u64, bool) {
+    let n = line.len()
+    let i = start
+    let depth = init_depth
+    while i + 1u64 < n {
+        if allow_nest && line.byte(i) == 47u8 && line.byte(i + 1u64) == 42u8 {
+            depth += 1u64
+            i += 2u64
+            continue
+        }
+        if line.byte(i) == 42u8 && line.byte(i + 1u64) == 47u8 {
+            if depth <= 1u64 {
+                return (i + 2u64, 0u64, true)
+            }
+            depth -= 1u64
+            i += 2u64
+            continue
+        }
+        i += 1u64
+    }
+    (n, depth, false)
+}
+
+// ============================================================================
+// Blood 0.0.25 Keyword & Type Tables
+// ============================================================================
+
+fn blood_word_kind(word: str) -> moss.TokenKind {
+    match word {
+        // Declarations, ownership, misc keywords
+        "namespace" => .Keyword
+        "pub" => .Keyword
+        "priv" => .Keyword
+        "fn" => .Keyword
+        "struct" => .Keyword
+        "enum" => .Keyword
+        "trait" => .Keyword
+        "impl" => .Keyword
+        "service" => .Keyword
+        "layer" => .Keyword
+        "bundle" => .Keyword
+        "type" => .Keyword
+        "const" => .Keyword
+        "extern" => .Keyword
+        "linear" => .Keyword
+        "shareable" => .Keyword
+        "default" => .Keyword
+        "test" => .Keyword
+        "where" => .Keyword
+        "let" => .Keyword
+        "mut" => .Keyword
+        "move" => .Keyword
+        "view" => .Keyword
+        "dyn" => .Keyword
+        "defer" => .Keyword
+        "errdefer" => .Keyword
+        "assert" => .Keyword
+
+        // Control flow & exits
+        "if" => .KeywordControl
+        "else" => .KeywordControl
+        "match" => .KeywordControl
+        "is" => .KeywordControl
+        "loop" => .KeywordControl
+        "while" => .KeywordControl
+        "for" => .KeywordControl
+        "in" => .KeywordControl
+        "break" => .KeywordControl
+        "continue" => .KeywordControl
+        "return" => .KeywordControl
+        "try" => .KeywordControl
+        "catch" => .KeywordControl
+        "fail" => .KeywordControl
+
+        // Effects, contracts, structured concurrency
+        "needs" => .KeywordEffect
+        "fails" => .KeywordEffect
+        "provide" => .KeywordEffect
+        "from" => .KeywordEffect
+        "requires" => .KeywordEffect
+        "ensures" => .KeywordEffect
+        "scope" => .KeywordEffect
+        "all" => .KeywordEffect
+        "race" => .KeywordEffect
+        "race_ok" => .KeywordEffect
+        "fork" => .KeywordEffect
+
+        // Literals & self
+        "true" => .Bool
+        "false" => .Bool
+        "self" => .Constant
+        "Self" => .Constant
+
+        // Legacy reserved keywords on Blood dev (must be escaped as r#region / r#recur)
+        "region" => .Warning
+        "recur" => .Warning
+
+        // Primitives
+        "u8" => .Type
+        "u16" => .Type
+        "u32" => .Type
+        "u64" => .Type
+        "i8" => .Type
+        "i16" => .Type
+        "i32" => .Type
+        "i64" => .Type
+        "f16" => .Type
+        "f32" => .Type
+        "f64" => .Type
+        "bool" => .Type
+        "str" => .Type
+        "char" => .Type
+        "never" => .Type
+        "buf" => .Type
+        "simd" => .Type
+
+        // Core traits
+        "Eq" => .Trait
+        "Ord" => .Trait
+        "Hash" => .Trait
+        "Show" => .Trait
+        "Copy" => .Trait
+        "Clone" => .Trait
+        "Discard" => .Trait
+        "Default" => .Trait
+        "Storable" => .Trait
+        "Portable" => .Trait
+        "Shareable" => .Trait
+
+        // Common @prelude / std types
+        "Vec" => .Type
+        "Box" => .Type
+        "Option" => .Type
+        "Result" => .Type
+        "Map" => .Type
+        "Set" => .Type
+        "OrderedMap" => .Type
+        "SecureMap" => .Type
+        "Ordering" => .Type
+        "NotFound" => .Type
+        "Malformed" => .Type
+        "Overflow" => .Type
+        "Shared" => .Type
+        "Mutex" => .Type
+        "Atomic" => .Type
+        "Channel" => .Type
+        "Sink" => .Type
+        "Task" => .Type
+        "CancelToken" => .Type
+        "CancelSource" => .Type
+        "WaitFlag" => .Type
+        "CachePadded" => .Type
+        "Cell" => .Type
+        "Arena" => .Type
+        "Host" => .Type
+        "Unsafe" => .Type
+        "Log" => .Type
+        "NoError" => .Type
+        "Bytes" => .Type
+        "OsPath" => .Type
+        "Tape" => .Type
+        "Secret" => .Type
+        "Fd" => .Type
+        "DirFd" => .Type
+        "BorrowedFd" => .Type
+        "ReadMap" => .Type
+        "IoError" => .Type
+        "IoKind" => .Type
+        "Errno" => .Type
+        "Bencher" => .Type
+
+        _ => {
+            if word.len() > 0u64 && is_ascii_upper(word.byte(0u64)) {
+                .Type
+            } else {
+                .Variable
+            }
+        }
+    }
+}
+
+// ============================================================================
+// Blood 0.0.25 Line Lexer (supports interpolated strings, raw strings, etc.)
+// ============================================================================
+
+/// Scans an interpolated Blood string body starting at `start`.
+/// If `triple` is true, closes on `"""`; otherwise closes on `"` or EOL.
+/// Returns `(next_pos, closed)`.
+fn scan_blood_string(
+    line: str,
+    start: u64,
+    triple: bool,
+    interpolate: bool,
+    mut out: Vec<moss.SyntaxToken>
+) -> (u64, bool) {
+    let n = line.len()
+    let i = start
+    let seg_start = start
+
+    while i < n {
+        let b = line.byte(i)
+        if b == 92u8 {
+            if i + 1u64 < n {
+                push_tok(mut out, n, seg_start, i, .String)
+                let esc_end = i + 2u64
+                if line.byte(i + 1u64) == 120u8 && i + 3u64 < n
+                    && is_hex_digit(line.byte(i + 2u64)) && is_hex_digit(line.byte(i + 3u64)) {
+                    esc_end = i + 4u64
+                } else if line.byte(i + 1u64) == 117u8 && i + 2u64 < n && line.byte(i + 2u64) == 123u8 {
+                    let j = i + 3u64
+                    while j < n && line.byte(j) != 125u8 { j += 1u64 }
+                    if j < n { j += 1u64 }
+                    esc_end = j
+                }
+                push_tok(mut out, n, i, esc_end, .StringInterp)
+                i = esc_end
+                seg_start = i
+                continue
+            }
+            i += 1u64
+            continue
+        }
+
+        if triple && match_at(line, i, "\"\"\"") {
+            push_tok(mut out, n, seg_start, i + 3u64, .String)
+            return (i + 3u64, true)
+        }
+        if !triple && b == 34u8 {
+            push_tok(mut out, n, seg_start, i + 1u64, .String)
+            return (i + 1u64, true)
+        }
+
+        if interpolate && b == 36u8 && i + 1u64 < n {
+            let next = line.byte(i + 1u64)
+            if next == 36u8 {
+                push_tok(mut out, n, seg_start, i, .String)
+                push_tok(mut out, n, i, i + 2u64, .StringInterp)
+                i += 2u64
+                seg_start = i
+                continue
+            }
+            if next == 123u8 {
+                push_tok(mut out, n, seg_start, i, .String)
+                push_tok(mut out, n, i, i + 2u64, .StringInterp)
+                let (expr_end, found_close) = lex_blood_interp_expr(line, i + 2u64, mut out)
+                if found_close {
+                    push_tok(mut out, n, expr_end - 1u64, expr_end, .StringInterp)
+                }
+                i = expr_end
+                seg_start = i
+                continue
+            }
+            if is_ident_start(next) {
+                push_tok(mut out, n, seg_start, i, .String)
+                let j = i + 2u64
+                while j < n && is_ident_cont(line.byte(j)) { j += 1u64 }
+                push_tok(mut out, n, i, j, .StringInterp)
+                i = j
+                seg_start = i
+                continue
+            }
+        }
+
+        i += 1u64
+    }
+
+    push_tok(mut out, n, seg_start, n, .String)
+    (n, false)
+}
+
+/// Lexes Blood expression tokens inside `${ ... }`, returning `(pos_after_close, found_close)`.
+fn lex_blood_interp_expr(line: str, start: u64, mut out: Vec<moss.SyntaxToken>) -> (u64, bool) {
+    let n = line.len()
+    let i = start
+    let brace_depth = 1u64
+    while i < n {
+        let b = line.byte(i)
+        if b == 123u8 {
+            brace_depth += 1u64
+            push_tok(mut out, n, i, i + 1u64, .Punctuation)
+            i += 1u64
+            continue
+        }
+        if b == 125u8 {
+            brace_depth -= 1u64
+            if brace_depth == 0u64 {
+                return (i + 1u64, true)
+            }
+            push_tok(mut out, n, i, i + 1u64, .Punctuation)
+            i += 1u64
+            continue
+        }
+        let (next_i, _new_state, _fn_next) = lex_blood_step(line, i, false, mut out)
+        if next_i <= i {
+            i += 1u64
+        } else {
+            i = next_i
+        }
+    }
+    (n, false)
+}
+
+fn lex_blood_step(
+    line: str,
+    start: u64,
+    after_fn: bool,
+    mut out: Vec<moss.SyntaxToken>
+) -> (u64, moss.LexState, bool) {
+    let n = line.len()
+    let i = start
+    let b = line.byte(i)
+
+    if is_ws(b) {
+        return (skip_ws(line, i), moss.LexState.initial(), after_fn)
+    }
+
+    // Comments: /// doc, // line, /* ... */ disallowed error
+    if b == 47u8 && i + 1u64 < n {
+        let next = line.byte(i + 1u64)
+        if next == 47u8 {
+            let kind = if i + 2u64 < n && line.byte(i + 2u64) == 47u8 {
+                moss.TokenKind.DocComment
+            } else {
+                moss.TokenKind.Comment
+            }
+            push_tok(mut out, n, i, n, kind)
+            return (n, moss.LexState.initial(), false)
+        }
+        if next == 42u8 {
+            let (end_pos, _depth, closed) = scan_block_comment_end(line, i + 2u64, false, 1u64)
+            push_tok(mut out, n, i, end_pos, .Error)
+            if !closed {
+                return (n, moss.LexState { kind: .BlockComment, hashes: 0u64, depth: 1u64 }, false)
+            }
+            return (end_pos, moss.LexState.initial(), false)
+        }
+    }
+
+    // Raw strings: r"...", r#"..."#, r##"..."##, ...
+    if b == 114u8 && i + 1u64 < n && (line.byte(i + 1u64) == 34u8 || line.byte(i + 1u64) == 35u8) {
+        let j = i + 1u64
+        let hashes = 0u64
+        while j < n && line.byte(j) == 35u8 {
+            hashes += 1u64
+            j += 1u64
+        }
+        if j < n && line.byte(j) == 34u8 {
+            let (end_pos, closed) = scan_raw_string_end(line, j + 1u64, hashes)
+            push_tok(mut out, n, i, end_pos, .String)
+            if !closed {
+                return (n, moss.LexState { kind: .RawString, hashes, depth: 0u64 }, false)
+            }
+            return (end_pos, moss.LexState.initial(), false)
+        }
+    }
+
+    // Byte / C strings: b"...", c"..." (no interpolation)
+    if (b == 98u8 || b == 99u8) && i + 1u64 < n && line.byte(i + 1u64) == 34u8 {
+        push_tok(mut out, n, i, i + 2u64, .String)
+        let (end_pos, _closed) = scan_blood_string(line, i + 2u64, false, false, mut out)
+        return (end_pos, moss.LexState.initial(), false)
+    }
+
+    // Triple-quoted multiline block string """..."""
+    if match_at(line, i, "\"\"\"") {
+        push_tok(mut out, n, i, i + 3u64, .String)
+        let (end_pos, closed) = scan_blood_string(line, i + 3u64, true, true, mut out)
+        if !closed {
+            return (n, moss.LexState { kind: .BlockString, hashes: 0u64, depth: 0u64 }, false)
+        }
+        return (end_pos, moss.LexState.initial(), false)
+    }
+
+    // Plain interpolated string "..."
+    if b == 34u8 {
+        push_tok(mut out, n, i, i + 1u64, .String)
+        let (end_pos, _closed) = scan_blood_string(line, i + 1u64, false, true, mut out)
+        return (end_pos, moss.LexState.initial(), false)
+    }
+
+    // ASCII char literal '...'
+    if b == 39u8 {
+        let j = i + 1u64
+        if j < n {
+            if line.byte(j) == 92u8 {
+                if j + 1u64 < n && line.byte(j + 1u64) == 120u8 && j + 3u64 < n
+                    && is_hex_digit(line.byte(j + 2u64)) && is_hex_digit(line.byte(j + 3u64)) {
+                    j += 4u64
+                } else if j + 1u64 < n {
+                    j += 2u64
+                } else {
+                    j += 1u64
+                }
+            } else {
+                j += 1u64
+            }
+            if j < n && line.byte(j) == 39u8 {
+                j += 1u64
+            }
+        }
+        push_tok(mut out, n, i, j, .Char)
+        return (j, moss.LexState.initial(), false)
+    }
+
+    // Attribute: @derive, @repr, @c_fn, etc.
+    if b == 64u8 && i + 1u64 < n && is_ident_start(line.byte(i + 1u64)) {
+        let j = i + 2u64
+        while j < n && (is_ident_cont(line.byte(j)) || line.byte(j) == 46u8) { j += 1u64 }
+        push_tok(mut out, n, i, j, .Attribute)
+        return (j, moss.LexState.initial(), false)
+    }
+
+    // Typed hole: ?0, ?1, ...
+    if b == 63u8 && i + 1u64 < n && is_ascii_digit(line.byte(i + 1u64)) {
+        let j = i + 2u64
+        while j < n && is_ascii_digit(line.byte(j)) { j += 1u64 }
+        push_tok(mut out, n, i, j, .Macro)
+        return (j, moss.LexState.initial(), false)
+    }
+
+    // Range operators: `..=` and `..` (must precede leading-dot variant/method checks)
+    if b == 46u8 && i + 1u64 < n && line.byte(i + 1u64) == 46u8 {
+        let end_pos = if i + 2u64 < n && line.byte(i + 2u64) == 61u8 { i + 3u64 } else { i + 2u64 }
+        push_tok(mut out, n, i, end_pos, .Operator)
+        return (end_pos, moss.LexState.initial(), false)
+    }
+
+    // Leading-dot enum variant (.Some, .None, .Ok, .Err) and method call (.foo())
+    if b == 46u8 && i + 1u64 < n && is_ident_start(line.byte(i + 1u64)) {
+        let prev_ok = i == 0u64 || is_variant_prefix_char(line.byte(i - 1u64))
+        let j = i + 2u64
+        while j < n && is_ident_cont(line.byte(j)) { j += 1u64 }
+        let next_ws = skip_ws(line, j)
+        if prev_ok && is_ascii_upper(line.byte(i + 1u64)) {
+            push_tok(mut out, n, i, i + 1u64, .Punctuation)
+            push_tok(mut out, n, i + 1u64, j, .Variant)
+            return (j, moss.LexState.initial(), false)
+        }
+        if next_ws < n && line.byte(next_ws) == 40u8 && (is_ascii_lower(line.byte(i + 1u64)) || line.byte(i + 1u64) == 95u8) {
+            push_tok(mut out, n, i, i + 1u64, .Punctuation)
+            push_tok(mut out, n, i + 1u64, j, .Method)
+            return (j, moss.LexState.initial(), false)
+        }
+        push_tok(mut out, n, i, i + 1u64, .Punctuation)
+        return (i + 1u64, moss.LexState.initial(), false)
+    }
+
+    // Numeric literal
+    if is_ascii_digit(b) {
+        let end_pos = scan_number(line, i, true, true)
+        push_tok(mut out, n, i, end_pos, .Number)
+        return (end_pos, moss.LexState.initial(), false)
+    }
+
+    // Raw escaped identifier: r#if, r#region, r#recur, r#test
+    if b == 114u8 && i + 2u64 < n && line.byte(i + 1u64) == 35u8 && is_ident_start(line.byte(i + 2u64)) {
+        let j = i + 3u64
+        while j < n && is_ident_cont(line.byte(j)) { j += 1u64 }
+        push_tok(mut out, n, i, j, .Variable)
+        return (j, moss.LexState.initial(), false)
+    }
+
+    // Identifier / keyword / function / method decl
+    if is_ident_start(b) {
+        let j = i + 1u64
+        while j < n && is_ident_cont(line.byte(j)) { j += 1u64 }
+        let word = line[i..j]
+
+        if after_fn {
+            if j < n && line.byte(j) == 46u8 && j + 1u64 < n && is_ident_start(line.byte(j + 1u64)) {
+                let k = j + 2u64
+                while k < n && is_ident_cont(line.byte(k)) { k += 1u64 }
+                push_tok(mut out, n, i, j, .Type)
+                push_tok(mut out, n, j, j + 1u64, .Punctuation)
+                push_tok(mut out, n, j + 1u64, k, .Method)
+                return (k, moss.LexState.initial(), false)
+            }
+            push_tok(mut out, n, i, j, .Function)
+            return (j, moss.LexState.initial(), false)
+        }
+
+        if word == "fn" {
+            push_tok(mut out, n, i, j, .Keyword)
+            return (j, moss.LexState.initial(), true)
+        }
+
+        let kind: moss.TokenKind = blood_word_kind(word)
+        if kind == .Variable {
+            let after_ws = skip_ws(line, j)
+            if after_ws < n && line.byte(after_ws) == 40u8 {
+                if word == "dbg" {
+                    kind = .Macro
+                } else {
+                    kind = .Function
+                }
+            }
+        }
+        push_tok(mut out, n, i, j, kind)
+        return (j, moss.LexState.initial(), false)
+    }
+
+    // Operators
+    if is_op_char(b) {
+        let end_pos = scan_op(line, i)
+        push_tok(mut out, n, i, end_pos, .Operator)
+        return (end_pos, moss.LexState.initial(), false)
+    }
+
+    // Punctuation
+    if is_punct_char(b) {
+        push_tok(mut out, n, i, i + 1u64, .Punctuation)
+        return (i + 1u64, moss.LexState.initial(), false)
+    }
+
+    // Any other byte (UTF-8 non-ASCII sequences, etc.)
+    let j = i + 1u64
+    while j < n && (line.byte(j) & 0xC0u8) == 0x80u8 { j += 1u64 }
+    push_tok(mut out, n, i, j, .Plain)
+    (j, moss.LexState.initial(), false)
+}
+
+fn lex_blood_line(line: str, state: moss.LexState) -> (Vec<moss.SyntaxToken>, moss.LexState) {
+    let n = line.len()
+    let out: Vec<moss.SyntaxToken> = []
+    let i = 0u64
+    let cur_state = state
+
+    if cur_state.kind is .BlockComment {
+        let (end_pos, _depth, closed) = scan_block_comment_end(line, 0u64, false, 1u64)
+        push_tok(mut out, n, 0u64, end_pos, .Error)
+        if !closed {
+            return (out, moss.LexState { kind: .BlockComment, hashes: 0u64, depth: 1u64 })
+        }
+        i = end_pos
+        cur_state = moss.LexState.initial()
+    } else if cur_state.kind is .RawString {
+        let (end_pos, closed) = scan_raw_string_end(line, 0u64, cur_state.hashes)
+        push_tok(mut out, n, 0u64, end_pos, .String)
+        if !closed {
+            return (out, cur_state)
+        }
+        i = end_pos
+        cur_state = moss.LexState.initial()
+    } else if cur_state.kind is .BlockString {
+        let (end_pos, closed) = scan_blood_string(line, 0u64, true, true, mut out)
+        if !closed {
+            return (out, cur_state)
+        }
+        i = end_pos
+        cur_state = moss.LexState.initial()
+    }
+
+    let after_fn = false
+    while i < n {
+        let (next_i, new_state, next_after_fn) = lex_blood_step(line, i, after_fn, mut out)
+        if !(new_state.kind is .None) {
+            return (out, new_state)
+        }
+        after_fn = next_after_fn
+        if next_i <= i {
+            i += 1u64
+        } else {
+            i = next_i
+        }
+    }
+    (out, moss.LexState.initial())
+}
+
+// ============================================================================
+// JSON / JSONC Lexer
+// ============================================================================
+
+fn scan_quoted_simple(line: str, start: u64, quote: u8) -> u64 {
+    let n = line.len()
+    let i = start + 1u64
+    while i < n {
+        let b = line.byte(i)
+        if b == 92u8 && i + 1u64 < n {
+            i += 2u64
+            continue
+        }
+        if b == quote {
+            return i + 1u64
+        }
+        i += 1u64
+    }
+    n
+}
+
+fn lex_json_line(line: str, state: moss.LexState) -> (Vec<moss.SyntaxToken>, moss.LexState) {
+    let n = line.len()
+    let out: Vec<moss.SyntaxToken> = []
+    let i = 0u64
+    if state.kind is .BlockComment {
+        let (end_pos, _d, closed) = scan_block_comment_end(line, 0u64, false, 1u64)
+        push_tok(mut out, n, 0u64, end_pos, .Comment)
+        if !closed { return (out, state) }
+        i = end_pos
+    }
+    while i < n {
+        let b = line.byte(i)
+        if is_ws(b) { i = skip_ws(line, i); continue }
+        if b == 47u8 && i + 1u64 < n {
+            if line.byte(i + 1u64) == 47u8 {
+                push_tok(mut out, n, i, n, .Comment)
+                return (out, moss.LexState.initial())
+            }
+            if line.byte(i + 1u64) == 42u8 {
+                let (end_pos, _d, closed) = scan_block_comment_end(line, i + 2u64, false, 1u64)
+                push_tok(mut out, n, i, end_pos, .Comment)
+                if !closed {
+                    return (out, moss.LexState { kind: .BlockComment, hashes: 0u64, depth: 1u64 })
+                }
+                i = end_pos
+                continue
+            }
+        }
+        if b == 34u8 {
+            let end_pos = scan_quoted_simple(line, i, 34u8)
+            let after_ws = skip_ws(line, end_pos)
+            let kind = if after_ws < n && line.byte(after_ws) == 58u8 {
+                moss.TokenKind.Field
+            } else {
+                moss.TokenKind.String
+            }
+            push_tok(mut out, n, i, end_pos, kind)
+            i = end_pos
+            continue
+        }
+        if is_ascii_digit(b) || (b == 45u8 && i + 1u64 < n && is_ascii_digit(line.byte(i + 1u64))) {
+            let num_start = if b == 45u8 { i + 1u64 } else { i }
+            let end_pos = scan_number(line, num_start, true, false)
+            push_tok(mut out, n, i, end_pos, .Number)
+            i = end_pos
+            continue
+        }
+        if is_ident_start(b) {
+            let j = i + 1u64
+            while j < n && is_ident_cont(line.byte(j)) { j += 1u64 }
+            let w = line[i..j]
+            let kind: moss.TokenKind = match w {
+                "true" => .Bool
+                "false" => .Bool
+                "null" => .Constant
+                _ => .Variable
+            }
+            push_tok(mut out, n, i, j, kind)
+            i = j
+            continue
+        }
+        if is_punct_char(b) {
+            push_tok(mut out, n, i, i + 1u64, .Punctuation)
+            i += 1u64
+            continue
+        }
+        let j = i + 1u64
+        while j < n && (line.byte(j) & 0xC0u8) == 0x80u8 { j += 1u64 }
+        push_tok(mut out, n, i, j, .Plain)
+        i = j
+    }
+    (out, moss.LexState.initial())
+}
+
+// ============================================================================
+// TOML / YAML / Markdown / Shell Lexers
+// ============================================================================
+
+fn lex_toml_line(line: str, state: moss.LexState) -> (Vec<moss.SyntaxToken>, moss.LexState) {
+    let n = line.len()
+    let out: Vec<moss.SyntaxToken> = []
+    let i = 0u64
+    if state.kind is .BlockString {
+        let j = 0u64
+        while j < n {
+            if match_at(line, j, "\"\"\"") {
+                push_tok(mut out, n, 0u64, j + 3u64, .String)
+                i = j + 3u64
+                break
+            }
+            j += 1u64
+        }
+        if j >= n {
+            push_tok(mut out, n, 0u64, n, .String)
+            return (out, state)
+        }
+    }
+    let first = skip_ws(line, i)
+    if first < n && line.byte(first) == 91u8 && i == 0u64 {
+        let j = first
+        while j < n && line.byte(j) != 35u8 { j += 1u64 }
+        push_tok(mut out, n, first, j, .Attribute)
+        if j < n { push_tok(mut out, n, j, n, .Comment) }
+        return (out, moss.LexState.initial())
+    }
+    while i < n {
+        let b = line.byte(i)
+        if is_ws(b) { i = skip_ws(line, i); continue }
+        if b == 35u8 { push_tok(mut out, n, i, n, .Comment); return (out, moss.LexState.initial()) }
+        if match_at(line, i, "\"\"\"") {
+            let j = i + 3u64
+            let closed = false
+            while j < n {
+                if match_at(line, j, "\"\"\"") { j += 3u64; closed = true; break }
+                j += 1u64
+            }
+            push_tok(mut out, n, i, j, .String)
+            if !closed { return (out, moss.LexState { kind: .BlockString, hashes: 0u64, depth: 0u64 }) }
+            i = j
+            continue
+        }
+        if b == 34u8 || b == 39u8 {
+            let e = scan_quoted_simple(line, i, b)
+            push_tok(mut out, n, i, e, .String)
+            i = e
+            continue
+        }
+        if is_ascii_digit(b) {
+            let e = scan_number(line, i, true, false)
+            push_tok(mut out, n, i, e, .Number)
+            i = e
+            continue
+        }
+        if is_ident_start(b) {
+            let j = i + 1u64
+            while j < n && (is_ident_cont(line.byte(j)) || line.byte(j) == 45u8) { j += 1u64 }
+            let w = line[i..j]
+            let after_ws = skip_ws(line, j)
+            let kind = if after_ws < n && line.byte(after_ws) == 61u8 {
+                moss.TokenKind.Field
+            } else if w == "true" || w == "false" {
+                moss.TokenKind.Bool
+            } else {
+                moss.TokenKind.Variable
+            }
+            push_tok(mut out, n, i, j, kind)
+            i = j
+            continue
+        }
+        if b == 61u8 { push_tok(mut out, n, i, i + 1u64, .Operator); i += 1u64; continue }
+        if is_punct_char(b) { push_tok(mut out, n, i, i + 1u64, .Punctuation); i += 1u64; continue }
+        i += 1u64
+    }
+    (out, moss.LexState.initial())
+}
+
+fn lex_yaml_line(line: str, _state: moss.LexState) -> (Vec<moss.SyntaxToken>, moss.LexState) {
+    let n = line.len()
+    let out: Vec<moss.SyntaxToken> = []
+    let first = skip_ws(line, 0u64)
+    if first >= n { return (out, moss.LexState.initial()) }
+    if match_at(line, first, "---") || match_at(line, first, "...") {
+        push_tok(mut out, n, first, first + 3u64, .Punctuation)
+        return (out, moss.LexState.initial())
+    }
+    let i = first
+    while i < n {
+        let b = line.byte(i)
+        if is_ws(b) { i = skip_ws(line, i); continue }
+        if b == 35u8 { push_tok(mut out, n, i, n, .Comment); return (out, moss.LexState.initial()) }
+        if b == 34u8 || b == 39u8 {
+            let e = scan_quoted_simple(line, i, b)
+            push_tok(mut out, n, i, e, .String)
+            i = e
+            continue
+        }
+        if b == 45u8 && (i + 1u64 >= n || is_ws(line.byte(i + 1u64))) {
+            push_tok(mut out, n, i, i + 1u64, .Punctuation)
+            i += 1u64
+            continue
+        }
+        if is_ascii_digit(b) {
+            let e = scan_number(line, i, true, false)
+            push_tok(mut out, n, i, e, .Number)
+            i = e
+            continue
+        }
+        if b == 38u8 || b == 42u8 {
+            let j = i + 1u64
+            while j < n && is_ident_cont(line.byte(j)) { j += 1u64 }
+            push_tok(mut out, n, i, j, .Attribute)
+            i = j
+            continue
+        }
+        if is_ident_start(b) {
+            let j = i + 1u64
+            while j < n && (is_ident_cont(line.byte(j)) || line.byte(j) == 45u8) { j += 1u64 }
+            let w = line[i..j]
+            let kind = if j < n && line.byte(j) == 58u8 && (j + 1u64 >= n || is_ws(line.byte(j + 1u64))) {
+                moss.TokenKind.Field
+            } else if w == "true" || w == "false" || w == "yes" || w == "no" {
+                moss.TokenKind.Bool
+            } else if w == "null" {
+                moss.TokenKind.Constant
+            } else {
+                moss.TokenKind.String
+            }
+            push_tok(mut out, n, i, j, kind)
+            i = j
+            continue
+        }
+        if is_punct_char(b) { push_tok(mut out, n, i, i + 1u64, .Punctuation); i += 1u64; continue }
+        i += 1u64
+    }
+    (out, moss.LexState.initial())
+}
+
+fn lex_markdown_line(line: str, state: moss.LexState) -> (Vec<moss.SyntaxToken>, moss.LexState) {
+    let n = line.len()
+    let out: Vec<moss.SyntaxToken> = []
+    let first = skip_ws(line, 0u64)
+    if match_at(line, first, "```") {
+        push_tok(mut out, n, first, n, .Macro)
+        if state.kind is .CodeFence {
+            return (out, moss.LexState.initial())
+        }
+        return (out, moss.LexState { kind: .CodeFence, hashes: 0u64, depth: 0u64 })
+    }
+    if state.kind is .CodeFence {
+        push_tok(mut out, n, 0u64, n, .String)
+        return (out, state)
+    }
+    if first < n && line.byte(first) == 35u8 {
+        push_tok(mut out, n, first, n, .Function)
+        return (out, moss.LexState.initial())
+    }
+    if first < n && line.byte(first) == 62u8 {
+        push_tok(mut out, n, first, n, .Comment)
+        return (out, moss.LexState.initial())
+    }
+    let i = first
+    if i < n && (line.byte(i) == 45u8 || line.byte(i) == 42u8) && i + 1u64 < n && is_ws(line.byte(i + 1u64)) {
+        push_tok(mut out, n, i, i + 1u64, .Keyword)
+        i += 1u64
+    }
+    while i < n {
+        let b = line.byte(i)
+        if b == 96u8 {
+            let j = i + 1u64
+            while j < n && line.byte(j) != 96u8 { j += 1u64 }
+            if j < n { j += 1u64 }
+            push_tok(mut out, n, i, j, .String)
+            i = j
+            continue
+        }
+        if b == 42u8 && i + 1u64 < n && line.byte(i + 1u64) == 42u8 {
+            let j = i + 2u64
+            while j + 1u64 < n && !match_at(line, j, "**") { j += 1u64 }
+            if j + 1u64 < n { j += 2u64 } else { j = n }
+            push_tok(mut out, n, i, j, .Keyword)
+            i = j
+            continue
+        }
+        if b == 91u8 {
+            let j = i + 1u64
+            while j < n && line.byte(j) != 93u8 { j += 1u64 }
+            if j < n {
+                push_tok(mut out, n, i, j + 1u64, .Type)
+                i = j + 1u64
+                if i < n && line.byte(i) == 40u8 {
+                    let k = i + 1u64
+                    while k < n && line.byte(k) != 41u8 { k += 1u64 }
+                    if k < n { k += 1u64 }
+                    push_tok(mut out, n, i, k, .StringInterp)
+                    i = k
+                }
+                continue
+            }
+        }
+        let j = i + 1u64
+        while j < n && line.byte(j) != 96u8 && line.byte(j) != 42u8 && line.byte(j) != 91u8 {
+            j += 1u64
+        }
+        push_tok(mut out, n, i, j, .Plain)
+        i = j
+    }
+    (out, moss.LexState.initial())
+}
+
+fn is_shell_keyword(w: str) -> bool {
+    match w {
+        "if" => true
+        "then" => true
+        "elif" => true
+        "else" => true
+        "fi" => true
+        "for" => true
+        "in" => true
+        "do" => true
+        "done" => true
+        "while" => true
+        "until" => true
+        "case" => true
+        "esac" => true
+        "function" => true
+        "return" => true
+        "exit" => true
+        "export" => true
+        "local" => true
+        "readonly" => true
+        "source" => true
+        "echo" => true
+        "cd" => true
+        "set" => true
+        "unset" => true
+        _ => false
+    }
+}
+
+fn lex_shell_line(line: str, _state: moss.LexState) -> (Vec<moss.SyntaxToken>, moss.LexState) {
+    let n = line.len()
+    let out: Vec<moss.SyntaxToken> = []
+    let i = 0u64
+    while i < n {
+        let b = line.byte(i)
+        if is_ws(b) { i = skip_ws(line, i); continue }
+        if b == 35u8 { push_tok(mut out, n, i, n, .Comment); return (out, moss.LexState.initial()) }
+        if b == 34u8 || b == 39u8 {
+            let e = scan_quoted_simple(line, i, b)
+            push_tok(mut out, n, i, e, .String)
+            i = e
+            continue
+        }
+        if b == 36u8 {
+            let j = i + 1u64
+            if j < n && line.byte(j) == 123u8 {
+                while j < n && line.byte(j) != 125u8 { j += 1u64 }
+                if j < n { j += 1u64 }
+            } else {
+                while j < n && is_ident_cont(line.byte(j)) { j += 1u64 }
+            }
+            push_tok(mut out, n, i, j, .StringInterp)
+            i = j
+            continue
+        }
+        if b == 45u8 && i + 1u64 < n && (is_ascii_alpha(line.byte(i + 1u64)) || line.byte(i + 1u64) == 45u8) {
+            let j = i + 1u64
+            while j < n && (is_ident_cont(line.byte(j)) || line.byte(j) == 45u8) { j += 1u64 }
+            push_tok(mut out, n, i, j, .Attribute)
+            i = j
+            continue
+        }
+        if is_ascii_digit(b) {
+            let e = scan_number(line, i, false, false)
+            push_tok(mut out, n, i, e, .Number)
+            i = e
+            continue
+        }
+        if is_ident_start(b) {
+            let j = i + 1u64
+            while j < n && is_ident_cont(line.byte(j)) { j += 1u64 }
+            let w = line[i..j]
+            let kind = if is_shell_keyword(w) { moss.TokenKind.Keyword } else { moss.TokenKind.Variable }
+            push_tok(mut out, n, i, j, kind)
+            i = j
+            continue
+        }
+        if is_op_char(b) { let e = scan_op(line, i); push_tok(mut out, n, i, e, .Operator); i = e; continue }
+        if is_punct_char(b) { push_tok(mut out, n, i, i + 1u64, .Punctuation); i += 1u64; continue }
+        i += 1u64
+    }
+    (out, moss.LexState.initial())
+}
+
+// ============================================================================
+// Shared Fallback Lexer for C / Rust / Go / Python / JS / TS / Swift / Zig / Lua
+// ============================================================================
+
+fn lang_uses_hash_comment(lang: moss.Lang) -> bool {
+    lang is .Python
+}
+
+fn lang_uses_lua_comment(lang: moss.Lang) -> bool {
+    lang is .Lua
+}
+
+fn lang_uses_slash_comment(lang: moss.Lang) -> bool {
+    !(lang is .Python) && !(lang is .Lua)
+}
+
+fn generic_word_kind(lang: moss.Lang, word: str) -> moss.TokenKind {
+    if word == "true" || word == "false" || word == "True" || word == "False" {
+        return .Bool
+    }
+    if word == "null" || word == "nil" || word == "None" || word == "NULL" || word == "self" || word == "this" || word == "Self" {
+        return .Constant
+    }
+    match word {
+        "if" => return .KeywordControl
+        "else" => return .KeywordControl
+        "elif" => return .KeywordControl
+        "for" => return .KeywordControl
+        "while" => return .KeywordControl
+        "loop" => return .KeywordControl
+        "do" => return .KeywordControl
+        "match" => return .KeywordControl
+        "switch" => return .KeywordControl
+        "case" => return .KeywordControl
+        "break" => return .KeywordControl
+        "continue" => return .KeywordControl
+        "return" => return .KeywordControl
+        "try" => return .KeywordControl
+        "catch" => return .KeywordControl
+        "except" => return .KeywordControl
+        "finally" => return .KeywordControl
+        "throw" => return .KeywordControl
+        "raise" => return .KeywordControl
+        "defer" => return .KeywordControl
+        "in" => return .KeywordControl
+        "then" => return .KeywordControl
+        "end" => return .KeywordControl
+        "repeat" => return .KeywordControl
+        "until" => return .KeywordControl
+        _ => ()
+    }
+    match lang {
+        .C => {
+            match word {
+                "const" => .Keyword
+                "static" => .Keyword
+                "extern" => .Keyword
+                "struct" => .Keyword
+                "enum" => .Keyword
+                "union" => .Keyword
+                "typedef" => .Keyword
+                "sizeof" => .Keyword
+                "inline" => .Keyword
+                "volatile" => .Keyword
+                "void" => .Type
+                "int" => .Type
+                "char" => .Type
+                "short" => .Type
+                "long" => .Type
+                "float" => .Type
+                "double" => .Type
+                "signed" => .Type
+                "unsigned" => .Type
+                "bool" => .Type
+                "size_t" => .Type
+                "uint8_t" => .Type
+                "uint16_t" => .Type
+                "uint32_t" => .Type
+                "uint64_t" => .Type
+                "int32_t" => .Type
+                "int64_t" => .Type
+                _ => if word.len() > 0u64 && is_ascii_upper(word.byte(0u64)) { .Type } else { .Variable }
+            }
+        }
+        .Rust => {
+            match word {
+                "fn" => .Keyword
+                "let" => .Keyword
+                "mut" => .Keyword
+                "pub" => .Keyword
+                "use" => .Keyword
+                "mod" => .Keyword
+                "struct" => .Keyword
+                "enum" => .Keyword
+                "trait" => .Keyword
+                "impl" => .Keyword
+                "where" => .Keyword
+                "const" => .Keyword
+                "static" => .Keyword
+                "type" => .Keyword
+                "async" => .Keyword
+                "await" => .Keyword
+                "unsafe" => .Keyword
+                "move" => .Keyword
+                "ref" => .Keyword
+                "as" => .Keyword
+                "crate" => .Keyword
+                "u8" => .Type
+                "u16" => .Type
+                "u32" => .Type
+                "u64" => .Type
+                "usize" => .Type
+                "i8" => .Type
+                "i16" => .Type
+                "i32" => .Type
+                "i64" => .Type
+                "isize" => .Type
+                "f32" => .Type
+                "f64" => .Type
+                "bool" => .Type
+                "str" => .Type
+                "char" => .Type
+                "String" => .Type
+                "Vec" => .Type
+                "Option" => .Type
+                "Result" => .Type
+                _ => if word.len() > 0u64 && is_ascii_upper(word.byte(0u64)) { .Type } else { .Variable }
+            }
+        }
+        .Go => {
+            match word {
+                "package" => .Keyword
+                "import" => .Keyword
+                "func" => .Keyword
+                "var" => .Keyword
+                "const" => .Keyword
+                "type" => .Keyword
+                "struct" => .Keyword
+                "interface" => .Keyword
+                "map" => .Keyword
+                "chan" => .Keyword
+                "go" => .Keyword
+                "select" => .Keyword
+                "range" => .Keyword
+                "string" => .Type
+                "int" => .Type
+                "int64" => .Type
+                "uint64" => .Type
+                "byte" => .Type
+                "rune" => .Type
+                "bool" => .Type
+                "error" => .Type
+                "any" => .Type
+                _ => if word.len() > 0u64 && is_ascii_upper(word.byte(0u64)) { .Type } else { .Variable }
+            }
+        }
+        .Python => {
+            match word {
+                "def" => .Keyword
+                "class" => .Keyword
+                "import" => .Keyword
+                "from" => .Keyword
+                "as" => .Keyword
+                "with" => .Keyword
+                "lambda" => .Keyword
+                "pass" => .Keyword
+                "yield" => .Keyword
+                "async" => .Keyword
+                "await" => .Keyword
+                "global" => .Keyword
+                "nonlocal" => .Keyword
+                "and" => .Keyword
+                "or" => .Keyword
+                "not" => .Keyword
+                "is" => .Keyword
+                "int" => .Type
+                "str" => .Type
+                "float" => .Type
+                "bool" => .Type
+                "list" => .Type
+                "dict" => .Type
+                "set" => .Type
+                "tuple" => .Type
+                _ => if word.len() > 0u64 && is_ascii_upper(word.byte(0u64)) { .Type } else { .Variable }
+            }
+        }
+        .JavaScript => {
+            match word {
+                "function" => .Keyword
+                "const" => .Keyword
+                "let" => .Keyword
+                "var" => .Keyword
+                "class" => .Keyword
+                "extends" => .Keyword
+                "import" => .Keyword
+                "export" => .Keyword
+                "from" => .Keyword
+                "default" => .Keyword
+                "new" => .Keyword
+                "async" => .Keyword
+                "await" => .Keyword
+                "typeof" => .Keyword
+                "instanceof" => .Keyword
+                "of" => .Keyword
+                "undefined" => .Constant
+                _ => if word.len() > 0u64 && is_ascii_upper(word.byte(0u64)) { .Type } else { .Variable }
+            }
+        }
+        .TypeScript => {
+            match word {
+                "function" => .Keyword
+                "const" => .Keyword
+                "let" => .Keyword
+                "var" => .Keyword
+                "class" => .Keyword
+                "extends" => .Keyword
+                "implements" => .Keyword
+                "interface" => .Keyword
+                "type" => .Keyword
+                "enum" => .Keyword
+                "import" => .Keyword
+                "export" => .Keyword
+                "from" => .Keyword
+                "default" => .Keyword
+                "new" => .Keyword
+                "async" => .Keyword
+                "await" => .Keyword
+                "as" => .Keyword
+                "readonly" => .Keyword
+                "keyof" => .Keyword
+                "undefined" => .Constant
+                "string" => .Type
+                "number" => .Type
+                "boolean" => .Type
+                "any" => .Type
+                "unknown" => .Type
+                "void" => .Type
+                "never" => .Type
+                _ => if word.len() > 0u64 && is_ascii_upper(word.byte(0u64)) { .Type } else { .Variable }
+            }
+        }
+        .Swift => {
+            match word {
+                "func" => .Keyword
+                "let" => .Keyword
+                "var" => .Keyword
+                "struct" => .Keyword
+                "class" => .Keyword
+                "enum" => .Keyword
+                "protocol" => .Keyword
+                "extension" => .Keyword
+                "import" => .Keyword
+                "public" => .Keyword
+                "private" => .Keyword
+                "internal" => .Keyword
+                "static" => .Keyword
+                "guard" => .KeywordControl
+                "async" => .Keyword
+                "await" => .Keyword
+                "throws" => .KeywordEffect
+                "some" => .Keyword
+                "any" => .Keyword
+                "Int" => .Type
+                "String" => .Type
+                "Bool" => .Type
+                "Double" => .Type
+                "Float" => .Type
+                _ => if word.len() > 0u64 && is_ascii_upper(word.byte(0u64)) { .Type } else { .Variable }
+            }
+        }
+        .Zig => {
+            match word {
+                "const" => .Keyword
+                "var" => .Keyword
+                "fn" => .Keyword
+                "pub" => .Keyword
+                "struct" => .Keyword
+                "enum" => .Keyword
+                "union" => .Keyword
+                "error" => .Keyword
+                "comptime" => .Keyword
+                "inline" => .Keyword
+                "extern" => .Keyword
+                "export" => .Keyword
+                "test" => .Keyword
+                "errdefer" => .KeywordControl
+                "orelse" => .KeywordControl
+                "u8" => .Type
+                "u16" => .Type
+                "u32" => .Type
+                "u64" => .Type
+                "usize" => .Type
+                "i32" => .Type
+                "i64" => .Type
+                "f32" => .Type
+                "f64" => .Type
+                "bool" => .Type
+                "void" => .Type
+                "anyerror" => .Type
+                _ => if word.len() > 0u64 && is_ascii_upper(word.byte(0u64)) { .Type } else { .Variable }
+            }
+        }
+        .Lua => {
+            match word {
+                "local" => .Keyword
+                "function" => .Keyword
+                "and" => .Keyword
+                "or" => .Keyword
+                "not" => .Keyword
+                "elseif" => .KeywordControl
+                _ => .Variable
+            }
+        }
+        _ => .Plain
+    }
+}
+
+fn lex_generic_line(lang: moss.Lang, line: str, state: moss.LexState) -> (Vec<moss.SyntaxToken>, moss.LexState) {
+    let n = line.len()
+    let out: Vec<moss.SyntaxToken> = []
+    let i = 0u64
+
+    if state.kind is .BlockComment {
+        let (end_pos, depth, closed) = scan_block_comment_end(line, 0u64, lang is .Rust || lang is .Swift, state.depth)
+        push_tok(mut out, n, 0u64, end_pos, .Comment)
+        if !closed {
+            return (out, moss.LexState { kind: .BlockComment, hashes: 0u64, depth })
+        }
+        i = end_pos
+    }
+
+    while i < n {
+        let b = line.byte(i)
+        if is_ws(b) { i = skip_ws(line, i); continue }
+
+        if lang_uses_hash_comment(lang) && b == 35u8 {
+            push_tok(mut out, n, i, n, .Comment)
+            return (out, moss.LexState.initial())
+        }
+        if lang_uses_lua_comment(lang) && b == 45u8 && i + 1u64 < n && line.byte(i + 1u64) == 45u8 {
+            push_tok(mut out, n, i, n, .Comment)
+            return (out, moss.LexState.initial())
+        }
+        if lang_uses_slash_comment(lang) && b == 47u8 && i + 1u64 < n {
+            if line.byte(i + 1u64) == 47u8 {
+                let kind = if i + 2u64 < n && line.byte(i + 2u64) == 47u8 {
+                    moss.TokenKind.DocComment
+                } else {
+                    moss.TokenKind.Comment
+                }
+                push_tok(mut out, n, i, n, kind)
+                return (out, moss.LexState.initial())
+            }
+            if line.byte(i + 1u64) == 42u8 {
+                let (end_pos, depth, closed) = scan_block_comment_end(line, i + 2u64, lang is .Rust || lang is .Swift, 1u64)
+                push_tok(mut out, n, i, end_pos, .Comment)
+                if !closed {
+                    return (out, moss.LexState { kind: .BlockComment, hashes: 0u64, depth })
+                }
+                i = end_pos
+                continue
+            }
+        }
+
+        // C preprocessor (#include, #define, ...)
+        if (lang is .C) && b == 35u8 {
+            let j = i + 1u64
+            while j < n && is_ident_cont(line.byte(j)) { j += 1u64 }
+            push_tok(mut out, n, i, j, .Attribute)
+            i = j
+            continue
+        }
+
+        // Attributes / decorators (@foo, @builtin)
+        if b == 64u8 && i + 1u64 < n && is_ident_start(line.byte(i + 1u64)) {
+            let j = i + 2u64
+            while j < n && (is_ident_cont(line.byte(j)) || line.byte(j) == 46u8) { j += 1u64 }
+            push_tok(mut out, n, i, j, .Attribute)
+            i = j
+            continue
+        }
+
+        // Strings & char literals
+        if b == 34u8 || b == 39u8 || b == 96u8 {
+            let e = scan_quoted_simple(line, i, b)
+            let kind = if b == 39u8 && !(lang is .Python) && !(lang is .JavaScript) && !(lang is .TypeScript) && !(lang is .Lua) {
+                moss.TokenKind.Char
+            } else {
+                moss.TokenKind.String
+            }
+            push_tok(mut out, n, i, e, kind)
+            i = e
+            continue
+        }
+
+        // Numbers
+        if is_ascii_digit(b) {
+            let e = scan_number(line, i, true, false)
+            push_tok(mut out, n, i, e, .Number)
+            i = e
+            continue
+        }
+
+        // Identifiers
+        if is_ident_start(b) {
+            let j = i + 1u64
+            while j < n && is_ident_cont(line.byte(j)) { j += 1u64 }
+            let w = line[i..j]
+            let kind = generic_word_kind(lang, w)
+            if kind is .Variable {
+                let after_ws = skip_ws(line, j)
+                if after_ws < n && line.byte(after_ws) == 40u8 {
+                    kind = .Function
+                }
+            }
+            push_tok(mut out, n, i, j, kind)
+            i = j
+            continue
+        }
+
+        if is_op_char(b) { let e = scan_op(line, i); push_tok(mut out, n, i, e, .Operator); i = e; continue }
+        if is_punct_char(b) { push_tok(mut out, n, i, i + 1u64, .Punctuation); i += 1u64; continue }
+
+        let j = i + 1u64
+        while j < n && (line.byte(j) & 0xC0u8) == 0x80u8 { j += 1u64 }
+        push_tok(mut out, n, i, j, .Plain)
+        i = j
+    }
+    (out, moss.LexState.initial())
+}
+
+// ============================================================================
+// Public Entry Points
+// ============================================================================
+
+/// Lexes a single line given the previous line's `LexState`.
+/// Guarantees tokens are sorted, non-overlapping, and bounded within `[0, line.len()]`.
+pub fn lex_line(lang: moss.Lang, line: str, state: moss.LexState) -> (Vec<moss.SyntaxToken>, moss.LexState) {
+    match lang {
+        .Blood => lex_blood_line(line, state)
+        .Json => lex_json_line(line, state)
+        .Toml => lex_toml_line(line, state)
+        .Yaml => lex_yaml_line(line, state)
+        .Markdown => lex_markdown_line(line, state)
+        .Shell => lex_shell_line(line, state)
+        .Plain => {
+            let out: Vec<moss.SyntaxToken> = []
+            if line.len() > 0u64 {
+                out.push(moss.SyntaxToken.new(0u64, line.len(), .Plain))
+            }
+            (out, moss.LexState.initial())
+        }
+        _ => lex_generic_line(lang, line, state)
+    }
+}
+
+/// Lexes a sequence of lines, threading `LexState` across line boundaries.
+pub fn lex_lines(lang: moss.Lang, lines: [str]) -> Vec<Vec<moss.SyntaxToken>> {
+    let out: Vec<Vec<moss.SyntaxToken>> = []
+    let state = moss.LexState.initial()
+    for line in lines {
+        let (toks, next_state) = moss.lex_line(lang, line, state)
+        out.push(toks)
+        state = next_state
+    }
+    out
+}
+
+// ============================================================================
+// Comment Annotation Tag Scanner (`TODO:`, `FIXME:`, `BUG:`, `HACK:`, ...)
+// ============================================================================
+
+/// Fast pre-check used by workspace scanning to skip files without tag markers.
+pub fn text_has_any_comment_tag(text: str) -> bool {
+    text.contains("TODO:")
+        || text.contains("FIXME:")
+        || text.contains("BUG:")
+        || text.contains("HACK:")
+        || text.contains("WARN:")
+        || text.contains("NOTE:")
+        || text.contains("INFO:")
+}
+
+priv fn match_tag_prefix(line: str, pos: u64, limit: u64) -> Option<(u64, moss.CommentTagKind, str)> {
+    let rem = if limit > pos { limit - pos } else { 0u64 }
+    if rem >= 6u64 && line[pos..pos + 6u64] == "FIXME:" {
+        return .Some((pos + 6u64, moss.CommentTagKind.Fixme, "FIXME"))
+    }
+    if rem >= 5u64 && line[pos..pos + 5u64] == "TODO:" {
+        return .Some((pos + 5u64, moss.CommentTagKind.Todo, "TODO"))
+    }
+    if rem >= 5u64 && line[pos..pos + 5u64] == "HACK:" {
+        return .Some((pos + 5u64, moss.CommentTagKind.Hack, "HACK"))
+    }
+    if rem >= 5u64 && line[pos..pos + 5u64] == "WARN:" {
+        return .Some((pos + 5u64, moss.CommentTagKind.Hack, "WARN"))
+    }
+    if rem >= 5u64 && line[pos..pos + 5u64] == "NOTE:" {
+        return .Some((pos + 5u64, moss.CommentTagKind.Note, "NOTE"))
+    }
+    if rem >= 5u64 && line[pos..pos + 5u64] == "INFO:" {
+        return .Some((pos + 5u64, moss.CommentTagKind.Note, "INFO"))
+    }
+    if rem >= 4u64 && line[pos..pos + 4u64] == "BUG:" {
+        return .Some((pos + 4u64, moss.CommentTagKind.Fixme, "BUG"))
+    }
+    .None
+}
+
+priv fn skip_comment_lead(line: str, start: u64, limit: u64) -> u64 {
+    let p = start
+    // Skip leading comment delimiters: ///, //!, //, /*, #, --, or block-doc `*`
+    while p < limit {
+        let b = line.byte(p)
+        if b == 47u8 || b == 35u8 || b == 42u8 || b == 33u8 {
+            p += 1u64
+        } else if b == 45u8 && p + 1u64 < limit && line.byte(p + 1u64) == 45u8 {
+            p += 2u64
+        } else {
+            break
+        }
+    }
+    while p < limit && is_ws(line.byte(p)) {
+        p += 1u64
+    }
+    p
+}
+
+priv fn clean_tag_message(raw: str) -> str {
+    let s = raw.trim()
+    if s.ends_with("*/") && s.len() >= 2u64 {
+        return s[0u64..s.len() - 2u64].trim()
+    }
+    s
+}
+
+/// Scans comment and doc-comment tokens on a single line for uppercase annotation tags.
+/// Non-comment code and string literals are never matched.
+pub fn scan_line_comment_tags(
+    path: str,
+    line_num: u64,
+    line: str,
+    tokens: [moss.SyntaxToken],
+) -> Vec<moss.CommentTag> {
+    let out: Vec<moss.CommentTag> = []
+    let n = line.len()
+    for t in 0u64..tokens.len() {
+        let tok = tokens[t]
+        if tok.kind != moss.TokenKind.Comment && tok.kind != moss.TokenKind.DocComment {
+            continue
+        }
+        let ts = if tok.start > n { n } else { tok.start }
+        let te = if tok.end > n { n } else { tok.end }
+        if te <= ts { continue }
+        let p = skip_comment_lead(line, ts, te)
+        if p >= te { continue }
+        if match_tag_prefix(line, p, te) is .Some((tag_end, kind, label)) {
+            let msg = clean_tag_message(line[tag_end..te])
+            out.push(moss.CommentTag {
+                path: path.clone()
+                line: line_num
+                start: p
+                end: tag_end
+                kind
+                label
+                message: msg
+            })
+        }
+    }
+    out
+}
+
+/// Scans all lines in an already-lexed buffer for comment annotation tags.
+pub fn scan_buffer_comment_tags(
+    path: str,
+    lines: [str],
+    all_tokens: [Vec<moss.SyntaxToken>],
+) -> Vec<moss.CommentTag> {
+    let out: Vec<moss.CommentTag> = []
+    let count = if lines.len() < all_tokens.len() { lines.len() } else { all_tokens.len() }
+    for ln in 0u64..count {
+        let hits = moss.scan_line_comment_tags(path, ln, lines[ln], all_tokens[ln].view_of())
+        for h in hits {
+            out.push(h.clone())
+        }
+    }
+    out
+}

@@ -1,0 +1,238 @@
+/// Single-instance IPC protocol and pure-Blood atomic JSON file queue (`~/.cache/moss/ipc/`).
+namespace moss;
+
+/// Request forwarded from a secondary CLI invocation to the running editor instance.
+@derive(Eq, Show, std.Json)
+pub struct IpcRequest {
+    cmd: str = "open"
+    paths: Vec<str> = []
+    cwd: str = ""
+    line: u64 = 0u64
+    col: u64 = 0u64
+    theme: str = ""
+}
+
+/// Response returned by the primary instance to a caller waiting on completion.
+@derive(Eq, Show, std.Json)
+pub struct IpcResponse {
+    ok: bool = true
+    done: bool = false
+    message: str = ""
+}
+
+/// Encodes an `IpcRequest` as single-line JSON.
+pub fn encode_ipc_request(req: moss.IpcRequest) -> str {
+    std.json.encode(req)
+}
+
+/// Decodes an `IpcRequest` from JSON text (ignoring surrounding whitespace/newlines).
+pub fn decode_ipc_request(raw: str) -> moss.IpcRequest fails { std.json.Bad } {
+    std.json.decode<moss.IpcRequest>(raw.trim())?
+}
+
+/// Encodes an `IpcResponse` as single-line JSON.
+pub fn encode_ipc_response(resp: moss.IpcResponse) -> str {
+    std.json.encode(resp)
+}
+
+/// Decodes an `IpcResponse` from JSON text (ignoring surrounding whitespace/newlines).
+pub fn decode_ipc_response(raw: str) -> moss.IpcResponse fails { std.json.Bad } {
+    std.json.decode<moss.IpcResponse>(raw.trim())?
+}
+
+/// Builds an `open` IPC request from parsed CLI arguments.
+pub fn ipc_request_from_cli(args: moss.CliArgs) -> moss.IpcRequest {
+    let theme = if args.theme is .Some(t) { t.clone() } else { "" }
+    moss.IpcRequest {
+        cmd: "open"
+        paths: args.paths.clone()
+        cwd: args.cwd.clone()
+        line: args.goto_line
+        col: args.goto_col
+        theme
+    }
+}
+
+/// Returns the conventional Unix socket path (`${TMPDIR}/moss-${uid_or_user}.sock`).
+pub fn default_socket_path(uid_or_user: str) -> str needs { std.sys.Env } {
+    let tag = if uid_or_user.trim().is_empty() { "default" } else { uid_or_user.trim() }
+    let base = if std.sys.Env.var("TMPDIR") is .Some(tmp) {
+        if !tmp.trim().is_empty() { tmp } else { "/tmp" }
+    } else {
+        "/tmp"
+    }
+    std.path.join(base, "moss-$tag.sock")
+}
+
+/// Returns the pure-Blood atomic IPC inbox directory (`$XDG_CACHE_HOME/moss/ipc-<tag>` or `~/.cache/moss/ipc-<tag>`).
+pub fn default_ipc_dir(uid_or_user: str) -> str needs { std.sys.Env } {
+    let tag = if uid_or_user.trim().is_empty() { "default" } else { uid_or_user.trim() }
+    if std.sys.Env.var("XDG_CACHE_HOME") is .Some(xdg) {
+        if !xdg.trim().is_empty() {
+            return std.path.join(xdg, "moss/ipc-$tag")
+        }
+    }
+    if std.sys.Env.var("HOME") is .Some(home) {
+        if !home.trim().is_empty() {
+            return std.path.join(home, ".cache/moss/ipc-$tag")
+        }
+    }
+    std.path.join("/tmp", "moss-ipc-$tag")
+}
+
+/// Returns the instance lock-marker file path inside an IPC inbox directory.
+pub fn ipc_lock_path(dir: str) -> str {
+    std.path.join(dir, "instance.lock")
+}
+
+priv fn ipc_parse_lock_pid(raw: str) -> Option<u64> {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() { return .None }
+    let digits = if trimmed.starts_with("pid:") {
+        trimmed[4u64..trimmed.len()].clone()
+    } else {
+        trimmed
+    }
+    if digits.is_empty() { return .None }
+    let parsed: Option<u64> = try {
+        .Some(std.num.parse_u64(digits)?)
+    } catch {
+        Malformed { .. } => .None
+        std.Overflow { .. } => .None
+    }
+    let .Some(pid) = parsed else { return .None }
+    if pid == 0u64 { return .None }
+    .Some(pid)
+}
+
+priv fn ipc_pid_alive(pid: u64) -> bool needs { std.sys.Process } {
+    let self_pid = std.os.current_pid().to_u64()
+    if self_pid > 0u64 && pid == self_pid { return true }
+    let cmd = std.sys.command("kill")
+    cmd.args.push("-0")
+    cmd.args.push("$pid")
+    try {
+        let _ = std.sys.Process.run(cmd)?
+        true
+    } catch {
+        std.sys.Nonzero { .. } => false
+        std.sys.IoError { .. } => false
+    }
+}
+
+/// Checks whether a live primary instance currently holds `instance.lock` in `dir`.
+/// Unparseable (e.g. legacy `"gui"`) or dead-PID lock files are removed automatically.
+pub fn ipc_has_active_instance(dir: str) -> bool needs { std.sys.Fs, std.sys.Process } {
+    let path = moss.ipc_lock_path(dir)
+    if !(std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false }) {
+        return false
+    }
+    let raw_opt: Option<str> = try {
+        .Some(std.sys.Fs.read_text(path)?)
+    } catch {
+        std.sys.IoError { .. } => .None
+        std.Malformed { .. } => .None
+    }
+    let .Some(raw) = raw_opt else {
+        moss.ipc_release_instance(dir)
+        return false
+    }
+    let .Some(pid) = ipc_parse_lock_pid(raw) else {
+        moss.ipc_release_instance(dir)
+        return false
+    }
+    if ipc_pid_alive(pid) {
+        return true
+    }
+    moss.ipc_release_instance(dir)
+    false
+}
+
+/// Creates `dir` and atomically writes the active instance lock marker (`pid:<n>` when `owner_id` is empty or `"gui"`).
+pub fn ipc_claim_instance(dir: str, owner_id: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(dir)?
+    let trimmed = owner_id.trim()
+    let payload = if trimmed.is_empty() || trimmed == "gui" {
+        "pid:${std.os.current_pid()}"
+    } else {
+        trimmed
+    }
+    let b = std.bytes.Bytes.with_capacity(payload.len())
+    b.push_str(payload)
+    std.sys.Fs.write_atomic(moss.ipc_lock_path(dir), b.view_of())?
+}
+
+/// Removes the active instance lock marker if present.
+pub fn ipc_release_instance(dir: str) needs { std.sys.Fs } {
+    let path = moss.ipc_lock_path(dir)
+    if std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false } {
+        let removed = try {
+            std.sys.Fs.remove(path)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        let _ = removed
+    }
+}
+
+/// Atomically enqueues `req` as `req-<id>.json` in `dir` so readers never observe partial writes.
+pub fn ipc_enqueue_request(dir: str, id: str, req: moss.IpcRequest) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(dir)?
+    let safe_id = if id.trim().is_empty() { "0" } else { id.trim() }
+    let target = std.path.join(dir, "req-$safe_id.json")
+    let payload = moss.encode_ipc_request(req)
+    let b = std.bytes.Bytes.with_capacity(payload.len() + 1u64)
+    b.push_str(payload)
+    b.push_byte(10u8)
+    std.sys.Fs.write_atomic(target, b.view_of())?
+    target
+}
+
+/// Polls and drains all pending `req-*.json` messages from `dir` in sorted filename order.
+pub fn ipc_poll_requests(dir: str) -> Vec<moss.IpcRequest> needs { std.sys.Fs } {
+    let out: Vec<moss.IpcRequest> = []
+    let listed_opt: Option<Vec<std.sys.DirEntry>> = try {
+        .Some(std.sys.Fs.list(dir)?)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+    let .Some(entries) = listed_opt else { return out }
+
+    let names: Vec<str> = []
+    for e in entries {
+        if e.kind == .File && e.name.starts_with("req-") && e.name.ends_with(".json") {
+            names.push(e.name.clone())
+        }
+    }
+    names.sort_by { a, b => std.text.cmp(a, b) }
+
+    for name in names {
+        let path = std.path.join(dir, name)
+        let raw_opt: Option<str> = try {
+            .Some(std.sys.Fs.read_text(path)?)
+        } catch {
+            std.sys.IoError { .. } => .None
+            std.Malformed { .. } => .None
+        }
+        // Always consume the queued file so corrupt payloads never stall polling.
+        let removed = try {
+            std.sys.Fs.remove(path)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        let _ = removed
+        if raw_opt is .Some(raw) {
+            let parsed_opt: Option<moss.IpcRequest> = try {
+                .Some(moss.decode_ipc_request(raw)?)
+            } catch {
+                std.json.Bad { .. } => .None
+            }
+            if parsed_opt is .Some(req) {
+                out.push(req)
+            }
+        }
+    }
+    out
+}

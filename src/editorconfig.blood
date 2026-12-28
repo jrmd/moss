@@ -1,0 +1,347 @@
+/// Minimal pure-Blood `.editorconfig` discovery, glob matching, and rule application.
+/// Supports `root`, `indent_style`, `indent_size`, `tab_width`, `end_of_line`,
+/// `insert_final_newline`, and `trim_trailing_whitespace`.
+namespace moss
+
+@derive(Eq, Show)
+pub struct EditorConfigProps {
+    indent_style: Option<str> = .None
+    indent_size: Option<u64> = .None
+    tab_width: Option<u64> = .None
+    end_of_line: Option<str> = .None
+    insert_final_newline: Option<bool> = .None
+    trim_trailing_whitespace: Option<bool> = .None
+}
+
+pub fn EditorConfigProps.empty() -> moss.EditorConfigProps {
+    moss.EditorConfigProps {}
+}
+
+priv fn ec_trim(s: str) -> str {
+    s.trim()
+}
+
+priv fn ec_lower(s: str) -> str {
+    std.text.ascii_lower_str(s)
+}
+
+priv fn ec_basename(path: str) -> str {
+    let n = path.len()
+    let cut: u64 = 0u64
+    for i in 0u64..n {
+        let b = path.byte(i)
+        if b == 47u8 || b == 92u8 { cut = i + 1u64 }
+    }
+    if cut >= n { return path.clone() }
+    moss.str_slice(path, cut, n)
+}
+
+priv fn ec_strip_leading_slash(s: str) -> str {
+    if s.starts_with("/") { moss.str_slice(s, 1u64, s.len()) } else { s.clone() }
+}
+
+priv fn ec_normalize_slashes(s: str) -> str {
+    s.replace("\\", "/")
+}
+
+/// Expands top-level `{a,b,c}` brace alternatives into concrete glob patterns.
+priv fn ec_expand_braces(pat: str) -> Vec<str> {
+    let n = pat.len()
+    let open_idx: u64 = n
+    let close_idx: u64 = n
+    let depth: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        let b = pat.byte(i)
+        if b == 92u8 && i + 1u64 < n {
+            i += 2u64
+            continue
+        }
+        if b == 123u8 {
+            if depth == 0u64 { open_idx = i }
+            depth += 1u64
+        } else if b == 125u8 && depth > 0u64 {
+            depth -= 1u64
+            if depth == 0u64 && open_idx < n {
+                close_idx = i
+                break
+            }
+        }
+        i += 1u64
+    }
+    if open_idx >= n || close_idx >= n {
+        return [pat.clone()]
+    }
+    let prefix = moss.str_slice(pat, 0u64, open_idx)
+    let body = moss.str_slice(pat, open_idx + 1u64, close_idx)
+    let suffix = moss.str_slice(pat, close_idx + 1u64, n)
+
+    // Split body on top-level commas only.
+    let alts: Vec<str> = []
+    let start: u64 = 0u64
+    let d: u64 = 0u64
+    let j: u64 = 0u64
+    while j < body.len() {
+        let b = body.byte(j)
+        if b == 92u8 && j + 1u64 < body.len() {
+            j += 2u64
+            continue
+        }
+        if b == 123u8 { d += 1u64 }
+        else if b == 125u8 && d > 0u64 { d -= 1u64 }
+        else if b == 44u8 && d == 0u64 {
+            alts.push(moss.str_slice(body, start, j))
+            start = j + 1u64
+        }
+        j += 1u64
+    }
+    alts.push(moss.str_slice(body, start, body.len()))
+
+    let out: Vec<str> = []
+    for k in 0u64..alts.len() {
+        let combined = prefix.clone()
+        combined.push(alts[k])
+        combined.push(suffix)
+        let expanded = ec_expand_braces(combined)
+        for m in 0u64..expanded.len() {
+            out.push(expanded[m].clone())
+        }
+        if out.len() > 64u64 { break }
+    }
+    move out
+}
+
+/// Matches a single brace-free EditorConfig glob `pat` against `text` (bytes).
+priv fn ec_match_glob_rec(pat: str, pi: u64, text: str, ti: u64) -> bool {
+    let pn = pat.len()
+    let tn = text.len()
+    if pi >= pn { return ti >= tn }
+
+    let pb = pat.byte(pi)
+    if pb == 92u8 && pi + 1u64 < pn {
+        if ti >= tn || text.byte(ti) != pat.byte(pi + 1u8.to_u64()) { return false }
+        return ec_match_glob_rec(pat, pi + 2u64, text, ti + 1u64)
+    }
+    if pb == 42u8 {
+        if pi + 1u64 < pn && pat.byte(pi + 1u64) == 42u8 {
+            // `**` matches across path separators.
+            let next_p = pi + 2u64
+            while next_p < pn && pat.byte(next_p) == 42u8 { next_p += 1u64 }
+            if ec_match_glob_rec(pat, next_p, text, ti) { return true }
+            if ti < tn { return ec_match_glob_rec(pat, pi, text, ti + 1u64) }
+            return false
+        }
+        // Single `*` matches anything except `/`.
+        if ec_match_glob_rec(pat, pi + 1u64, text, ti) { return true }
+        if ti < tn && text.byte(ti) != 47u8 {
+            return ec_match_glob_rec(pat, pi, text, ti + 1u64)
+        }
+        return false
+    }
+    if pb == 63u8 {
+        if ti >= tn || text.byte(ti) == 47u8 { return false }
+        return ec_match_glob_rec(pat, pi + 1u64, text, ti + 1u64)
+    }
+    if pb == 91u8 {
+        let close = pi + 1u64
+        while close < pn && pat.byte(close) != 93u8 { close += 1u64 }
+        if close < pn && ti < tn {
+            let tb = text.byte(ti)
+            if tb == 47u8 { return false }
+            let k = pi + 1u64
+            let neg = false
+            if k < close && (pat.byte(k) == 33u8 || pat.byte(k) == 94u8) {
+                neg = true
+                k += 1u64
+            }
+            let matched = false
+            while k < close {
+                let c = pat.byte(k)
+                if k + 2u64 < close && pat.byte(k + 1u64) == 45u8 {
+                    let hi = pat.byte(k + 2u64)
+                    if tb >= c && tb <= hi { matched = true }
+                    k += 3u64
+                } else {
+                    if tb == c { matched = true }
+                    k += 1u64
+                }
+            }
+            if matched != neg {
+                return ec_match_glob_rec(pat, close + 1u64, text, ti + 1u64)
+            }
+            return false
+        }
+    }
+    if ti >= tn || text.byte(ti) != pb { return false }
+    ec_match_glob_rec(pat, pi + 1u64, text, ti + 1u64)
+}
+
+pub fn ec_section_matches(section: str, rel_path: str) -> bool {
+    let norm_rel = ec_strip_leading_slash(ec_normalize_slashes(rel_path))
+    let base = ec_basename(norm_rel)
+    let raw_pat = ec_trim(ec_normalize_slashes(section))
+    if raw_pat.is_empty() { return false }
+    let has_slash = raw_pat.contains("/")
+    let pat = if has_slash { ec_strip_leading_slash(raw_pat) } else { raw_pat }
+    let target = if has_slash { norm_rel } else { base }
+    let alts = ec_expand_braces(pat)
+    for i in 0u64..alts.len() {
+        if ec_match_glob_rec(alts[i], 0u64, target, 0u64) { return true }
+    }
+    false
+}
+
+priv fn ec_parse_bool(val: str) -> Option<bool> {
+    if val == "true" { .Some(true) }
+    else if val == "false" { .Some(false) }
+    else { .None }
+}
+
+priv fn ec_parse_pos_u64(val: str) -> Option<u64> {
+    let parsed: Option<u64> = try {
+        .Some(std.num.parse_u64(val)?)
+    } catch {
+        Malformed { .. } => .None
+        std.Overflow { .. } => .None
+    }
+    let .Some(n) = parsed else { return .None }
+    if n == 0u64 || n > 16u64 { return .None }
+    .Some(n)
+}
+
+/// Parses one `.editorconfig` file and returns `(is_root, matched_props)` for `rel_path`.
+pub fn parse_editorconfig(text: str, rel_path: str) -> (bool, moss.EditorConfigProps) {
+    let is_root = false
+    let props = moss.EditorConfigProps.empty()
+    let in_section = false
+    let matched = false
+    let sec_indent_size_tab = false
+    let lines = moss.split_lines_preserve_empty(text)
+
+    for i in 0u64..lines.len() {
+        let line = ec_trim(lines[i])
+        if line.is_empty() || line.starts_with("#") || line.starts_with(";") { continue }
+        if line.starts_with("[") && line.ends_with("]") && line.len() >= 2u64 {
+            let sec = moss.str_slice(line, 1u64, line.len() - 1u64)
+            in_section = true
+            matched = moss.ec_section_matches(sec, rel_path)
+            sec_indent_size_tab = false
+            continue
+        }
+        let eq_opt: Option<u64> = try { .Some(line.find("=")?) } catch { NotFound { .. } => .None }
+        let .Some(eq) = eq_opt else { continue }
+        let key = ec_lower(ec_trim(moss.str_slice(line, 0u64, eq)))
+        let val = ec_lower(ec_trim(moss.str_slice(line, eq + 1u64, line.len())))
+        if !in_section {
+            if key == "root" && val == "true" { is_root = true }
+            continue
+        }
+        if !matched || val == "unset" { continue }
+
+        if key == "indent_style" {
+            if val == "space" || val == "tab" {
+                props.indent_style = .Some(val)
+            }
+        } else if key == "indent_size" {
+            if val == "tab" {
+                sec_indent_size_tab = true
+                if props.tab_width is .Some(tw) { props.indent_size = .Some(tw) }
+            } else if ec_parse_pos_u64(val) is .Some(n) {
+                sec_indent_size_tab = false
+                props.indent_size = .Some(n)
+            }
+        } else if key == "tab_width" {
+            if ec_parse_pos_u64(val) is .Some(n) {
+                props.tab_width = .Some(n)
+                if sec_indent_size_tab { props.indent_size = .Some(n) }
+            }
+        } else if key == "end_of_line" {
+            if val == "crlf" { props.end_of_line = .Some("\r\n") }
+            else if val == "lf" || val == "cr" { props.end_of_line = .Some("\n") }
+        } else if key == "insert_final_newline" {
+            if ec_parse_bool(val) is .Some(b) { props.insert_final_newline = .Some(b) }
+        } else if key == "trim_trailing_whitespace" {
+            if ec_parse_bool(val) is .Some(b) { props.trim_trailing_whitespace = .Some(b) }
+        }
+    }
+    (is_root, props)
+}
+
+/// Overlays `inner` onto `base` (fields present in `inner` override `base`).
+pub fn merge_editorconfig(base: moss.EditorConfigProps, inner: moss.EditorConfigProps) -> moss.EditorConfigProps {
+    moss.EditorConfigProps {
+        indent_style: if inner.indent_style is .Some(_) { inner.indent_style.clone() } else { base.indent_style.clone() }
+        indent_size: if inner.indent_size is .Some(_) { inner.indent_size } else { base.indent_size }
+        tab_width: if inner.tab_width is .Some(_) { inner.tab_width } else { base.tab_width }
+        end_of_line: if inner.end_of_line is .Some(_) { inner.end_of_line.clone() } else { base.end_of_line.clone() }
+        insert_final_newline: if inner.insert_final_newline is .Some(_) { inner.insert_final_newline } else { base.insert_final_newline }
+        trim_trailing_whitespace: if inner.trim_trailing_whitespace is .Some(_) { inner.trim_trailing_whitespace } else { base.trim_trailing_whitespace }
+    }
+}
+
+/// Walks upward from `file_path`'s parent directory loading `.editorconfig` files until `root = true`.
+pub fn load_editorconfig(file_path: str) -> moss.EditorConfigProps needs { std.sys.Fs } {
+    let empty = moss.EditorConfigProps.empty()
+    if file_path.is_empty() { return empty }
+    let norm = std.path.normalize(file_path)
+    let cur_dir_opt: Option<str> = try { .Some(std.path.parent(norm)?) } catch { NotFound { .. } => .None }
+    let .Some(cur_dir) = cur_dir_opt else { return empty }
+
+    let collected: Vec<moss.EditorConfigProps> = []
+    let dir = cur_dir
+    let steps: u64 = 0u64
+    while steps < 32u64 {
+        steps += 1u64
+        let ec_path = std.path.join(dir, ".editorconfig")
+        let exists = std.sys.Fs.exists(ec_path) catch { std.sys.IoError { .. } => false }
+        if exists {
+            let txt_opt: Option<str> = try { .Some(std.sys.Fs.read_text(ec_path)?) } catch {
+                std.sys.IoError { .. } => .None
+                std.Malformed { .. } => .None
+            }
+            if txt_opt is .Some(txt) {
+                let rel = std.path.relative(dir, norm)
+                let (is_root, props) = moss.parse_editorconfig(txt, rel)
+                collected.push(move props)
+                if is_root { break }
+            }
+        }
+        let parent_opt: Option<str> = try { .Some(std.path.parent(dir)?) } catch { NotFound { .. } => .None }
+        let .Some(parent) = parent_opt else { break }
+        if parent == dir || parent.is_empty() { break }
+        dir = parent
+    }
+
+    // Apply outermost first so closer `.editorconfig` files win.
+    let out = moss.EditorConfigProps.empty()
+    let i = collected.len()
+    while i > 0u64 {
+        i -= 1u64
+        out = moss.merge_editorconfig(out, collected[i])
+    }
+    move out
+}
+
+/// Applies optional `.editorconfig` whitespace rules (`trim_trailing_whitespace` & `insert_final_newline`).
+pub fn apply_save_whitespace(text: str, eol: str, trim_ws: bool, final_nl: bool) -> str {
+    let lines = moss.split_lines_preserve_empty(text)
+    let out = std.text.with_capacity(text.len() + 2u64)
+    for i in 0u64..lines.len() {
+        if i > 0u64 { out.push(eol) }
+        let ln = lines[i]
+        if trim_ws {
+            let end = ln.len()
+            while end > 0u64 {
+                let b = ln.byte(end - 1u64)
+                if b == 32u8 || b == 9u8 { end -= 1u64 } else { break }
+            }
+            out.push(moss.str_slice(ln, 0u64, end))
+        } else {
+            out.push(ln)
+        }
+    }
+    if final_nl && !out.is_empty() && !out.ends_with("\n") {
+        out.push(eol)
+    }
+    out
+}
