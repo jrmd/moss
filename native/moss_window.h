@@ -57,6 +57,13 @@ void moss_set_window_movable(int movable);
  */
 void moss_set_titlebar_height(double height_pt);
 
+/*
+ * Reads an image from the macOS general pasteboard (`NSPasteboard`), converts it
+ * to PNG if needed (handles screenshots, TIFF, JPEG, PNG, and copied image file URLs),
+ * and writes it to `out_path`. Returns bytes written (> 0) on success, or 0 if no image.
+ */
+int moss_pasteboard_image_to_file(const char *out_path);
+
 #ifdef __cplusplus
 }
 #endif

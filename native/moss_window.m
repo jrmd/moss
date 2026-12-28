@@ -384,3 +384,51 @@ void moss_set_titlebar_height(double height_pt) {
         }
     }
 }
+
+int moss_pasteboard_image_to_file(const char *out_path) {
+    @autoreleasepool {
+        if (out_path == NULL || out_path[0] == '\0') return 0;
+        NSPasteboard *pb = [NSPasteboard generalPasteboard];
+        if (pb == nil) return 0;
+
+        NSData *pngData = [pb dataForType:NSPasteboardTypePNG];
+        if (pngData == nil || pngData.length == 0) {
+            NSData *tiffData = [pb dataForType:NSPasteboardTypeTIFF];
+            if (tiffData != nil && tiffData.length > 0) {
+                NSBitmapImageRep *rep = [NSBitmapImageRep imageRepWithData:tiffData];
+                if (rep != nil) {
+                    pngData = [rep representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
+                }
+            }
+        }
+        if (pngData == nil || pngData.length == 0) {
+            NSArray *urls = [pb readObjectsForClasses:@[[NSURL class]] options:@{NSPasteboardURLReadingFileURLsOnlyKey: @YES}];
+            for (NSURL *url in urls) {
+                if (!url.isFileURL) continue;
+                NSString *ext = url.pathExtension.lowercaseString;
+                if ([ext isEqualToString:@"png"] || [ext isEqualToString:@"jpg"] ||
+                    [ext isEqualToString:@"jpeg"] || [ext isEqualToString:@"webp"] ||
+                    [ext isEqualToString:@"gif"] || [ext isEqualToString:@"tiff"] ||
+                    [ext isEqualToString:@"tif"] || [ext isEqualToString:@"bmp"]) {
+                    NSImage *img = [[NSImage alloc] initWithContentsOfURL:url];
+                    if (img != nil) {
+                        NSData *tiff = [img TIFFRepresentation];
+                        if (tiff != nil) {
+                            NSBitmapImageRep *rep = [NSBitmapImageRep imageRepWithData:tiff];
+                            if (rep != nil) {
+                                pngData = [rep representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
+                            }
+                        }
+                    }
+                    if (pngData != nil && pngData.length > 0) break;
+                }
+            }
+        }
+        if (pngData == nil || pngData.length == 0) return 0;
+
+        NSString *dest = [NSString stringWithUTF8String:out_path];
+        if (dest == nil) return 0;
+        if (![pngData writeToFile:dest atomically:YES]) return 0;
+        return (int)pngData.length;
+    }
+}
