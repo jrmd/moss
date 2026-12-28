@@ -95,6 +95,7 @@ pub struct TermLeafMeta {
     snap: Option<moss.TerminalSnapshot> = .None
     alive: bool = true
     eof: bool = false
+    sb_offset: u64 = 0u64
 }
 
 /// Deferred terminal PTY spawn request drained by `run_gui`.
@@ -264,9 +265,9 @@ pub struct App {
     term_sel_active: bool = false
     term_sel_dragging: bool = false
     term_sel_anchor_col: u32 = 0u32
-    term_sel_anchor_row: u32 = 0u32
+    term_sel_anchor_row: i64 = 0i64
     term_sel_head_col: u32 = 0u32
-    term_sel_head_row: u32 = 0u32
+    term_sel_head_row: i64 = 0i64
     term_last_click_ns: u64 = 0u64
     term_last_click_col: u32 = 0u32
     term_last_click_row: u32 = 0u32
@@ -788,13 +789,19 @@ pub fn App.select_term_tab(mut app: moss.App, tab_idx: u64) {
 
 // --- Pure Terminal Text Selection Helpers ---
 
-/// Orders `(anchor_col, anchor_row, head_col, head_row)` row-major into `(start_col, start_row, end_col, end_row)`.
-pub fn normalize_term_sel(acol: u32, arow: u32, hcol: u32, hrow: u32) -> (u32, u32, u32, u32) {
+/// Orders signed `(anchor_col, anchor_row, head_col, head_row)` row-major into `(start_col, start_row, end_col, end_row)`.
+pub fn normalize_term_sel_i64(acol: u32, arow: i64, hcol: u32, hrow: i64) -> (u32, i64, u32, i64) {
     if arow < hrow || (arow == hrow && acol <= hcol) {
         (acol, arow, hcol, hrow)
     } else {
         (hcol, hrow, acol, arow)
     }
+}
+
+/// Orders `(anchor_col, anchor_row, head_col, head_row)` row-major into `(start_col, start_row, end_col, end_row)`.
+pub fn normalize_term_sel(acol: u32, arow: u32, hcol: u32, hrow: u32) -> (u32, u32, u32, u32) {
+    let (sc, sr, ec, er) = moss.normalize_term_sel_i64(acol, arow.to_i64(), hcol, hrow.to_i64())
+    (sc, sr.to_u32(), ec, er.to_u32())
 }
 
 /// Maps window pixel coordinates `(px, py)` onto a clamped terminal cell `(col, row)` within `0..cols-1`, `0..rows-1`.
@@ -826,33 +833,35 @@ pub fn term_cell_at_point(
     (col, row)
 }
 
-/// Returns a copy of `snap` with `TERM_FLAG_SELECTED` set strictly on the normalized inclusive selection range.
-pub fn apply_term_selection_to_snap(
+/// Returns a copy of `snap` with `TERM_FLAG_SELECTED` set strictly on the normalized inclusive signed selection range.
+/// Rows scrolled above `0` or past `snap.rows - 1` are clipped without underflow; selections wholly off-screen clear all flags.
+pub fn apply_term_selection_to_snap_i64(
     snap: moss.TerminalSnapshot,
     acol: u32,
-    arow: u32,
+    arow: i64,
     hcol: u32,
-    hrow: u32,
+    hrow: i64,
 ) -> moss.TerminalSnapshot {
-    let (sc, sr, ec, er) = moss.normalize_term_sel(acol, arow, hcol, hrow)
+    let (sc, sr, ec, er) = moss.normalize_term_sel_i64(acol, arow, hcol, hrow)
     let clear_mask: u32 = 0xFFFFFFFFu32 ^ moss.TERM_FLAG_SELECTED
     let cols = snap.cols
     let rows = snap.rows
     let total = snap.cells.len()
     let cells: Vec<moss.TerminalCell> = Vec.with_capacity<moss.TerminalCell>(total)
     for r in 0u32..rows {
+        let r_i = r.to_i64()
         let row_base = r.to_u64() * cols.to_u64()
         for c in 0u32..cols {
             let idx = row_base + c.to_u64()
             if idx >= total { break }
             let cell = snap.cells[idx]
-            let in_sel = if r < sr || r > er {
+            let in_sel = if r_i < sr || r_i > er {
                 false
             } else if sr == er {
                 c >= sc && c <= ec
-            } else if r == sr {
+            } else if r_i == sr {
                 c >= sc
-            } else if r == er {
+            } else if r_i == er {
                 c <= ec
             } else {
                 true
@@ -884,6 +893,17 @@ pub fn apply_term_selection_to_snap(
     }
 }
 
+/// Returns a copy of `snap` with `TERM_FLAG_SELECTED` set strictly on the normalized inclusive selection range.
+pub fn apply_term_selection_to_snap(
+    snap: moss.TerminalSnapshot,
+    acol: u32,
+    arow: u32,
+    hcol: u32,
+    hrow: u32,
+) -> moss.TerminalSnapshot {
+    moss.apply_term_selection_to_snap_i64(snap, acol, arow.to_i64(), hcol, hrow.to_i64())
+}
+
 priv fn push_term_utf8_cp(mut out: Vec<u8>, cp: u32) {
     if cp < 0x80u32 {
         out.push(cp.to_u8())
@@ -903,32 +923,34 @@ priv fn push_term_utf8_cp(mut out: Vec<u8>, cp: u32) {
     }
 }
 
-/// Extracts UTF-8 text from the normalized inclusive selection range, skipping wide-char tails,
-/// turning `cp == 0` into `' '`, trimming trailing spaces per row, and joining rows with `"\n"`.
-pub fn extract_term_selection_text(
+/// Extracts UTF-8 text from the normalized inclusive signed selection range, clipping to `0..rows-1`,
+/// skipping wide-char tails, turning `cp == 0` into `' '`, trimming trailing spaces per row, and joining rows with `"\n"`.
+pub fn extract_term_selection_text_i64(
     snap: moss.TerminalSnapshot,
     acol: u32,
-    arow: u32,
+    arow: i64,
     hcol: u32,
-    hrow: u32,
+    hrow: i64,
 ) -> str {
     if snap.cols == 0u32 || snap.rows == 0u32 || snap.cells.len() == 0u64 { return "" }
-    let (sc, sr, ec, er) = moss.normalize_term_sel(acol, arow, hcol, hrow)
-    if sr >= snap.rows { return "" }
-    let er_clamped = if er >= snap.rows { snap.rows - 1u32 } else { er }
+    let rows_i = snap.rows.to_i64()
+    let (sc, sr, ec, er) = moss.normalize_term_sel_i64(acol, arow, hcol, hrow)
+    if er < 0i64 || sr >= rows_i { return "" }
+    let sr_clamped = if sr < 0i64 { 0i64 } else { sr }
+    let er_clamped = if er >= rows_i { rows_i - 1i64 } else { er }
     let total = snap.cells.len()
     let out = ""
     let row_buf: Vec<u8> = []
-    for r in sr..=er_clamped {
-        if r > sr {
+    for r_i in sr_clamped..=er_clamped {
+        if r_i > sr_clamped {
             out.push("\n")
         }
-        let c_start = if r == sr { sc } else { 0u32 }
-        let c_end = if r == er { ec } else { snap.cols - 1u32 }
+        let c_start = if r_i == sr { sc } else { 0u32 }
+        let c_end = if r_i == er { ec } else { snap.cols - 1u32 }
         if c_end >= snap.cols { c_end = snap.cols - 1u32 }
         if c_start > c_end { continue }
         row_buf.clear()
-        let row_base = r.to_u64() * snap.cols.to_u64()
+        let row_base = r_i.to_u64() * snap.cols.to_u64()
         for c in c_start..=c_end {
             let idx = row_base + c.to_u64()
             if idx >= total { break }
@@ -945,6 +967,18 @@ pub fn extract_term_selection_text(
         }
     }
     out
+}
+
+/// Extracts UTF-8 text from the normalized inclusive selection range, skipping wide-char tails,
+/// turning `cp == 0` into `' '`, trimming trailing spaces per row, and joining rows with `"\n"`.
+pub fn extract_term_selection_text(
+    snap: moss.TerminalSnapshot,
+    acol: u32,
+    arow: u32,
+    hcol: u32,
+    hrow: u32,
+) -> str {
+    moss.extract_term_selection_text_i64(snap, acol, arow.to_i64(), hcol, hrow.to_i64())
 }
 
 priv fn term_char_class(cp: u32) -> u8 {
@@ -1019,6 +1053,20 @@ pub fn term_word_bounds_at(snap: moss.TerminalSnapshot, col: u32, row: u32) -> (
     (left, right)
 }
 
+/// Shifts terminal selection rows when the scrollbar offset changes by `sb_delta = new_off - old_off`.
+/// When not dragging, both anchor and head ride with the scrolled text; when dragging, only the anchor shifts
+/// so the head stays pinned to the mouse pointer row.
+pub fn App.shift_term_selection_for_scroll(mut app: moss.App, leaf_id: u64, sb_delta: i64) {
+    if sb_delta == 0i64 || app.term_sel_leaf != leaf_id || (!app.term_sel_active && !app.term_sel_dragging) {
+        return
+    }
+    app.term_sel_anchor_row -= sb_delta
+    if !app.term_sel_dragging {
+        app.term_sel_head_row -= sb_delta
+    }
+    app.dirty_frame = true
+}
+
 /// Clears any active or in-progress terminal text selection.
 pub fn App.clear_term_selection(mut app: moss.App) {
     let was = app.term_sel_active || app.term_sel_dragging
@@ -1026,9 +1074,9 @@ pub fn App.clear_term_selection(mut app: moss.App) {
     app.term_sel_active = false
     app.term_sel_dragging = false
     app.term_sel_anchor_col = 0u32
-    app.term_sel_anchor_row = 0u32
+    app.term_sel_anchor_row = 0i64
     app.term_sel_head_col = 0u32
-    app.term_sel_head_row = 0u32
+    app.term_sel_head_row = 0i64
     if was {
         app.dirty_frame = true
     }
@@ -1039,7 +1087,7 @@ pub fn App.copy_term_selection(app: moss.App) -> str {
     if !app.term_sel_active || app.term_sel_leaf == 0u64 { return "" }
     if app.term_leaf_meta_idx(app.term_sel_leaf) is .Some(mi) {
         if app.term_leaves_meta[mi].snap is .Some(snap) {
-            return moss.extract_term_selection_text(
+            return moss.extract_term_selection_text_i64(
                 snap,
                 app.term_sel_anchor_col,
                 app.term_sel_anchor_row,
@@ -6710,7 +6758,7 @@ pub fn render_app_frame(mut app: moss.App, win_w: f32, win_h: f32) -> moss.DrawL
                 alive = app.term_leaves_meta[mi].alive
                 if app.term_leaves_meta[mi].snap is .Some(raw_snap) {
                     if app.term_sel_active && app.term_sel_leaf == lr.leaf_id {
-                        snap_opt = .Some(moss.apply_term_selection_to_snap(
+                        snap_opt = .Some(moss.apply_term_selection_to_snap_i64(
                             raw_snap,
                             app.term_sel_anchor_col,
                             app.term_sel_anchor_row,
@@ -6799,7 +6847,7 @@ pub fn render_app_frame(mut app: moss.App, win_w: f32, win_h: f32) -> moss.DrawL
         inlay_hints_enabled: app.cfg.inlay_hints
         term: if app.term_sel_active && app.active_term_leaf_id() == .Some(app.term_sel_leaf) {
             match app.term_snapshot {
-                .Some(raw_snap) => .Some(moss.apply_term_selection_to_snap(
+                .Some(raw_snap) => .Some(moss.apply_term_selection_to_snap_i64(
                     raw_snap,
                     app.term_sel_anchor_col,
                     app.term_sel_anchor_row,
@@ -8434,7 +8482,9 @@ priv fn scroll_term_leaf(
     mut panes: Vec<moss.TerminalPane>,
     target_id: u64,
     delta: i32,
-) needs { moss.GhosttyTermSys } {
+) -> (i64, u64) needs { moss.GhosttyTermSys } {
+    let sb_delta: i64 = 0i64
+    let new_off: u64 = 0u64
     let next_ids: Vec<u64> = []
     let next_panes: Vec<moss.TerminalPane> = Vec.new_linear<moss.TerminalPane>()
     while panes.len_linear() > 0u64 {
@@ -8442,7 +8492,11 @@ priv fn scroll_term_leaf(
             let p = panes.pop_linear()?
             let id = try { pane_ids.pop()? } catch { _ => 0u64 }
             if id == target_id {
-                p.scroll(delta)
+                let (_, old_off, _) = p.scrollbar()
+                let _ = p.scroll(delta)
+                let (_, after_off, _) = p.scrollbar()
+                sb_delta = after_off.to_i64() - old_off.to_i64()
+                new_off = after_off
             }
             next_ids.push(id)
             next_panes.push_linear(move p)
@@ -8451,6 +8505,7 @@ priv fn scroll_term_leaf(
     let old_p = std.mem.replace(mut panes, move next_panes)
     old_p.drain_with { move p => p.close() }
     pane_ids = move next_ids
+    (sb_delta, new_off)
 }
 
 priv fn handle_key_on_term_leaf(
@@ -8537,11 +8592,19 @@ priv fn refresh_visible_term_leaves(
                 if tc > 0u32 && tr > 0u32 {
                     p.resize_px(tc, tr, cw_px, ch_px)
                 }
+                let (_, new_off, _) = p.scrollbar()
                 let snap = p.snapshot()
                 let tt = p.title()
                 let tp = p.pwd()
                 p.mark_clean()
                 if app.term_leaf_meta_idx(id) is .Some(mi) {
+                    let had_snap = app.term_leaves_meta[mi].snap.is_some()
+                    let old_off = app.term_leaves_meta[mi].sb_offset
+                    let sb_delta = new_off.to_i64() - old_off.to_i64()
+                    if had_snap && sb_delta != 0i64 {
+                        app.shift_term_selection_for_scroll(id, sb_delta)
+                    }
+                    app.term_leaves_meta[mi].sb_offset = new_off
                     if app.term_leaves_meta[mi].eof {
                         snap.alive = false
                     }
@@ -9237,6 +9300,20 @@ pub fn run_gui(args: moss.CliArgs) -> u8 needs { std.sys.Host, ui.WindowHost, mo
                             let lid = app.term_sel_leaf
                             if app.term_tabs[app.active_term_tab].tree.leaf_rect(tbounds, 40.0, 1.0, lid) is .Some(lrect) {
                                 let grid = moss.term_leaf_grid(lrect)
+                                let auto_delta: i32 = if app.pointer_y < grid.y {
+                                    if grid.y - app.pointer_y > 24.0 { -2i32 } else { -1i32 }
+                                } else if app.pointer_y > grid.bottom() {
+                                    if app.pointer_y - grid.bottom() > 24.0 { 2i32 } else { 1i32 }
+                                } else {
+                                    0i32
+                                }
+                                if auto_delta != 0i32 && term_handle_ids.contains(lid) {
+                                    let (sb_delta, new_off) = scroll_term_leaf(mut term_handle_ids, mut term_panes, lid, auto_delta)
+                                    if app.term_leaf_meta_idx(lid) is .Some(mi) {
+                                        app.term_leaves_meta[mi].sb_offset = new_off
+                                    }
+                                    app.shift_term_selection_for_scroll(lid, sb_delta)
+                                }
                                 let (cols, rows) = if app.term_leaf_meta_idx(lid) is .Some(mi) {
                                     match app.term_leaves_meta[mi].snap {
                                         .Some(s) => (s.cols, s.rows)
@@ -9246,9 +9323,10 @@ pub fn run_gui(args: moss.CliArgs) -> u8 needs { std.sys.Host, ui.WindowHost, mo
                                     moss.term_leaf_grid_size(lrect, m)
                                 }
                                 let (col, row) = moss.term_cell_at_point(grid, m, app.pointer_x, app.pointer_y, cols, rows)
-                                if !app.term_sel_active || col != app.term_sel_head_col || row != app.term_sel_head_row {
+                                let row_i = row.to_i64()
+                                if !app.term_sel_active || col != app.term_sel_head_col || row_i != app.term_sel_head_row {
                                     app.term_sel_head_col = col
-                                    app.term_sel_head_row = row
+                                    app.term_sel_head_row = row_i
                                     app.term_sel_active = true
                                     app.dirty_frame = true
                                 }
@@ -9626,18 +9704,18 @@ pub fn run_gui(args: moss.CliArgs) -> u8 needs { std.sys.Host, ui.WindowHost, mo
                                         }
                                         app.term_sel_leaf = lid
                                         app.term_sel_anchor_col = wc0
-                                        app.term_sel_anchor_row = row
+                                        app.term_sel_anchor_row = row.to_i64()
                                         app.term_sel_head_col = wc1
-                                        app.term_sel_head_row = row
+                                        app.term_sel_head_row = row.to_i64()
                                         app.term_sel_active = true
                                         app.term_sel_dragging = false
                                         app.term_last_click_ns = 0u64
                                     } else {
                                         app.term_sel_leaf = lid
                                         app.term_sel_anchor_col = col
-                                        app.term_sel_anchor_row = row
+                                        app.term_sel_anchor_row = row.to_i64()
                                         app.term_sel_head_col = col
-                                        app.term_sel_head_row = row
+                                        app.term_sel_head_row = row.to_i64()
                                         app.term_sel_dragging = true
                                         app.term_sel_active = false
                                     }
@@ -9743,8 +9821,33 @@ pub fn run_gui(args: moss.CliArgs) -> u8 needs { std.sys.Host, ui.WindowHost, mo
                         }
                     }
                     if target_lid_opt is .Some(lid) {
-                        scroll_term_leaf(mut term_handle_ids, mut term_panes, lid, term_delta)
-                        app.dirty_frame = true
+                        if term_handle_ids.contains(lid) {
+                            let (sb_delta, new_off) = scroll_term_leaf(mut term_handle_ids, mut term_panes, lid, term_delta)
+                            if app.term_leaf_meta_idx(lid) is .Some(mi) {
+                                app.term_leaves_meta[mi].sb_offset = new_off
+                            }
+                            app.shift_term_selection_for_scroll(lid, sb_delta)
+                            if app.term_sel_dragging && app.term_sel_leaf == lid && app.active_term_tab < app.term_tabs.len() {
+                                let m = app.metrics()
+                                let tbounds = term_drawer_bounds(app_layout(app))
+                                if app.term_tabs[app.active_term_tab].tree.leaf_rect(tbounds, 40.0, 1.0, lid) is .Some(lrect) {
+                                    let grid = moss.term_leaf_grid(lrect)
+                                    let (cols, rows) = if app.term_leaf_meta_idx(lid) is .Some(mi) {
+                                        match app.term_leaves_meta[mi].snap {
+                                            .Some(s) => (s.cols, s.rows)
+                                            .None => moss.term_leaf_grid_size(lrect, m)
+                                        }
+                                    } else {
+                                        moss.term_leaf_grid_size(lrect, m)
+                                    }
+                                    let (col, row) = moss.term_cell_at_point(grid, m, app.pointer_x, app.pointer_y, cols, rows)
+                                    app.term_sel_head_col = col
+                                    app.term_sel_head_row = row.to_i64()
+                                    app.term_sel_active = true
+                                }
+                            }
+                            app.dirty_frame = true
+                        }
                     }
                 }
             } else if decode_host_key_event(sh, ev) is .Some(kev) {

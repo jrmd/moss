@@ -1030,9 +1030,9 @@ test "terminal text selection helpers, clamping, wide tail, word bounds, and App
         app.term_sel_leaf = lid
         app.term_sel_active = true
         app.term_sel_anchor_col = 6u32
-        app.term_sel_anchor_row = 0u32
+        app.term_sel_anchor_row = 0i64
         app.term_sel_head_col = 10u32
-        app.term_sel_head_row = 0u32
+        app.term_sel_head_row = 0i64
         assert app.copy_term_selection() == "world"
 
         // Verify render_app_frame succeeds with active terminal selection highlighted.
@@ -1043,5 +1043,119 @@ test "terminal text selection helpers, clamping, wide tail, word bounds, and App
         app.clear_term_selection()
         assert !app.term_sel_active && !app.term_sel_dragging && app.term_sel_leaf == 0u64
         assert app.copy_term_selection() == ""
+    }
+}
+
+test "terminal selection signed scroll tracking and off-viewport clipping" {
+    provide { std.sys.Host } {
+        // normalize_term_sel_i64 handles negative rows and reverse drags.
+        assert moss.normalize_term_sel_i64(4u32, 2i64, 1u32, -3i64) == (1u32, -3i64, 4u32, 2i64)
+        assert moss.normalize_term_sel_i64(5u32, -1i64, 2u32, -1i64) == (2u32, -1i64, 5u32, -1i64)
+
+        let raw = make_test_term_snap(["row_zero", "row_one", "row_two", "row_thr"], 8u32)
+        raw.cells[0u64].flags = moss.TERM_FLAG_SELECTED
+
+        // Partially scrolled off the top (arow = -1, hrow = 1, ec = 2):
+        // Row 0 is wholly selected (cols 0..7), row 1 is selected cols 0..2, rows 2..3 unselected.
+        let top_clip = moss.apply_term_selection_to_snap_i64(raw, 5u32, -1i64, 2u32, 1i64)
+        assert (top_clip.cells[0u64].flags & moss.TERM_FLAG_SELECTED) != 0u32
+        assert (top_clip.cells[7u64].flags & moss.TERM_FLAG_SELECTED) != 0u32
+        assert (top_clip.cells[8u64].flags & moss.TERM_FLAG_SELECTED) != 0u32
+        assert (top_clip.cells[10u64].flags & moss.TERM_FLAG_SELECTED) != 0u32
+        assert (top_clip.cells[11u64].flags & moss.TERM_FLAG_SELECTED) == 0u32
+        assert moss.extract_term_selection_text_i64(raw, 5u32, -1i64, 2u32, 1i64) == "row_zero\nrow"
+
+        // Partially scrolled off the bottom (arow = 2, acol = 4, hrow = 5, hcol = 1):
+        // Row 2 cols 4..7 selected, row 3 wholly selected (cols 0..7), rows 0..1 cleared.
+        let bot_clip = moss.apply_term_selection_to_snap_i64(raw, 4u32, 2i64, 1u32, 5i64)
+        assert (bot_clip.cells[0u64].flags & moss.TERM_FLAG_SELECTED) == 0u32
+        assert (bot_clip.cells[19u64].flags & moss.TERM_FLAG_SELECTED) == 0u32
+        assert (bot_clip.cells[20u64].flags & moss.TERM_FLAG_SELECTED) != 0u32
+        assert (bot_clip.cells[31u64].flags & moss.TERM_FLAG_SELECTED) != 0u32
+        assert moss.extract_term_selection_text_i64(raw, 4u32, 2i64, 1u32, 5i64) == "two\nrow_thr"
+
+        // Completely above viewport clears existing selection flag and extracts "".
+        let above = moss.apply_term_selection_to_snap_i64(raw, 0u32, -4i64, 7u32, -1i64)
+        for i in 0u64..above.cells.len() {
+            assert (above.cells[i].flags & moss.TERM_FLAG_SELECTED) == 0u32
+        }
+        assert moss.extract_term_selection_text_i64(raw, 0u32, -4i64, 7u32, -1i64) == ""
+
+        // Completely below viewport clears existing selection flag and extracts "".
+        let below = moss.apply_term_selection_to_snap_i64(raw, 0u32, 4i64, 7u32, 8i64)
+        for i in 0u64..below.cells.len() {
+            assert (below.cells[i].flags & moss.TERM_FLAG_SELECTED) == 0u32
+        }
+        assert moss.extract_term_selection_text_i64(raw, 0u32, 4i64, 7u32, 8i64) == ""
+
+        // App.shift_term_selection_for_scroll: non-dragging shifts BOTH anchor and head together.
+        let td = std.r#test.TempDir.with_prefix("moss_tsel_scroll_")?
+        defer td.close_quiet()
+        let app = moss.App.new(moss.default_config(), moss.theme_moss_dark(), td.path())
+        let lid = app.active_term_leaf_id() ?? 0u64
+        for mi in 0u64..app.term_leaves_meta.len() {
+            if app.term_leaves_meta[mi].leaf_id == lid {
+                app.term_leaves_meta[mi].snap = .Some(raw.clone())
+                break
+            }
+        }
+        app.term_sel_leaf = lid
+        app.term_sel_active = true
+        app.term_sel_dragging = false
+        app.term_sel_anchor_col = 0u32
+        app.term_sel_anchor_row = 1i64
+        app.term_sel_head_col = 6u32
+        app.term_sel_head_row = 2i64
+        assert app.copy_term_selection() == "row_one\nrow_two"
+
+        // Scroll DOWN (new_off > old_off => sb_delta > 0): rows move UP (decrease).
+        app.dirty_frame = false
+        app.shift_term_selection_for_scroll(lid, 2i64)
+        assert app.term_sel_anchor_row == -1i64
+        assert app.term_sel_head_row == 0i64
+        assert app.dirty_frame
+        // Only row 0 (previously row 2, cols 0..6) is visible now.
+        assert app.copy_term_selection() == "row_zer"
+
+        // Scroll further DOWN so entire selection moves off top.
+        app.shift_term_selection_for_scroll(lid, 2i64)
+        assert app.term_sel_anchor_row == -3i64
+        assert app.term_sel_head_row == -2i64
+        assert app.copy_term_selection() == ""
+
+        // Scroll back UP (new_off < old_off => sb_delta < 0): rows move DOWN (increase) and restore accurately.
+        app.shift_term_selection_for_scroll(lid, -4i64)
+        assert app.term_sel_anchor_row == 1i64
+        assert app.term_sel_head_row == 2i64
+        assert app.copy_term_selection() == "row_one\nrow_two"
+
+        // Scroll UP past bottom of viewport, then partially back.
+        app.shift_term_selection_for_scroll(lid, -4i64)
+        assert app.term_sel_anchor_row == 5i64
+        assert app.term_sel_head_row == 6i64
+        assert app.copy_term_selection() == ""
+        app.shift_term_selection_for_scroll(lid, 2i64)
+        assert app.term_sel_anchor_row == 3i64
+        assert app.term_sel_head_row == 4i64
+        assert app.copy_term_selection() == "row_thr"
+
+        // Wrong leaf_id or zero sb_delta is a no-op.
+        app.dirty_frame = false
+        app.shift_term_selection_for_scroll(lid + 99u64, 3i64)
+        app.shift_term_selection_for_scroll(lid, 0i64)
+        assert app.term_sel_anchor_row == 3i64
+        assert app.term_sel_head_row == 4i64
+        assert !app.dirty_frame
+
+        // Dragging mode: ONLY anchor shifts; head stays pinned at the pointer row.
+        app.term_sel_dragging = true
+        app.term_sel_anchor_row = 1i64
+        app.term_sel_head_row = 2i64
+        app.shift_term_selection_for_scroll(lid, -3i64)
+        assert app.term_sel_anchor_row == 4i64
+        assert app.term_sel_head_row == 2i64
+        app.shift_term_selection_for_scroll(lid, 5i64)
+        assert app.term_sel_anchor_row == -1i64
+        assert app.term_sel_head_row == 2i64
     }
 }
