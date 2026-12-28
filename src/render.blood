@@ -239,6 +239,9 @@ priv const PICKER_MAX_ROWS: u64 = 10u64
 priv const SETTINGS_NAV_W: f32 = 224.0
 priv const SETTINGS_COL_W: f32 = 720.0
 priv const SETTINGS_ROW_H: f32 = 44.0
+priv const SETTINGS_CAT2_ROW_COUNT: u64 = 11u64
+priv const SETTINGS_CAT2_TOP_PAD: f32 = 18.0
+priv const SETTINGS_CAT2_BOT_PAD: f32 = 16.0
 priv const SETTINGS_SWATCH_W: f32 = 228.0
 priv const SETTINGS_SWATCH_H: f32 = 52.0
 priv const SETTINGS_SWATCH_GAP: f32 = 18.0
@@ -825,6 +828,7 @@ pub struct CodeLineView {
     extra_carets: Vec<u64> = []
     diag_ranges: Vec<(u64, u64, moss.DiagSeverity)> = []
     tag_hits: Vec<moss.CommentTag> = []
+    inlay_hints: Vec<moss.InlayHint> = []
 }
 
 @derive(Eq, Show)
@@ -855,11 +859,14 @@ pub struct SettingsView {
     config_path: str = ""
     cfg: moss.Config = moss.Config {}
     lsp_status: str = ""
+    lsp_servers: Vec<moss.LspServerInfo> = []
     status_note: str = ""
     scroll_y: f32 = 0.0
     cli_state: u64 = 0u64
     cli_status: str = ""
     scope_widths: [f32; 2] = [0.0, 0.0]
+    linters_summary: str = ""
+    formatter_summary: str = ""
 }
 
 @derive(Show)
@@ -893,6 +900,8 @@ pub struct StatusView {
     pending_keys: str = ""
     message: str = ""
     is_error_msg: bool = false
+    format_status: str = ""
+    format_is_err: bool = false
     cmd_prefix: str = ":"
     cmd_text: str = ""
     breadcrumb_meta: str = ""
@@ -946,6 +955,10 @@ pub struct RenderScene {
     settings: Option<moss.SettingsView> = .None
     ctx_menu: Option<moss.ContextMenuView> = .None
     confirm: Option<moss.ConfirmModalView> = .None
+    install_sheet: Option<moss.InstallSheetInfo> = .None
+    lsp_servers: Vec<moss.LspServerInfo> = []
+    lsp_popover_open: bool = false
+    inlay_hints_enabled: bool = true
     term: Option<moss.TerminalSnapshot> = .None
     term_focused: bool = false
     term_title: str = "zsh"
@@ -1704,6 +1717,89 @@ pub fn hit_confirm_btn(m: moss.LayoutMetrics, x: f32, y: f32) -> Option<u64> {
     .None
 }
 
+priv struct InstallSheetRects {
+    card: moss.Rect
+    close_btn: moss.Rect
+    primary_box: moss.Rect
+    primary_copy: moss.Rect
+    has_optional: bool
+    opt_box: moss.Rect
+    opt_copy: moss.Rect
+    opt_run: moss.Rect
+    cancel_btn: moss.Rect
+    copy_btn: moss.Rect
+    run_btn: moss.Rect
+}
+
+/// Centered modal card rect for the explicit missing-tool install sheet (`MossMissingToolInstall`).
+pub fn install_sheet_rect(m: moss.LayoutMetrics, info: moss.InstallSheetInfo) -> moss.Rect {
+    let has_opt = info.optional_cmd.len() > 0u64
+    let w = min_f32(640.0, max_f32(m.win_w - 32.0, 260.0))
+    let raw_h: f32 = if has_opt { 334.0 } else { 248.0 }
+    let h = min_f32(raw_h, max_f32(m.win_h - 48.0, 200.0))
+    moss.Rect.new(max_f32((m.win_w - w) * 0.5, 16.0), max_f32((m.win_h - h) * 0.42, 24.0), w, h)
+}
+
+priv fn install_sheet_rects(m: moss.LayoutMetrics, info: moss.InstallSheetInfo) -> moss.InstallSheetRects {
+    let card = moss.install_sheet_rect(m, info)
+    let has_opt = info.optional_cmd.len() > 0u64
+    let close_btn = moss.Rect.new(card.right() - 40.0, card.y + 18.0, 24.0, 24.0)
+    let pad_x: f32 = 22.0
+    let box_w = max_f32(card.w - pad_x * 2.0, 0.0)
+    let primary_box = moss.Rect.new(card.x + pad_x, card.y + 76.0 + 20.0 + 24.0, box_w, 44.0)
+    let primary_copy = moss.Rect.new(primary_box.right() - 60.0, primary_box.y + 9.0, 50.0, 26.0)
+    let opt_box = if has_opt {
+        moss.Rect.new(card.x + pad_x, primary_box.bottom() + 18.0 + 24.0, box_w, 44.0)
+    } else {
+        moss.Rect.zero()
+    }
+    let opt_run = if has_opt {
+        moss.Rect.new(opt_box.right() - 56.0, opt_box.y + 9.0, 46.0, 26.0)
+    } else {
+        moss.Rect.zero()
+    }
+    let opt_copy = if has_opt {
+        moss.Rect.new(opt_run.x - 56.0, opt_box.y + 9.0, 50.0, 26.0)
+    } else {
+        moss.Rect.zero()
+    }
+    let by = card.bottom() - 46.0
+    let bh: f32 = 30.0
+    let run_btn = moss.Rect.new(card.right() - pad_x - 134.0, by, 134.0, bh)
+    let copy_btn = moss.Rect.new(run_btn.x - 10.0 - 116.0, by, 116.0, bh)
+    let cancel_btn = moss.Rect.new(card.x + pad_x, by, 72.0, bh)
+    moss.InstallSheetRects {
+        card
+        close_btn
+        primary_box
+        primary_copy
+        has_optional: has_opt
+        opt_box
+        opt_copy
+        opt_run
+        cancel_btn
+        copy_btn
+        run_btn
+    }
+}
+
+/// Hit-tests the missing-tool install sheet modal.
+/// Returns `"close"`, `"copy_primary"`, `"copy_optional"`, `"run_primary"`, `"run_optional"`, or `.None`.
+pub fn hit_install_sheet(m: moss.LayoutMetrics, info: moss.InstallSheetInfo, x: f32, y: f32) -> Option<str> {
+    let r = install_sheet_rects(m, info)
+    if !r.card.contains(x, y) { return .Some("close") }
+    if r.close_btn.contains(x, y) { return .Some("close") }
+    if r.primary_copy.contains(x, y) { return .Some("copy_primary") }
+    if r.has_optional {
+        if r.opt_copy.contains(x, y) { return .Some("copy_optional") }
+        if r.opt_run.contains(x, y) { return .Some("run_optional") }
+    }
+    if r.cancel_btn.contains(x, y) { return .Some("close") }
+    if r.copy_btn.contains(x, y) { return .Some("copy_primary") }
+    if r.run_btn.contains(x, y) { return .Some("run_primary") }
+    .None
+}
+
 pub fn hit_status_lang(layout: moss.EditorLayout, x: f32, y: f32, st: moss.StatusView) -> bool {
     let sb = layout.status_bar
     if !sb.contains(x, y) { return false }
@@ -2374,6 +2470,221 @@ priv fn draw_welcome(
     }
 }
 
+/// Pixel width of a single inline inlay hint pill (including inner padding and 2px outer gap).
+pub fn inlay_hint_pill_width(h: moss.InlayHint, hint_cell_w: f32) -> f32 {
+    let pad_l: f32 = if h.padding_left { 4.0 } else { 0.0 }
+    let pad_r: f32 = if h.padding_right { 4.0 } else { 0.0 }
+    h.label.len().to_f32() * hint_cell_w + 8.0 + pad_l + pad_r + 2.0
+}
+
+/// Cumulative pixel offset added by inlay hints anchored at or before `byte_col`.
+pub fn inlay_hint_offset_before(hints: [moss.InlayHint], byte_col: u64, hint_cell_w: f32) -> f32 {
+    let off: f32 = 0.0
+    for i in 0u64..hints.len() {
+        let h = hints[i]
+        if h.col <= byte_col {
+            off += inlay_hint_pill_width(h, hint_cell_w)
+        }
+    }
+    off
+}
+
+/// Computes the exact horizontal pixel position for a UTF-8 byte column, accounting for inlay hints.
+pub fn line_x_for_byte(code_x0: f32, line: str, byte_col: u64, cell_w: f32, hints: [moss.InlayHint], hint_cell_w: f32) -> f32 {
+    code_x0 + visual_col_of_byte(line, byte_col) * cell_w + inlay_hint_offset_before(hints, byte_col, hint_cell_w)
+}
+
+/// Reverse hit-test mapping a window X coordinate back to a visual column when inlay hints are present.
+pub fn visual_col_at_x_with_hints(
+    code_x0: f32,
+    line: str,
+    target_x: f32,
+    cell_w: f32,
+    hints: [moss.InlayHint],
+    hint_cell_w: f32,
+) -> u64 {
+    if hints.len() == 0u64 {
+        let raw = (target_x - code_x0) / max_f32(cell_w, 1.0)
+        if raw <= 0.0 { return 0u64 }
+        return (raw + 0.5).to_u64()
+    }
+    let adjusted_shift: f32 = 0.0
+    for i in 0u64..hints.len() {
+        let h = hints[i]
+        let anchor_x = code_x0 + visual_col_of_byte(line, h.col) * cell_w + adjusted_shift
+        let pw = inlay_hint_pill_width(h, hint_cell_w)
+        if target_x < anchor_x {
+            break
+        }
+        if target_x >= anchor_x && target_x <= anchor_x + pw {
+            return visual_col_of_byte(line, h.col).to_u64()
+        }
+        adjusted_shift += pw
+    }
+    let raw = (target_x - code_x0 - adjusted_shift) / max_f32(cell_w, 1.0)
+    if raw <= 0.0 { return 0u64 }
+    (raw + 0.5).to_u64()
+}
+
+priv fn draw_inlay_hint_pill(
+    mut dl: moss.DrawList,
+    hx: f32,
+    ry: f32,
+    line_h: f32,
+    hint: moss.InlayHint,
+    hint_fs: f32,
+    hint_cell_w: f32,
+    code_face: u32,
+    theme: moss.Theme,
+    clip: moss.Rect,
+) -> f32 {
+    let pad_l: f32 = if hint.padding_left { 4.0 } else { 0.0 }
+    let pad_r: f32 = if hint.padding_right { 4.0 } else { 0.0 }
+    let pill_w = hint.label.len().to_f32() * hint_cell_w + 8.0
+    let pill_x = hx + pad_l + 1.0
+    let pill_h = max_f32(line_h - 6.0, 11.0)
+    dl.quad(moss.Rect.new(pill_x, ry + 3.0, pill_w, pill_h), theme.inlay_hint_bg(), 0u32, 0.0, 3.0, clip)
+    dl.text_run(moss.Rect.new(pill_x + 4.0, ry, max_f32(pill_w - 4.0, 0.0), line_h), clip, hint.label, hint_fs, code_face, theme.inlay_hint_fg())
+    pill_w + 2.0 + pad_l + pad_r
+}
+
+/// Returns the clickable rect of the status-bar LSP health pill.
+pub fn status_lsp_rect(layout: moss.EditorLayout, st: moss.StatusView) -> moss.Rect {
+    if st.lsp_status.len() == 0u64 && st.errors == 0u64 && st.warnings == 0u64 { return moss.Rect.zero() }
+    let sb = layout.status_bar
+    let min_x = sb.x + 120.0
+    let (lr, ir, er) = meta_segment_rects(sb.right() - 10.0, sb.y, sb.h, min_x, st)
+    let rx = sb.right() - 10.0
+    if er.w > 0.0 { rx = er.x - 14.0 }
+    if ir.w > 0.0 { rx = ir.x - 14.0 }
+    if lr.w > 0.0 { rx = lr.x - 14.0 }
+    let lsp_name = if st.lsp_status.len() > 0u64 { st.lsp_status } else { "blood lsp" }
+    let nw = lsp_name.len().to_f32() * 6.8 + 14.0
+    let diag_w = (if st.errors > 0u64 { 26.0 } else { 0.0 }) + (if st.warnings > 0u64 { 26.0 } else { 0.0 })
+    let total_w = nw + diag_w
+    let sx = rx - total_w
+    if sx <= min_x { return moss.Rect.zero() }
+    moss.Rect.new(sx - 6.0, sb.y + 2.0, total_w + 12.0, max_f32(sb.h - 4.0, 1.0))
+}
+
+/// Popover bounds anchored cleanly above the status-bar LSP pill (`MossLspStatusPopover`).
+pub fn lsp_popover_rect(layout: moss.EditorLayout, server_count: u64) -> moss.Rect {
+    let rows = if server_count == 0u64 { 1u64 } else if server_count > 6u64 { 6u64 } else { server_count }
+    let w: f32 = 440.0
+    let h: f32 = 38.0 + 38.0 + rows.to_f32() * 44.0 + 30.0
+    let x = max_f32(layout.status_bar.right() - w - 12.0, 12.0)
+    let y = max_f32(layout.status_bar.y - h - 8.0, 12.0)
+    moss.Rect.new(x, y, w, h)
+}
+
+/// Hit-tests the LSP status popover. Returns `("close", 0)`, `("inlay", 0)`, `("restart", idx)`, `("install", idx)`, or `("settings", 0)`.
+pub fn hit_lsp_popover(layout: moss.EditorLayout, servers: [moss.LspServerInfo], x: f32, y: f32) -> Option<(str, u64)> {
+    let r = lsp_popover_rect(layout, servers.len())
+    if !r.contains(x, y) { return .None }
+    if y >= r.y && y < r.y + 38.0 && x >= r.right() - 48.0 { return .Some(("close", 0u64)) }
+    let toggle_y = r.y + 38.0
+    if y >= toggle_y && y < toggle_y + 38.0 { return .Some(("inlay", 0u64)) }
+    if y >= r.bottom() - 30.0 { return .Some(("settings", 0u64)) }
+    let list_y = toggle_y + 38.0
+    let rows = if servers.len() == 0u64 { 1u64 } else if servers.len() > 6u64 { 6u64 } else { servers.len() }
+    if y >= list_y && y < list_y + rows.to_f32() * 44.0 {
+        let idx = ((y - list_y) / 44.0).to_u64()
+        if idx < servers.len() {
+            let s = servers[idx]
+            if x >= r.right() - 86.0 {
+                if s.state == moss.LspStatus.Missing { return .Some(("install", idx)) }
+                return .Some(("restart", idx))
+            }
+        }
+        return .Some(("noop", idx))
+    }
+    .Some(("noop", 0u64))
+}
+
+priv fn draw_lsp_popover(
+    mut dl: moss.DrawList,
+    layout: moss.EditorLayout,
+    m: moss.LayoutMetrics,
+    theme: moss.Theme,
+    px: moss.PaletteExt,
+    scene: moss.RenderScene,
+    code_face: u32,
+) {
+    let full = moss.Rect.new(0.0, 0.0, m.win_w, m.win_h)
+    let r = lsp_popover_rect(layout, scene.lsp_servers.len())
+    dl.quad_overlay(r, theme.bg_sidebar, px.border_strong, 1.0, 10.0, 24.0, 8.0, 0.55, full)
+
+    // Header
+    dl.text_run_overlay(moss.Rect.new(r.x + 14.0, r.y, 180.0, 38.0), r, "Language Servers", 12.5, moss.FACE_UI_BOLD, theme.fg)
+    let active_n: u64 = 0u64
+    let miss_n: u64 = 0u64
+    for i in 0u64..scene.lsp_servers.len() {
+        let st = scene.lsp_servers[i].state
+        if st == moss.LspStatus.Running || st == moss.LspStatus.Indexing || st == moss.LspStatus.Starting { active_n += 1u64 }
+        else if st == moss.LspStatus.Missing { miss_n += 1u64 }
+    }
+    let badge_txt = if miss_n > 0u64 { "${active_n} active · ${miss_n} missing" } else { "${active_n} active" }
+    dl.text_run_overlay(moss.Rect.new(r.x + 136.0, r.y, 180.0, 38.0), r, badge_txt, 10.5, code_face, theme.fg_gutter)
+    dl.text_run_overlay(moss.Rect.new(r.right() - 42.0, r.y, 28.0, 38.0), r, "esc", 10.5, code_face, theme.fg_gutter)
+    dl.quad_overlay(moss.Rect.new(r.x, r.y + 37.0, r.w, 1.0), theme.border, 0u32, 0.0, 0.0, 0.0, 0.0, 0.0, r)
+
+    // Inlay Hints quick toggle row
+    let ty = r.y + 38.0
+    dl.text_run_overlay(moss.Rect.new(r.x + 14.0, ty, 120.0, 38.0), r, "Inlay Hints", 12.0, moss.FACE_UI_MEDIUM, theme.fg)
+    dl.text_run_overlay(moss.Rect.new(r.x + 92.0, ty, 180.0, 38.0), r, "parameter & type pills", 10.5, code_face, theme.fg_gutter)
+    let tog = moss.Rect.new(r.right() - 48.0, ty + 10.0, 34.0, 18.0)
+    if scene.inlay_hints_enabled {
+        dl.quad_overlay(tog, theme.accent, 0u32, 0.0, 9.0, 0.0, 0.0, 0.0, r)
+        dl.quad_overlay(moss.Rect.new(tog.right() - 16.0, tog.y + 2.0, 14.0, 14.0), px.ink_on_accent, 0u32, 0.0, 7.0, 0.0, 0.0, 0.0, r)
+    } else {
+        dl.quad_overlay(tog, theme.bg_cursor_line, px.border_strong, 1.0, 9.0, 0.0, 0.0, 0.0, r)
+        dl.quad_overlay(moss.Rect.new(tog.x + 2.0, tog.y + 2.0, 14.0, 14.0), theme.fg_gutter, 0u32, 0.0, 7.0, 0.0, 0.0, 0.0, r)
+    }
+    dl.quad_overlay(moss.Rect.new(r.x, ty + 37.0, r.w, 1.0), theme.border, 0u32, 0.0, 0.0, 0.0, 0.0, 0.0, r)
+
+    // Server rows
+    let ly = ty + 38.0
+    if scene.lsp_servers.len() == 0u64 {
+        dl.text_run_overlay(moss.Rect.new(r.x + 14.0, ly, r.w - 28.0, 44.0), r, "No language servers active yet", 11.5, moss.FACE_UI_REGULAR, theme.fg_gutter)
+    } else {
+        let shown = if scene.lsp_servers.len() > 6u64 { 6u64 } else { scene.lsp_servers.len() }
+        for i in 0u64..shown {
+            let s = scene.lsp_servers[i]
+            let ry = ly + i.to_f32() * 44.0
+            let is_miss = s.state == moss.LspStatus.Missing
+            if is_miss {
+                dl.quad_overlay(moss.Rect.new(r.x, ry, r.w, 43.0), color_with_alpha(theme.diag_warning, 24u8), 0u32, 0.0, 0.0, 0.0, 0.0, 0.0, r)
+            }
+            let dot_col = match s.state {
+                .Running => theme.accent
+                .Starting | .Indexing | .Missing => theme.diag_warning
+                .Failed => theme.diag_error
+                _ => theme.fg_gutter
+            }
+            dl.quad_overlay(moss.Rect.new(r.x + 14.0, ry + 19.0, 6.0, 6.0), dot_col, 0u32, 0.0, 3.0, 0.0, 0.0, 0.0, r)
+            dl.text_run_overlay(moss.Rect.new(r.x + 28.0, ry + 5.0, 260.0, 18.0), r, s.server_id, 12.0, code_face, theme.fg)
+            let sub = if s.message.len() > 0u64 { "${s.lang} · ${s.message}" } else { "${s.lang} · ${s.state.label()}" }
+            dl.text_run_overlay(moss.Rect.new(r.x + 28.0, ry + 22.0, 290.0, 16.0), r, sub, 10.5, code_face, if is_miss { theme.diag_warning } else { theme.fg_gutter })
+            let br = moss.Rect.new(r.right() - 78.0, ry + 10.0, 64.0, 24.0)
+            if is_miss {
+                dl.quad_overlay(br, color_with_alpha(theme.accent, 34u8), theme.accent, 0.8, 5.0, 0.0, 0.0, 0.0, r)
+                dl.text_run_overlay(moss.Rect.new(br.x + 10.0, br.y, br.w - 12.0, br.h), br, "Install…", 11.0, moss.FACE_UI_MEDIUM, theme.accent)
+            } else {
+                dl.quad_overlay(br, theme.bg_cursor_line, px.border_strong, 1.0, 5.0, 0.0, 0.0, 0.0, r)
+                dl.text_run_overlay(moss.Rect.new(br.x + 12.0, br.y, br.w - 12.0, br.h), br, "Restart", 11.0, moss.FACE_UI_MEDIUM, theme.fg_muted)
+            }
+            if i + 1u64 < shown {
+                dl.quad_overlay(moss.Rect.new(r.x, ry + 43.0, r.w, 1.0), theme.border, 0u32, 0.0, 0.0, 0.0, 0.0, 0.0, r)
+            }
+        }
+    }
+
+    // Footer
+    let fy = r.bottom() - 30.0
+    dl.quad_overlay(moss.Rect.new(r.x, fy, r.w, 1.0), theme.border, 0u32, 0.0, 0.0, 0.0, 0.0, 0.0, r)
+    dl.text_run_overlay(moss.Rect.new(r.right() - 140.0, fy, 128.0, 30.0), r, "Manage in Settings →", 11.0, moss.FACE_UI_MEDIUM, theme.accent)
+}
+
 priv fn draw_editor(
     mut dl: moss.DrawList,
     layout: moss.EditorLayout,
@@ -2434,10 +2745,14 @@ priv fn draw_editor(
             dl.text_run(moss.Rect.new(nx, ry, max_f32(layout.gutter.right() - nx, 0.0), line_h), gutter_clip, num_str, max_f32(m.font_size - 1.5, 10.5), code_face, nfg)
         }
 
+        let hint_fs = max_f32(m.font_size - 1.5, 10.0)
+        let hint_cell_w = cell_w * (hint_fs / max_f32(m.font_size, 1.0))
+        let line_hints = lv.inlay_hints.view_of()
+
         if lv.sel_range is .Some((sa, sb)) {
             if sb > sa {
-                let sx = code_x0 + visual_col_of_byte(lv.text, sa) * cell_w
-                let ex = code_x0 + visual_col_of_byte(lv.text, sb) * cell_w
+                let sx = line_x_for_byte(code_x0, lv.text, sa, cell_w, line_hints, hint_cell_w)
+                let ex = line_x_for_byte(code_x0, lv.text, sb, cell_w, line_hints, hint_cell_w)
                 let sw = max_f32(ex - sx, cell_w * 0.5)
                 dl.quad(moss.Rect.new(sx, ry + 1.0, sw, max_f32(line_h - 2.0, 1.0)), theme.bg_selection, 0u32, 0.0, 3.0, code_clip)
             }
@@ -2445,8 +2760,8 @@ priv fn draw_editor(
         for es in 0..lv.extra_sels.len() {
             let (sa, sb) = lv.extra_sels[es]
             if sb > sa {
-                let sx = code_x0 + visual_col_of_byte(lv.text, sa) * cell_w
-                let ex = code_x0 + visual_col_of_byte(lv.text, sb) * cell_w
+                let sx = line_x_for_byte(code_x0, lv.text, sa, cell_w, line_hints, hint_cell_w)
+                let ex = line_x_for_byte(code_x0, lv.text, sb, cell_w, line_hints, hint_cell_w)
                 let sw = max_f32(ex - sx, cell_w * 0.5)
                 dl.quad(moss.Rect.new(sx, ry + 1.0, sw, max_f32(line_h - 2.0, 1.0)), theme.bg_selection, 0u32, 0.0, 3.0, code_clip)
             }
@@ -2454,19 +2769,20 @@ priv fn draw_editor(
 
         for j in 0..lv.diag_ranges.len() {
             let (da, db, sev) = lv.diag_ranges[j]
-            let ux = code_x0 + visual_col_of_byte(lv.text, da) * cell_w
-            let uex = code_x0 + visual_col_of_byte(lv.text, db) * cell_w
+            let ux = line_x_for_byte(code_x0, lv.text, da, cell_w, line_hints, hint_cell_w)
+            let uex = line_x_for_byte(code_x0, lv.text, db, cell_w, line_hints, hint_cell_w)
             let uw = max_f32(uex - ux, cell_w)
             dl.quad(moss.Rect.new(ux, ry + line_h - 4.0, uw, 2.0), diag_color(theme, sev), 0u32, 0.0, 1.0, code_clip)
         }
 
         let line_len = lv.text.len()
         let code_fb = scene.code_nerd_fallback.view_of()
-        if lv.tokens.len() == 0u64 {
+        let has_hints = line_hints.len() > 0u64
+        if lv.tokens.len() == 0u64 && !has_hints {
             if line_len > 0u64 {
                 emit_code_range(mut dl, code_x0, ry, line_h, code_clip, lv.text, 0u64, line_len, m.font_size, cell_w, code_face, scene.nerd_face, code_fb, theme.fg, cell_w)
             }
-        } else {
+        } else if !has_hints {
             let prev_end: u64 = 0u64
             for t in 0..lv.tokens.len() {
                 let tok = lv.tokens[t]
@@ -2513,16 +2829,52 @@ priv fn draw_editor(
             if prev_end < line_len {
                 emit_code_range(mut dl, code_x0, ry, line_h, code_clip, lv.text, prev_end, line_len, m.font_size, cell_w, code_face, scene.nerd_face, code_fb, theme.fg, cell_w * 0.5)
             }
+        } else {
+            // Merged walker for syntax tokens + inline inlay hint pills (`MossInlayHintsSpec` Option A).
+            let hint_shift: f32 = 0.0
+            let hi: u64 = 0u64
+            let ti: u64 = 0u64
+            let pos: u64 = 0u64
+            while pos < line_len || hi < line_hints.len() {
+                while hi < line_hints.len() && line_hints[hi].col <= pos {
+                    let h = line_hints[hi]
+                    let hx = code_x0 + visual_col_of_byte(lv.text, pos) * cell_w + hint_shift
+                    hint_shift += draw_inlay_hint_pill(mut dl, hx, ry, line_h, h, hint_fs, hint_cell_w, code_face, theme, code_clip)
+                    hi += 1u64
+                }
+                if pos >= line_len { break }
+                while ti < lv.tokens.len() && lv.tokens[ti].end <= pos { ti += 1u64 }
+                let seg_end = line_len
+                let seg_col = theme.fg
+                if ti < lv.tokens.len() {
+                    let tok = lv.tokens[ti]
+                    if tok.start > pos {
+                        seg_end = if tok.start < seg_end { tok.start } else { seg_end }
+                    } else {
+                        seg_end = if tok.end < seg_end { tok.end } else { seg_end }
+                        seg_col = theme.token_color(tok.kind)
+                    }
+                }
+                if hi < line_hints.len() && line_hints[hi].col < seg_end {
+                    seg_end = line_hints[hi].col
+                }
+                if seg_end > pos {
+                    emit_code_range(mut dl, code_x0 + hint_shift, ry, line_h, code_clip, lv.text, pos, seg_end, m.font_size, cell_w, code_face, scene.nerd_face, code_fb, seg_col, cell_w * 0.5)
+                    pos = seg_end
+                } else {
+                    break
+                }
+            }
         }
 
         if !scene.term_focused {
             for ec in 0..lv.extra_carets.len() {
-                let ecx = code_x0 + visual_col_of_byte(lv.text, lv.extra_carets[ec]) * cell_w
+                let ecx = line_x_for_byte(code_x0, lv.text, lv.extra_carets[ec], cell_w, line_hints, hint_cell_w)
                 dl.quad(moss.Rect.new(ecx, ry + 3.0, 2.0, max_f32(line_h - 6.0, 1.0)), color_with_alpha(theme.cursor_insert, 235u8), 0u32, 0.0, 1.0, code_clip)
             }
         }
         if !scene.term_focused && lv.line_num == scene.cursor.line {
-            let cx = code_x0 + visual_col_of_byte(lv.text, scene.cursor.col) * cell_w
+            let cx = line_x_for_byte(code_x0, lv.text, scene.cursor.col, cell_w, line_hints, hint_cell_w)
             match scene.status.mode {
                 .Insert => {
                     dl.quad(moss.Rect.new(cx, ry + 3.0, 2.0, max_f32(line_h - 6.0, 1.0)), theme.cursor_insert, 0u32, 0.0, 1.0, code_clip)
@@ -2789,9 +3141,10 @@ priv fn draw_status_bar(
     }
 
     // Quiet right side: LSP health + clickable language, indent, line ending.
+    let min_x = max_f32(lx + 40.0, sb.x + 120.0)
     let rx = sb.right() - 10.0
     if !scene.show_welcome {
-        let (lr, ir, er) = meta_segment_rects(sb.right() - 10.0, sb.y, sb.h, lx + 40.0, st)
+        let (lr, ir, er) = meta_segment_rects(sb.right() - 10.0, sb.y, sb.h, min_x, st)
         if er.w > 0.0 {
             let eol = if st.line_ending.len() > 0u64 { st.line_ending } else { "LF" }
             dl.text_run(moss.Rect.new(er.x + 4.0, er.y, er.w - 4.0, er.h), sb, eol, 10.5, code_face, theme.fg_gutter)
@@ -2812,8 +3165,8 @@ priv fn draw_status_bar(
         let diag_w = (if st.errors > 0u64 { 26.0 } else { 0.0 }) + (if st.warnings > 0u64 { 26.0 } else { 0.0 })
         let total_w = nw + diag_w
         rx -= total_w
-        if rx > lx + 40.0 {
-            let dot_col = if st.errors > 0u64 { theme.diag_error } else { theme.git_add }
+        if rx > min_x {
+            let dot_col = status_lsp_dot_color(theme, st)
             dl.quad(moss.Rect.new(rx, sb.y + (sb.h - 5.0) * 0.5, 5.0, 5.0), dot_col, 0u32, 0.0, 2.5, sb)
             dl.text_run(moss.Rect.new(rx + 10.0, sb.y, nw, sb.h), sb, lsp_name, 10.5, code_face, theme.fg_gutter)
             let dx = rx + nw + 4.0
@@ -2840,6 +3193,18 @@ priv fn draw_status_bar(
             dl.text_run(moss.Rect.new(tx + 9.0, sb.y, nw, sb.h), sb, cs, 10.5, code_face, tcols[i])
             tx += 9.0 + nw + 9.0
         }
+    }
+}
+
+priv fn status_lsp_dot_color(theme: moss.Theme, st: moss.StatusView) -> u32 {
+    if st.errors > 0u64 || st.lsp_status.contains("failed") || st.lsp_status.contains("fallback") {
+        theme.diag_error
+    } else if st.lsp_status.contains("missing") || st.lsp_status.contains("starting") || st.lsp_status.contains("indexing") || st.warnings > 0u64 {
+        theme.diag_warning
+    } else if st.lsp_status.contains("idle") {
+        theme.fg_gutter
+    } else {
+        theme.git_add
     }
 }
 
@@ -2992,6 +3357,75 @@ priv fn draw_confirm_modal(
     dl.text_run_overlay(moss.Rect.new(save_r.x + 28.0, save_r.y, save_r.w - 30.0, save_r.h), box_r, cm.primary_label, 11.5, moss.FACE_UI_SEMIBOLD, px.ink_on_accent)
 }
 
+priv fn draw_install_sheet(
+    mut dl: moss.DrawList,
+    m: moss.LayoutMetrics,
+    theme: moss.Theme,
+    px: moss.PaletteExt,
+    info: moss.InstallSheetInfo,
+    code_face: u32,
+) {
+    let is_nc = theme.name == "night-canopy"
+    let sheet_bg = if is_nc { 0x070B08FFu32 } else { theme.bg_sidebar }
+    let cmd_bg = if is_nc { 0x0A100CFFu32 } else { theme.bg_dark }
+    let hairline = if is_nc { 0x152018FFu32 } else { theme.border }
+    let border_strong = if is_nc { 0x1F2E23FFu32 } else { px.border_strong }
+    let accent = if is_nc { 0x8CC092FFu32 } else { theme.accent }
+    let on_accent = if is_nc { 0x050B07FFu32 } else { px.ink_on_accent }
+
+    let full = moss.Rect.new(0.0, 0.0, m.win_w, m.win_h)
+    rect_ov(mut dl, full, px.scrim, full)
+
+    let r = install_sheet_rects(m, info)
+    let card = r.card
+    dl.quad_overlay(card, sheet_bg, border_strong, 1.0, 10.0, 56.0, 24.0, 0.72, full)
+
+    // Header: title, description, top-right close button, divider.
+    let title_txt = if info.title.len() > 0u64 { info.title } else { "Install language tool" }
+    let hdr_text_w = max_f32(r.close_btn.x - (card.x + 22.0) - 10.0, 0.0)
+    dl.text_run_overlay(moss.Rect.new(card.x + 22.0, card.y + 18.0, hdr_text_w, 24.0), card, title_txt, 15.0, moss.FACE_UI_BOLD, theme.fg)
+    if info.description.len() > 0u64 {
+        dl.text_run_overlay(moss.Rect.new(card.x + 22.0, card.y + 44.0, hdr_text_w, 20.0), card, info.description, 12.0, moss.FACE_UI_REGULAR, theme.fg_muted)
+    }
+    dl.icon(moss.Rect.new(r.close_btn.x + 6.0, r.close_btn.y + 6.0, 12.0, 12.0), card, "xmark", 11.0, 1u8, theme.fg_gutter, true)
+    rect_ov(mut dl, moss.Rect.new(card.x, card.y + 75.0, card.w, 1.0), hairline, card)
+
+    // Primary command section.
+    let p_lbl = if info.primary_label.len() > 0u64 { info.primary_label } else { "INSTALL COMMAND" }
+    dl.text_run_overlay(moss.Rect.new(r.primary_box.x, r.primary_box.y - 24.0, r.primary_box.w, 16.0), card, p_lbl, 10.0, moss.FACE_UI_BOLD, theme.fg_gutter)
+    dl.quad_overlay(r.primary_box, cmd_bg, border_strong, 1.0, 7.0, 0.0, 0.0, 0.0, card)
+    let p_cmd_w = max_f32(r.primary_copy.x - r.primary_box.x - 24.0, 0.0)
+    dl.text_run_overlay(moss.Rect.new(r.primary_box.x + 14.0, r.primary_box.y, p_cmd_w, r.primary_box.h), r.primary_box, info.primary_cmd, 12.0, code_face, theme.fg)
+    dl.quad_overlay(r.primary_copy, px.bg_surface, border_strong, 1.0, 5.0, 0.0, 0.0, 0.0, r.primary_box)
+    dl.text_run_overlay(moss.Rect.new(r.primary_copy.x + 10.0, r.primary_copy.y, r.primary_copy.w - 14.0, r.primary_copy.h), r.primary_copy, "Copy", 11.0, moss.FACE_UI_MEDIUM, theme.fg_muted)
+
+    // Optional secondary command section (e.g. WordPress stubs).
+    if r.has_optional {
+        let o_lbl = if info.optional_label.len() > 0u64 { info.optional_label } else { "OPTIONAL" }
+        dl.text_run_overlay(moss.Rect.new(r.opt_box.x, r.opt_box.y - 24.0, r.opt_box.w, 16.0), card, o_lbl, 10.0, moss.FACE_UI_BOLD, theme.fg_gutter)
+        dl.quad_overlay(r.opt_box, cmd_bg, border_strong, 1.0, 7.0, 0.0, 0.0, 0.0, card)
+        let o_cmd_w = max_f32(r.opt_copy.x - r.opt_box.x - 24.0, 0.0)
+        dl.text_run_overlay(moss.Rect.new(r.opt_box.x + 14.0, r.opt_box.y, o_cmd_w, r.opt_box.h), r.opt_box, info.optional_cmd, 12.0, code_face, theme.fg)
+        dl.quad_overlay(r.opt_copy, px.bg_surface, border_strong, 1.0, 5.0, 0.0, 0.0, 0.0, r.opt_box)
+        dl.text_run_overlay(moss.Rect.new(r.opt_copy.x + 10.0, r.opt_copy.y, r.opt_copy.w - 14.0, r.opt_copy.h), r.opt_copy, "Copy", 11.0, moss.FACE_UI_MEDIUM, theme.fg_muted)
+        dl.quad_overlay(r.opt_run, color_with_alpha(accent, 34u8), color_with_alpha(accent, 110u8), 1.0, 5.0, 0.0, 0.0, 0.0, r.opt_box)
+        dl.text_run_overlay(moss.Rect.new(r.opt_run.x + 12.0, r.opt_run.y, r.opt_run.w - 14.0, r.opt_run.h), r.opt_run, "Run", 11.0, moss.FACE_UI_MEDIUM, accent)
+    }
+
+    // Footer actions: Cancel, Copy Command, primary sage Run in Terminal.
+    rect_ov(mut dl, moss.Rect.new(card.x, card.bottom() - 62.0, card.w, 1.0), hairline, card)
+
+    dl.quad_overlay(r.cancel_btn, 0u32, border_strong, 1.0, 6.0, 0.0, 0.0, 0.0, card)
+    dl.text_run_overlay(moss.Rect.new(r.cancel_btn.x + 16.0, r.cancel_btn.y, r.cancel_btn.w - 20.0, r.cancel_btn.h), r.cancel_btn, "Cancel", 11.5, moss.FACE_UI_MEDIUM, theme.fg_muted)
+
+    dl.quad_overlay(r.copy_btn, px.bg_surface, border_strong, 1.0, 6.0, 0.0, 0.0, 0.0, card)
+    dl.text_run_overlay(moss.Rect.new(r.copy_btn.x + 14.0, r.copy_btn.y, r.copy_btn.w - 18.0, r.copy_btn.h), r.copy_btn, "Copy Command", 11.5, moss.FACE_UI_MEDIUM, theme.fg)
+
+    dl.quad_overlay(r.run_btn, accent, 0u32, 0.0, 6.0, 0.0, 0.0, 0.0, card)
+    dl.icon(moss.Rect.new(r.run_btn.x + 13.0, r.run_btn.y + 8.0, 14.0, 14.0), r.run_btn, "terminal", 11.0, 1u8, on_accent, true)
+    dl.text_run_overlay(moss.Rect.new(r.run_btn.x + 31.0, r.run_btn.y, r.run_btn.w - 36.0, r.run_btn.h), r.run_btn, "Run in Terminal", 11.5, moss.FACE_UI_SEMIBOLD, on_accent)
+}
+
 // ============================================================================
 // Overlays (ALL use QUAD_OVERLAY + TEXT_ALIGN_OVERLAY + icon overlay=true!)
 // ============================================================================
@@ -3092,7 +3526,7 @@ priv fn draw_completion(
             row_r,
             item.label,
             12.5,
-            if is_sel { moss.FACE_UI_SEMIBOLD } else { code_face },
+            code_face,
             theme.fg,
         )
         if item.detail.len() > 0u64 {
@@ -3339,17 +3773,21 @@ pub fn hit_settings_swatch(layout: moss.EditorLayout, x: f32, y: f32) -> Option<
     .None
 }
 
-/// Returns `(row_idx, side)` where `side` is `-1` (left/minus), `0` (toggle/row), `+1` (right/plus).
-pub fn hit_settings_row(layout: moss.EditorLayout, category: u64, x: f32, y: f32) -> Option<(u64, i32)> {
-    let col = settings_col_rect(settings_area_rect(layout))
+/// Maximum vertical scroll offset for a scrollable Settings category (currently category 2: Languages & Plugins).
+pub fn settings_max_scroll_y(layout: moss.EditorLayout, category: u64) -> f32 {
+    if category != 2u64 { return 0.0 }
+    let area = settings_area_rect(layout)
+    let col = settings_col_rect(area)
+    let list_h = max_f32(area.bottom() - (col.y + 72.0), 0.0)
+    let content_h = SETTINGS_CAT2_TOP_PAD + SETTINGS_CAT2_ROW_COUNT.to_f32() * SETTINGS_ROW_H + SETTINGS_CAT2_BOT_PAD
+    max_f32(content_h - list_h, 0.0)
+}
+
+/// Scroll-aware hit test for Settings rows. Returns `(row_idx, side)` where `side` is `-1` (left/minus), `0` (toggle/row), `+1` (right/plus).
+pub fn hit_settings_row_scrolled(layout: moss.EditorLayout, category: u64, scroll_y: f32, x: f32, y: f32) -> Option<(u64, i32)> {
+    let area = settings_area_rect(layout)
+    let col = settings_col_rect(area)
     if x < col.x || x > col.right() { return .None }
-    let base_y = if category == 0u64 {
-        col.y + 340.0
-    } else {
-        col.y + 92.0
-    }
-    if y < base_y { return .None }
-    let idx = ((y - base_y) / SETTINGS_ROW_H).to_u64()
     let side = if x >= col.right() - 36.0 {
         1i32
     } else if x >= col.right() - 108.0 {
@@ -3357,7 +3795,28 @@ pub fn hit_settings_row(layout: moss.EditorLayout, category: u64, x: f32, y: f32
     } else {
         0i32
     }
+    if category == 2u64 {
+        let list_clip = moss.Rect.new(col.x, col.y + 66.0, col.w, max_f32(area.bottom() - (col.y + 72.0), 0.0))
+        if !list_clip.contains(x, y) { return .None }
+        let y0 = list_clip.y + SETTINGS_CAT2_TOP_PAD - max_f32(scroll_y, 0.0)
+        if y < y0 { return .None }
+        let idx = ((y - y0) / SETTINGS_ROW_H).to_u64()
+        if idx >= SETTINGS_CAT2_ROW_COUNT { return .None }
+        return .Some((idx, side))
+    }
+    let base_y = if category == 0u64 {
+        col.y + 340.0
+    } else {
+        col.y + 92.0
+    }
+    if y < base_y { return .None }
+    let idx = ((y - base_y) / SETTINGS_ROW_H).to_u64()
     .Some((idx, side))
+}
+
+/// Returns `(row_idx, side)` where `side` is `-1` (left/minus), `0` (toggle/row), `+1` (right/plus).
+pub fn hit_settings_row(layout: moss.EditorLayout, category: u64, x: f32, y: f32) -> Option<(u64, i32)> {
+    moss.hit_settings_row_scrolled(layout, category, 0.0, x, y)
 }
 
 priv fn draw_toggle(mut dl: moss.DrawList, x: f32, cy: f32, on: bool, theme: moss.Theme, px: moss.PaletteExt, clip: moss.Rect) {
@@ -3549,13 +4008,50 @@ priv fn draw_settings(
         draw_setting_row_bool(mut dl, col, y0 + SETTINGS_ROW_H * 9.0, "Auto save", "on switch / idle", sv.cfg.auto_save, true, theme, px, code_face, area)
         draw_setting_row_bool(mut dl, col, y0 + SETTINGS_ROW_H * 10.0, "Format on save", "phase 2 formatters", sv.cfg.format_on_save, false, theme, px, code_face, area)
     } else if sv.category == 2u64 {
-        let y0 = col.y + 92.0
+        let list_clip = moss.Rect.new(col.x, col.y + 66.0, col.w, max_f32(area.bottom() - (col.y + 72.0), 0.0))
+        let y0 = list_clip.y + SETTINGS_CAT2_TOP_PAD - max_f32(sv.scroll_y, 0.0)
         let lsp_note = if sv.lsp_status.len() > 0u64 { sv.lsp_status } else { "idle" }
-        draw_setting_row_bool(mut dl, col, y0, "Enable LSP", lsp_note, sv.cfg.lsp_enabled, true, theme, px, code_face, area)
-        draw_setting_row_val(mut dl, col, y0 + SETTINGS_ROW_H, "Blood LSP", "blood lsp  (built-in)", true, theme, code_face, area)
-        draw_setting_row_val(mut dl, col, y0 + SETTINGS_ROW_H * 2.0, "PHP LSP", "intelephense + wp-stubs  (phase 2)", true, theme, code_face, area)
-        draw_setting_row_val(mut dl, col, y0 + SETTINGS_ROW_H * 3.0, "Swift LSP", "sourcekit-lsp  (phase 2)", true, theme, code_face, area)
-        draw_setting_row_val(mut dl, col, y0 + SETTINGS_ROW_H * 4.0, "Lua plugins", "~/.config/moss/plugins  (phase 3)", false, theme, code_face, area)
+        let php_sub = if sv.cfg.php_server == "phpactor" { "phpactor  (click to switch)" } else { "intelephense  (click to switch)" }
+        let wp_sub = if sv.cfg.php_stubs_path.len() > 0u64 { sv.cfg.php_stubs_path } else { "~/.config/moss/stubs/wordpress" }
+        let swift_sub = if sv.cfg.swift_lsp_path.len() > 0u64 { sv.cfg.swift_lsp_path } else { "sourcekit-lsp  (PATH / xcrun)" }
+        let prec_sub = if sv.cfg.formatter_prefer_lsp { "LSP > CLI" } else { "CLI > LSP  (recommended)" }
+        let js_tools = if sv.formatter_summary.len() > 0u64 && sv.linters_summary.len() > 0u64 {
+            "${sv.formatter_summary} · ${sv.linters_summary}"
+        } else if sv.formatter_summary.len() > 0u64 {
+            sv.formatter_summary
+        } else if sv.linters_summary.len() > 0u64 {
+            sv.linters_summary
+        } else {
+            "auto-detect per project"
+        }
+
+        for ri in 0u64..SETTINGS_CAT2_ROW_COUNT {
+            let ry = y0 + ri.to_f32() * SETTINGS_ROW_H
+            if ry + SETTINGS_ROW_H < list_clip.y || ry > list_clip.bottom() { continue }
+            match ri {
+                0u64 => draw_setting_row_bool(mut dl, col, ry, "Enable LSP", lsp_note, sv.cfg.lsp_enabled, true, theme, px, code_face, list_clip)
+                1u64 => draw_setting_row_bool(mut dl, col, ry, "Inlay hints", "parameter & type pills", sv.cfg.inlay_hints, true, theme, px, code_face, list_clip)
+                2u64 => draw_setting_row_bool(mut dl, col, ry, "PHP: use phpactor", php_sub, sv.cfg.php_server == "phpactor", true, theme, px, code_face, list_clip)
+                3u64 => draw_setting_row_bool(mut dl, col, ry, "WordPress stubs", "auto-detect + fallback", sv.cfg.php_wordpress_stubs, true, theme, px, code_face, list_clip)
+                4u64 => draw_setting_row_val(mut dl, col, ry, "WordPress stubs path", wp_sub, true, theme, code_face, list_clip)
+                5u64 => draw_setting_row_val(mut dl, col, ry, "Swift LSP", swift_sub, true, theme, code_face, list_clip)
+                6u64 => draw_setting_row_bool(mut dl, col, ry, "Format on save", "2s timeout · warn on error", sv.cfg.format_on_save, true, theme, px, code_face, list_clip)
+                7u64 => draw_setting_row_bool(mut dl, col, ry, "Prefer LSP formatter", prec_sub, sv.cfg.formatter_prefer_lsp, true, theme, px, code_face, list_clip)
+                8u64 => draw_setting_row_bool(mut dl, col, ry, "Lint on save", "oxlint / eslint / ruff", sv.cfg.lint_on_save, true, theme, px, code_face, list_clip)
+                9u64 => draw_setting_row_val(mut dl, col, ry, "Detected JS/TS tools", js_tools, true, theme, code_face, list_clip)
+                _ => draw_setting_row_action(mut dl, col, ry, "Language tools & formatters", "Run install commands in Ghostty drawer", "Install…", true, false, false, theme, px, code_face, list_clip)
+            }
+        }
+
+        let max_scroll = moss.settings_max_scroll_y(layout, 2u64)
+        if max_scroll > 0.0 {
+            let track_h = list_clip.h
+            let content_h = SETTINGS_CAT2_TOP_PAD + SETTINGS_CAT2_ROW_COUNT.to_f32() * SETTINGS_ROW_H + SETTINGS_CAT2_BOT_PAD
+            let thumb_h = max_f32(track_h * (track_h / max_f32(content_h, 1.0)), 28.0)
+            let ratio = clamp_f32(max_f32(sv.scroll_y, 0.0) / max_scroll, 0.0, 1.0)
+            let thumb_y = list_clip.y + ratio * max_f32(track_h - thumb_h, 0.0)
+            dl.quad(moss.Rect.new(col.right() + 10.0, thumb_y, 4.0, thumb_h), color_with_alpha(theme.fg_gutter, 110u8), 0u32, 0.0, 2.0, area)
+        }
     } else if sv.category == 3u64 {
         let y0 = col.y + 92.0
         let tf_lbl = if sv.cfg.terminal_font_family.trim().len() > 0u64 {
@@ -3671,8 +4167,22 @@ pub fn build_frame(
         draw_terminal(mut dl, layout, m, theme, px, scene, code_face)
     }
     draw_status_bar(mut dl, layout, m, theme, px, scene, code_face)
+    if scene.status.format_status.len() > 0u64 {
+        let full = moss.Rect.new(0.0, 0.0, m.win_w, m.win_h)
+        let msg = scene.status.format_status
+        let tw = clamp_f32(msg.len().to_f32() * 6.9 + 28.0, 120.0, 380.0)
+        let tr = moss.Rect.new(max_f32(layout.status_bar.right() - tw - 14.0, 12.0), max_f32(layout.status_bar.y - 38.0, 12.0), tw, 30.0)
+        let bc = if scene.status.format_is_err { theme.diag_error } else { theme.accent }
+        let fc = if scene.status.format_is_err { theme.diag_error } else { theme.fg }
+        dl.quad_overlay(tr, theme.bg_sidebar, color_with_alpha(bc, 120u8), 1.0, 15.0, 12.0, 4.0, 0.45, full)
+        dl.quad_overlay(moss.Rect.new(tr.x + 12.0, tr.y + 12.0, 6.0, 6.0), bc, 0u32, 0.0, 3.0, 0.0, 0.0, 0.0, tr)
+        dl.text_run_overlay(moss.Rect.new(tr.x + 24.0, tr.y, max_f32(tr.w - 30.0, 0.0), tr.h), tr, msg, 11.5, moss.FACE_UI_MEDIUM, fc)
+    }
     if scene.show_cmd_bar {
         draw_cmd_bar(mut dl, layout, m, theme, px, scene, code_face)
+    }
+    if scene.lsp_popover_open {
+        draw_lsp_popover(mut dl, layout, m, theme, px, scene, code_face)
     }
     if scene.hover is .Some(hv) {
         draw_hover(mut dl, m, theme, px, hv, code_face)
@@ -3688,6 +4198,9 @@ pub fn build_frame(
     }
     if scene.confirm is .Some(cf) {
         draw_confirm_modal(mut dl, m, theme, px, cf)
+    }
+    if scene.install_sheet is .Some(info) {
+        draw_install_sheet(mut dl, m, theme, px, info, code_face)
     }
     if scene.drag_label.len() > 0u64 {
         let full = moss.Rect.new(0.0, 0.0, m.win_w, m.win_h)

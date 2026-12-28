@@ -776,3 +776,257 @@ test "underline tabs fit measured text with symmetric horizontal padding and mat
     }
     assert found_scope_ul
 }
+
+test "install_sheet_rect, hit_install_sheet, and draw_install_sheet work with and without optional command" {
+    let m = moss.LayoutMetrics { win_w: 1440.0, win_h: 900.0 }
+    let layout = moss.compute_layout(m, false, 10u64)
+
+    let info_opt = moss.InstallSheetInfo {
+        title: "Install intelephense"
+        description: "Enables PHP diagnostics, hover docs, and WordPress completions."
+        primary_label: "LANGUAGE SERVER · GLOBAL NPM PACKAGE"
+        primary_cmd: "npm i -g intelephense"
+        optional_label: "OPTIONAL · WORDPRESS STUBS"
+        optional_cmd: "composer require --dev php-stubs/wordpress-stubs"
+    }
+    let info_solo = moss.InstallSheetInfo {
+        title: "Install swift-format"
+        description: "Enables Swift formatting on save."
+        primary_label: "FORMATTER · HOMEBREW"
+        primary_cmd: "brew install swift-format"
+    }
+
+    let r_opt = moss.install_sheet_rect(m, info_opt)
+    let r_solo = moss.install_sheet_rect(m, info_solo)
+    assert r_opt.w == 640.0
+    assert r_solo.w == 640.0
+    assert r_opt.h > r_solo.h
+
+    // Narrow window clamps width cleanly.
+    let small = moss.LayoutMetrics { win_w: 500.0, win_h: 600.0 }
+    assert moss.install_sheet_rect(small, info_opt).w == 468.0
+
+    // Hit-test with optional command.
+    assert moss.hit_install_sheet(m, info_opt, 10.0, 10.0) == .Some("close")
+    assert moss.hit_install_sheet(m, info_opt, r_opt.right() - 28.0, r_opt.y + 30.0) == .Some("close")
+    assert moss.hit_install_sheet(m, info_opt, r_opt.right() - 50.0, r_opt.y + 140.0) == .Some("copy_primary")
+    assert moss.hit_install_sheet(m, info_opt, r_opt.right() - 50.0, r_opt.y + 226.0) == .Some("run_optional")
+    assert moss.hit_install_sheet(m, info_opt, r_opt.right() - 108.0, r_opt.y + 226.0) == .Some("copy_optional")
+    assert moss.hit_install_sheet(m, info_opt, r_opt.x + 50.0, r_opt.bottom() - 31.0) == .Some("close")
+    assert moss.hit_install_sheet(m, info_opt, r_opt.right() - 220.0, r_opt.bottom() - 31.0) == .Some("copy_primary")
+    assert moss.hit_install_sheet(m, info_opt, r_opt.right() - 80.0, r_opt.bottom() - 31.0) == .Some("run_primary")
+    assert moss.hit_install_sheet(m, info_opt, r_opt.x + 120.0, r_opt.y + 140.0) == .None
+
+    // Hit-test without optional command (no phantom optional hitboxes).
+    assert moss.hit_install_sheet(m, info_solo, r_solo.right() - 50.0, r_solo.y + 140.0) == .Some("copy_primary")
+    assert moss.hit_install_sheet(m, info_solo, r_solo.right() - 80.0, r_solo.bottom() - 31.0) == .Some("run_primary")
+    assert moss.hit_install_sheet(m, info_solo, r_solo.right() - 50.0, r_solo.bottom() - 80.0) == .None
+
+    // Build frame with install sheet on Night Canopy and verify overlay quads/text.
+    let nc = sample_theme()
+    nc.name = "night-canopy"
+    let dl = moss.build_frame(layout, m, nc, moss.RenderScene { install_sheet: .Some(info_opt) }, 16u32, 0u32)
+    let ov_quads: u64 = 0u64
+    let ov_runs: u64 = 0u64
+    for i in 0u64..dl.quads.len() { if (dl.quads[i].flags & ui.engine.QUAD_OVERLAY) != 0u32 { ov_quads += 1u64 } }
+    for i in 0u64..dl.runs.len() { if (dl.runs[i].align & moss.TEXT_ALIGN_OVERLAY) != 0u8 { ov_runs += 1u64 } }
+    assert ov_quads >= 10u64
+    assert ov_runs >= 10u64
+    let raw = dl.text.to_str()?
+    assert raw.contains("Install intelephense")
+    assert raw.contains("npm i -g intelephense")
+    assert raw.contains("composer require --dev php-stubs/wordpress-stubs")
+    assert raw.contains("Copy Command")
+    assert raw.contains("Run in Terminal")
+}
+
+test "settings category 2 scrolls cleanly with zero-drift hit_settings_row_scrolled" {
+    let m = moss.LayoutMetrics { win_w: 1200.0, win_h: 520.0, show_sidebar: true, show_term: false }
+    let layout = moss.compute_layout(m, false, 10u64)
+    let max_s = moss.settings_max_scroll_y(layout, 2u64)
+    assert max_s > 100.0
+    assert moss.settings_max_scroll_y(layout, 0u64) == 0.0
+
+    let sv = moss.SettingsView {
+        category: 2u64
+        scroll_y: max_s
+        formatter_summary: "biome"
+        linters_summary: "oxlint"
+    }
+    let dl = moss.build_frame(layout, m, sample_theme(), moss.RenderScene { settings: .Some(sv) }, 16u32, 0u32)
+    let raw = dl.text.to_str()?
+    assert raw.contains("Lint on save")
+    assert raw.contains("Detected JS/TS tools")
+    assert raw.contains("biome · oxlint")
+    assert raw.contains("Language tools & formatters")
+    assert raw.contains("Install…")
+    assert !raw.contains("Enable LSP")
+
+    // Verify rendered label positions map back to exact row indices via hit_settings_row_scrolled.
+    let targets: [(str, u64); 4] = [
+        ("Prefer LSP formatter", 7u64),
+        ("Lint on save", 8u64),
+        ("Detected JS/TS tools", 9u64),
+        ("Language tools & formatters", 10u64),
+    ]
+    let checked: u64 = 0u64
+    for i in 0u64..dl.runs.len() {
+        let r = dl.runs[i]
+        let txt = raw[r.byte_off.to_u64()..(r.byte_off + r.byte_len).to_u64()]
+        let arr = std.simd.f32x4.to_array(run_rect_val(r))
+        let mx = arr[0u64] + 8.0
+        let my = arr[1u64] + arr[3u64] * 0.5
+        for ti in 0u64..4u64 {
+            if txt == targets[ti].0 {
+                assert moss.hit_settings_row_scrolled(layout, 2u64, max_s, mx, my) == .Some((targets[ti].1, 0i32))
+                checked += 1u64
+            }
+        }
+    }
+    assert checked == 4u64
+
+    // Clipped header area must not hit scrolled rows.
+    assert moss.hit_settings_row_scrolled(layout, 2u64, max_s, 400.0, layout.tab_bar.bottom() + 40.0) == .None
+    // Default un-scrolled delegation matches scroll_y == 0.0.
+    assert moss.hit_settings_row(layout, 2u64, 500.0, 160.0) == moss.hit_settings_row_scrolled(layout, 2u64, 0.0, 500.0, 160.0)
+}
+
+priv fn expected_quad_fill(c: u32) -> [f16; 4] {
+    let r = ui.Rect.new(0.0, 0.0, 5.0, 5.0)
+    let col = ui.Color.srgb(moss.color_r(c), moss.color_g(c), moss.color_b(c), moss.color_a(c).to_f32() / 255.0)
+    let q = ui.engine.quad(r, r, ui.engine.QUAD_RECT, 0u32, 2.5, 0.0, col, ui.Color.srgb(0u8, 0u8, 0u8, 0.0), 0.0, 0.0, 0.0, 1.0)
+    std.simd.f16x4.to_array(q.fill)
+}
+
+priv fn find_status_lsp_dot_fill(dl: moss.DrawList, sb: moss.Rect, lsp_rect: moss.Rect) -> Option<[f16; 4]> {
+    for i in 0u64..dl.quads.len() {
+        let q = dl.quads[i]
+        let arr = std.simd.f32x4.to_array(q.rect)
+        if arr[2u64] == 5.0 && arr[3u64] == 5.0 && arr[1u64] >= sb.y && arr[1u64] < sb.bottom() && arr[0u64] >= lsp_rect.x && arr[0u64] < lsp_rect.right() {
+            return .Some(std.simd.f16x4.to_array(q.fill))
+        }
+    }
+    .None
+}
+
+priv fn fill_eq(a: [f16; 4], b: [f16; 4]) -> bool {
+    a[0u64] == b[0u64] && a[1u64] == b[1u64] && a[2u64] == b[2u64] && a[3u64] == b[3u64]
+}
+
+test "hit_lsp_popover header esc button closes popover" {
+    let m = moss.LayoutMetrics { win_w: 1440.0, win_h: 900.0, show_sidebar: true, show_term: true }
+    let layout = moss.compute_layout(m, false, 40u64)
+    let servers: [moss.LspServerInfo; 1] = [moss.LspServerInfo { server_id: "blood-lsp", lang: "blood", state: moss.LspStatus.Running }]
+    let r = moss.lsp_popover_rect(layout, 1u64)
+    assert moss.hit_lsp_popover(layout, servers, r.right() - 28.0, r.y + 19.0) == .Some(("close", 0u64))
+    assert moss.hit_lsp_popover(layout, servers, r.right() - 48.0, r.y) == .Some(("close", 0u64))
+    assert moss.hit_lsp_popover(layout, servers, r.x + 24.0, r.y + 19.0) == .Some(("noop", 0u64))
+    assert moss.hit_lsp_popover(layout, servers, r.right() - 28.0, r.y - 4.0) == .None
+}
+
+test "status bar lsp dot colors reflect state and status_lsp_rect matches pill with diagnostics" {
+    let m = moss.LayoutMetrics { win_w: 1440.0, win_h: 900.0, show_sidebar: true, show_term: true }
+    let layout = moss.compute_layout(m, false, 40u64)
+    let theme = sample_theme()
+
+    let cases: [(str, u64, u64, u32); 7] = [
+        ("intelephense (missing)", 0u64, 0u64, theme.diag_warning),
+        ("intelephense (failed)", 0u64, 0u64, theme.diag_error),
+        ("intelephense (fallback)", 0u64, 0u64, theme.diag_error),
+        ("intelephense (starting)", 0u64, 0u64, theme.diag_warning),
+        ("intelephense (indexing)", 0u64, 0u64, theme.diag_warning),
+        ("intelephense (idle)", 0u64, 0u64, theme.fg_gutter),
+        ("blood-lsp", 0u64, 0u64, theme.git_add),
+    ]
+    for ci in 0u64..7u64 {
+        let (lbl, errs, warns, expect_col) = cases[ci]
+        let st = moss.StatusView { lang: "Blood", indent_label: "4 spaces", line_ending: "LF", lsp_status: lbl.clone(), errors: errs, warnings: warns }
+        let lsp_r = moss.status_lsp_rect(layout, st.clone())
+        assert lsp_r.w > 0.0
+        let dl = moss.build_frame(layout, m, theme, moss.RenderScene { status: st }, 16u32, 0u32)
+        let .Some(got) = find_status_lsp_dot_fill(dl, layout.status_bar, lsp_r) else { assert false; return }
+        assert fill_eq(got, expected_quad_fill(expect_col))
+    }
+
+    // With both errors > 0 and warnings > 0, dot is error color and status_lsp_rect encloses the entire pill.
+    let st_diag = moss.StatusView {
+        lang: "Blood"
+        indent_label: "4 spaces"
+        line_ending: "LF"
+        lsp_status: "blood-lsp"
+        errors: 2u64
+        warnings: 3u64
+    }
+    let diag_r = moss.status_lsp_rect(layout, st_diag.clone())
+    assert diag_r.w > 0.0
+    let dl_diag = moss.build_frame(layout, m, theme, moss.RenderScene { status: st_diag }, 16u32, 0u32)
+    let raw_diag = dl_diag.text.to_str()?
+    let saw_dot = false
+    for i in 0u64..dl_diag.quads.len() {
+        let q = dl_diag.quads[i]
+        let arr = std.simd.f32x4.to_array(q.rect)
+        if arr[2u64] == 5.0 && arr[3u64] == 5.0 && arr[1u64] >= layout.status_bar.y && arr[1u64] < layout.status_bar.bottom() {
+            assert arr[0u64] == diag_r.x + 6.0
+            assert fill_eq(std.simd.f16x4.to_array(q.fill), expected_quad_fill(theme.diag_error))
+            saw_dot = true
+        }
+    }
+    assert saw_dot
+    let saw_err = false
+    let saw_warn = false
+    let saw_lbl = false
+    for i in 0u64..dl_diag.runs.len() {
+        let r = dl_diag.runs[i]
+        let txt = raw_diag[r.byte_off.to_u64()..(r.byte_off + r.byte_len).to_u64()]
+        let arr = std.simd.f32x4.to_array(run_rect_val(r))
+        if arr[1u64] >= layout.status_bar.y && arr[1u64] < layout.status_bar.bottom() {
+            if txt == "blood-lsp" {
+                assert diag_r.contains(arr[0u64] + 2.0, arr[1u64] + arr[3u64] * 0.5)
+                saw_lbl = true
+            } else if txt == "×2" {
+                assert diag_r.contains(arr[0u64] + 2.0, arr[1u64] + arr[3u64] * 0.5)
+                saw_err = true
+            } else if txt == "3" {
+                assert diag_r.contains(arr[0u64] + 2.0, arr[1u64] + arr[3u64] * 0.5)
+                saw_warn = true
+            }
+        }
+    }
+    assert saw_lbl && saw_err && saw_warn
+
+    // Warnings without errors use warning color.
+    let st_warn = moss.StatusView { lang: "Blood", indent_label: "4 spaces", line_ending: "LF", lsp_status: "blood-lsp", warnings: 2u64 }
+    let warn_r = moss.status_lsp_rect(layout, st_warn.clone())
+    let dl_warn = moss.build_frame(layout, m, theme, moss.RenderScene { status: st_warn }, 16u32, 0u32)
+    let .Some(warn_fill) = find_status_lsp_dot_fill(dl_warn, layout.status_bar, warn_r) else { assert false; return }
+    assert fill_eq(warn_fill, expected_quad_fill(theme.diag_warning))
+}
+
+test "build_frame renders lsp popover after command bar" {
+    let m = moss.LayoutMetrics { win_w: 1440.0, win_h: 900.0, show_sidebar: true, show_term: true }
+    let layout = moss.compute_layout(m, true, 40u64)
+    let scene = moss.RenderScene {
+        show_cmd_bar: true
+        lsp_popover_open: true
+        status: moss.StatusView { cmd_prefix: ":", cmd_text: "w" }
+    }
+    let dl = moss.build_frame(layout, m, sample_theme(), scene, 16u32, 0u32)
+    let raw = dl.text.to_str()?
+    let cmd_idx: u64 = std.u64.MAX
+    let pop_idx: u64 = 0u64
+    for i in 0u64..dl.runs.len() {
+        let r = dl.runs[i]
+        let txt = raw[r.byte_off.to_u64()..(r.byte_off + r.byte_len).to_u64()]
+        if txt == ":w" || txt == "w" {
+            let arr = std.simd.f32x4.to_array(run_rect_val(r))
+            if arr[1u64] >= layout.cmd_bar.y && arr[1u64] < layout.cmd_bar.bottom() {
+                cmd_idx = i
+            }
+        }
+        if txt == "Language Servers" {
+            pop_idx = i
+        }
+    }
+    assert cmd_idx != std.u64.MAX
+    assert pop_idx > cmd_idx
+}

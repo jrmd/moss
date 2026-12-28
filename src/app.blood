@@ -192,13 +192,33 @@ pub struct App {
     term_snapshot: Option<moss.TerminalSnapshot> = .None
     term_title: str = "zsh"
     lsp_status: str = ""
+    lsp_servers: Vec<moss.LspServerInfo> = []
+    lsp_popover_open: bool = false
+    install_sheet: Option<moss.InstallSheetInfo> = .None
     lsp_want_restart: bool = false
+    lsp_want_format: bool = false
+    lsp_want_format_on_save: bool = false
+    want_lint: bool = false
+    want_lint_on_save: bool = false
+    js_linters_summary: str = ""
+    js_formatter_summary: str = ""
+    lsp_want_install_cmd: str = ""
+    format_status: str = ""
+    format_is_err: bool = false
+    format_status_ticks: u64 = 0u64
+    buf_inlay_paths: Vec<str> = []
+    buf_inlay_vers: Vec<u64> = []
+    buf_inlay_hints: Vec<Vec<moss.InlayHint>> = []
     cli_state: u64 = 0u64
     cli_status: str = ""
     cli_want_install: bool = false
     cli_want_refresh: bool = false
     lsp_want_def: bool = false
     lsp_want_hover: bool = false
+    lsp_want_comp: bool = false
+    lsp_want_resolve_json: str = ""
+    lsp_want_code_action: bool = false
+    lsp_want_blood_check: bool = false
     lsp_saved_paths: Vec<str> = []
     lsp_closed_paths: Vec<str> = []
     status_msg: str = ""
@@ -239,6 +259,12 @@ priv fn lang_label(lang: moss.Lang) -> str {
         .Swift => "Swift"
         .Zig => "Zig"
         .Lua => "Lua"
+        .Html => "HTML"
+        .Css => "CSS"
+        .Scss => "SCSS"
+        .Sql => "SQL"
+        .Xml => "XML"
+        .Php => "PHP"
         .Plain => "Plain"
     }
 }
@@ -427,6 +453,7 @@ pub fn App.new(cfg: moss.Config, theme: moss.Theme, project_root: str) -> moss.A
     let ws = moss.WorkspaceIndex.new()
     if has_root {
         ws.index_dir(norm_root)
+        ws.index_deps(norm_root)
     }
     let proj_roots: Vec<str> = if has_root { [norm_root.clone()] } else { [] }
     let projs: Vec<moss.ProjectDef> = if has_root {
@@ -873,8 +900,10 @@ priv fn App.sync_tree_from_roots(mut app: moss.App) needs { std.sys.Fs } {
     app.all_files = collect_all_files(app.tree)
     app.ws_todos_dirty = true
     app.todos_poll_ticks = 0u64
+    app.ws_index.clear()
     for i in 0u64..roots.len() {
         app.ws_index.index_dir(roots[i])
+        app.ws_index.index_deps(roots[i])
     }
     app.show_sidebar = true
     app.clamp_tree_scroll()
@@ -1799,9 +1828,16 @@ pub fn App.save_active(mut app: moss.App) -> bool needs { std.sys.Fs } {
         app.buffers[app.active_buf].dirty = false
         app.status_msg = "Saved ${moss.buf_basename(p)}"
         app.status_is_err = false
-        if app.buffers[app.active_buf].lang_hint == "blood" {
+        let lh = app.buffers[app.active_buf].lang_hint.clone()
+        if lh == "blood" {
             app.ws_index.index_file(p, text)
-            app.lsp_saved_paths.push(p)
+        }
+        app.lsp_saved_paths.push(p)
+        if app.cfg.format_on_save {
+            app.lsp_want_format_on_save = true
+        }
+        if app.cfg.lint_on_save {
+            app.want_lint_on_save = true
         }
         app.ws_todos_dirty = true
         app.refresh_tree()
@@ -1951,10 +1987,20 @@ pub fn App.handle_code_click_mods(mut app: moss.App, px: f32, py: f32, shift: bo
     app.hover_active = false
     app.vim.reset_pending()
     if app.active_buf < app.buffers.len() {
-        let bi = app.active_buf
-        let lc = app.buffers[bi].line_count()
-        let line_idx = if vis_pos.line < lc { vis_pos.line } else { lc - 1u64 }
-        let byte_col = moss.byte_col_for_visual(app.buffers[bi].line(line_idx), vis_pos.col)
+    let bi = app.active_buf
+    let lc = app.buffers[bi].line_count()
+    let line_idx = if vis_pos.line < lc { vis_pos.line } else { lc - 1u64 }
+    let line_txt = app.buffers[bi].line(line_idx)
+    let vis_col = if app.cfg.inlay_hints {
+        let lhints = app_inlay_hints_for_line(app, app.buffers[bi].path, line_idx)
+        if lhints.len() > 0u64 {
+            let code_x0 = layout.code_area.x + 16.0 - app.scroll_col.to_f32() * m.cell_w
+            let hint_fs = if m.font_size - 1.5 > 10.0 { m.font_size - 1.5 } else { 10.0 }
+            let hint_cw = m.cell_w * (hint_fs / (if m.font_size > 1.0 { m.font_size } else { 1.0 }))
+            moss.visual_col_at_x_with_hints(code_x0, line_txt, px, m.cell_w, lhints.view_of(), hint_cw)
+        } else { vis_pos.col }
+    } else { vis_pos.col }
+    let byte_col = moss.byte_col_for_visual(line_txt, vis_col)
         let raw_target = moss.Pos.new(line_idx, byte_col)
         let target = if app.vim.mode == moss.EditorMode.Insert || !app.cfg.vim_mode {
             app.buffers[bi].clamp_pos(raw_target)
@@ -2079,9 +2125,14 @@ pub fn App.handle_scroll(mut app: moss.App, raw_dx: i32, raw_dy: i32, mods: u32)
             app.comp_selected = clamped.to_u64()
             app.dirty_frame = true
         }
-    } else if app.settings_active && app.settings_cat == 4u64 && app.pointer_y >= layout.tab_bar.bottom() && app.pointer_y < layout.status_bar.y {
+    } else if app.settings_active && (app.settings_cat == 2u64 || app.settings_cat == 4u64) && app.pointer_y >= layout.tab_bar.bottom() && app.pointer_y < layout.status_bar.y {
+        let max_s = if app.settings_cat == 2u64 {
+            moss.settings_max_scroll_y(layout, 2u64)
+        } else {
+            720.0
+        }
         let next_s = app.settings_scroll_y + (if precise { dy } else { dy * 2.0 })
-        app.settings_scroll_y = if next_s < 0.0 { 0.0 } else if next_s > 720.0 { 720.0 } else { next_s }
+        app.settings_scroll_y = if next_s < 0.0 { 0.0 } else if next_s > max_s { max_s } else { next_s }
         app.dirty_frame = true
     } else if layout.term_pane.contains(app.pointer_x, app.pointer_y) {
         let t_step: i32 = if precise {
@@ -2244,7 +2295,23 @@ pub fn App.persist_config(mut app: moss.App) needs { std.sys.Fs, std.sys.Env } {
         app.config_file.clone()
     }
     try {
-        moss.save_config(app.cfg, path)?
+        if app.settings_project_scope {
+            let gp = moss.config_path()
+            let global_cfg = if std.sys.Fs.exists(gp)? {
+                let raw_g = try { moss.read_file_text(gp)? } catch { _ => "" }
+                if raw_g.len() > 0u64 { moss.merge_config_json(moss.default_config(), raw_g) } else { moss.default_config() }
+            } else {
+                moss.default_config()
+            }
+            let diff_json = moss.encode_config_diff_json(global_cfg, app.cfg)
+            let parent = std.path.parent(path) catch { _ => "" }
+            if parent.len() > 0u64 && !moss.is_dir(parent) {
+                std.sys.Fs.make_dir_all(parent)?
+            }
+            moss.write_file_text(path, diff_json)?
+        } else {
+            moss.save_config(app.cfg, path)?
+        }
         let mt = moss.config_mtime(path)
         if app.settings_project_scope {
             app.config_mtime_project = mt
@@ -2276,10 +2343,24 @@ pub fn App.reload_config_if_changed(mut app: moss.App) needs { std.sys.Fs, std.s
     if gm == app.config_mtime_global && pm == app.config_mtime_project { return }
     app.config_mtime_global = gm
     app.config_mtime_project = pm
+    let prev_lsp_enabled = app.cfg.lsp_enabled
+    let prev_inlay = app.cfg.inlay_hints
+    let prev_php_srv = app.cfg.php_server.clone()
+    let prev_wp = app.cfg.php_wordpress_stubs
+    let prev_wp_path = app.cfg.php_stubs_path.clone()
+    let prev_swift_path = app.cfg.swift_lsp_path.clone()
     let reloaded = moss.load_config(app.project_root)
     app.cfg = reloaded
     app.theme = resolve_cfg_theme(app.cfg)
     sync_vim_from_config(mut app.vim, app.cfg)
+    if app.cfg.lsp_enabled != prev_lsp_enabled
+        || app.cfg.inlay_hints != prev_inlay
+        || app.cfg.php_server != prev_php_srv
+        || app.cfg.php_wordpress_stubs != prev_wp
+        || app.cfg.php_stubs_path != prev_wp_path
+        || app.cfg.swift_lsp_path != prev_swift_path {
+        app.lsp_want_restart = true
+    }
     app.settings_note = "reloaded"
     app.dirty_frame = true
 }
@@ -2402,11 +2483,33 @@ pub fn App.handle_settings_click(mut app: moss.App, px: f32, py: f32) -> bool ne
             return true
         }
     } else if app.settings_cat == 2u64 {
-        if moss.hit_settings_row(layout, 2u64, px, py) is .Some((row, _)) {
+        if moss.hit_settings_row_scrolled(layout, 2u64, app.settings_scroll_y, px, py) is .Some((row, _)) {
             if row == 0u64 {
                 app.cfg.lsp_enabled = !app.cfg.lsp_enabled
                 app.lsp_want_restart = true
                 app.persist_config()
+            } else if row == 1u64 {
+                app.cfg.inlay_hints = !app.cfg.inlay_hints
+                app.persist_config()
+            } else if row == 2u64 {
+                app.cfg.php_server = if app.cfg.php_server == "phpactor" { "intelephense" } else { "phpactor" }
+                app.lsp_want_restart = true
+                app.persist_config()
+            } else if row == 3u64 {
+                app.cfg.php_wordpress_stubs = !app.cfg.php_wordpress_stubs
+                app.lsp_want_restart = true
+                app.persist_config()
+            } else if row == 6u64 {
+                app.cfg.format_on_save = !app.cfg.format_on_save
+                app.persist_config()
+            } else if row == 7u64 {
+                app.cfg.formatter_prefer_lsp = !app.cfg.formatter_prefer_lsp
+                app.persist_config()
+            } else if row == 8u64 {
+                app.cfg.lint_on_save = !app.cfg.lint_on_save
+                app.persist_config()
+            } else if row == 10u64 {
+                app.open_install_sheet_for_active()
             }
             return true
         }
@@ -2443,13 +2546,13 @@ priv fn word_prefix_len_before(line: str, col: u64) -> u64 {
         if i == 0u64 { break limit }
         let b = line.byte(i - 1u64)
         let is_id = (b >= 97u8 && b <= 122u8) || (b >= 65u8 && b <= 90u8)
-            || (b >= 48u8 && b <= 57u8) || b == 95u8
+            || (b >= 48u8 && b <= 57u8) || b == 95u8 || b == 35u8
         if !is_id { break limit - i }
         continue(i - 1u64)
     }
 }
 
-/// Recomputes live Blood autocomplete suggestions for the active buffer cursor.
+/// Recomputes autocomplete suggestions for the active buffer cursor (local Blood index or live LSP).
 pub fn App.trigger_completion(mut app: moss.App) {
     if app.active_buf >= app.buffers.len() { return }
     let bi = app.active_buf
@@ -2458,15 +2561,23 @@ pub fn App.trigger_completion(mut app: moss.App) {
     let path = app.buffers[bi].path.clone()
     let line = app.buffers[bi].line(pos.line)
     app.comp_prefix_len = word_prefix_len_before(line, pos.col)
-    let items = moss.complete(app.ws_index, path, text, pos, 16u64)
-    if items.len() == 0u64 {
+    let lh = app.buffers[bi].lang_hint.clone()
+    if lh == "blood" {
+        let items = moss.complete(app.ws_index, path, text, pos, 40u64)
+        if items.len() == 0u64 {
+            app.comp_items = []
+            app.comp_active = false
+            app.comp_selected = 0u64
+        } else {
+            app.comp_items = move items
+            app.comp_selected = 0u64
+            app.comp_active = true
+        }
+    } else if app.lsp_status.len() > 0u64 && !app.lsp_status.contains("missing") && !app.lsp_status.contains("failed") && !app.lsp_status.contains("idle") {
+        app.lsp_want_comp = true
+    } else {
         app.comp_items = []
         app.comp_active = false
-        app.comp_selected = 0u64
-    } else {
-        app.comp_items = move items
-        app.comp_selected = 0u64
-        app.comp_active = true
     }
     app.dirty_frame = true
 }
@@ -2478,12 +2589,39 @@ pub fn App.accept_completion(mut app: moss.App) {
     }
     let idx = if app.comp_selected < app.comp_items.len() { app.comp_selected } else { 0u64 }
     let item = app.comp_items[idx].clone()
-    let insert = if item.insert_text.len() > 0u64 { item.insert_text } else { item.label }
+    let raw_insert = if item.insert_text.len() > 0u64 { item.insert_text } else { item.label }
+    let (insert, snippet_off) = moss.strip_snippet_placeholders(raw_insert)
     let bi = app.active_buf
     let cur = app.buffers[bi].cursor
-    let start_col = if cur.col > app.comp_prefix_len { cur.col - app.comp_prefix_len } else { 0u64 }
+    let cur_line = app.buffers[bi].line(cur.line)
+    let pfx_len = word_prefix_len_before(cur_line, cur.col)
+    let start_col = if cur.col > pfx_len { cur.col - pfx_len } else { 0u64 }
     let rng = moss.Range.new(moss.Pos.new(cur.line, start_col), cur)
-    app.buffers[bi].cursor = app.buffers[bi].replace_range(rng, insert)
+    let end_cursor = app.buffers[bi].replace_range(rng, insert)
+    let new_cursor = match snippet_off {
+        .Some(off) => app.buffers[bi].clamp_pos(moss.Pos.new(cur.line, start_col + off))
+        .None => end_cursor
+    }
+    let delta_lines: i64 = 0i64
+    if item.additional_text_edits.len() > 0u64 {
+        for ei in 0u64..item.additional_text_edits.len() {
+            let te = item.additional_text_edits[ei]
+            if te.range.start.line <= new_cursor.line {
+                let added_nl = te.new_text.split("\n").len().to_i64() - 1i64
+                let rem_nl = (te.range.end.line.to_i64() - te.range.start.line.to_i64())
+                delta_lines += added_nl - rem_nl
+            }
+        }
+        let updated = moss.apply_text_edits(app.buffers[bi].lines.clone(), item.additional_text_edits.clone())
+        app.buffers[bi].lines = move updated
+        app.buffers[bi].edit_version += 1u64
+        app.buffers[bi].dirty = true
+    } else if item.raw_item_json.len() > 0u64 {
+        app.lsp_want_resolve_json = item.raw_item_json.clone()
+    }
+    let adj_line = if new_cursor.line.to_i64() + delta_lines < 0i64 { 0u64 } else { (new_cursor.line.to_i64() + delta_lines).to_u64() }
+    app.buffers[bi].cursor = app.buffers[bi].clamp_pos(moss.Pos.new(adj_line, new_cursor.col))
+    app.buffers[bi].preferred_col = app.buffers[bi].cursor.col
     app.comp_active = false
     app.comp_items = []
     app.ensure_cache(bi)
@@ -2734,7 +2872,7 @@ pub fn App.refresh_picker_items(mut app: moss.App) needs { std.sys.Fs, std.sys.E
                 "Change Indentation", "Convert Indentation to Spaces", "Convert Indentation to Tabs",
                 "Change End of Line Sequence", "Find Files", "Grep Project",
                 "Document Symbols", "Workspace Symbols", "Todos (Comment Tags)", "Toggle Relative Numbers",
-                "Restart Blood LSP", "Install CLI (moss)",
+                "Format Document", "Lint Document", "Code Action / Quick Fix", "Toggle Inlay Hints", "Restart Language Servers", "Install Missing Language Tools", "Restart Blood LSP", "Install CLI (moss)",
             ]
             for i in 0..cmds.len() {
                 let c = cmds[i].clone()
@@ -2747,10 +2885,23 @@ pub fn App.refresh_picker_items(mut app: moss.App) needs { std.sys.Fs, std.sys.E
         }
         .Languages => {
             let langs = moss.all_langs()
+            let cur_path = if app.active_buf < app.buffers.len() { app.buffers[app.active_buf].path.clone() } else { "" }
+            let auto_lang = moss.detect_lang(cur_path)
             let cur_lang = if app.active_buf < app.buffers.len() {
-                moss.lang_from_name(app.buffers[app.active_buf].lang_hint) ?? moss.detect_lang(app.buffers[app.active_buf].path)
+                moss.lang_from_name(app.buffers[app.active_buf].lang_hint) ?? auto_lang
             } else {
                 moss.Lang.Plain
+            }
+            if cur_lang != auto_lang && q_low.len() == 0u64 {
+                let ak = moss.lang_name(auto_lang)
+                app.picker_items.push(moss.PopupItemView {
+                    label: "Reset to auto (${lang_label(auto_lang)})"
+                    detail: "auto-detected"
+                    selected: true
+                })
+                app.picker_paths.push(ak)
+                app.picker_lines.push(0u64)
+                app.picker_cols.push(0u64)
             }
             for i in 0..langs.len() {
                 let l = langs[i]
@@ -2758,9 +2909,21 @@ pub fn App.refresh_picker_items(mut app: moss.App) needs { std.sys.Fs, std.sys.E
                 let lbl = lang_label(l)
                 if q_low.len() > 0u64 && !std.text.lower(lbl).contains(q_low) && !key.contains(q_low) { continue }
                 let is_cur = l == cur_lang
+                let lsp_badge = ""
+                if moss.lsp_server_spec_for_lang(key, app.cfg) is .Some(sp) {
+                    lsp_badge = sp.server_id.clone()
+                }
+                let det = if is_cur {
+                    if l == auto_lang { "Active · Auto-detected" } else { "Active · Override" }
+                } else if l == auto_lang {
+                    "Auto-detected"
+                } else {
+                    key.clone()
+                }
                 app.picker_items.push(moss.PopupItemView {
                     label: lbl
-                    detail: if is_cur { "Active" } else { key.clone() }
+                    detail: det
+                    badge: lsp_badge
                     selected: app.picker_items.len() == 0u64
                     active: is_cur
                 })
@@ -3036,7 +3199,21 @@ pub fn App.accept_picker(mut app: moss.App) needs { std.sys.Fs, std.sys.Env } {
             else if val == "Workspace Symbols" { app.open_picker(.WorkspaceSymbols) }
             else if val == "Todos (Comment Tags)" { app.open_picker(.Todos) }
             else if val == "Toggle Relative Numbers" { app.cfg.relative_numbers = !app.cfg.relative_numbers }
-            else if val == "Restart Blood LSP" { let _ = app.apply_action(.RestartLsp) }
+            else if val == "Format Document" { let _ = app.apply_action(.Format) }
+            else if val == "Lint Document" {
+                app.want_lint = true
+                app.status_msg = "Linting…"
+                app.status_is_err = false
+            }
+            else if val == "Code Action / Quick Fix" {
+                app.lsp_want_code_action = true
+            }
+            else if val == "Toggle Inlay Hints" {
+                app.cfg.inlay_hints = !app.cfg.inlay_hints
+                app.persist_config()
+            }
+            else if val == "Restart Language Servers" || val == "Restart Blood LSP" { let _ = app.apply_action(.RestartLsp) }
+            else if val == "Install Missing Language Tools" { app.open_install_sheet_for_active() }
             else if val == "Install CLI (moss)" { app.cli_want_install = true }
             app.dirty_frame = true
         }
@@ -3357,7 +3534,8 @@ pub fn App.apply_action(mut app: moss.App, action: moss.EditorAction) -> Option<
         .OpenPathAt(p, l, c) => app.open_file_at(expand_tilde_path(p), l, c)
         .GotoDef => {
             if app.active_buf < app.buffers.len() {
-                if app.lsp_status == "blood-lsp" {
+                let lsp_live = app.lsp_status.len() > 0u64 && !app.lsp_status.contains("fallback") && !app.lsp_status.contains("missing") && !app.lsp_status.contains("idle") && !app.lsp_status.contains("failed")
+                if lsp_live {
                     app.lsp_want_def = true
                 } else {
                     let bi = app.active_buf
@@ -3372,7 +3550,8 @@ pub fn App.apply_action(mut app: moss.App, action: moss.EditorAction) -> Option<
         }
         .Hover => {
             if app.active_buf < app.buffers.len() {
-                if app.lsp_status == "blood-lsp" {
+                let lsp_live = app.lsp_status.len() > 0u64 && !app.lsp_status.contains("fallback") && !app.lsp_status.contains("missing") && !app.lsp_status.contains("idle") && !app.lsp_status.contains("failed")
+                if lsp_live {
                     app.lsp_want_hover = true
                 } else {
                     let bi = app.active_buf
@@ -3554,9 +3733,99 @@ pub fn App.apply_action(mut app: moss.App, action: moss.EditorAction) -> Option<
             app.status_is_err = true
         }
         .YankClipboard(text) => { return .Some(text.clone()) }
-        .FindRefs => app.status_msg = "References require a full index (blood lsp lacks references)"
-        .Format => app.status_msg = "Formatting not yet supported by blood lsp"
-        .RunCheck => app.status_msg = "Run in Ghostty drawer: blood check"
+        .FindRefs => {
+            if app.active_buf < app.buffers.len() {
+                let bi = app.active_buf
+                if active_buffer_lang_key(app) == "blood" {
+                    let b = app.buffers[bi]
+                    let refs = moss.find_references(app.ws_index, b.path, b.to_text(), b.cursor, true)
+                    if refs.is_empty() {
+                        app.status_msg = "No references found"
+                        app.status_is_err = false
+                    } else if refs.len() == 1u64 {
+                        let r0 = refs[0u64]
+                        app.open_file_at(r0.path, r0.range.start.line, r0.range.start.col)
+                        app.status_msg = "1 reference"
+                        app.status_is_err = false
+                    } else {
+                        app.picker_items = []
+                        app.picker_paths = []
+                        app.picker_lines = []
+                        app.picker_cols = []
+                        for ri in 0u64..refs.len() {
+                            if ri >= 64u64 { break }
+                            let r = refs[ri]
+                            let base = moss.buf_basename(r.path)
+                            let lnum = r.range.start.line + 1u64
+                            let preview = if app.ws_index.file_texts.get_view(r.path) is .Some(ft) {
+                                let fl = ft.lines()
+                                if r.range.start.line < fl.len() { fl[r.range.start.line].trim() } else { "" }
+                            } else if r.path == b.path {
+                                b.line(r.range.start.line).trim()
+                            } else {
+                                ""
+                            }
+                            app.picker_items.push(moss.PopupItemView {
+                                label: "${base}:${lnum}"
+                                detail: preview
+                                selected: ri == 0u64
+                            })
+                            app.picker_paths.push(r.path.clone())
+                            app.picker_lines.push(r.range.start.line)
+                            app.picker_cols.push(r.range.start.col)
+                        }
+                        app.picker_active = true
+                        app.picker_kind = moss.PickerKind.Grep
+                        app.picker_query = ""
+                        app.picker_selected = 0u64
+                        app.comp_active = false
+                        app.hover_active = false
+                        app.status_msg = "${refs.len()} references"
+                        app.status_is_err = false
+                    }
+                } else {
+                    app.status_msg = "References: open a Blood file or use workspace search"
+                }
+            }
+        }
+        .Format => {
+            app.lsp_want_format = true
+            app.format_status = "Formatting…"
+            app.format_is_err = false
+            app.format_status_ticks = 90u64
+        }
+        .CodeAction => {
+            if app.active_buf < app.buffers.len() && active_buffer_lang_key(app) == "blood" {
+                let bi = app.active_buf
+                let b = app.buffers[bi]
+                let rng = moss.Range.new(b.cursor, b.cursor)
+                let actions = moss.compute_code_actions(b.path, b.to_text(), rng, b.diagnostics.view_of())
+                if actions.len() > 0u64 && actions[0u64].edits.len() > 0u64 {
+                    let act = actions[0u64]
+                    let updated = moss.apply_text_edits(app.buffers[bi].lines.clone(), act.edits.clone())
+                    app.buffers[bi].lines = move updated
+                    app.buffers[bi].edit_version += 1u64
+                    app.buffers[bi].dirty = true
+                    app.ensure_cache(bi)
+                    app.status_msg = "Applied: ${act.title}"
+                    app.status_is_err = false
+                } else {
+                    app.status_msg = "No code actions available"
+                    app.status_is_err = false
+                }
+            } else {
+                app.lsp_want_code_action = true
+            }
+        }
+        .RunCheck => {
+            if active_buffer_lang_key(app) == "blood" {
+                app.lsp_want_blood_check = true
+                app.status_msg = "Running blood check…"
+                app.status_is_err = false
+            } else {
+                app.status_msg = "Run in Ghostty drawer: blood check"
+            }
+        }
         .RunTest => app.status_msg = "Run in Ghostty drawer: blood test"
         _ => ()
     }
@@ -3603,6 +3872,13 @@ priv fn App.jump_diag(mut app: moss.App, forward: bool) {
 
 /// Processes an editor `KeyEvent` through completion interceptors and `vim.handle_key`.
 pub fn App.handle_editor_key(mut app: moss.App, ev: moss.KeyEvent) -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+    if app.install_sheet is .Some(_) {
+        if ev.code == moss.VIM_KEY_ESCAPE {
+            app.install_sheet = .None
+            app.dirty_frame = true
+        }
+        return .None
+    }
     if app.confirm_action is .Some(_) {
         if ev.code == moss.VIM_KEY_ESCAPE { app.resolve_confirm(0u64) }
         else if ev.code == moss.VIM_KEY_ENTER { app.resolve_confirm(2u64) }
@@ -3742,6 +4018,27 @@ pub fn App.handle_editor_key(mut app: moss.App, ev: moss.KeyEvent) -> Option<str
                     app.trigger_completion()
                 }
             }
+        } else if app.vim.mode == moss.EditorMode.Insert || !app.cfg.vim_mode {
+            let ch = ev.text
+            let cur_p = app.buffers[bi].cursor
+            let cur_ln = app.buffers[bi].line(cur_p.line)
+            let pfx_len = word_prefix_len_before(cur_ln, cur_p.col)
+            let in_jsx_tag = {
+                let lim = if cur_p.col < cur_ln.len() { cur_p.col } else { cur_ln.len() }
+                let last_lt: i64 = -1i64
+                let last_gt: i64 = -1i64
+                for ci in 0u64..lim {
+                    let cb = cur_ln.byte(ci)
+                    if cb == 60u8 { last_lt = ci.to_i64() }
+                    else if cb == 62u8 { last_gt = ci.to_i64() }
+                }
+                last_lt >= 0i64 && last_lt > last_gt
+            }
+            let is_trigger = ch == "." || ch == "/" || ch == "@" || ch == "<" || app.comp_active || (in_jsx_tag && ch == " ")
+            let is_ident_ch = ch.len() == 1u64 && ((ch.byte(0u64) >= 97u8 && ch.byte(0u64) <= 122u8) || (ch.byte(0u64) >= 65u8 && ch.byte(0u64) <= 90u8) || ch.byte(0u64) == 95u8)
+            if is_trigger || (is_ident_ch && (pfx_len >= 2u64 || in_jsx_tag)) {
+                app.trigger_completion()
+            }
         }
     }
     app.ensure_scroll_visible()
@@ -3821,12 +4118,27 @@ priv fn active_meta_status(app: moss.App) -> moss.StatusView {
     } else {
         "LF"
     }
+    let errors: u64 = 0u64
+    let warnings: u64 = 0u64
+    if app.active_buf < app.buffers.len() {
+        for d in app.buffers[app.active_buf].diagnostics {
+            match d.severity {
+                .Error => errors += 1u64
+                .Warning => warnings += 1u64
+                _ => ()
+            }
+        }
+    }
     let (_, _, st_counts) = merged_todos_for_app(app)
     moss.StatusView {
         lang: lang_label(lang)
         indent_label
         line_ending
         lsp_status: app.lsp_status.clone()
+        errors
+        warnings
+        format_status: app.format_status.clone()
+        format_is_err: app.format_is_err
         todo_fixme: st_counts[0u64]
         todo_count: st_counts[1u64]
         todo_hack: st_counts[2u64]
@@ -3977,6 +4289,9 @@ pub fn render_app_frame(mut app: moss.App, win_w: f32, win_h: f32) -> moss.DrawL
                     }
                 }
             }
+            let line_hints: Vec<moss.InlayHint> = if app.cfg.inlay_hints {
+                app_inlay_hints_for_line(app, b.path, ln)
+            } else { [] }
             code_views.push(moss.CodeLineView {
                 line_num: ln
                 text
@@ -3989,6 +4304,7 @@ pub fn render_app_frame(mut app: moss.App, win_w: f32, win_h: f32) -> moss.DrawL
                 extra_carets: move extra_carets
                 diag_ranges: move diags
                 tag_hits: move line_tags
+                inlay_hints: move line_hints
             })
         }
     }
@@ -4050,6 +4366,9 @@ pub fn render_app_frame(mut app: moss.App, win_w: f32, win_h: f32) -> moss.DrawL
             config_path: if app.settings_project_scope { ".moss/config.json" } else { "~/.config/moss/config.json" }
             cfg: app.cfg.clone()
             lsp_status: app.lsp_status.clone()
+            lsp_servers: app.lsp_servers.clone()
+            linters_summary: app.js_linters_summary.clone()
+            formatter_summary: app.js_formatter_summary.clone()
             status_note: app.settings_note.clone()
             scroll_y: app.settings_scroll_y
             cli_state: app.cli_state
@@ -4096,6 +4415,8 @@ pub fn render_app_frame(mut app: moss.App, win_w: f32, win_h: f32) -> moss.DrawL
         pending_keys: app.vim.pending_keys.clone()
         message: app.status_msg.clone()
         is_error_msg: app.status_is_err
+        format_status: app.format_status.clone()
+        format_is_err: app.format_is_err
         cmd_prefix
         cmd_text: app.vim.cmd_buf.clone()
         breadcrumb_meta: bc_meta
@@ -4165,6 +4486,10 @@ pub fn render_app_frame(mut app: moss.App, win_w: f32, win_h: f32) -> moss.DrawL
         settings: move settings_view
         ctx_menu: move ctx_view
         confirm: move confirm_view
+        install_sheet: app.install_sheet.clone()
+        lsp_servers: app.lsp_servers.clone()
+        lsp_popover_open: app.lsp_popover_open
+        inlay_hints_enabled: app.cfg.inlay_hints
         term: app.term_snapshot.clone()
         term_focused: app.term_focused
         term_title: app.term_title.clone()
@@ -4197,17 +4522,276 @@ pub fn render_app_frame(mut app: moss.App, win_w: f32, win_h: f32) -> moss.DrawL
 // Live `blood lsp` Bridge (non-blocking stdio JSON-RPC + graceful fallback)
 // ============================================================================
 
+priv fn app_inlay_hints_for_line(app: moss.App, path: str, line: u64) -> Vec<moss.InlayHint> {
+    let norm = std.path.normalize(path)
+    let out: Vec<moss.InlayHint> = []
+    for i in 0u64..app.buf_inlay_paths.len() {
+        if app.buf_inlay_paths[i] == norm {
+            let list = app.buf_inlay_hints[i]
+            for hi in 0u64..list.len() {
+                if list[hi].line == line {
+                    out.push(list[hi].clone())
+                }
+            }
+            return out
+        }
+    }
+    out
+}
+
+priv fn app_set_inlay_hints(mut app: moss.App, path: str, ver: u64, hints: Vec<moss.InlayHint>) {
+    let norm = std.path.normalize(path)
+    for i in 0u64..app.buf_inlay_paths.len() {
+        if app.buf_inlay_paths[i] == norm {
+            app.buf_inlay_vers[i] = ver
+            app.buf_inlay_hints[i] = hints.clone()
+            return
+        }
+    }
+    app.buf_inlay_paths.push(norm)
+    app.buf_inlay_vers.push(ver)
+    app.buf_inlay_hints.push(hints.clone())
+}
+
+priv fn app_inlay_hints_ver(app: moss.App, path: str) -> Option<u64> {
+    let norm = std.path.normalize(path)
+    for i in 0u64..app.buf_inlay_paths.len() {
+        if app.buf_inlay_paths[i] == norm {
+            return .Some(app.buf_inlay_vers[i])
+        }
+    }
+    .None
+}
+
+priv fn refresh_blood_inlay_hints_if_needed(mut app: moss.App) {
+    if !app.cfg.inlay_hints || app.active_buf >= app.buffers.len() { return }
+    if active_buffer_lang_key(app) != "blood" { return }
+    let b = app.buffers[app.active_buf]
+    if b.path.is_empty() { return }
+    if app_inlay_hints_ver(app, b.path) == .Some(b.edit_version) { return }
+    let end_line = if b.line_count() > 0u64 { b.line_count() - 1u64 } else { 0u64 }
+    let hints = moss.compute_inlay_hints(app.ws_index, b.path, b.to_text(), 0u64, end_line)
+    app_set_inlay_hints(mut app, b.path, b.edit_version, hints)
+    app.dirty_frame = true
+}
+
+priv fn app_upsert_server_info(mut app: moss.App, info: moss.LspServerInfo) {
+    for i in 0u64..app.lsp_servers.len() {
+        if app.lsp_servers[i].server_id == info.server_id && app.lsp_servers[i].lang == info.lang {
+            app.lsp_servers[i] = info.clone()
+            return
+        }
+    }
+    app.lsp_servers.push(info.clone())
+}
+
+priv fn active_buffer_lang_key(app: moss.App) -> str {
+    if app.active_buf >= app.buffers.len() { return "plain" }
+    let b = app.buffers[app.active_buf]
+    let l = moss.lang_from_name(b.lang_hint) ?? moss.detect_lang(b.path)
+    moss.lang_name(l)
+}
+
+/// Opens the explicit missing-tool install sheet modal for the first missing LSP or active language tool.
+pub fn App.open_install_sheet_for_active(mut app: moss.App) needs { std.sys.Fs } {
+    for i in 0u64..app.lsp_servers.len() {
+        let s = app.lsp_servers[i]
+        if s.state == moss.LspStatus.Missing {
+            let wp_hint = s.lang == "php" && app.cfg.php_wordpress_stubs
+            app.install_sheet = .Some(moss.install_sheet_for_tool(s.server_id, wp_hint))
+            app.dirty_frame = true
+            return
+        }
+    }
+    let lk = active_buffer_lang_key(app)
+    if moss.lsp_server_spec_for_lang(lk, app.cfg) is .Some(sp) {
+        let wp_hint = lk == "php" && app.cfg.php_wordpress_stubs
+        app.install_sheet = .Some(moss.install_sheet_for_tool(sp.server_id, wp_hint))
+        app.dirty_frame = true
+        return
+    }
+    if moss.formatter_spec_for_lang(lk, app.project_root, app.cfg) is .Some(fsp) {
+        app.install_sheet = .Some(moss.install_sheet_for_tool(fsp.binary, false))
+        app.dirty_frame = true
+        return
+    }
+    app.install_sheet = .Some(moss.install_sheet_for_tool("oxlint", false))
+    app.dirty_frame = true
+}
+
+/// Refreshes JS/TS linter & formatter summaries shown in Settings → Languages & Plugins.
+priv fn refresh_js_tool_summaries(mut app: moss.App) needs { std.sys.Fs } {
+    let root = if app.project_root.len() > 0u64 { app.project_root.clone() } else { "." }
+    let linters = moss.detect_linters_for_lang("typescript", root, app.cfg)
+    if linters.len() == 0u64 {
+        app.js_linters_summary = "none detected"
+    } else {
+        let ls = ""
+        for i in 0u64..linters.len() {
+            if i > 0u64 { ls.push(" + ") }
+            ls.push(linters[i].linter_id)
+        }
+        app.js_linters_summary = ls
+    }
+    if moss.formatter_spec_for_lang("typescript", root, app.cfg) is .Some(fsp) {
+        app.js_formatter_summary = fsp.display_name.clone()
+    } else {
+        app.js_formatter_summary = "none"
+    }
+}
+
+/// Runs detected project linters (`oxlint`, `eslint`, `ruff`) on the active buffer and merges diagnostics by source.
+priv fn run_linters_for_active(mut app: moss.App, is_on_save: bool) needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    if app.active_buf >= app.buffers.len() { return }
+    let bi = app.active_buf
+    let lk = active_buffer_lang_key(app)
+    let file_path = app.buffers[bi].path.clone()
+    if file_path.is_empty() { return }
+    let cwd = if app.project_root.len() > 0u64 { app.project_root.clone() } else { "." }
+    let linters = moss.detect_linters_for_lang(lk, cwd, app.cfg)
+    if linters.len() == 0u64 {
+        if !is_on_save {
+            app.status_msg = "No linter detected for $lk"
+            app.status_is_err = false
+            app.dirty_frame = true
+        }
+        return
+    }
+    let total_found: u64 = 0u64
+    let ran_any = false
+    let doc_lines = app.buffers[bi].lines.clone()
+    for li in 0u64..linters.len() {
+        let spec = linters[li]
+        if moss.resolve_binary_on_path(spec.binary, false) is .Some(bin_path) {
+            ran_any = true
+            let incoming = moss.run_external_linter(spec, bin_path, file_path, cwd, doc_lines.view_of(), 2_000_000_000u64)
+            total_found += incoming.len()
+            let merged = moss.merge_diagnostics_by_source(app.buffers[bi].diagnostics.view_of(), incoming.view_of(), spec.linter_id)
+            app.buffers[bi].diagnostics = move merged
+        } else if !is_on_save {
+            app.install_sheet = .Some(moss.install_sheet_for_tool(spec.linter_id, false))
+        }
+    }
+    if ran_any {
+        app.status_msg = if total_found == 0u64 { "Lint clean" } else { "Lint: $total_found issue(s)" }
+        app.status_is_err = false
+    }
+    app.dirty_frame = true
+}
+
+/// Queues the first missing LSP/formatter install command into the Ghostty terminal drawer.
+/// Never runs commands silently behind the user's back.
+pub fn App.queue_missing_tool_install(mut app: moss.App) needs { std.sys.Fs } {
+    for i in 0u64..app.lsp_servers.len() {
+        let s = app.lsp_servers[i]
+        if s.state == moss.LspStatus.Missing && s.install_cmd.len() > 0u64 {
+            app.lsp_want_install_cmd = s.install_cmd.clone()
+            app.dirty_frame = true
+            return
+        }
+    }
+    let lk = active_buffer_lang_key(app)
+    if moss.lsp_server_spec_for_lang(lk, app.cfg) is .Some(sp) {
+        if sp.install_cmd.len() > 0u64 {
+            app.lsp_want_install_cmd = sp.install_cmd.clone()
+            app.dirty_frame = true
+            return
+        }
+    }
+    if moss.formatter_spec_for_lang(lk, app.project_root, app.cfg) is .Some(fsp) {
+        if fsp.install_cmd.len() > 0u64 {
+            app.lsp_want_install_cmd = fsp.install_cmd.clone()
+            app.dirty_frame = true
+            return
+        }
+    }
+    app.status_msg = "No missing install command for current language"
+    app.status_is_err = false
+    app.dirty_frame = true
+}
+
+/// Runs external CLI formatter for the active buffer (2s timeout; saves unformatted + warns on failure).
+priv fn run_formatter_for_active(mut app: moss.App, is_on_save: bool) needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    if app.active_buf >= app.buffers.len() { return }
+    let bi = app.active_buf
+    let lk = active_buffer_lang_key(app)
+    let file_path = app.buffers[bi].path.clone()
+    let cwd = if app.project_root.len() > 0u64 { app.project_root.clone() } else { "." }
+    let orig_text = app.buffers[bi].to_text()
+
+    if moss.formatter_spec_for_lang(lk, cwd, app.cfg) is .Some(fsp) {
+        let inv = moss.resolve_formatter_invocation(fsp)
+        if inv is .Some((bin_path, _args)) {
+            let formatted = moss.run_external_formatter(fsp, bin_path, file_path, cwd, orig_text, 2_000_000_000u64)
+            if formatted is .Some(new_text) {
+                if new_text != orig_text {
+                    app.buffers[bi].lines = moss.split_lines_preserve_empty(new_text)
+                    app.buffers[bi].edit_version += 1u64
+                    app.buffers[bi].dirty = !is_on_save
+                    if is_on_save && file_path.len() > 0u64 {
+                        let _ = try { moss.write_file_text(file_path, new_text)?; true } catch { _ => false }
+                    }
+                    app.ensure_cache(bi)
+                }
+                app.format_status = "Formatted (${fsp.display_name})"
+                app.format_is_err = false
+                app.format_status_ticks = 150u64
+                app.dirty_frame = true
+                return
+            } else {
+                app.format_status = if is_on_save {
+                    "Formatter failed — saved unformatted"
+                } else {
+                    "Formatter failed (${fsp.display_name})"
+                }
+                app.format_is_err = true
+                app.format_status_ticks = 210u64
+                app.dirty_frame = true
+                return
+            }
+        } else {
+            app.format_status = "${fsp.display_name} not found — Install in Settings"
+            app.format_is_err = true
+            app.format_status_ticks = 210u64
+            app.dirty_frame = true
+            return
+        }
+    }
+    if !is_on_save {
+        app.format_status = "No formatter configured for $lk"
+        app.format_is_err = false
+        app.format_status_ticks = 150u64
+        app.dirty_frame = true
+    }
+}
+
 /// Non-linear state paired with the linear `BloodLspProcess` handle inside `run_gui`.
 pub struct LspBridge {
+    lang: str = "blood"
+    server_id: str = "blood-lsp"
     root: str = ""
     init_id: u64 = 0u64
     sent_initialized: bool = false
     initialized: bool = false
     pending_def_id: u64 = 0u64
     pending_hover_id: u64 = 0u64
+    pending_comp_id: u64 = 0u64
+    pending_comp_path: str = ""
+    pending_resolve_id: u64 = 0u64
+    pending_resolve_path: str = ""
+    pending_code_action_id: u64 = 0u64
+    pending_code_action_path: str = ""
+    pending_inlay_id: u64 = 0u64
+    pending_inlay_path: str = ""
+    pending_inlay_ver: u64 = 0u64
+    last_inlay_path: str = ""
+    last_inlay_ver: u64 = 0u64
+    pending_format_id: u64 = 0u64
     failed: bool = false
+    crash_count: u64 = 0u64
     opened_paths: Vec<str> = []
     opened_vers: Vec<u64> = []
+    pending_replies: Vec<str> = []
 }
 
 pub fn LspBridge.new() -> moss.LspBridge {
@@ -4231,8 +4815,19 @@ priv fn bridge_remove_doc(mut bridge: moss.LspBridge, path: str) {
     }
 }
 
-/// Processes a single incoming JSON-RPC message from `blood lsp` into `app` and `bridge`.
+/// Processes a single incoming JSON-RPC message from the active language server into `app` and `bridge`.
 pub fn process_lsp_message(mut app: moss.App, mut bridge: moss.LspBridge, msg: str) needs { std.sys.Fs } {
+    // Handle server -> client requests (essential for intelephense WP stubs & sourcekit-lsp!)
+    if moss.is_server_request_raw(msg) is .Some((id_raw, method)) {
+        if method == "workspace/configuration" {
+            let wp = moss.detect_wordpress_project(bridge.root)
+            bridge.pending_replies.push(moss.build_workspace_config_reply_raw(id_raw, bridge.lang, bridge.root, app.cfg, wp))
+        } else {
+            bridge.pending_replies.push(moss.build_empty_result_reply(id_raw))
+        }
+        return
+    }
+
     let env = try { moss.parse_lsp_envelope(msg)? } catch { _ => return }
 
     if env.method == "textDocument/publishDiagnostics" {
@@ -4253,7 +4848,17 @@ pub fn process_lsp_message(mut app: moss.App, mut bridge: moss.LspBridge, msg: s
                         source: d.source.clone()
                     })
                 }
-                app.buffers[i].diagnostics = move conv
+                let preserved: Vec<moss.Diagnostic> = []
+                for pi in 0u64..app.buffers[i].diagnostics.len() {
+                    let old_d = app.buffers[i].diagnostics[pi]
+                    if old_d.source == "oxlint" || old_d.source == "eslint" || old_d.source == "ruff" {
+                        preserved.push(old_d.clone())
+                    }
+                }
+                for ci in 0u64..conv.len() {
+                    preserved.push(conv[ci].clone())
+                }
+                app.buffers[i].diagnostics = move preserved
                 app.dirty_frame = true
                 break
             }
@@ -4267,13 +4872,186 @@ pub fn process_lsp_message(mut app: moss.App, mut bridge: moss.LspBridge, msg: s
         bridge.init_id = 0u64
         if env.is_error {
             bridge.failed = true
-            app.lsp_status = "blood-lsp (fallback)"
-            app.status_msg = "blood-lsp init error: ${env.error_msg}"
+            let is_missing_ts = bridge.server_id == "typescript-language-server" && env.error_msg.contains("valid TypeScript installation")
+            if is_missing_ts {
+                app.lsp_status = "${bridge.server_id} (missing)"
+                app.status_msg = "TS/JS LSP needs TypeScript 5.x (tsserver.js) — click status pill to install"
+                app_upsert_server_info(mut app, moss.LspServerInfo {
+                    lang: bridge.lang.clone(), server_id: bridge.server_id.clone(), root: bridge.root.clone(),
+                    state: moss.LspStatus.Missing, message: "needs typescript@5 (tsserver.js)",
+                    install_cmd: "npm install -g typescript@5"
+                })
+            } else {
+                app.lsp_status = "${bridge.server_id} (fallback)"
+                app.status_msg = "${bridge.server_id} init error: ${env.error_msg}"
+                app_upsert_server_info(mut app, moss.LspServerInfo {
+                    lang: bridge.lang.clone(), server_id: bridge.server_id.clone(), root: bridge.root.clone(),
+                    state: moss.LspStatus.Failed, message: env.error_msg.clone()
+                })
+            }
         } else {
             bridge.initialized = true
-            app.lsp_status = "blood-lsp"
+            let wp_tag = if bridge.lang == "php" && app.cfg.php_wordpress_stubs && moss.detect_wordpress_project(bridge.root) {
+                " · WP"
+            } else { "" }
+            app.lsp_status = "${bridge.server_id}${wp_tag}"
+            app_upsert_server_info(mut app, moss.LspServerInfo {
+                lang: bridge.lang.clone(), server_id: bridge.server_id.clone(), root: bridge.root.clone(),
+                state: moss.LspStatus.Running, message: if wp_tag.len() > 0u64 { "wordpress-stubs" } else { "running" }
+            })
         }
         app.dirty_frame = true
+        return
+    }
+
+    if bridge.pending_comp_id != 0u64 && rid == bridge.pending_comp_id {
+        bridge.pending_comp_id = 0u64
+        if !env.is_error {
+            let norm = std.path.normalize(bridge.pending_comp_path)
+            for i in 0..app.buffers.len() {
+                if std.path.normalize(app.buffers[i].path) == norm {
+                    let parsed = try { moss.parse_completion_response_with_lines(msg, app.buffers[i].lines.view_of())? } catch { _ => [] }
+                    let cur = app.buffers[i].cursor
+                    let line_txt = app.buffers[i].line(cur.line)
+                    let pfx_len = word_prefix_len_before(line_txt, cur.col)
+                    let pfx_start = if cur.col > pfx_len { cur.col - pfx_len } else { 0u64 }
+                    let pfx = if pfx_len > 0u64 && cur.col <= line_txt.len() {
+                        moss.str_slice(line_txt, pfx_start, cur.col)
+                    } else { "" }
+                    let pfx_low = std.text.lower(pfx)
+                    app.comp_prefix_len = pfx_len
+                    // Rank exact > prefix > case-insensitive prefix > substring so auto-imports with
+                    // `sortText: "\uffff..."` (e.g. index 972 of 986 in TS LS) are NOT dropped!
+                    let b_exact: Vec<moss.CompletionItem> = []
+                    let b_pfx: Vec<moss.CompletionItem> = []
+                    let b_ipfx: Vec<moss.CompletionItem> = []
+                    let b_sub: Vec<moss.CompletionItem> = []
+                    for ci in 0u64..parsed.len() {
+                        let it = parsed[ci]
+                        if pfx_low.is_empty() {
+                            b_pfx.push(it.clone())
+                        } else if it.label == pfx {
+                            b_exact.push(it.clone())
+                        } else if it.label.starts_with(pfx) {
+                            b_pfx.push(it.clone())
+                        } else {
+                            let ll = std.text.lower(it.label)
+                            if ll.starts_with(pfx_low) {
+                                b_ipfx.push(it.clone())
+                            } else if ll.contains(pfx_low) {
+                                b_sub.push(it.clone())
+                            }
+                        }
+                    }
+                    let capped: Vec<moss.CompletionItem> = []
+                    for bi_v in 0u64..b_exact.len() { if capped.len() >= 40u64 { break }; capped.push(b_exact[bi_v].clone()) }
+                    for bi_v in 0u64..b_pfx.len() { if capped.len() >= 40u64 { break }; capped.push(b_pfx[bi_v].clone()) }
+                    for bi_v in 0u64..b_ipfx.len() { if capped.len() >= 40u64 { break }; capped.push(b_ipfx[bi_v].clone()) }
+                    for bi_v in 0u64..b_sub.len() { if capped.len() >= 40u64 { break }; capped.push(b_sub[bi_v].clone()) }
+                    if capped.len() > 0u64 {
+                        app.comp_items = move capped
+                        app.comp_selected = 0u64
+                        app.comp_active = true
+                    } else {
+                        app.comp_items = []
+                        app.comp_active = false
+                    }
+                    app.dirty_frame = true
+                    break
+                }
+            }
+        }
+        return
+    }
+
+    if bridge.pending_resolve_id != 0u64 && rid == bridge.pending_resolve_id {
+        bridge.pending_resolve_id = 0u64
+        if !env.is_error {
+            let norm = std.path.normalize(bridge.pending_resolve_path)
+            for i in 0..app.buffers.len() {
+                if std.path.normalize(app.buffers[i].path) == norm {
+                    let edits = moss.parse_completion_resolve_response(msg, app.buffers[i].lines.view_of())
+                    if edits.len() > 0u64 {
+                        let cur = app.buffers[i].cursor
+                        let delta_lines: i64 = 0i64
+                        for ei in 0u64..edits.len() {
+                            let te = edits[ei]
+                            if te.range.start.line <= cur.line {
+                                let added_nl = te.new_text.split("\n").len().to_i64() - 1i64
+                                let rem_nl = te.range.end.line.to_i64() - te.range.start.line.to_i64()
+                                delta_lines += added_nl - rem_nl
+                            }
+                        }
+                        let updated = moss.apply_text_edits(app.buffers[i].lines.clone(), edits)
+                        app.buffers[i].lines = move updated
+                        let adj_line = if cur.line.to_i64() + delta_lines < 0i64 { 0u64 } else { (cur.line.to_i64() + delta_lines).to_u64() }
+                        app.buffers[i].cursor = app.buffers[i].clamp_pos(moss.Pos.new(adj_line, cur.col))
+                        app.buffers[i].edit_version += 1u64
+                        app.buffers[i].dirty = true
+                        app.ensure_cache(i)
+                        app.status_msg = "Added import"
+                        app.status_is_err = false
+                        app.dirty_frame = true
+                    }
+                    break
+                }
+            }
+        }
+        return
+    }
+
+    if bridge.pending_code_action_id != 0u64 && rid == bridge.pending_code_action_id {
+        bridge.pending_code_action_id = 0u64
+        if !env.is_error {
+            let norm = std.path.normalize(bridge.pending_code_action_path)
+            for i in 0..app.buffers.len() {
+                if std.path.normalize(app.buffers[i].path) == norm {
+                    let actions = moss.parse_code_action_response(msg, bridge.pending_code_action_path, app.buffers[i].lines.view_of())
+                    if actions.len() > 0u64 {
+                        let applied = false
+                        for ai in 0u64..actions.len() {
+                            if actions[ai].edits.len() > 0u64 {
+                                let act = actions[ai]
+                                let updated = moss.apply_text_edits(app.buffers[i].lines.clone(), act.edits.clone())
+                                app.buffers[i].lines = move updated
+                                app.buffers[i].edit_version += 1u64
+                                app.buffers[i].dirty = true
+                                app.ensure_cache(i)
+                                app.status_msg = "Applied: ${act.title}"
+                                app.status_is_err = false
+                                applied = true
+                                break
+                            }
+                        }
+                        if !applied {
+                            app.status_msg = "No applicable edit in code actions"
+                            app.status_is_err = false
+                        }
+                    } else {
+                        app.status_msg = "No code actions available"
+                        app.status_is_err = false
+                    }
+                    app.dirty_frame = true
+                    break
+                }
+            }
+        }
+        return
+    }
+
+    if bridge.pending_inlay_id != 0u64 && rid == bridge.pending_inlay_id {
+        bridge.pending_inlay_id = 0u64
+        if !env.is_error {
+            let norm = std.path.normalize(bridge.pending_inlay_path)
+            for i in 0..app.buffers.len() {
+                if std.path.normalize(app.buffers[i].path) == norm {
+                    let parsed = try { moss.parse_inlay_hints_response(msg, app.buffers[i].lines.view_of())? } catch { _ => [] }
+                    app_set_inlay_hints(mut app, bridge.pending_inlay_path, bridge.pending_inlay_ver, parsed)
+                    app.dirty_frame = true
+                    break
+                }
+            }
+        }
         return
     }
 
@@ -4337,35 +5115,98 @@ pub fn process_lsp_message(mut app: moss.App, mut bridge: moss.LspBridge, msg: s
 priv fn try_start_lsp(
     mut app: moss.App,
     mut bridge: moss.LspBridge,
-) -> Option<moss.BloodLspProcess> needs { std.sys.Fs, std.sys.Process } {
+) -> Option<moss.BloodLspProcess> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
     if !app.cfg.lsp_enabled || bridge.failed { return .None }
+    let lang_key = active_buffer_lang_key(app)
+    let .Some(spec) = moss.lsp_server_spec_for_lang(lang_key, app.cfg) else {
+        app.lsp_status = ""
+        return .None
+    }
     let probe_path = if app.active_buf < app.buffers.len() && app.buffers[app.active_buf].path.len() > 0u64 {
         app.buffers[app.active_buf].path.clone()
     } else {
         app.project_root.clone()
     }
     if probe_path.trim().is_empty() || probe_path == "/" {
-        app.lsp_status = "blood-lsp (fallback)"
+        app.lsp_status = "${spec.server_id} (idle)"
         return .None
     }
-    let .Some(root) = moss.find_blood_root_in(probe_path, app.project_root) else {
-        app.lsp_status = "blood-lsp (fallback)"
+    let root = moss.find_lsp_root_for_lang(lang_key, probe_path, app.project_root)
+    if root.trim().is_empty() {
+        root = app.project_root.clone()
+    }
+    let allow_xcrun = lang_key == "swift"
+    if (lang_key == "typescript" || lang_key == "javascript") && moss.find_tsserver_lib(root).is_none() {
+        bridge.failed = true
+        bridge.lang = lang_key.clone()
+        bridge.server_id = spec.server_id.clone()
+        bridge.root = root.clone()
+        app.lsp_status = "${spec.server_id} (missing)"
+        app_upsert_server_info(mut app, moss.LspServerInfo {
+            lang: lang_key
+            server_id: spec.server_id.clone()
+            command: spec.binary.clone()
+            root
+            state: moss.LspStatus.Missing
+            message: "needs typescript@5 (tsserver.js)"
+            install_cmd: "npm install -g typescript@5"
+        })
+        app.dirty_frame = true
+        return .None
+    }
+    let local_bin_opt: Option<str> = if lang_key == "typescript" || lang_key == "javascript" {
+        moss.resolve_local_node_bin(root, spec.binary)
+    } else {
+        .None
+    }
+    let resolved_opt: Option<str> = match local_bin_opt {
+        .Some(lb) => .Some(lb)
+        .None => moss.resolve_binary_on_path(spec.binary, allow_xcrun)
+    }
+    let .Some(resolved_bin) = resolved_opt else {
+        bridge.failed = true
+        bridge.lang = lang_key.clone()
+        bridge.server_id = spec.server_id.clone()
+        bridge.root = root.clone()
+        app.lsp_status = "${spec.server_id} (missing)"
+        app_upsert_server_info(mut app, moss.LspServerInfo {
+            lang: lang_key
+            server_id: spec.server_id.clone()
+            command: spec.binary.clone()
+            root
+            state: moss.LspStatus.Missing
+            message: "not found on PATH"
+            install_cmd: spec.install_cmd.clone()
+        })
+        app.dirty_frame = true
         return .None
     }
     let proc = try {
-        moss.BloodLspProcess.start("blood", ["lsp"], root)?
+        moss.BloodLspProcess.start(resolved_bin, spec.args, root)?
     } catch {
         e => {
             bridge.failed = true
-            app.lsp_status = "blood-lsp (fallback)"
-            app.status_msg = "blood lsp unavailable: $e"
+            app.lsp_status = "${spec.server_id} (failed)"
+            app_upsert_server_info(mut app, moss.LspServerInfo {
+                lang: lang_key, server_id: spec.server_id.clone(), root,
+                state: moss.LspStatus.Failed, message: "$e", install_cmd: spec.install_cmd.clone()
+            })
             app.dirty_frame = true
             return .None
         }
     }
     let init_id = proc.alloc_id()
+    let init_opts = if lang_key == "php" && spec.server_id == "intelephense" {
+        let wp = app.cfg.php_wordpress_stubs && moss.detect_wordpress_project(root)
+        let extra = moss.resolve_php_stubs_paths(root, app.cfg)
+        moss.build_intelephense_init_options("/tmp/moss-intelephense", wp, extra.view_of())
+    } else if lang_key == "typescript" || lang_key == "javascript" {
+        moss.build_tsserver_init_options(root)
+    } else {
+        "{}"
+    }
     let sent = try {
-        proc.send_json(moss.build_initialize_req(init_id, root))?
+        proc.send_json(moss.build_initialize_req_with_opts(init_id, root, moss.lsp_language_id(lang_key), init_opts))?
         true
     } catch {
         _ => false
@@ -4373,18 +5214,175 @@ priv fn try_start_lsp(
     if !sent {
         proc.stop()
         bridge.failed = true
-        app.lsp_status = "blood-lsp (fallback)"
+        app.lsp_status = "${spec.server_id} (failed)"
         app.dirty_frame = true
         return .None
     }
-    bridge.root = root
+    bridge.lang = lang_key.clone()
+    bridge.server_id = spec.server_id.clone()
+    bridge.root = root.clone()
     bridge.init_id = init_id
     bridge.sent_initialized = false
     bridge.initialized = false
     bridge.opened_paths = []
     bridge.opened_vers = []
-    app.lsp_status = "blood-lsp (starting)"
+    bridge.last_inlay_path = ""
+    bridge.last_inlay_ver = 0u64
+    bridge.pending_replies = []
+    app.lsp_status = "${spec.server_id} (starting)"
+    app_upsert_server_info(mut app, moss.LspServerInfo {
+        lang: lang_key, server_id: spec.server_id.clone(), command: resolved_bin, root,
+        state: moss.LspStatus.Starting, message: "starting…", install_cmd: spec.install_cmd.clone()
+    })
     app.dirty_frame = true
+    .Some(move proc)
+}
+
+priv fn poll_single_lsp_slot(
+    mut app: moss.App,
+    move proc: moss.BloodLspProcess,
+    mut bridge: moss.LspBridge,
+    is_active: bool,
+) -> Option<moss.BloodLspProcess> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    if bridge.initialized {
+        if !bridge.sent_initialized {
+            let _ = try { proc.send_json(moss.build_initialized_notif())?; true } catch { _ => false }
+            bridge.sent_initialized = true
+        }
+        for ri in 0..bridge.pending_replies.len() {
+            let rep = bridge.pending_replies[ri].clone()
+            let _ = try { proc.send_json(rep)?; true } catch { _ => false }
+        }
+        bridge.pending_replies = []
+
+        for ci in 0..app.lsp_closed_paths.len() {
+            let cp = app.lsp_closed_paths[ci].clone()
+            let _ = try { proc.send_json(moss.build_did_close_notif(cp))?; true } catch { _ => false }
+            bridge_remove_doc(mut bridge, cp)
+        }
+        if is_active { app.lsp_closed_paths = [] }
+
+        for bi in 0..app.buffers.len() {
+            let b = app.buffers[bi]
+            if b.path.is_empty() { continue }
+            let blang = moss.lang_name(moss.lang_from_name(b.lang_hint) ?? moss.detect_lang(b.path))
+            if blang != bridge.lang { continue }
+            if bridge_doc_index(bridge, b.path) is .Some(di) {
+                if bridge.opened_vers[di] != b.edit_version {
+                    let _ = try { proc.send_json(moss.build_did_change_full_notif(b.path, b.edit_version, b.to_text()))?; true } catch { _ => false }
+                    bridge.opened_vers[di] = b.edit_version
+                }
+            } else {
+                let doc_lid = moss.lsp_doc_lang_id(b.path, b.lang_hint)
+                let _ = try { proc.send_json(moss.build_did_open_notif_lang(b.path, doc_lid, b.edit_version, b.to_text()))?; true } catch { _ => false }
+                bridge.opened_paths.push(b.path.clone())
+                bridge.opened_vers.push(b.edit_version)
+            }
+        }
+
+        if is_active {
+            for si in 0..app.lsp_saved_paths.len() {
+                let sp = app.lsp_saved_paths[si].clone()
+                let _ = try { proc.send_json(moss.build_did_save_notif(sp, .None))?; true } catch { _ => false }
+            }
+            app.lsp_saved_paths = []
+
+            if app.cfg.inlay_hints && bridge.lang != "blood" && app.active_buf < app.buffers.len() {
+                let b = app.buffers[app.active_buf]
+                if b.path.len() > 0u64 && (bridge.last_inlay_path != b.path || bridge.last_inlay_ver != b.edit_version) && bridge.pending_inlay_id == 0u64 {
+                    let end_line = if b.line_count() > 0u64 { b.line_count() - 1u64 } else { 0u64 }
+                    let req_id = proc.alloc_id()
+                    bridge.pending_inlay_id = req_id
+                    bridge.pending_inlay_path = b.path.clone()
+                    bridge.pending_inlay_ver = b.edit_version
+                    bridge.last_inlay_path = b.path.clone()
+                    bridge.last_inlay_ver = b.edit_version
+                    let _ = try { proc.send_json(moss.build_inlay_hint_req(req_id, b.path, 0u64, end_line))?; true } catch { _ => false }
+                }
+            }
+
+            if app.lsp_want_comp {
+                app.lsp_want_comp = false
+                if app.active_buf < app.buffers.len() {
+                    let b = app.buffers[app.active_buf]
+                    let u16_col = moss.utf8_pos_to_lsp(b.line(b.cursor.line), b.cursor.col)
+                    let req_id = proc.alloc_id()
+                    bridge.pending_comp_id = req_id
+                    bridge.pending_comp_path = b.path.clone()
+                    let _ = try { proc.send_json(moss.build_completion_req(req_id, b.path, moss.Pos.new(b.cursor.line, u16_col), ""))?; true } catch { _ => false }
+                }
+            }
+
+            if app.lsp_want_resolve_json.len() > 0u64 {
+                let raw_it = app.lsp_want_resolve_json.clone()
+                app.lsp_want_resolve_json = ""
+                if app.active_buf < app.buffers.len() {
+                    let req_id = proc.alloc_id()
+                    bridge.pending_resolve_id = req_id
+                    bridge.pending_resolve_path = app.buffers[app.active_buf].path.clone()
+                    let _ = try { proc.send_json(moss.build_completion_resolve_req(req_id, raw_it))?; true } catch { _ => false }
+                }
+            }
+
+            if app.lsp_want_code_action {
+                app.lsp_want_code_action = false
+                if app.active_buf < app.buffers.len() {
+                    let b = app.buffers[app.active_buf]
+                    let rng = moss.Range.new(b.cursor, b.cursor)
+                    let req_id = proc.alloc_id()
+                    bridge.pending_code_action_id = req_id
+                    bridge.pending_code_action_path = b.path.clone()
+                    let _ = try { proc.send_json(moss.build_code_action_req(req_id, b.path, rng, b.diagnostics.view_of(), b.lines.view_of()))?; true } catch { _ => false }
+                }
+            }
+
+            if app.lsp_want_def {
+                app.lsp_want_def = false
+                if app.active_buf < app.buffers.len() {
+                    let b = app.buffers[app.active_buf]
+                    let u16_col = moss.utf8_pos_to_lsp(b.line(b.cursor.line), b.cursor.col)
+                    let req_id = proc.alloc_id()
+                    bridge.pending_def_id = req_id
+                    let _ = try { proc.send_json(moss.build_definition_req(req_id, b.path, moss.Pos.new(b.cursor.line, u16_col)))?; true } catch { _ => false }
+                }
+            }
+
+            if app.lsp_want_hover {
+                app.lsp_want_hover = false
+                if app.active_buf < app.buffers.len() {
+                    let b = app.buffers[app.active_buf]
+                    let u16_col = moss.utf8_pos_to_lsp(b.line(b.cursor.line), b.cursor.col)
+                    let req_id = proc.alloc_id()
+                    bridge.pending_hover_id = req_id
+                    let _ = try { proc.send_json(moss.build_hover_req(req_id, b.path, moss.Pos.new(b.cursor.line, u16_col)))?; true } catch { _ => false }
+                }
+            }
+        }
+    }
+
+    let msgs = try { proc.poll_messages()? } catch {
+        std.sys.IoError { .. } => {
+            proc.stop()
+            app_upsert_server_info(mut app, moss.LspServerInfo {
+                lang: bridge.lang.clone(), server_id: bridge.server_id.clone(), root: bridge.root.clone(),
+                state: moss.LspStatus.Failed, message: "I/O error"
+            })
+            app.dirty_frame = true
+            return .None
+        }
+        std.Malformed { .. } => {
+            proc.stop()
+            app_upsert_server_info(mut app, moss.LspServerInfo {
+                lang: bridge.lang.clone(), server_id: bridge.server_id.clone(), root: bridge.root.clone(),
+                state: moss.LspStatus.Failed, message: "malformed frame"
+            })
+            app.dirty_frame = true
+            return .None
+        }
+    }
+    for mi in 0..msgs.len() {
+        moss.process_lsp_message(mut app, mut bridge, msgs[mi])
+    }
     .Some(move proc)
 }
 
@@ -4392,9 +5390,10 @@ priv fn sync_lsp_and_poll(
     mut app: moss.App,
     move lsp_in: Option<moss.BloodLspProcess>,
     mut bridge: moss.LspBridge,
-) -> Option<moss.BloodLspProcess> needs { std.sys.Fs, std.sys.Process } {
+) -> Option<moss.BloodLspProcess> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
     let lsp = move lsp_in
-    if app.lsp_want_restart {
+    let want_lang = active_buffer_lang_key(app)
+    if app.lsp_want_restart || (lsp is .Some(_) && want_lang != bridge.lang && want_lang != "plain") {
         app.lsp_want_restart = false
         match move lsp {
             .Some(proc) => proc.stop()
@@ -4446,6 +5445,12 @@ priv fn sync_lsp_and_poll(
             let _ = try { proc.send_json(moss.build_initialized_notif())?; true } catch { _ => false }
             bridge.sent_initialized = true
         }
+        for ri in 0..bridge.pending_replies.len() {
+            let rep = bridge.pending_replies[ri].clone()
+            let _ = try { proc.send_json(rep)?; true } catch { _ => false }
+        }
+        bridge.pending_replies = []
+
         for ci in 0..app.lsp_closed_paths.len() {
             let cp = app.lsp_closed_paths[ci].clone()
             let _ = try { proc.send_json(moss.build_did_close_notif(cp))?; true } catch { _ => false }
@@ -4455,14 +5460,17 @@ priv fn sync_lsp_and_poll(
 
         for bi in 0..app.buffers.len() {
             let b = app.buffers[bi]
-            if b.path.is_empty() || b.lang_hint != "blood" { continue }
+            if b.path.is_empty() { continue }
+            let blang = moss.lang_name(moss.lang_from_name(b.lang_hint) ?? moss.detect_lang(b.path))
+            if blang != bridge.lang { continue }
             if bridge_doc_index(bridge, b.path) is .Some(di) {
                 if bridge.opened_vers[di] != b.edit_version {
                     let _ = try { proc.send_json(moss.build_did_change_full_notif(b.path, b.edit_version, b.to_text()))?; true } catch { _ => false }
                     bridge.opened_vers[di] = b.edit_version
                 }
             } else {
-                let _ = try { proc.send_json(moss.build_did_open_notif(b.path, "blood", b.edit_version, b.to_text()))?; true } catch { _ => false }
+                let doc_lid = moss.lsp_doc_lang_id(b.path, b.lang_hint)
+                let _ = try { proc.send_json(moss.build_did_open_notif_lang(b.path, doc_lid, b.edit_version, b.to_text()))?; true } catch { _ => false }
                 bridge.opened_paths.push(b.path.clone())
                 bridge.opened_vers.push(b.edit_version)
             }
@@ -4473,6 +5481,20 @@ priv fn sync_lsp_and_poll(
             let _ = try { proc.send_json(moss.build_did_save_notif(sp, .None))?; true } catch { _ => false }
         }
         app.lsp_saved_paths = []
+
+        if app.cfg.inlay_hints && app.active_buf < app.buffers.len() {
+            let b = app.buffers[app.active_buf]
+            if b.path.len() > 0u64 && (bridge.last_inlay_path != b.path || bridge.last_inlay_ver != b.edit_version) && bridge.pending_inlay_id == 0u64 {
+                let end_line = if b.line_count() > 0u64 { b.line_count() - 1u64 } else { 0u64 }
+                let req_id = proc.alloc_id()
+                bridge.pending_inlay_id = req_id
+                bridge.pending_inlay_path = b.path.clone()
+                bridge.pending_inlay_ver = b.edit_version
+                bridge.last_inlay_path = b.path.clone()
+                bridge.last_inlay_ver = b.edit_version
+                let _ = try { proc.send_json(moss.build_inlay_hint_req(req_id, b.path, 0u64, end_line))?; true } catch { _ => false }
+            }
+        }
 
         if app.lsp_want_def {
             app.lsp_want_def = false
@@ -4500,17 +5522,23 @@ priv fn sync_lsp_and_poll(
     let msgs = try { proc.poll_messages()? } catch {
         std.sys.IoError { .. } => {
             proc.stop()
-            bridge.failed = true
-            app.lsp_status = "blood-lsp (fallback)"
-            app.status_msg = "blood-lsp stopped: I/O error"
+            if bridge.crash_count < 1u64 {
+                bridge.crash_count += 1u64
+                app.lsp_want_restart = true
+                app.lsp_status = "${bridge.server_id} (restarting)"
+            } else {
+                bridge.failed = true
+                app.lsp_status = "${bridge.server_id} (fallback)"
+                app.status_msg = "${bridge.server_id} stopped: I/O error"
+            }
             app.dirty_frame = true
             return .None
         }
         std.Malformed { .. } => {
             proc.stop()
             bridge.failed = true
-            app.lsp_status = "blood-lsp (fallback)"
-            app.status_msg = "blood-lsp stopped: malformed frame"
+            app.lsp_status = "${bridge.server_id} (fallback)"
+            app.status_msg = "${bridge.server_id} stopped: malformed frame"
             app.dirty_frame = true
             return .None
         }
@@ -5120,6 +6148,13 @@ pub fn run_gui(args: moss.CliArgs) -> u8 needs { std.sys.Host, ui.WindowHost, mo
     let theme = resolve_cfg_theme(cfg)
 
     let app = moss.App.new(cfg, theme, root)
+    app.ws_index.hydrate_std()
+    let hydrated_pkg_roots: Vec<str> = []
+    if !app.project_root.is_empty() {
+        app.ws_index.hydrate_deps(app.project_root)
+        hydrated_pkg_roots.push(std.path.normalize(app.project_root))
+    }
+    let hydrated_proj_root = app.project_root.clone()
     app.config_file = config_file
     app.projects_file = projects_file
     app.session_file = session_file
@@ -5198,8 +6233,10 @@ pub fn run_gui(args: moss.CliArgs) -> u8 needs { std.sys.Host, ui.WindowHost, mo
 
     let term: Option<moss.TerminalPane> = .None
     let term_wake: Option<ui.FdWake> = .None
-    let lsp: Option<moss.BloodLspProcess> = .None
-    let lsp_bridge = moss.LspBridge.new()
+    let lsp_procs: Vec<moss.BloodLspProcess> = Vec.new_linear<moss.BloodLspProcess>()
+    let lsp_bridges: Vec<moss.LspBridge> = []
+    let lsp_skipped_langs: Vec<str> = []
+    refresh_js_tool_summaries(mut app)
     defer {
         if std.mem.replace(mut term_wake, .None) is .Some(w) { w.close() }
         if std.mem.replace(mut term, .None) is .Some(pane) { pane.close() }
@@ -5402,7 +6439,28 @@ pub fn run_gui(args: moss.CliArgs) -> u8 needs { std.sys.Host, ui.WindowHost, mo
                 let layout = moss.compute_layout(m, app.is_cmd_bar_visible(), active_line_count(app))
                 let tname = theme_display_name(app.theme.name)
 
-                if app.confirm_action is .Some(_) {
+                if app.install_sheet is .Some(sh_info) {
+                    if moss.hit_install_sheet(m, sh_info, px, py) is .Some(act) {
+                        if act == "close" {
+                            app.install_sheet = .None
+                        } else if act == "copy_primary" {
+                            let _ = sh.clipboard_write(sh_info.primary_cmd.clone())
+                            app.status_msg = "Copied install command"
+                            app.status_is_err = false
+                        } else if act == "copy_optional" && sh_info.optional_cmd.len() > 0u64 {
+                            let _ = sh.clipboard_write(sh_info.optional_cmd.clone())
+                            app.status_msg = "Copied optional command"
+                            app.status_is_err = false
+                        } else if act == "run_primary" {
+                            app.lsp_want_install_cmd = sh_info.primary_cmd.clone()
+                            app.install_sheet = .None
+                        } else if act == "run_optional" && sh_info.optional_cmd.len() > 0u64 {
+                            app.lsp_want_install_cmd = sh_info.optional_cmd.clone()
+                            app.install_sheet = .None
+                        }
+                        app.dirty_frame = true
+                    }
+                } else if app.confirm_action is .Some(_) {
                     if moss.hit_confirm_btn(m, px, py) is .Some(choice) {
                         app.resolve_confirm(choice)
                     }
@@ -5461,6 +6519,36 @@ pub fn run_gui(args: moss.CliArgs) -> u8 needs { std.sys.Host, ui.WindowHost, mo
                         }
                     }
                     if consumed {
+                    } else if app.lsp_popover_open {
+                        let meta_st = active_meta_status(app)
+                        if moss.hit_lsp_popover(layout, app.lsp_servers.view_of(), px, py) is .Some((act, idx)) {
+                            if act == "close" {
+                                app.lsp_popover_open = false
+                            } else if act == "inlay" {
+                                app.cfg.inlay_hints = !app.cfg.inlay_hints
+                                app.persist_config()
+                            } else if act == "settings" {
+                                app.lsp_popover_open = false
+                                app.settings_cat = 2u64
+                                app.open_settings()
+                            } else if act == "restart" {
+                                app.lsp_want_restart = true
+                                app.lsp_popover_open = false
+                                app.status_msg = "Restarting language server…"
+                            } else if act == "install" && idx < app.lsp_servers.len() {
+                                let s = app.lsp_servers[idx]
+                                let wp_hint = s.lang == "php" && app.cfg.php_wordpress_stubs
+                                app.install_sheet = .Some(moss.install_sheet_for_tool(s.server_id, wp_hint))
+                                app.lsp_popover_open = false
+                            }
+                            app.dirty_frame = true
+                        } else if moss.status_lsp_rect(layout, meta_st).contains(px, py) {
+                            app.lsp_popover_open = false
+                            app.dirty_frame = true
+                        } else {
+                            app.lsp_popover_open = false
+                            app.dirty_frame = true
+                        }
                     } else if is_ctx_click {
                         if !is_welcome && moss.hit_tab_scrolled(layout, px, py, tab_count, app.tab_scroll_x) is .Some(ti) {
                             if ti < app.buffers.len() {
@@ -5544,18 +6632,21 @@ pub fn run_gui(args: moss.CliArgs) -> u8 needs { std.sys.Host, ui.WindowHost, mo
                         app.term_focused = true
                         app.hover_active = false
                         app.dirty_frame = true
-                    } else if !app.settings_active && !is_welcome && layout.status_bar.contains(px, py) {
+                    } else if !app.settings_active && layout.status_bar.contains(px, py) {
                         let meta_st = active_meta_status(app)
-                        if moss.hit_status_todos(layout, px, py, meta_st) {
+                        if moss.status_lsp_rect(layout, meta_st).contains(px, py) {
+                            app.lsp_popover_open = !app.lsp_popover_open
+                            app.dirty_frame = true
+                        } else if !is_welcome && moss.hit_status_todos(layout, px, py, meta_st) {
                             app.show_sidebar = true
                             app.sidebar_tab = if app.sidebar_tab == 1u64 { 0u64 } else { 1u64 }
                             if app.sidebar_tab == 1u64 { app.ensure_ws_todos() }
                             app.dirty_frame = true
-                        } else if moss.hit_status_lang(layout, px, py, meta_st) {
+                        } else if !is_welcome && moss.hit_status_lang(layout, px, py, meta_st) {
                             app.open_picker(.Languages)
-                        } else if moss.hit_status_indent(layout, px, py, meta_st) {
+                        } else if !is_welcome && moss.hit_status_indent(layout, px, py, meta_st) {
                             app.open_picker(.Indent)
-                        } else if moss.hit_status_eol(layout, px, py, meta_st) {
+                        } else if !is_welcome && moss.hit_status_eol(layout, px, py, meta_st) {
                             app.open_picker(.LineEndings)
                         }
                     } else if !app.settings_active && !is_welcome && layout.breadcrumb.contains(px, py) {
@@ -5610,7 +6701,19 @@ pub fn run_gui(args: moss.CliArgs) -> u8 needs { std.sys.Host, ui.WindowHost, mo
                 }
             } else if decode_host_key_event(sh, ev) is .Some(kev) {
                 // Global macOS chords.
-                if app.confirm_action is .Some(_) {
+                if app.install_sheet is .Some(sh_info) {
+                    if kev.code == moss.VIM_KEY_ESCAPE {
+                        app.install_sheet = .None
+                        app.dirty_frame = true
+                    } else if kev.code == moss.VIM_KEY_ENTER {
+                        app.lsp_want_install_cmd = sh_info.primary_cmd.clone()
+                        app.install_sheet = .None
+                        app.dirty_frame = true
+                    }
+                } else if app.lsp_popover_open && kev.code == moss.VIM_KEY_ESCAPE {
+                    app.lsp_popover_open = false
+                    app.dirty_frame = true
+                } else if app.confirm_action is .Some(_) {
                     if kev.code == moss.VIM_KEY_ESCAPE { app.resolve_confirm(0u64) }
                     else if kev.code == moss.VIM_KEY_ENTER { app.resolve_confirm(2u64) }
                     else if kev.text == "d" || kev.text == "D" { app.resolve_confirm(1u64) }
@@ -5734,6 +6837,40 @@ pub fn run_gui(args: moss.CliArgs) -> u8 needs { std.sys.Host, ui.WindowHost, mo
             app.auto_save_idle_ticks = 0u64
         }
 
+        if app.format_status_ticks > 0u64 {
+            app.format_status_ticks -= 1u64
+            if app.format_status_ticks == 0u64 {
+                app.format_status = ""
+                app.format_is_err = false
+                app.dirty_frame = true
+            }
+        }
+        if app.lsp_want_install_cmd.len() > 0u64 {
+            app.show_term = true
+            app.term_focused = true
+            if std.mem.replace(mut term, .None) is .Some(pane) {
+                let icmd = app.lsp_want_install_cmd.clone()
+                app.lsp_want_install_cmd = ""
+                let _ = pane.send_str(icmd)
+                let _ = pane.send_str("\r")
+                app.status_msg = "Running in terminal: $icmd"
+                app.status_is_err = false
+                term = .Some(move pane)
+            }
+            app.dirty_frame = true
+        }
+        if app.lsp_want_format || app.lsp_want_format_on_save {
+            let is_on_save = app.lsp_want_format_on_save
+            app.lsp_want_format = false
+            app.lsp_want_format_on_save = false
+            run_formatter_for_active(mut app, is_on_save)
+        }
+        if app.want_lint || app.want_lint_on_save {
+            let is_on_save = app.want_lint_on_save
+            app.want_lint = false
+            app.want_lint_on_save = false
+            run_linters_for_active(mut app, is_on_save)
+        }
         // Non-blocking PTY drain only while alive + visible.
         if app.show_term && !term_eof {
             if std.mem.replace(mut term, .None) is .Some(pane) {
@@ -5751,13 +6888,148 @@ pub fn run_gui(args: moss.CliArgs) -> u8 needs { std.sys.Host, ui.WindowHost, mo
                 term = .Some(move pane)
             }
         }
-        let prev_lsp = std.mem.replace(mut lsp, .None)
-        let next_lsp = sync_lsp_and_poll(mut app, move prev_lsp, mut lsp_bridge)
-        let _old_none = std.mem.replace(mut lsp, move next_lsp)
-        match move _old_none {
-            .Some(p) => p.stop()
-            .None => ()
+        // Concurrent multi-language LSP pool: keeps every opened language server warm!
+        if app.lsp_want_restart {
+            app.lsp_want_restart = false
+            while lsp_procs.len() > 0u64 {
+                try {
+                    let p = lsp_procs.pop_linear()?
+                    p.stop()
+                } catch {
+                    std.NotFound { .. } => break
+                }
+            }
+            lsp_bridges = []
+            lsp_skipped_langs = []
+            app.lsp_status = ""
+            app.lsp_servers = []
+            refresh_js_tool_summaries(mut app)
         }
+        let cur_lk = active_buffer_lang_key(app)
+        if !app.project_root.is_empty() && app.project_root != hydrated_proj_root {
+            hydrated_proj_root = app.project_root.clone()
+            hydrated_pkg_roots = []
+            app.ws_index.hydrate_deps(hydrated_proj_root)
+            hydrated_pkg_roots.push(std.path.normalize(hydrated_proj_root))
+        }
+        // Always hydrate the active Blood buffer's OWN nearest `package.blood` / `workspace.blood`
+        // root (essential for mono-repos/multi-exercise dirs like `~/Work/my-rite/64-native-first-window`).
+        if cur_lk == "blood" && app.active_buf < app.buffers.len() {
+            let bp = app.buffers[app.active_buf].path.clone()
+            if !bp.is_empty() {
+                if moss.find_blood_root_in(bp, app.project_root) is .Some(pkg_root) {
+                    let norm_pkg = std.path.normalize(pkg_root)
+                    if !hydrated_pkg_roots.contains(norm_pkg) {
+                        hydrated_pkg_roots.push(norm_pkg.clone())
+                        app.ws_index.index_dir(norm_pkg)
+                        app.ws_index.hydrate_deps(norm_pkg)
+                        if app.comp_active {
+                            app.trigger_completion()
+                        }
+                    }
+                }
+            }
+        }
+        refresh_blood_inlay_hints_if_needed(mut app)
+        if app.lsp_want_blood_check {
+            app.lsp_want_blood_check = false
+            let active_p = if app.active_buf < app.buffers.len() { app.buffers[app.active_buf].path.clone() } else { "" }
+            let check_root = if !active_p.is_empty() {
+                moss.find_blood_root_in(active_p, app.project_root) ?? app.project_root.clone()
+            } else {
+                app.project_root.clone()
+            }
+            let cdiags = moss.run_blood_check(check_root, active_p)
+            for bi in 0u64..app.buffers.len() {
+                let bp = std.path.normalize(app.buffers[bi].path)
+                if bp.is_empty() { continue }
+                let incoming: Vec<moss.Diagnostic> = []
+                for di in 0u64..cdiags.len() {
+                    if std.path.normalize(cdiags[di].path) == bp {
+                        incoming.push(cdiags[di].diag.clone())
+                    }
+                }
+                app.buffers[bi].diagnostics = moss.merge_diagnostics_by_source(
+                    app.buffers[bi].diagnostics.view_of(),
+                    incoming.view_of(),
+                    "blood",
+                )
+            }
+            if cdiags.is_empty() {
+                app.status_msg = "blood check: ok"
+                app.status_is_err = false
+            } else {
+                app.status_msg = "blood check: ${cdiags.len()} diagnostic(s)"
+                app.status_is_err = true
+            }
+            app.dirty_frame = true
+        }
+        let cur_has_slot = false
+        for si in 0u64..lsp_bridges.len() {
+            if lsp_bridges[si].lang == cur_lk {
+                cur_has_slot = true
+                if lsp_bridges[si].initialized {
+                    let wp_tag = if cur_lk == "php" && app.cfg.php_wordpress_stubs && moss.detect_wordpress_project(lsp_bridges[si].root) { " · WP" } else { "" }
+                    app.lsp_status = "${lsp_bridges[si].server_id}${wp_tag}"
+                }
+                break
+            }
+        }
+        if !cur_has_slot {
+            for ski in 0u64..lsp_skipped_langs.len() {
+                if lsp_skipped_langs[ski] == cur_lk {
+                    cur_has_slot = true
+                    for li in 0u64..app.lsp_servers.len() {
+                        if app.lsp_servers[li].lang == cur_lk {
+                            let srv = app.lsp_servers[li]
+                            app.lsp_status = "${srv.server_id} (${srv.state.label()})"
+                            break
+                        }
+                    }
+                    break
+                }
+            }
+        }
+        if !cur_has_slot && app.cfg.lsp_enabled && cur_lk != "plain" {
+            let new_bridge = moss.LspBridge.new()
+            new_bridge.lang = cur_lk.clone()
+            let started = try_start_lsp(mut app, mut new_bridge)
+            match move started {
+                .Some(p) => {
+                    lsp_procs.push_linear(move p)
+                    lsp_bridges.push(move new_bridge)
+                }
+                .None => {
+                    lsp_skipped_langs.push(cur_lk.clone())
+                }
+            }
+        }
+        let next_procs: Vec<moss.BloodLspProcess> = Vec.new_linear<moss.BloodLspProcess>()
+        let next_bridges: Vec<moss.LspBridge> = []
+        while lsp_procs.len() > 0u64 {
+            try {
+                let proc = lsp_procs.pop_linear()?
+                let b_opt: Option<moss.LspBridge> = try { .Some(lsp_bridges.pop()?) } catch { _ => .None }
+                if b_opt is .Some(br) {
+                    let is_active = br.lang == cur_lk
+                    let polled = poll_single_lsp_slot(mut app, move proc, mut br, is_active)
+                    match move polled {
+                        .Some(alive_p) => {
+                            next_procs.push_linear(move alive_p)
+                            next_bridges.push(move br)
+                        }
+                        .None => ()
+                    }
+                } else {
+                    proc.stop()
+                }
+            } catch {
+                std.NotFound { .. } => break
+            }
+        }
+        let old_drained = std.mem.replace(mut lsp_procs, move next_procs)
+        old_drained.drain_with { move p => p.stop() }
+        lsp_bridges = move next_bridges
         if claimed_ipc {
             let reqs = moss.ipc_poll_requests(ipc_dir)
             for r in 0..reqs.len() {
@@ -5771,6 +7043,6 @@ pub fn run_gui(args: moss.CliArgs) -> u8 needs { std.sys.Host, ui.WindowHost, mo
         }
     }
     app.save_session_file()
-    stop_lsp_opt(move lsp)
+    lsp_procs.drain_with { move p => p.stop() }
     0u8
 }
