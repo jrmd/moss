@@ -486,3 +486,222 @@ test "settings terminal install cli row, click handling, and path check" {
         assert app.picker_items[0u64].label == "Install CLI (moss)"
     }
 }
+
+test "phase 4 editor splits, focus, cycle, maximize, quit guard, and tab close adjustment" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("moss_splits_")?
+        defer td.close() catch { std.sys.IoError { .. } => () }
+        let p1 = std.path.join(td.path(), "one.blood")
+        let p2 = std.path.join(td.path(), "two.blood")
+        moss.write_file_text(p1, "fn one() { 1 }\n")?
+        moss.write_file_text(p2, "fn two() { 2 }\n")?
+
+        let app = moss.App.new(moss.default_config(), moss.theme_moss_dark(), td.path())
+        app.open_file_at(p1, 0u64, 0u64)
+        app.open_file_at(p2, 0u64, 0u64)
+        assert app.editor_split_tree.leaf_count() == 1u64
+        let pane1 = app.active_pane_id
+
+        // :vs creates a column split and focuses the new pane with active buffer as initial tab.
+        let _ = app.apply_action(.SplitV)
+        assert app.editor_split_tree.leaf_count() == 2u64
+        let pane2 = app.active_pane_id
+        assert pane2 != pane1
+
+        // FocusPane moves left/right across the column split.
+        let _ = app.apply_action(.FocusPane("left"))
+        assert app.active_pane_id == pane1
+        let _ = app.apply_action(.FocusPane("right"))
+        assert app.active_pane_id == pane2
+
+        // :sp splits pane2 into Rows (3 panes total).
+        let _ = app.apply_action(.SplitH)
+        assert app.editor_split_tree.leaf_count() == 3u64
+        let pane3 = app.active_pane_id
+
+        // CyclePane visits panes deterministically and MaximizePane toggles.
+        let _ = app.apply_action(.CyclePane)
+        assert app.active_pane_id != pane3
+        let _ = app.apply_action(.MaximizePane)
+        assert app.editor_maximized
+        let _ = app.apply_action(.MaximizePane)
+        assert !app.editor_maximized
+
+        // Render split frame headlessly.
+        let dl = moss.render_app_frame(mut app, 1440.0, 900.0)
+        assert dl.quads.len() > 20u64
+        assert dl.text.to_str()?.contains("3 splits")
+
+        // Closing buffer 0 shifts indices in all remaining panes safely.
+        app.switch_buffer(0u64)
+        let _ = app.apply_action(.CloseBuffer)
+        assert app.buffers.len() == 1u64
+        for pi in 0u64..app.editor_panes.len() {
+            assert app.editor_panes[pi].tabs.len() >= 1u64
+            for ti in 0u64..app.editor_panes[pi].tabs.len() {
+                assert app.editor_panes[pi].tabs[ti] < app.buffers.len()
+            }
+        }
+
+        // :q closes split panes before quitting the app.
+        let _ = app.apply_action(.Quit)
+        assert !app.should_quit
+        assert app.editor_split_tree.leaf_count() == 2u64
+        let _ = app.apply_action(.ClosePane)
+        assert !app.should_quit
+        assert app.editor_split_tree.leaf_count() == 1u64
+        // Last pane ClosePane is a no-op.
+        let _ = app.apply_action(.ClosePane)
+        assert app.editor_split_tree.leaf_count() == 1u64
+        // Final :q on single clean pane quits.
+        let _ = app.apply_action(.Quit)
+        assert app.should_quit
+    }
+}
+
+test "phase 4 terminal tabs, recursive splits, cascading close, and run tasks menu" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("moss_term_")?
+        defer td.close() catch { std.sys.IoError { .. } => () }
+        moss.write_file_text(std.path.join(td.path(), "package.blood"), "Package {\n    name: \"demo\"\n}\n")?
+
+        let app = moss.App.new(moss.default_config(), moss.theme_moss_dark(), td.path())
+        assert app.term_tabs.len() == 1u64
+        let leaf1 = app.active_term_leaf_id() ?? 0u64
+        assert leaf1 > 0u64
+
+        // Add a second tab and split it both Columns and Rows.
+        let leaf2 = app.new_term_tab(td.path(), "", "logs")
+        assert app.term_tabs.len() == 2u64
+        assert app.active_term_tab == 1u64
+        let leaf3 = app.split_active_term(moss.SplitAxis.Columns, "")
+        assert app.term_tabs[1u64].tree.leaf_count() == 2u64
+        let leaf4 = app.split_active_term(moss.SplitAxis.Rows, "")
+        assert app.term_tabs[1u64].tree.leaf_count() == 3u64
+
+        // Open `+` menu and verify Run Tasks from package.blood are listed.
+        app.open_term_menu()
+        assert app.term_menu_open
+        let saw_tasks_hdr = false
+        let saw_test_task = false
+        for i in 0u64..app.term_menu_items.len() {
+            let it = app.term_menu_items[i]
+            if it.is_header && it.label == "RUN TASKS" { saw_tasks_hdr = true }
+            if it.detail == "blood test" { saw_test_task = true }
+        }
+        assert saw_tasks_hdr && saw_test_task
+
+        // Render multi-tab, multi-split terminal drawer + dropdown headlessly.
+        let dl = moss.render_app_frame(mut app, 1440.0, 900.0)
+        assert dl.text.to_str()?.contains("RUN TASKS")
+        assert dl.text.to_str()?.contains("logs")
+
+        // Cascade close leaves -> tab -> drawer hidden.
+        app.close_term_leaf(leaf4)
+        assert app.term_tabs.len() == 2u64 && app.term_tabs[1u64].tree.leaf_count() == 2u64
+        app.close_term_leaf(leaf3)
+        assert app.term_tabs.len() == 2u64 && app.term_tabs[1u64].tree.leaf_count() == 1u64
+        app.close_term_leaf(leaf2)
+        assert app.term_tabs.len() == 1u64
+        app.close_term_leaf(leaf1)
+        assert app.term_tabs.len() == 0u64
+        assert !app.show_term && !app.term_focused && !app.term_maximized
+    }
+}
+
+test "phase 4 save_as safety, ws_dropdown actions, sidebar keyboard nav, wrap click, and cmd suggestions" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("moss_p4_")?
+        defer td.close() catch { std.sys.IoError { .. } => () }
+        let root = td.path()
+        let src_dir = std.path.join(root, "src")
+        moss.create_dir(src_dir)?
+        let orig = std.path.join(root, "orig.blood")
+        let long_line = "abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789\n"
+        moss.write_file_text(orig, long_line)?
+
+        let app = moss.App.new(moss.default_config(), moss.theme_moss_dark(), root)
+        app.open_file_at(orig, 0u64, 0u64)
+
+        // SaveAs into an invalid path (child of an existing regular file) fails safely
+        // and leaves buf.path, buf.title, buf.lang_hint untouched.
+        let bad_target = std.path.join(orig, "cannot_write.blood")
+        assert !app.save_active_as(bad_target)
+        assert app.buffers[0u64].path == orig
+        assert app.buffers[0u64].title == "orig.blood"
+        assert app.buffers[0u64].lang_hint == "blood"
+        assert app.status_is_err
+
+        // SaveAs to a valid nested path updates path, title, lang_hint, and clears dirty.
+        app.buffers[0u64].dirty = true
+        let good_target = std.path.join(root, "nested/copy.txt")
+        assert app.save_active_as(good_target)
+        assert app.buffers[0u64].path == std.path.normalize(good_target)
+        assert app.buffers[0u64].title == "copy.txt"
+        assert app.buffers[0u64].lang_hint == "plain"
+        assert !app.buffers[0u64].dirty
+
+        // Workspace switcher dropdown includes Open Folder…, New Window, Manage Projects…,
+        // and executing each sets the expected state/flags.
+        app.recent_projects = [src_dir.clone()]
+        app.open_ws_dropdown()
+        assert app.ws_dropdown_open
+        let idx_open: Option<u64> = .None
+        let idx_nw: Option<u64> = .None
+        let idx_mp: Option<u64> = .None
+        for i in 0u64..app.ws_dropdown_items.len() {
+            let id = app.ws_dropdown_items[i].id
+            if id == "action:open_folder" { idx_open = .Some(i) }
+            else if id == "action:new_window" { idx_nw = .Some(i) }
+            else if id == "action:manage_projects" { idx_mp = .Some(i) }
+        }
+        assert idx_open.is_some() && idx_nw.is_some() && idx_mp.is_some()
+        app.execute_ws_dropdown_item(idx_open ?? 0u64)
+        assert app.want_pick_folder
+        app.execute_ws_dropdown_item(idx_nw ?? 0u64)
+        assert app.want_new_window
+        app.execute_ws_dropdown_item(idx_mp ?? 0u64)
+        assert app.picker_active && app.picker_kind == moss.PickerKind.Projects
+        app.close_picker()
+
+        // Sidebar keyboard navigation: Down/Up/Right(expand)/Left(collapse)/Enter(open)/Esc.
+        app.refresh_tree()
+        app.sidebar_focused = true
+        app.sidebar_selected = .Some(0u64)
+        let dir_row = app.tree_rows[0u64]
+        assert dir_row.is_dir && !dir_row.expanded
+        app.handle_sidebar_key(moss.KeyEvent { code: moss.VIM_KEY_RIGHT })
+        assert app.tree_rows[0u64].expanded
+        app.handle_sidebar_key(moss.KeyEvent { code: moss.VIM_KEY_LEFT })
+        assert !app.tree_rows[0u64].expanded
+        app.handle_sidebar_key(moss.KeyEvent { code: moss.VIM_KEY_DOWN })
+        assert app.sidebar_selected == .Some(1u64)
+        app.handle_sidebar_key(moss.KeyEvent { code: moss.VIM_KEY_UP })
+        assert app.sidebar_selected == .Some(0u64)
+        app.handle_sidebar_key(moss.KeyEvent { code: moss.VIM_KEY_ESCAPE })
+        assert !app.sidebar_focused
+
+        // Soft-wrap click hit-testing lands on continuation segment of line 0.
+        app.cfg.wrap = true
+        app.win_w = 500.0
+        app.win_h = 800.0
+        app.scroll_line = 0u64
+        app.scroll_col = 0u64
+        let m = app.metrics()
+        let layout = moss.compute_layout(m, false, 1u64)
+        assert app.handle_code_click(layout.code_area.x + 20.0, layout.code_area.y + 16.0 + m.line_h * 1.2)
+        assert app.buffers[0u64].cursor.line == 0u64
+        assert app.buffers[0u64].cursor.col > 0u64
+
+        // cmd_suggestions_for includes all new Phase 4 ex commands.
+        let wanted: [str; 6] = ["vs", "sp", "term", "run", "newwin", "open-folder"]
+        for wi in 0u64..6u64 {
+            let sugs = cmd_suggestions_for(wanted[wi])
+            let matched = false
+            for si in 0u64..sugs.len() {
+                if sugs[si].label == wanted[wi] { matched = true; break }
+            }
+            assert matched
+        }
+    }
+}
