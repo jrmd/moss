@@ -1616,3 +1616,248 @@ test "selection ending right before inlay hint excludes hint pill width and comm
     assert box_r.y == 120.0 + m.line_h + 4.0
     assert moss.hit_completion_row_in(pane_code, m.win_w, m.win_h, m, box_r.x + 20.0, box_r.y + 16.0, 760.0, 120.0, cov) == .Some(0u64)
 }
+
+test "phase 5: 3-tab sidebar header hit_sidebar_tab_3 covers Files, Todos, and Changes" {
+    let m = moss.LayoutMetrics { win_w: 1440.0, win_h: 900.0, show_sidebar: true, show_term: false }
+    let layout = moss.compute_layout(m, false, 40u64)
+    let sb = layout.sidebar
+    let tab_ws: [f32; 2] = [26.0, 33.0]
+    let changes_w: f32 = 46.0
+
+    let scene = moss.RenderScene {
+        sidebar_tab: 2u64
+        sidebar_tab_widths: tab_ws
+        sidebar_changes_tab_w: changes_w
+        todo_total: 4u64
+        git_changes_count: 3u64
+        git_view: moss.GitSidebarView { is_repo: false }
+    }
+    let dl = moss.build_frame(layout, m, sample_theme(), scene, 16u32, 0u32)
+    let raw = dl.text.to_str()?
+    assert raw.contains("Files")
+    assert raw.contains("Todos")
+    assert raw.contains("Changes")
+    assert raw.contains("Not a git repository")
+
+    let fx: f32 = -1.0
+    let tx: f32 = -1.0
+    let cx: f32 = -1.0
+    for i in 0u64..dl.runs.len() {
+        let r = dl.runs[i]
+        let txt = raw[r.byte_off.to_u64()..(r.byte_off + r.byte_len).to_u64()]
+        let arr = std.simd.f32x4.to_array(run_rect_val(r))
+        if arr[1u64] >= sb.y && arr[1u64] < sb.y + 32.0 {
+            if txt == "Files" { fx = arr[0u64] + 8.0 }
+            if txt == "Todos" { tx = arr[0u64] + 8.0 }
+            if txt == "Changes" { cx = arr[0u64] + 8.0 }
+        }
+    }
+    assert fx > 0.0 && tx > fx && cx > tx
+    assert moss.hit_sidebar_tab_3(layout, fx, sb.y + 16.0, tab_ws, changes_w, 4u64, 3u64) == .Some(0u64)
+    assert moss.hit_sidebar_tab_3(layout, tx, sb.y + 16.0, tab_ws, changes_w, 4u64, 3u64) == .Some(1u64)
+    assert moss.hit_sidebar_tab_3(layout, cx, sb.y + 16.0, tab_ws, changes_w, 4u64, 3u64) == .Some(2u64)
+    assert moss.hit_sidebar_tab_3(layout, sb.right() - 2.0, sb.y + 16.0, tab_ws, changes_w, 4u64, 3u64) == .None
+    assert moss.hit_sidebar_tab_3(layout, cx, sb.y + 40.0, tab_ws, changes_w, 4u64, 3u64) == .None
+}
+
+test "phase 5: git changes sidebar renders staged/unstaged, commit dock, and hit-tests rows & buttons" {
+    let m = moss.LayoutMetrics { win_w: 1440.0, win_h: 900.0, show_sidebar: true, show_term: false }
+    let layout = moss.compute_layout(m, false, 40u64)
+    let sb = layout.sidebar
+
+    let gv = moss.GitSidebarView {
+        is_repo: true
+        branch: "main"
+        ahead: 2u64
+        staged: [
+            moss.GitChangeEntry { path: "/repo/src/app.blood", rel_path: "src/app.blood", status: .Modified, staged: true },
+        ]
+        unstaged: [
+            moss.GitChangeEntry { path: "/repo/src/render.blood", rel_path: "src/render.blood", status: .Modified, staged: false },
+            moss.GitChangeEntry { path: "/repo/src/git.blood", rel_path: "src/git.blood", status: .Added, staged: false },
+        ]
+        commit_msg: "Add phase 5 UI"
+        commit_focused: true
+        hover_row: .Some(1u64)
+    }
+
+    // Commit dock rects must sit inside sidebar with zero overlap.
+    let dock = moss.git_dock_rect(layout)
+    let inp = moss.git_commit_input_rect(layout)
+    let br = moss.git_branch_btn_rect(layout)
+    let com = moss.git_commit_btn_rect(layout)
+    let pull = moss.git_pull_btn_rect(layout)
+    let push = moss.git_push_btn_rect(layout)
+    assert dock.h == moss.GIT_DOCK_H
+    assert dock.bottom() == sb.bottom()
+    assert inp.y >= dock.y && inp.bottom() <= br.y
+    assert br.right() <= com.x
+    assert com.right() <= pull.x
+    assert pull.right() <= push.x
+    assert push.right() <= dock.right()
+
+    // Hit-test staged row (y = sb.y + 32 + 6 + 24 + 12 = sb.y + 74).
+    let staged_y = sb.y + 32.0 + 6.0 + 24.0 + 12.0
+    assert moss.hit_git_row(layout, gv, sb.x + 40.0, staged_y) == .Some((true, 0u64, "open"))
+    assert moss.hit_git_row(layout, gv, sb.right() - 35.0, staged_y) == .Some((true, 0u64, "unstage"))
+
+    // Hit-test unstaged row 0 (y = staged_row_bot + (24 + 6) + 12 = sb.y + 32 + 6 + 24 + 24 + 30 + 12).
+    let unstaged0_y = sb.y + 32.0 + 6.0 + 24.0 + moss.GIT_ROW_H + 30.0 + 12.0
+    assert moss.hit_git_row(layout, gv, sb.x + 40.0, unstaged0_y) == .Some((false, 0u64, "open"))
+    assert moss.hit_git_row(layout, gv, sb.right() - 35.0, unstaged0_y) == .Some((false, 0u64, "stage"))
+    assert moss.hit_git_row(layout, gv, sb.right() - 55.0, unstaged0_y) == .Some((false, 0u64, "discard"))
+
+    // Hit-test unstaged row 1.
+    let unstaged1_y = unstaged0_y + moss.GIT_ROW_H
+    assert moss.hit_git_row(layout, gv, sb.x + 40.0, unstaged1_y) == .Some((false, 1u64, "open"))
+
+    // Section headers and dock area must return None.
+    assert moss.hit_git_row(layout, gv, sb.x + 40.0, sb.y + 32.0 + 6.0 + 10.0) == .None
+    assert moss.hit_git_row(layout, gv, sb.x + 40.0, dock.y + 20.0) == .None
+
+    // Render and verify labels + branch dropdown overlay.
+    let scene = moss.RenderScene {
+        sidebar_tab: 2u64
+        git_changes_count: 3u64
+        git_view: gv
+        branch_dropdown: .Some(moss.DropdownView {
+            anchor_x: br.x
+            anchor_y: br.bottom() + 4.0
+            anchor_top_y: br.y
+            width: 210.0
+            items: [
+                moss.DropdownItemView { label: "BRANCHES", is_header: true },
+                moss.DropdownItemView { id: "main", label: "main", active: true },
+                moss.DropdownItemView { id: "feat/git", label: "feat/git" },
+            ]
+        })
+    }
+    let dl = moss.build_frame(layout, m, sample_theme(), scene, 16u32, 0u32)
+    let raw = dl.text.to_str()?
+    assert raw.contains("STAGED")
+    assert raw.contains("UNSTAGED")
+    assert raw.contains("app.blood")
+    assert raw.contains("render.blood")
+    assert raw.contains("git.blood")
+    assert raw.contains("Add phase 5 UI")
+    assert raw.contains("Commit")
+    assert raw.contains("BRANCHES")
+    assert raw.contains("feat/git")
+
+    // Empty clean repo shows clean hint.
+    let dl_clean = moss.build_frame(layout, m, sample_theme(), moss.RenderScene {
+        sidebar_tab: 2u64
+        git_view: moss.GitSidebarView { is_repo: true, branch: "main" }
+    }, 16u32, 0u32)
+    let raw_clean = dl_clean.text.to_str()?
+    assert raw_clean.contains("Working tree clean")
+    assert raw_clean.contains("Commit message…")
+}
+
+test "phase 5: inline diff gutter bars emit inside gutter strip and hit_diff_gutter_line matches" {
+    let m = moss.LayoutMetrics { win_w: 1440.0, win_h: 900.0, cell_w: 8.0, line_h: 24.0, show_sidebar: true, show_term: false }
+    let layout = moss.compute_layout(m, false, 100u64)
+    let theme = sample_theme()
+
+    let scene = moss.RenderScene {
+        code_lines: [
+            moss.CodeLineView { line_num: 0u64, text: "added line", git_mark: .Some(.Added) },
+            moss.CodeLineView { line_num: 1u64, text: "modified line", git_mark: .Some(.Modified) },
+            moss.CodeLineView { line_num: 2u64, text: "after deletion", git_mark: .Some(.Deleted) },
+        ]
+        line_count: 100u64
+    }
+    let dl = moss.build_frame(layout, m, theme, scene, 16u32, 0u32)
+    let add_fill = expected_quad_fill(theme.git_add)
+    let mod_fill = expected_quad_fill(theme.git_change)
+    let del_fill = expected_quad_fill(theme.git_delete)
+    let saw_add = false
+    let saw_mod = false
+    let saw_del = false
+    for qi in 0u64..dl.quads.len() {
+        let q = dl.quads[qi]
+        let arr = std.simd.f32x4.to_array(q.rect)
+        let f = std.simd.f16x4.to_array(q.fill)
+        if arr[0u64] >= layout.gutter.x + 2.0 && arr[0u64] <= layout.gutter.x + 10.0 && arr[1u64] >= layout.code_area.y {
+            if fill_eq(f, add_fill) && arr[2u64] == 2.0 && arr[3u64] == m.line_h { saw_add = true }
+            if fill_eq(f, mod_fill) && arr[2u64] == 2.0 && arr[3u64] == m.line_h { saw_mod = true }
+            if fill_eq(f, del_fill) && arr[2u64] == 6.0 && arr[3u64] == 2.0 { saw_del = true }
+        }
+    }
+    assert saw_add
+    assert saw_mod
+    assert saw_del
+
+    let y0 = layout.code_area.y + 16.0 + 4.0
+    assert moss.hit_diff_gutter_line(layout.gutter, layout.code_area, m, 5u64, layout.gutter.x + 4.0, y0) == .Some(5u64)
+    assert moss.hit_diff_gutter_line(layout.gutter, layout.code_area, m, 5u64, layout.gutter.x + 4.0, y0 + 2.0 * m.line_h) == .Some(7u64)
+    assert moss.hit_diff_gutter_line(layout.gutter, layout.code_area, m, 5u64, layout.gutter.x + 20.0, y0) == .None
+    assert moss.hit_diff_gutter_line(layout.gutter, layout.code_area, m, 5u64, layout.code_area.x + 10.0, y0) == .None
+}
+
+test "phase 5: hunk_peek_rect clamps, hit_hunk_peek_btn works, and overlay renders" {
+    let m = moss.LayoutMetrics { win_w: 1440.0, win_h: 900.0 }
+    let layout = moss.compute_layout(m, false, 40u64)
+    let hp = moss.HunkPeekView {
+        line: 10u64
+        header: "@@ -10,1 +10,2 @@"
+        removed: ["let old = 1"]
+        added: ["let new_a = 1", "let new_b = 2"]
+        hunk_idx: 1u64
+        hunk_total: 3u64
+        anchor_x: 1300.0
+        anchor_y: 860.0
+    }
+    let r = moss.hunk_peek_rect(m, hp)
+    assert r.right() <= m.win_w - 12.0
+    assert r.bottom() <= m.win_h - 34.0
+
+    // Buttons right-to-left: Close (50), gap 6, Stage (62), gap 6, Revert (60).
+    assert moss.hit_hunk_peek_btn(m, hp, r.right() - 25.0, r.y + 15.0) == .Some("close")
+    assert moss.hit_hunk_peek_btn(m, hp, r.right() - 8.0 - 50.0 - 6.0 - 30.0, r.y + 15.0) == .Some("stage")
+    assert moss.hit_hunk_peek_btn(m, hp, r.right() - 8.0 - 50.0 - 6.0 - 62.0 - 6.0 - 30.0, r.y + 15.0) == .Some("revert")
+    assert moss.hit_hunk_peek_btn(m, hp, r.x + 30.0, r.y + 50.0) == .Some("inside")
+    assert moss.hit_hunk_peek_btn(m, hp, r.x - 10.0, r.y + 10.0) == .None
+
+    let dl = moss.build_frame(layout, m, sample_theme(), moss.RenderScene { hunk_peek: .Some(hp) }, 16u32, 0u32)
+    let raw = dl.text.to_str()?
+    assert raw.contains("@@ -10,1 +10,2 @@")
+    assert raw.contains("hunk 2/3")
+    assert raw.contains("Revert")
+    assert raw.contains("Stage")
+    assert raw.contains("Close")
+    assert raw.contains("let old = 1")
+    assert raw.contains("let new_b = 2")
+}
+
+test "phase 5: status_git_rect and hit_status_git match rendered branch pill" {
+    let m = moss.LayoutMetrics { win_w: 1440.0, win_h: 900.0, show_sidebar: true, show_term: false }
+    let layout = moss.compute_layout(m, false, 40u64)
+    let st = moss.StatusView {
+        mode: moss.EditorMode.Normal
+        git_summary: "main · 3 changed"
+    }
+    let gr = moss.status_git_rect(layout, st.clone())
+    assert gr.w > 40.0
+    assert moss.hit_status_git(layout, gr.x + 12.0, gr.y + gr.h * 0.5, st.clone())
+    assert !moss.hit_status_git(layout, gr.x - 10.0, gr.y + gr.h * 0.5, st.clone())
+    assert !moss.hit_status_git(layout, gr.right() + 10.0, gr.y + gr.h * 0.5, st.clone())
+
+    let st_empty = moss.StatusView { git_summary: "" }
+    assert moss.status_git_rect(layout, st_empty.clone()).w == 0.0
+    assert !moss.hit_status_git(layout, gr.x + 12.0, gr.y + gr.h * 0.5, st_empty)
+
+    let dl = moss.build_frame(layout, m, sample_theme(), moss.RenderScene { status: st }, 16u32, 0u32)
+    let raw = dl.text.to_str()?
+    let saw_pill = false
+    for i in 0u64..dl.runs.len() {
+        let r = dl.runs[i]
+        let txt = raw[r.byte_off.to_u64()..(r.byte_off + r.byte_len).to_u64()]
+        let arr = std.simd.f32x4.to_array(run_rect_val(r))
+        if txt == "main · 3 changed" && arr[1u64] >= layout.status_bar.y {
+            assert gr.contains(arr[0u64] + 2.0, arr[1u64] + arr[3u64] * 0.5)
+            saw_pill = true
+        }
+    }
+    assert saw_pill
+}

@@ -229,8 +229,16 @@ priv const PICKER_TAB_FS: f32 = 11.5
 priv const PICKER_TAB_PAD_X: f32 = 10.0
 priv const PICKER_TAB_GAP: f32 = 4.0
 priv const SIDEBAR_TAB_FS: f32 = 11.5
-priv const SIDEBAR_TAB_PAD_X: f32 = 8.0
-priv const SIDEBAR_TAB_GAP: f32 = 4.0
+priv const SIDEBAR_TAB_PAD_X: f32 = 6.0
+priv const SIDEBAR_TAB_GAP: f32 = 2.0
+pub const GIT_DOCK_H: f32 = 114.0
+pub const GIT_ROW_H: f32 = 24.0
+priv const GIT_SEC_H: f32 = 24.0
+priv const GIT_TOP_PAD: f32 = 6.0
+priv const HUNK_PEEK_HDR_H: f32 = 30.0
+priv const HUNK_PEEK_LINE_H: f32 = 20.0
+priv const HUNK_PEEK_MAX_LINES: u64 = 14u64
+priv const HUNK_PEEK_W: f32 = 520.0
 priv const TERM_TAB_FS: f32 = 11.5
 priv const TERM_TAB_PAD_X: f32 = 10.0
 priv const SCOPE_TAB_FS: f32 = 12.0
@@ -908,6 +916,7 @@ pub struct CodeLineView {
     diag_ranges: Vec<(u64, u64, moss.DiagSeverity)> = []
     tag_hits: Vec<moss.CommentTag> = []
     inlay_hints: Vec<moss.InlayHint> = []
+    git_mark: Option<moss.DiffMarkKind> = .None
 }
 
 @derive(Eq, Show)
@@ -1032,6 +1041,11 @@ pub struct RenderScene {
     tree_title: str = "FILES"
     sidebar_tab: u64 = 0u64
     sidebar_tab_widths: [f32; 2] = [0.0, 0.0]
+    sidebar_changes_tab_w: f32 = 0.0
+    git_view: moss.GitSidebarView = moss.GitSidebarView {}
+    git_changes_count: u64 = 0u64
+    hunk_peek: Option<moss.HunkPeekView> = .None
+    branch_dropdown: Option<moss.DropdownView> = .None
     todo_filter: u64 = 0u64
     todo_total: u64 = 0u64
     todo_counts: [u64; 4] = [0u64, 0u64, 0u64, 0u64]
@@ -1098,24 +1112,41 @@ pub struct RenderScene {
 // Mode Pill & Helpers
 // ============================================================================
 
-pub fn mode_pill(theme: moss.Theme, mode: moss.EditorMode) -> (str, u32) {
+priv fn mode_pill_label(mode: moss.EditorMode) -> str {
     match mode {
-        .Normal => ("NORMAL", theme.accent)
-        .Insert => ("INSERT", theme.git_add)
-        .Visual => ("VISUAL", theme.syn_keyword)
-        .VisualLine => ("V-LINE", theme.syn_keyword)
-        .VisualBlock => ("V-BLOCK", theme.syn_keyword)
-        .Command => ("CMD", theme.syn_string)
-        .SearchFwd => ("SEARCH", theme.syn_number)
-        .SearchBwd => ("SEARCH", theme.syn_number)
-        .OperatorPending => ("OP", theme.syn_function)
-        .SurroundAdd => ("SURROUND+", theme.accent)
-        .SurroundDelete => ("SURROUND-", theme.diag_error)
-        .SurroundReplace => ("SURROUND~", theme.syn_number)
-        .SurroundFind => ("SURROUND?", theme.accent)
-        .ReplaceChar => ("REPLACE", theme.diag_warning)
-        .Terminal => ("TERMINAL", theme.syn_keyword_effect)
+        .Normal => "NORMAL"
+        .Insert => "INSERT"
+        .Visual => "VISUAL"
+        .VisualLine => "V-LINE"
+        .VisualBlock => "V-BLOCK"
+        .Command => "CMD"
+        .SearchFwd => "SEARCH"
+        .SearchBwd => "SEARCH"
+        .OperatorPending => "OP"
+        .SurroundAdd => "SURROUND+"
+        .SurroundDelete => "SURROUND-"
+        .SurroundReplace => "SURROUND~"
+        .SurroundFind => "SURROUND?"
+        .ReplaceChar => "REPLACE"
+        .Terminal => "TERMINAL"
     }
+}
+
+pub fn mode_pill(theme: moss.Theme, mode: moss.EditorMode) -> (str, u32) {
+    let lbl = mode_pill_label(mode)
+    let col = match mode {
+        .Normal => theme.accent
+        .Insert => theme.git_add
+        .Visual | .VisualLine | .VisualBlock => theme.syn_keyword
+        .Command => theme.syn_string
+        .SearchFwd | .SearchBwd | .SurroundReplace => theme.syn_number
+        .OperatorPending => theme.syn_function
+        .SurroundAdd | .SurroundFind => theme.accent
+        .SurroundDelete => theme.diag_error
+        .ReplaceChar => theme.diag_warning
+        .Terminal => theme.syn_keyword_effect
+    }
+    (lbl, col)
 }
 
 /// Conservative proportional width fallback for SF Pro / Helvetica Neue (used when CoreText widths aren't supplied).
@@ -1155,7 +1186,24 @@ priv fn picker_tab_span(ov: moss.OverlayView, idx: u64) -> (f32, f32) {
     (text_w, text_w + PICKER_TAB_PAD_X * 2.0)
 }
 
-priv fn sidebar_tab_rects(sb: moss.Rect, tab_widths: [f32; 2], todo_total: u64) -> (moss.Rect, f32, moss.Rect, f32, f32) {
+priv struct SidebarTabs3 {
+    files_r: moss.Rect
+    files_tw: f32
+    todos_r: moss.Rect
+    todos_tw: f32
+    todo_cnt_w: f32
+    changes_r: moss.Rect
+    changes_tw: f32
+    git_cnt_w: f32
+}
+
+priv fn sidebar_tab_rects_3(
+    sb: moss.Rect,
+    tab_widths: [f32; 2],
+    changes_w: f32,
+    todo_total: u64,
+    git_changes_count: u64,
+) -> moss.SidebarTabs3 {
     let tab_y = sb.y + 6.0
     let tab_h = max_f32(SIDEBAR_HDR_H - 6.0, 18.0)
     let files_tw = tab_text_w(tab_widths[0u64], "Files", SIDEBAR_TAB_FS)
@@ -1164,11 +1212,33 @@ priv fn sidebar_tab_rects(sb: moss.Rect, tab_widths: [f32; 2], todo_total: u64) 
     let files_r = moss.Rect.new(f_x, tab_y, f_w, tab_h)
 
     let todos_tw = tab_text_w(tab_widths[1u64], "Todos", SIDEBAR_TAB_FS)
-    let cnt_w = if todo_total > 0u64 { 5.0 + u64_to_str(todo_total).len().to_f32() * 6.3 } else { 0.0 }
-    let t_w = todos_tw + cnt_w + SIDEBAR_TAB_PAD_X * 2.0
+    let changes_tw = tab_text_w(changes_w, "Changes", SIDEBAR_TAB_FS)
+    let t_cnt_w = if todo_total > 0u64 { 4.0 + u64_to_str(todo_total).len().to_f32() * 5.8 } else { 0.0 }
+    let c_cnt_w = if git_changes_count > 0u64 { 4.0 + u64_to_str(git_changes_count).len().to_f32() * 5.8 } else { 0.0 }
+
+    let total_with_both = 6.0 + f_w + SIDEBAR_TAB_GAP + (todos_tw + t_cnt_w + SIDEBAR_TAB_PAD_X * 2.0) + SIDEBAR_TAB_GAP + (changes_tw + c_cnt_w + SIDEBAR_TAB_PAD_X * 2.0)
+    if total_with_both > sb.w - 6.0 {
+        t_cnt_w = 0.0
+    }
+
+    let t_w = todos_tw + t_cnt_w + SIDEBAR_TAB_PAD_X * 2.0
     let t_x = f_x + f_w + SIDEBAR_TAB_GAP
     let todos_r = moss.Rect.new(t_x, tab_y, t_w, tab_h)
-    (files_r, files_tw, todos_r, todos_tw, cnt_w)
+
+    let c_w = changes_tw + c_cnt_w + SIDEBAR_TAB_PAD_X * 2.0
+    let c_x = t_x + t_w + SIDEBAR_TAB_GAP
+    let changes_r = moss.Rect.new(c_x, tab_y, c_w, tab_h)
+
+    moss.SidebarTabs3 {
+        files_r
+        files_tw
+        todos_r
+        todos_tw
+        todo_cnt_w: t_cnt_w
+        changes_r
+        changes_tw
+        git_cnt_w: c_cnt_w
+    }
 }
 
 priv fn settings_scope_rects(col: moss.Rect, scope_widths: [f32; 2]) -> (moss.Rect, f32, moss.Rect, f32) {
@@ -1302,11 +1372,11 @@ priv fn compute_tab_w_ex(tab_bar: moss.Rect, tab_count: u64, sidebar_w: f32) -> 
 }
 
 priv fn sidebar_new_file_rect(sb: moss.Rect) -> moss.Rect {
-    moss.Rect.new(sb.right() - 30.0, sb.y + 5.0, 22.0, 22.0)
+    moss.Rect.new(sb.right() - 28.0, sb.y + 5.0, 22.0, 22.0)
 }
 
 priv fn sidebar_add_folder_rect(sb: moss.Rect) -> moss.Rect {
-    moss.Rect.new(sb.right() - 56.0, sb.y + 5.0, 22.0, 22.0)
+    moss.Rect.new(sb.right() - 52.0, sb.y + 5.0, 22.0, 22.0)
 }
 
 priv fn term_btn_rect(hdr: moss.Rect, slot_from_right: u64) -> moss.Rect {
@@ -1655,17 +1725,251 @@ pub fn hit_sidebar_new_file(layout: moss.EditorLayout, x: f32, y: f32) -> bool {
     layout.sidebar.w > 0.0 && sidebar_new_file_rect(layout.sidebar).contains(x, y)
 }
 
+pub fn hit_sidebar_tab_3(
+    layout: moss.EditorLayout,
+    x: f32,
+    y: f32,
+    tab_widths: [f32; 2],
+    changes_w: f32,
+    todo_total: u64,
+    git_count: u64,
+) -> Option<u64> {
+    let sb = layout.sidebar
+    if sb.w <= 0.0 || y < sb.y || y >= sb.y + SIDEBAR_HDR_H { return .None }
+    let tr = sidebar_tab_rects_3(sb, tab_widths, changes_w, todo_total, git_count)
+    if x >= tr.files_r.x && x < tr.files_r.right() { return .Some(0u64) }
+    if x >= tr.todos_r.x && x < tr.todos_r.right() { return .Some(1u64) }
+    if x >= tr.changes_r.x && x < tr.changes_r.right() { return .Some(2u64) }
+    .None
+}
+
 pub fn hit_sidebar_tab_for(layout: moss.EditorLayout, x: f32, y: f32, tab_widths: [f32; 2], todo_total: u64) -> Option<u64> {
     let sb = layout.sidebar
     if sb.w <= 0.0 || y < sb.y || y >= sb.y + SIDEBAR_HDR_H { return .None }
-    let (files_r, _, todos_r, _, _) = sidebar_tab_rects(sb, tab_widths, todo_total)
-    if x >= files_r.x && x < files_r.right() { return .Some(0u64) }
-    if x >= todos_r.x && x < todos_r.right() { return .Some(1u64) }
+    let tr = sidebar_tab_rects_3(sb, tab_widths, 0.0, todo_total, 0u64)
+    if x >= tr.files_r.x && x < tr.files_r.right() { return .Some(0u64) }
+    if x >= tr.todos_r.x && x < tr.todos_r.right() { return .Some(1u64) }
     .None
 }
 
 pub fn hit_sidebar_tab(layout: moss.EditorLayout, x: f32, y: f32) -> Option<u64> {
     moss.hit_sidebar_tab_for(layout, x, y, [0.0, 0.0], 0u64)
+}
+
+// ============================================================================
+// Git Changes Sidebar & Commit Dock Geometry / Hit-Testing
+// ============================================================================
+
+/// Anchored bottom Commit Dock rect inside the Git Changes sidebar.
+pub fn git_dock_rect(layout: moss.EditorLayout) -> moss.Rect {
+    let sb = layout.sidebar
+    if sb.w <= 0.0 || sb.h <= SIDEBAR_HDR_H + 16.0 { return moss.Rect.zero() }
+    let dh = min_f32(moss.GIT_DOCK_H, max_f32(sb.h - SIDEBAR_HDR_H, 0.0))
+    moss.Rect.new(sb.x, sb.bottom() - dh, max_f32(sb.w - 1.0, 0.0), dh)
+}
+
+/// Commit message input box inside the Git Commit Dock.
+pub fn git_commit_input_rect(layout: moss.EditorLayout) -> moss.Rect {
+    let dock = moss.git_dock_rect(layout)
+    if dock.w <= 24.0 || dock.h < 60.0 { return moss.Rect.zero() }
+    moss.Rect.new(dock.x + 10.0, dock.y + 10.0, max_f32(dock.w - 20.0, 0.0), 60.0)
+}
+
+/// Push button (`arrow.up` + optional ahead count) inside the Git Commit Dock.
+pub fn git_push_btn_rect(layout: moss.EditorLayout) -> moss.Rect {
+    let dock = moss.git_dock_rect(layout)
+    if dock.w <= 80.0 || dock.h < 104.0 { return moss.Rect.zero() }
+    moss.Rect.new(dock.right() - 10.0 - 28.0, dock.y + 78.0, 28.0, 26.0)
+}
+
+/// Pull button (`arrow.down`) inside the Git Commit Dock.
+pub fn git_pull_btn_rect(layout: moss.EditorLayout) -> moss.Rect {
+    let push_r = moss.git_push_btn_rect(layout)
+    if push_r.w <= 0.0 { return moss.Rect.zero() }
+    moss.Rect.new(push_r.x - 2.0 - 22.0, push_r.y, 22.0, push_r.h)
+}
+
+/// Primary quiet `Commit` button inside the Git Commit Dock.
+pub fn git_commit_btn_rect(layout: moss.EditorLayout) -> moss.Rect {
+    let pull_r = moss.git_pull_btn_rect(layout)
+    if pull_r.w <= 0.0 { return moss.Rect.zero() }
+    moss.Rect.new(pull_r.x - 6.0 - 56.0, pull_r.y, 56.0, pull_r.h)
+}
+
+/// Branch switcher pill button inside the Git Commit Dock.
+pub fn git_branch_btn_rect(layout: moss.EditorLayout) -> moss.Rect {
+    let dock = moss.git_dock_rect(layout)
+    let commit_r = moss.git_commit_btn_rect(layout)
+    if dock.w <= 0.0 || commit_r.w <= 0.0 { return moss.Rect.zero() }
+    let x0 = dock.x + 10.0
+    let w = max_f32(commit_r.x - 6.0 - x0, 0.0)
+    moss.Rect.new(x0, commit_r.y, w, commit_r.h)
+}
+
+priv struct GitSidebarRow {
+    kind: u8 = 0u8   // 0 = section hdr (idx 0=STAGED, 1=UNSTAGED), 1 = staged entry, 2 = unstaged entry
+    idx: u64 = 0u64
+    h: f32 = 24.0
+}
+
+priv fn build_git_sidebar_rows(gv: moss.GitSidebarView) -> Vec<moss.GitSidebarRow> {
+    let rows: Vec<moss.GitSidebarRow> = []
+    if gv.staged.len() > 0u64 {
+        rows.push(moss.GitSidebarRow { kind: 0u8, idx: 0u64, h: GIT_SEC_H })
+        for i in 0u64..gv.staged.len() {
+            rows.push(moss.GitSidebarRow { kind: 1u8, idx: i, h: moss.GIT_ROW_H })
+        }
+    }
+    if gv.unstaged.len() > 0u64 {
+        let hdr_h = if gv.staged.len() > 0u64 { GIT_SEC_H + 6.0 } else { GIT_SEC_H }
+        rows.push(moss.GitSidebarRow { kind: 0u8, idx: 1u64, h: hdr_h })
+        for i in 0u64..gv.unstaged.len() {
+            rows.push(moss.GitSidebarRow { kind: 2u8, idx: i, h: moss.GIT_ROW_H })
+        }
+    }
+    rows
+}
+
+priv fn git_row_action_rects(sb: moss.Rect, ry: f32, is_staged: bool) -> (moss.Rect, moss.Rect, moss.Rect) {
+    // Returns (status_r, primary_btn_r [unstage or stage], discard_btn_r [unstaged only])
+    let status_r = moss.Rect.new(sb.right() - 22.0, ry, 14.0, moss.GIT_ROW_H)
+    let prim_r = moss.Rect.new(sb.right() - 44.0, ry + 3.0, 18.0, moss.GIT_ROW_H - 6.0)
+    let disc_r = if is_staged {
+        moss.Rect.zero()
+    } else {
+        moss.Rect.new(sb.right() - 64.0, ry + 3.0, 18.0, moss.GIT_ROW_H - 6.0)
+    }
+    (status_r, prim_r, disc_r)
+}
+
+/// Hit-tests a click inside the Git Changes sidebar list body.
+/// Returns `Some((is_staged, idx, action))` where `action` is `"open"`, `"stage"`, `"unstage"`, or `"discard"`.
+pub fn hit_git_row(
+    layout: moss.EditorLayout,
+    gv: moss.GitSidebarView,
+    x: f32,
+    y: f32,
+) -> Option<(bool, u64, str)> {
+    if !gv.is_repo { return .None }
+    let sb = layout.sidebar
+    let dock = moss.git_dock_rect(layout)
+    let top_y = sb.y + SIDEBAR_HDR_H
+    let bot_y = if dock.h > 0.0 { dock.y } else { sb.bottom() }
+    if !sb.contains(x, y) || y < top_y || y >= bot_y { return .None }
+    let rows = build_git_sidebar_rows(gv)
+    let cy = top_y + GIT_TOP_PAD - max_f32(gv.scroll_y, 0.0)
+    for i in 0u64..rows.len() {
+        let r = rows[i]
+        if y >= cy && y < cy + r.h {
+            if r.kind == 1u8 {
+                let (_, unstage_r, _) = git_row_action_rects(sb, cy, true)
+                let action = if unstage_r.contains(x, y) { "unstage" } else { "open" }
+                return .Some((true, r.idx, action))
+            }
+            if r.kind == 2u8 {
+                let (_, stage_r, discard_r) = git_row_action_rects(sb, cy, false)
+                let action = if stage_r.contains(x, y) {
+                    "stage"
+                } else if discard_r.contains(x, y) {
+                    "discard"
+                } else {
+                    "open"
+                }
+                return .Some((false, r.idx, action))
+            }
+            return .None
+        }
+        cy += r.h
+    }
+    .None
+}
+
+/// Maximum vertical scroll offset for the Git Changes sidebar list body.
+pub fn git_max_scroll_y(layout: moss.EditorLayout, gv: moss.GitSidebarView) -> f32 {
+    let sb = layout.sidebar
+    let dock = moss.git_dock_rect(layout)
+    let bot_y = if dock.h > 0.0 { dock.y } else { sb.bottom() }
+    let view_h = max_f32(bot_y - (sb.y + SIDEBAR_HDR_H), 0.0)
+    let rows = build_git_sidebar_rows(gv)
+    let content_h: f32 = GIT_TOP_PAD * 2.0
+    for i in 0u64..rows.len() { content_h += rows[i].h }
+    max_f32(content_h - view_h, 0.0)
+}
+
+/// Hit-tests the inline diff gutter strip (`gutter.x..gutter.x + 12.0`). Returns 0-based buffer line index.
+pub fn hit_diff_gutter_line(
+    gutter: moss.Rect,
+    code_area: moss.Rect,
+    m: moss.LayoutMetrics,
+    scroll_line: u64,
+    x: f32,
+    y: f32,
+) -> Option<u64> {
+    if gutter.w <= 0.0 || code_area.h <= 0.0 { return .None }
+    if x < gutter.x || x >= gutter.x + 12.0 || y < code_area.y || y >= code_area.bottom() {
+        return .None
+    }
+    let lh = max_f32(m.line_h, 12.0)
+    let ry = y - (code_area.y + CODE_PAD_Y)
+    if ry < 0.0 { return .None }
+    .Some(scroll_line + (ry / lh).to_u64())
+}
+
+/// Computes the window-clamped rect for the floating hunk peek popover card.
+pub fn hunk_peek_rect(m: moss.LayoutMetrics, hp: moss.HunkPeekView) -> moss.Rect {
+    let w = min_f32(HUNK_PEEK_W, max_f32(m.win_w - 24.0, 220.0))
+    let total_lines = hp.removed.len() + hp.added.len()
+    let shown_lines = if total_lines == 0u64 {
+        1u64
+    } else if total_lines > HUNK_PEEK_MAX_LINES {
+        HUNK_PEEK_MAX_LINES
+    } else {
+        total_lines
+    }
+    let h = HUNK_PEEK_HDR_H + 8.0 + shown_lines.to_f32() * HUNK_PEEK_LINE_H
+    let x = clamp_f32(hp.anchor_x, 12.0, max_f32(m.win_w - w - 12.0, 12.0))
+    let y = clamp_f32(hp.anchor_y, 12.0, max_f32(m.win_h - h - 34.0, 12.0))
+    moss.Rect.new(x, y, w, h)
+}
+
+priv fn hunk_peek_btn_rects(box_r: moss.Rect) -> (moss.Rect, moss.Rect, moss.Rect) {
+    let by = box_r.y + 4.0
+    let bh = max_f32(HUNK_PEEK_HDR_H - 8.0, 16.0)
+    let close_r = moss.Rect.new(box_r.right() - 8.0 - 50.0, by, 50.0, bh)
+    let stage_r = moss.Rect.new(close_r.x - 6.0 - 62.0, by, 62.0, bh)
+    let revert_r = moss.Rect.new(stage_r.x - 6.0 - 60.0, by, 60.0, bh)
+    (revert_r, stage_r, close_r)
+}
+
+/// Hit-tests the floating hunk peek popover. Returns `"revert"`, `"stage"`, `"close"`, `"inside"`, or `.None`.
+pub fn hit_hunk_peek_btn(m: moss.LayoutMetrics, hp: moss.HunkPeekView, x: f32, y: f32) -> Option<str> {
+    let box_r = moss.hunk_peek_rect(m, hp)
+    if !box_r.contains(x, y) { return .None }
+    let (revert_r, stage_r, close_r) = hunk_peek_btn_rects(box_r)
+    if revert_r.contains(x, y) { return .Some("revert") }
+    if stage_r.contains(x, y) { return .Some("stage") }
+    if close_r.contains(x, y) { return .Some("close") }
+    .Some("inside")
+}
+
+/// Returns the clickable rect of the status-bar Git branch pill.
+pub fn status_git_rect(layout: moss.EditorLayout, st: moss.StatusView) -> moss.Rect {
+    let sb = layout.status_bar
+    if sb.w <= 0.0 || sb.h <= 0.0 || st.git_summary.len() == 0u64 {
+        return moss.Rect.zero()
+    }
+    let is_std_edit = !st.vim_mode && st.mode != moss.EditorMode.Terminal && st.mode != moss.EditorMode.Command && st.mode != moss.EditorMode.SearchFwd && st.mode != moss.EditorMode.SearchBwd
+    let mode_label = if is_std_edit { "EDIT" } else { mode_pill_label(st.mode) }
+    let mode_w = mode_label.len().to_f32() * 6.8 + 4.0
+    let gx = sb.x + 12.0 + mode_w + 14.0
+    let gw = 14.0 + est_ui_text_w(st.git_summary, 10.5) + 12.0
+    if gx + gw > sb.right() - 120.0 { return moss.Rect.zero() }
+    moss.Rect.new(gx - 4.0, sb.y + 2.0, gw + 4.0, max_f32(sb.h - 4.0, 1.0))
+}
+
+/// Hit-tests the clickable Git branch pill in the status bar.
+pub fn hit_status_git(layout: moss.EditorLayout, x: f32, y: f32, st: moss.StatusView) -> bool {
+    moss.status_git_rect(layout, st).contains(x, y)
 }
 
 pub fn hit_todo_filter(layout: moss.EditorLayout, x: f32, y: f32) -> Option<u64> {
@@ -2762,6 +3066,214 @@ priv fn draw_todo_sidebar_body(
     dl.text_run(moss.Rect.new(cmd_r.x + 6.0, cmd_r.y, cmd_r.w - 6.0, cmd_r.h), sb, "⌘K", 10.5, code_face, theme.fg_muted)
 }
 
+priv fn git_split_rel_path(rel: str) -> (str, str) {
+    let n = rel.len()
+    let last_slash: Option<u64> = .None
+    for i in 0u64..n {
+        if rel.byte(i) == 47u8 {
+            last_slash = .Some(i)
+        }
+    }
+    if last_slash is .Some(pos) {
+        (moss.safe_slice(rel, 0u64, pos + 1u64), moss.safe_slice(rel, pos + 1u64, n))
+    } else {
+        ("", rel.clone())
+    }
+}
+
+priv fn git_status_color(theme: moss.Theme, st: moss.GitFileStatus) -> u32 {
+    match st {
+        .Added => theme.git_add
+        .Modified => theme.git_change
+        .Deleted | .Conflicted => theme.diag_error
+        .Renamed => theme.accent
+        .Untracked | .Unknown => theme.fg_muted
+    }
+}
+
+priv fn draw_git_sidebar_body(
+    mut dl: moss.DrawList,
+    layout: moss.EditorLayout,
+    sb: moss.Rect,
+    m: moss.LayoutMetrics,
+    theme: moss.Theme,
+    px: moss.PaletteExt,
+    gv: moss.GitSidebarView,
+    code_face: u32,
+) {
+    let top_y = sb.y + SIDEBAR_HDR_H
+    if !gv.is_repo {
+        let body_h = max_f32(sb.bottom() - top_y, 0.0)
+        let msg = "Not a git repository"
+        let mw = est_ui_text_w(msg, 11.5) + 8.0
+        let mx = sb.x + max_f32((sb.w - mw) * 0.5, 10.0)
+        let my = top_y + max_f32(min_f32(body_h * 0.35, 120.0), 18.0)
+        dl.text_run(moss.Rect.new(mx, my, min_f32(mw, max_f32(sb.w - 20.0, 0.0)), 22.0), sb, msg, 11.5, moss.FACE_UI_REGULAR, theme.fg_gutter)
+        return
+    }
+
+    let dock = moss.git_dock_rect(layout)
+    let bot_y = if dock.h > 0.0 { dock.y } else { sb.bottom() }
+    let body_clip = moss.Rect.new(sb.x, top_y, max_f32(sb.w - 1.0, 0.0), max_f32(bot_y - top_y, 0.0))
+
+    let rows = build_git_sidebar_rows(gv)
+    if rows.len() == 0u64 {
+        dl.text_run(
+            moss.Rect.new(sb.x + 14.0, top_y + 18.0, max_f32(sb.w - 28.0, 0.0), 22.0),
+            body_clip,
+            "Working tree clean",
+            11.5,
+            moss.FACE_UI_REGULAR,
+            theme.fg_gutter,
+        )
+    } else {
+        let staged_len = gv.staged.len()
+        let cy = top_y + GIT_TOP_PAD - max_f32(gv.scroll_y, 0.0)
+        for i in 0u64..rows.len() {
+            let r = rows[i]
+            if cy + r.h < body_clip.y { cy += r.h; continue }
+            if cy > body_clip.bottom() { break }
+
+            if r.kind == 0u8 {
+                let is_unstaged = r.idx == 1u64
+                let hy = if is_unstaged && staged_len > 0u64 { cy + 6.0 } else { cy }
+                let title = if is_unstaged { "UNSTAGED" } else { "STAGED" }
+                let cnt = if is_unstaged { gv.unstaged.len() } else { staged_len }
+                dl.text_run(moss.Rect.new(sb.x + 12.0, hy, 120.0, GIT_SEC_H), body_clip, title, 9.5, moss.FACE_UI_BOLD, theme.fg_gutter)
+                let cs = u64_to_str(cnt)
+                let cw = cs.len().to_f32() * 6.5 + 4.0
+                dl.text_run(moss.Rect.new(sb.right() - 12.0 - cw, hy, cw, GIT_SEC_H), body_clip, cs, 10.0, code_face, theme.fg_gutter)
+            } else {
+                let is_staged = r.kind == 1u8
+                let flat_idx = if is_staged { r.idx } else { staged_len + r.idx }
+                let hovered = gv.hover_row == .Some(flat_idx)
+                let entry = if is_staged { gv.staged[r.idx] } else { gv.unstaged[r.idx] }
+                if hovered {
+                    dl.rect(moss.Rect.new(sb.x, cy, max_f32(sb.w - 1.0, 0.0), r.h), theme.bg_cursor_line, body_clip)
+                }
+
+                let (status_r, prim_r, disc_r) = git_row_action_rects(sb, cy, is_staged)
+                let text_right = if hovered {
+                    if is_staged { prim_r.x - 4.0 } else { disc_r.x - 4.0 }
+                } else {
+                    status_r.x - 4.0
+                }
+                let text_clip = intersect_rect(moss.Rect.new(sb.x + 12.0, cy, max_f32(text_right - (sb.x + 12.0), 0.0), r.h), body_clip)
+                let (dir_part, base_part) = git_split_rel_path(entry.rel_path)
+                let lx = sb.x + 12.0
+                let fs: f32 = 10.8
+                let approx_cw = fs * 0.61
+                if dir_part.len() > 0u64 {
+                    let dw = dir_part.len().to_f32() * approx_cw
+                    dl.text_run(moss.Rect.new(lx, cy, dw + 2.0, r.h), text_clip, dir_part, fs, code_face, theme.fg_gutter)
+                    lx += dw
+                }
+                dl.text_run(
+                    moss.Rect.new(lx, cy, max_f32(text_right - lx, 0.0), r.h),
+                    text_clip,
+                    base_part,
+                    fs,
+                    code_face,
+                    if hovered { theme.fg } else { theme.fg_muted },
+                )
+
+                if hovered {
+                    if is_staged {
+                        dl.icon(moss.Rect.new(prim_r.x + 4.0, prim_r.y + 4.0, 10.0, 10.0), body_clip, "minus", 9.5, 2u8, theme.fg_muted, false)
+                    } else {
+                        dl.icon(moss.Rect.new(disc_r.x + 3.0, disc_r.y + 3.0, 12.0, 12.0), body_clip, "arrow.uturn.backward", 9.5, 1u8, theme.fg_muted, false)
+                        dl.icon(moss.Rect.new(prim_r.x + 4.0, prim_r.y + 4.0, 10.0, 10.0), body_clip, "plus", 9.5, 2u8, theme.fg_muted, false)
+                    }
+                }
+
+                let letter = moss.git_status_letter(entry.status)
+                let scol = git_status_color(theme, entry.status)
+                dl.text_run(moss.Rect.new(status_r.x + 2.0, status_r.y, status_r.w, status_r.h), body_clip, letter, 10.0, moss.FACE_UI_BOLD, scol)
+            }
+            cy += r.h
+        }
+    }
+
+    // Anchored bottom Commit Dock
+    if dock.h <= 0.0 { return }
+    dl.rect(dock, theme.bg_sidebar, dock)
+    dl.rect(moss.Rect.new(dock.x, dock.y, dock.w, 1.0), theme.border, dock)
+
+    let inp_r = moss.git_commit_input_rect(layout)
+    if inp_r.w > 0.0 {
+        let inp_bg = if theme.is_light { theme.bg } else { theme.bg_dark }
+        let inp_bd = if gv.commit_focused { theme.accent } else { px.border_strong }
+        dl.quad(inp_r, inp_bg, inp_bd, 1.0, 6.0, dock)
+        let pad_x: f32 = 8.0
+        let pad_y: f32 = 6.0
+        let inner = moss.Rect.new(inp_r.x + pad_x, inp_r.y + pad_y, max_f32(inp_r.w - pad_x * 2.0, 0.0), max_f32(inp_r.h - pad_y * 2.0, 0.0))
+        if gv.commit_msg.len() == 0u64 {
+            dl.text_run(moss.Rect.new(inner.x, inner.y, inner.w, 16.0), inner, "Commit message…", 11.0, moss.FACE_UI_REGULAR, theme.fg_gutter)
+            if gv.commit_focused {
+                dl.rect(moss.Rect.new(inner.x, inner.y + 2.0, 1.5, 13.0), theme.accent, inner)
+            }
+        } else {
+            let lines = gv.commit_msg.lines()
+            let show_n = if lines.len() > 3u64 { 3u64 } else { lines.len() }
+            let start_l = if lines.len() > show_n { lines.len() - show_n } else { 0u64 }
+            for li in 0u64..show_n {
+                let txt = lines[start_l + li]
+                let ly = inner.y + li.to_f32() * 15.0
+                dl.text_run(moss.Rect.new(inner.x, ly, inner.w, 15.0), inner, txt, 11.0, moss.FACE_UI_REGULAR, theme.fg)
+                if gv.commit_focused && li + 1u64 == show_n {
+                    let cx = min_f32(inner.x + est_ui_text_w(txt, 11.0) + 1.0, inner.right() - 2.0)
+                    dl.rect(moss.Rect.new(cx, ly + 1.5, 1.5, 12.5), theme.accent, inner)
+                }
+            }
+        }
+    }
+
+    // Branch pill
+    let br_r = moss.git_branch_btn_rect(layout)
+    if br_r.w > 0.0 {
+        dl.quad(br_r, px.bg_pill, theme.border, 1.0, 5.0, dock)
+        dl.icon(moss.Rect.new(br_r.x + 6.0, br_r.y + (br_r.h - 11.0) * 0.5, 11.0, 11.0), br_r, "arrow.triangle.branch", 9.5, 1u8, theme.accent, false)
+        let br_lbl = if gv.branch.len() > 0u64 {
+            gv.branch
+        } else if gv.detached {
+            "HEAD"
+        } else {
+            "main"
+        }
+        let max_bw = max_f32(br_r.w - 34.0, 0.0)
+        dl.text_run(moss.Rect.new(br_r.x + 19.0, br_r.y, max_bw, br_r.h), br_r, br_lbl, 10.5, moss.FACE_UI_MEDIUM, theme.fg_muted)
+        dl.icon(moss.Rect.new(br_r.right() - 12.0, br_r.y + (br_r.h - 8.0) * 0.5, 8.0, 8.0), br_r, "chevron.down", 7.5, 1u8, theme.fg_gutter, false)
+    }
+
+    // Primary quiet Commit button
+    let com_r = moss.git_commit_btn_rect(layout)
+    if com_r.w > 0.0 {
+        let can_commit = gv.commit_msg.trim().len() > 0u64 && gv.staged.len() > 0u64
+        let c_fill = if can_commit { px.accent_dim } else { px.bg_pill }
+        let c_bd = if can_commit { px.border_accent } else { theme.border }
+        let c_fg = if can_commit { theme.fg } else { theme.fg_gutter }
+        dl.quad(com_r, c_fill, c_bd, 1.0, 5.0, dock)
+        dl.text_run(moss.Rect.new(com_r.x + 9.0, com_r.y, max_f32(com_r.w - 12.0, 0.0), com_r.h), com_r, "Commit", 10.5, moss.FACE_UI_MEDIUM, c_fg)
+    }
+
+    // Pull & Push buttons
+    let pull_r = moss.git_pull_btn_rect(layout)
+    if pull_r.w > 0.0 {
+        dl.icon(moss.Rect.new(pull_r.x + 6.0, pull_r.y + (pull_r.h - 11.0) * 0.5, 10.0, 11.0), pull_r, "arrow.down", 9.5, 1u8, if gv.behind > 0u64 { theme.accent } else { theme.fg_gutter }, false)
+    }
+    let push_r = moss.git_push_btn_rect(layout)
+    if push_r.w > 0.0 {
+        let has_ahead = gv.ahead > 0u64
+        let ix = if has_ahead { push_r.x + 3.0 } else { push_r.x + 9.0 }
+        dl.icon(moss.Rect.new(ix, push_r.y + (push_r.h - 11.0) * 0.5, 10.0, 11.0), push_r, "arrow.up", 9.5, 1u8, if has_ahead { theme.fg_muted } else { theme.fg_gutter }, false)
+        if has_ahead {
+            let ac = u64_to_str(gv.ahead)
+            dl.text_run(moss.Rect.new(ix + 11.0, push_r.y, max_f32(push_r.right() - (ix + 11.0), 0.0), push_r.h), push_r, ac, 9.5, code_face, theme.fg_muted)
+        }
+    }
+    let _ = m
+}
+
 priv fn draw_sidebar(
     mut dl: moss.DrawList,
     layout: moss.EditorLayout,
@@ -2776,46 +3288,75 @@ priv fn draw_sidebar(
     dl.rect(sb, theme.bg_sidebar, sb)
     dl.rect(moss.Rect.new(sb.right() - 1.0, sb.y, 1.0, sb.h), theme.border, sb)
 
-    // Flush underline switcher (`Files | Todos <n>`) + right-side Explorer buttons on Files tab.
-    // Inset vertically (`sb.y + 6.0`) to clear macOS traffic-light clearance (`y >= 44.0`).
+    // 3-tab underline switcher (`Files | Todos N | Changes N`).
+    // Explorer `+` / folder buttons appear only when `files_active` (`scene.sidebar_tab == 0`).
     let files_active = scene.sidebar_tab == 0u64
-    let (files_r, files_tw, todos_r, todos_tw, cnt_w) = sidebar_tab_rects(sb, scene.sidebar_tab_widths, scene.todo_total)
+    let todos_active = scene.sidebar_tab == 1u64
+    let changes_active = scene.sidebar_tab == 2u64
+    let add_fr = sidebar_add_folder_rect(sb)
+    let tab_clip = if files_active {
+        moss.Rect.new(sb.x, sb.y, max_f32(add_fr.x - sb.x - 2.0, 0.0), SIDEBAR_HDR_H)
+    } else {
+        moss.Rect.new(sb.x, sb.y, max_f32(sb.w - 1.0, 0.0), SIDEBAR_HDR_H)
+    }
+
+    let tr = sidebar_tab_rects_3(sb, scene.sidebar_tab_widths, scene.sidebar_changes_tab_w, scene.todo_total, scene.git_changes_count)
     dl.text_run(
-        moss.Rect.new(files_r.x + SIDEBAR_TAB_PAD_X, files_r.y, files_tw + 4.0, files_r.h),
-        sb,
+        moss.Rect.new(tr.files_r.x + SIDEBAR_TAB_PAD_X, tr.files_r.y, tr.files_tw + 4.0, tr.files_r.h),
+        tab_clip,
         "Files",
         SIDEBAR_TAB_FS,
         if files_active { moss.FACE_UI_MEDIUM } else { moss.FACE_UI_REGULAR },
         if files_active { theme.fg } else { theme.fg_gutter },
     )
     if files_active {
-        dl.rect(moss.Rect.new(files_r.x, sb.y + SIDEBAR_HDR_H - 1.5, files_r.w, 1.5), theme.accent, sb)
+        dl.rect(moss.Rect.new(tr.files_r.x, sb.y + SIDEBAR_HDR_H - 1.5, tr.files_r.w, 1.5), theme.accent, tab_clip)
     }
 
     dl.text_run(
-        moss.Rect.new(todos_r.x + SIDEBAR_TAB_PAD_X, todos_r.y, todos_tw + 4.0, todos_r.h),
-        sb,
+        moss.Rect.new(tr.todos_r.x + SIDEBAR_TAB_PAD_X, tr.todos_r.y, tr.todos_tw + 4.0, tr.todos_r.h),
+        tab_clip,
         "Todos",
         SIDEBAR_TAB_FS,
-        if !files_active { moss.FACE_UI_MEDIUM } else { moss.FACE_UI_REGULAR },
-        if !files_active { theme.fg } else { theme.fg_gutter },
+        if todos_active { moss.FACE_UI_MEDIUM } else { moss.FACE_UI_REGULAR },
+        if todos_active { theme.fg } else { theme.fg_gutter },
     )
-    if scene.todo_total > 0u64 {
+    if scene.todo_total > 0u64 && tr.todo_cnt_w > 0.0 {
         let cnt_s = u64_to_str(scene.todo_total)
-        let cnt_x = todos_r.x + SIDEBAR_TAB_PAD_X + todos_tw + 5.0
-        dl.text_run(moss.Rect.new(cnt_x, todos_r.y, cnt_w + 4.0, todos_r.h), sb, cnt_s, 10.5, code_face, theme.fg_gutter)
+        let cnt_x = tr.todos_r.x + SIDEBAR_TAB_PAD_X + tr.todos_tw + 4.0
+        dl.text_run(moss.Rect.new(cnt_x, tr.todos_r.y, tr.todo_cnt_w + 4.0, tr.todos_r.h), tab_clip, cnt_s, 10.0, code_face, theme.fg_gutter)
     }
-    if !files_active {
-        dl.rect(moss.Rect.new(todos_r.x, sb.y + SIDEBAR_HDR_H - 1.5, todos_r.w, 1.5), theme.accent, sb)
+    if todos_active {
+        dl.rect(moss.Rect.new(tr.todos_r.x, sb.y + SIDEBAR_HDR_H - 1.5, tr.todos_r.w, 1.5), theme.accent, tab_clip)
+    }
+
+    dl.text_run(
+        moss.Rect.new(tr.changes_r.x + SIDEBAR_TAB_PAD_X, tr.changes_r.y, tr.changes_tw + 4.0, tr.changes_r.h),
+        tab_clip,
+        "Changes",
+        SIDEBAR_TAB_FS,
+        if changes_active { moss.FACE_UI_MEDIUM } else { moss.FACE_UI_REGULAR },
+        if changes_active { theme.fg } else { theme.fg_gutter },
+    )
+    if scene.git_changes_count > 0u64 && tr.git_cnt_w > 0.0 {
+        let gcnt_s = u64_to_str(scene.git_changes_count)
+        let gcnt_x = tr.changes_r.x + SIDEBAR_TAB_PAD_X + tr.changes_tw + 4.0
+        dl.text_run(moss.Rect.new(gcnt_x, tr.changes_r.y, tr.git_cnt_w + 4.0, tr.changes_r.h), tab_clip, gcnt_s, 10.0, code_face, theme.fg_gutter)
+    }
+    if changes_active {
+        dl.rect(moss.Rect.new(tr.changes_r.x, sb.y + SIDEBAR_HDR_H - 1.5, tr.changes_r.w, 1.5), theme.accent, tab_clip)
     }
     dl.rect(moss.Rect.new(sb.x, sb.y + SIDEBAR_HDR_H - 1.0, max_f32(sb.w - 1.0, 0.0), 1.0), theme.border, sb)
 
-    if !files_active {
+    if todos_active {
         draw_todo_sidebar_body(mut dl, sb, m, theme, scene, code_face)
         return
     }
+    if changes_active {
+        draw_git_sidebar_body(mut dl, layout, sb, m, theme, px, scene.git_view, code_face)
+        return
+    }
 
-    let add_fr = sidebar_add_folder_rect(sb)
     dl.icon(moss.Rect.new(add_fr.x + 4.0, add_fr.y + 4.0, 14.0, 14.0), add_fr, "folder.badge.plus", 11.5, 1u8, theme.fg_gutter, false)
     let plus_r = sidebar_new_file_rect(sb)
     dl.icon(moss.Rect.new(plus_r.x + 5.0, plus_r.y + 4.0, 14.0, 14.0), plus_r, "plus", 11.5, 1u8, theme.fg_gutter, false)
@@ -3450,6 +3991,13 @@ priv fn draw_code_region(
             }
 
             if seg_idx == 0u64 {
+                if lv.git_mark is .Some(gm) && gutter.w > 0.0 {
+                    match gm {
+                        .Added => dl.rect(moss.Rect.new(gutter.x + 3.0, ry, 2.0, line_h), theme.git_add, gutter_clip)
+                        .Modified => dl.rect(moss.Rect.new(gutter.x + 3.0, ry, 2.0, line_h), theme.git_change, gutter_clip)
+                        .Deleted => dl.rect(moss.Rect.new(gutter.x + 2.0, ry, 6.0, 2.0), theme.git_delete, gutter_clip)
+                    }
+                }
                 if lv.tag_hits.len() > 0u64 && gutter.w > 0.0 {
                     let tcol = lv.tag_hits[0u64].kind.color(theme)
                     dl.quad(moss.Rect.new(gutter.right() - 5.0, ry + (line_h - 14.0) * 0.5, 2.0, 14.0), tcol, 0u32, 0.0, 1.0, gutter_clip)
@@ -4096,6 +4644,14 @@ priv fn draw_status_bar(
     dl.text_run(moss.Rect.new(lx, sb.y, mode_w, sb.h), sb, mode_label, 10.0, moss.FACE_UI_BOLD, mode_col)
     lx += mode_w + 14.0
 
+    // Clickable Git branch pill right after mode label.
+    let git_r = moss.status_git_rect(layout, st)
+    if git_r.w > 0.0 {
+        dl.icon(moss.Rect.new(git_r.x + 4.0, sb.y + (sb.h - 11.0) * 0.5, 11.0, 11.0), git_r, "arrow.triangle.branch", 9.5, 1u8, theme.accent, false)
+        dl.text_run(moss.Rect.new(git_r.x + 18.0, sb.y, max_f32(git_r.w - 22.0, 0.0), sb.h), git_r, st.git_summary, 10.5, moss.FACE_UI_REGULAR, theme.fg_muted)
+        lx = git_r.right() + 10.0
+    }
+
     // Show pending chord ONLY when actively waiting for a chord key (never pinned statically).
     if st.pending_keys.len() > 0u64 {
         let kw = st.pending_keys.len().to_f32() * 7.2 + 12.0
@@ -4495,6 +5051,78 @@ priv fn draw_install_sheet(
 // ============================================================================
 // Overlays (ALL use QUAD_OVERLAY + TEXT_ALIGN_OVERLAY + icon overlay=true!)
 // ============================================================================
+
+priv fn draw_hunk_peek(
+    mut dl: moss.DrawList,
+    m: moss.LayoutMetrics,
+    theme: moss.Theme,
+    px: moss.PaletteExt,
+    hp: moss.HunkPeekView,
+    code_face: u32,
+) {
+    let full = moss.Rect.new(0.0, 0.0, m.win_w, m.win_h)
+    let box_r = moss.hunk_peek_rect(m, hp)
+    dl.quad_overlay(box_r, px.bg_surface, px.border_strong, 1.0, 8.0, 28.0, 10.0, 0.58, full)
+
+    // Header row with hunk summary and Revert / Stage / Close actions.
+    let hdr_r = moss.Rect.new(box_r.x, box_r.y, box_r.w, HUNK_PEEK_HDR_H)
+    rect_ov(mut dl, hdr_r, theme.bg_sidebar, box_r)
+    rect_ov(mut dl, moss.Rect.new(box_r.x, hdr_r.bottom() - 1.0, box_r.w, 1.0), theme.border, box_r)
+
+    let (revert_r, stage_r, close_r) = hunk_peek_btn_rects(box_r)
+    let hdr_text_clip = moss.Rect.new(box_r.x + 12.0, box_r.y, max_f32(revert_r.x - (box_r.x + 18.0), 0.0), HUNK_PEEK_HDR_H)
+    let hdr_str = if hp.header.len() > 0u64 { hp.header } else { "@@ hunk @@" }
+    let hdr_w = est_ui_text_w(hdr_str, 11.0) + 10.0
+    dl.text_run_overlay(moss.Rect.new(box_r.x + 12.0, box_r.y, min_f32(hdr_w, hdr_text_clip.w), HUNK_PEEK_HDR_H), hdr_text_clip, hdr_str, 10.5, code_face, theme.fg)
+    let total_h = if hp.hunk_total > 0u64 { hp.hunk_total } else { 1u64 }
+    let pos_str = "hunk ${hp.hunk_idx + 1u64}/$total_h"
+    let pos_x = box_r.x + 12.0 + hdr_w + 4.0
+    if pos_x + 40.0 < revert_r.x {
+        dl.text_run_overlay(moss.Rect.new(pos_x, box_r.y, max_f32(revert_r.x - pos_x - 6.0, 0.0), HUNK_PEEK_HDR_H), hdr_text_clip, pos_str, 10.0, moss.FACE_UI_REGULAR, theme.fg_gutter)
+    }
+
+    dl.icon(moss.Rect.new(revert_r.x + 5.0, revert_r.y + (revert_r.h - 10.0) * 0.5, 10.0, 10.0), revert_r, "arrow.uturn.backward", 9.0, 1u8, theme.fg_muted, true)
+    dl.text_run_overlay(moss.Rect.new(revert_r.x + 18.0, revert_r.y, max_f32(revert_r.w - 20.0, 0.0), revert_r.h), revert_r, "Revert", 10.5, moss.FACE_UI_MEDIUM, theme.fg_muted)
+
+    dl.quad_overlay(stage_r, color_with_alpha(theme.git_add, 36u8), color_with_alpha(theme.git_add, 96u8), 1.0, 5.0, 0.0, 0.0, 0.0, box_r)
+    dl.icon(moss.Rect.new(stage_r.x + 8.0, stage_r.y + (stage_r.h - 10.0) * 0.5, 9.0, 10.0), stage_r, "plus", 9.0, 2u8, theme.git_add, true)
+    dl.text_run_overlay(moss.Rect.new(stage_r.x + 20.0, stage_r.y, max_f32(stage_r.w - 22.0, 0.0), stage_r.h), stage_r, "Stage", 10.5, moss.FACE_UI_MEDIUM, theme.git_add)
+
+    dl.text_run_overlay(moss.Rect.new(close_r.x + 4.0, close_r.y, 32.0, close_r.h), close_r, "Close", 10.5, moss.FACE_UI_REGULAR, theme.fg_gutter)
+    dl.icon(moss.Rect.new(close_r.right() - 12.0, close_r.y + (close_r.h - 9.0) * 0.5, 9.0, 9.0), close_r, "xmark", 8.5, 1u8, theme.fg_gutter, true)
+
+    // Diff body lines (capped at HUNK_PEEK_MAX_LINES).
+    let body_y = hdr_r.bottom() + 4.0
+    let body_clip = moss.Rect.new(box_r.x + 1.0, hdr_r.bottom(), max_f32(box_r.w - 2.0, 0.0), max_f32(box_r.bottom() - hdr_r.bottom() - 1.0, 0.0))
+    let rem_n = hp.removed.len()
+    let add_n = hp.added.len()
+    if rem_n == 0u64 && add_n == 0u64 {
+        dl.text_run_overlay(moss.Rect.new(box_r.x + 14.0, body_y, max_f32(box_r.w - 28.0, 0.0), HUNK_PEEK_LINE_H), body_clip, "No line changes", 11.0, moss.FACE_UI_REGULAR, theme.fg_gutter)
+        return
+    }
+    let drawn: u64 = 0u64
+    let rem_bg = color_with_alpha(theme.git_delete, 28u8)
+    let add_bg = color_with_alpha(theme.git_add, 28u8)
+    let line_fs: f32 = 11.5
+    for i in 0u64..rem_n {
+        if drawn >= HUNK_PEEK_MAX_LINES { break }
+        let ly = body_y + drawn.to_f32() * HUNK_PEEK_LINE_H
+        let lr = moss.Rect.new(body_clip.x, ly, body_clip.w, HUNK_PEEK_LINE_H)
+        rect_ov(mut dl, lr, rem_bg, body_clip)
+        dl.text_run_overlay(moss.Rect.new(lr.x + 10.0, ly, 12.0, HUNK_PEEK_LINE_H), body_clip, "-", line_fs, code_face, theme.git_delete)
+        dl.text_run_overlay(moss.Rect.new(lr.x + 26.0, ly, max_f32(lr.w - 36.0, 0.0), HUNK_PEEK_LINE_H), body_clip, hp.removed[i], line_fs, code_face, theme.fg_muted)
+        drawn += 1u64
+    }
+    for i in 0u64..add_n {
+        if drawn >= HUNK_PEEK_MAX_LINES { break }
+        let ly = body_y + drawn.to_f32() * HUNK_PEEK_LINE_H
+        let lr = moss.Rect.new(body_clip.x, ly, body_clip.w, HUNK_PEEK_LINE_H)
+        rect_ov(mut dl, lr, add_bg, body_clip)
+        dl.text_run_overlay(moss.Rect.new(lr.x + 10.0, ly, 12.0, HUNK_PEEK_LINE_H), body_clip, "+", line_fs, code_face, theme.git_add)
+        dl.text_run_overlay(moss.Rect.new(lr.x + 26.0, ly, max_f32(lr.w - 36.0, 0.0), HUNK_PEEK_LINE_H), body_clip, hp.added[i], line_fs, code_face, theme.fg)
+        drawn += 1u64
+    }
+}
 
 priv fn draw_hover(
     mut dl: moss.DrawList,
@@ -5281,6 +5909,9 @@ pub fn build_frame(
     if scene.hover is .Some(hv) {
         draw_hover(mut dl, m, theme, px, hv, code_face)
     }
+    if scene.hunk_peek is .Some(hp) {
+        draw_hunk_peek(mut dl, m, theme, px, hp, code_face)
+    }
     if scene.completion is .Some(ov) {
         draw_completion(mut dl, layout, m, theme, px, scene, ov, code_face)
     }
@@ -5292,6 +5923,9 @@ pub fn build_frame(
     }
     if scene.ws_dropdown is .Some(wd) {
         draw_dropdown(mut dl, m, theme, px, wd, code_face)
+    }
+    if scene.branch_dropdown is .Some(bd) {
+        draw_dropdown(mut dl, m, theme, px, bd, code_face)
     }
     if scene.term_menu is .Some(tm) {
         draw_dropdown(mut dl, m, theme, px, tm, code_face)
