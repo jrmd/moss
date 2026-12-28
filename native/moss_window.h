@@ -42,6 +42,13 @@ int moss_realpath(const char *path, char *out_buf, int out_cap);
  */
 int moss_trash_item(const char *path);
 
+/*
+ * Enables or disables dragging the first visible macOS window (used so dragging
+ * tabs inside the unified top titlebar reorders/splits tabs instead of moving the window).
+ * Safe no-op if `NSApp` is nil.
+ */
+void moss_set_window_movable(int movable);
+
 #ifdef __cplusplus
 }
 #endif

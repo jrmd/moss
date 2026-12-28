@@ -37,6 +37,7 @@ pub extern service MossWindowSys {
     fn spawn_new_window(exe_path: std.ffi.CStr, arg_path: Option<std.ffi.CStr>) -> i32 = "moss_spawn_new_window"
     fn realpath(path: std.ffi.CStr, @ptr mut out_buf: [u8], out_cap: i32) -> i32 = "moss_realpath"
     fn trash_item(path: std.ffi.CStr) -> i32 = "moss_trash_item"
+    fn set_window_movable(movable: i32) = "moss_set_window_movable"
 }
 
 // ============================================================================
@@ -9917,6 +9918,54 @@ priv fn native_trash_item(path: str) -> bool needs { moss.MossWindowSys, std.mem
     rc == 0i32
 }
 
+priv fn native_set_window_movable(movable: bool) needs { moss.MossWindowSys } {
+    moss.MossWindowSys.set_window_movable(if movable { 1i32 } else { 0i32 })
+}
+
+/// Returns whether dragging at `(px, py)` should be allowed to move the native macOS window.
+/// Disables window dragging while hovering or dragging tabs/controls in the unified 38px top bar
+/// or while an active editor/terminal/tab drag is in progress.
+pub fn should_window_be_movable(app: moss.App, px: f32, py: f32) -> bool {
+    if app.tab_drag_pending
+        || app.tab_drag_active
+        || app.term_drawer_dragging
+        || app.term_sel_dragging
+        || app.editor_dragging
+        || app.term_div_drag_node.is_some()
+        || app.editor_div_drag_node.is_some() {
+        return false
+    }
+    let layout = app_layout(app)
+    if !layout.tab_bar.contains(px, py) {
+        return true
+    }
+    if app.ws_dropdown_open
+        || app.git_branch_dropdown_open
+        || app.term_menu_open
+        || app.ctx_menu_active
+        || app.picker_active
+        || app.confirm_action.is_some()
+        || app.install_sheet.is_some() {
+        return false
+    }
+    let is_split = app.editor_split_tree.leaf_count() > 1u64 && !app.editor_maximized
+    let show_global_tab_bar = app.settings_active || !is_split
+    let is_welcome = app.is_welcome_state()
+    let tab_count = (if is_welcome { 0u64 } else { app.buffers.len() }) + (if app.settings_active { 1u64 } else { 0u64 })
+    if show_global_tab_bar && moss.hit_tab_scrolled(layout, px, py, tab_count, app.tab_scroll_x).is_some() {
+        return false
+    }
+    let ws_label = if app.active_project_name.len() > 0u64 { app.active_project_name.clone() } else { moss.buf_basename(app.project_root) }
+    if moss.hit_sidebar_toggle(layout, px, py)
+        || moss.hit_workspace_btn_for(layout, px, py, ws_label, app.ws_label_w)
+        || moss.hit_find_pill(layout, px, py, "")
+        || moss.hit_settings_btn(layout, px, py)
+        || moss.hit_agent_btn(layout, px, py) {
+        return false
+    }
+    true
+}
+
 priv fn close_term_wakes_for_id(mut wake_ids: Vec<u64>, mut wakes: Vec<ui.FdWake>, target_id: u64) needs { ui.WindowHost } {
     let next_ids: Vec<u64> = []
     let next_wakes: Vec<ui.FdWake> = Vec.new_linear<ui.FdWake>()
@@ -10815,6 +10864,7 @@ pub fn run_gui(args: moss.CliArgs) -> u8 needs { std.sys.Host, std.os.Libc, ui.W
 
     let evs: [ui.engine.HostEvent; 64] = [ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0i32, b: 0i32, t_ns: 0u64 }; 64]
     let last_theme_name = app.theme.name.clone()
+    let last_win_movable = true
     let last_font_family = app.cfg.font_family.clone()
     let last_font_size = app.cfg.font_size
     let last_ui_scale: f32 = 0.0
@@ -11077,6 +11127,11 @@ pub fn run_gui(args: moss.CliArgs) -> u8 needs { std.sys.Host, std.os.Libc, ui.W
             } else if ev.kind == ui.engine.EV_MOVE {
                 app.pointer_x = ev.a.to_f32() / 16.0
                 app.pointer_y = ev.b.to_f32() / 16.0
+                let want_mov = should_window_be_movable(app, app.pointer_x, app.pointer_y)
+                if want_mov != last_win_movable {
+                    last_win_movable = want_mov
+                    native_set_window_movable(want_mov)
+                }
                 if app.ws_dropdown_open {
                     let dv = moss.DropdownView { anchor_x: 76.0, anchor_y: 35.0, width: 268.0, items: app.ws_dropdown_items.clone() }
                     let nh = moss.hit_dropdown_row(app.metrics(), dv, app.pointer_x, app.pointer_y)
@@ -11237,6 +11292,11 @@ pub fn run_gui(args: moss.CliArgs) -> u8 needs { std.sys.Host, std.os.Libc, ui.W
                     app.dirty_frame = true
                 }
                 app.handle_sidebar_drag_end(ux, uy)
+                let want_mov = should_window_be_movable(app, ux, uy)
+                if want_mov != last_win_movable {
+                    last_win_movable = want_mov
+                    native_set_window_movable(want_mov)
+                }
             } else if ev.kind == EV_TERM_FD || (ev.kind > EV_TERM_FD && ev.kind < EV_TERM_FD + 1024u32) {
                 let (p_changed, p_exited) = pump_all_term_panes(mut app, mut term_handle_ids, mut term_panes, mut term_wake_ids, mut term_wakes, true)
                 if p_changed && (app.show_term || p_exited) {
@@ -11793,6 +11853,11 @@ pub fn run_gui(args: moss.CliArgs) -> u8 needs { std.sys.Host, std.os.Libc, ui.W
                             let _ = app.handle_code_click_mods(px, py, shift_held, alt_held)
                         }
                     }
+                }
+                let want_mov = should_window_be_movable(app, px, py)
+                if want_mov != last_win_movable {
+                    last_win_movable = want_mov
+                    native_set_window_movable(want_mov)
                 }
             } else if ev.kind == ui.engine.EV_SCROLL {
                 let term_delta = app.handle_scroll(ev.a, ev.b, ev.mods)

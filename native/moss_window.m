@@ -145,3 +145,33 @@ int moss_trash_item(const char *path) {
         return ok ? 0 : -1;
     }
 }
+
+void moss_set_window_movable(int movable) {
+    @autoreleasepool {
+        if (NSApp == nil) return;
+        BOOL m = (movable != 0);
+
+        void (^applyBlock)(void) = ^{
+            if (NSApp == nil) return;
+            NSWindow *target = NSApp.keyWindow ?: NSApp.mainWindow;
+            if (target == nil) {
+                for (NSWindow *win in [NSApp windows]) {
+                    if (win.isVisible) {
+                        target = win;
+                        break;
+                    }
+                }
+            }
+            if (target != nil) {
+                target.movable = m;
+                target.movableByWindowBackground = NO;
+            }
+        };
+
+        if ([NSThread isMainThread]) {
+            applyBlock();
+        } else {
+            dispatch_async(dispatch_get_main_queue(), applyBlock);
+        }
+    }
+}
