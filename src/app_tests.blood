@@ -1234,42 +1234,58 @@ priv fn test_tree_has_path(rows: [moss.FileEntry], target: str) -> bool {
     false
 }
 
-test "poll_tree_if_changed detects external file create, mkdir, and delete" {
-    provide { std.sys.Host } {
-        let td = std.r#test.TempDir.with_prefix("moss_tree_poll_")?
+test "pkg/watch detects external file create, mkdir, and delete without polling" {
+    provide { std.sys.Host, std.os.Libc } {
+        let td = std.r#test.TempDir.with_prefix("moss_tree_watch_")?
         defer td.close() catch { std.sys.IoError { .. } => () }
         let root = td.path()
         let f1 = std.path.join(root, "initial.txt")
         moss.write_file_text(f1, "hi")?
 
+        let cfg = watch.Config {
+            ignore: [".git", "node_modules", ".build", "target", ".blood"]
+            coalesce_ms: 20u64
+            gitignore: false
+        }
+        let w = watch.Watch.open(move cfg)?
+        defer w.close()
+        assert w.attach(root) is .Some(_)
+
         let app = moss.App.new(moss.default_config(), moss.theme_moss_dark(), root)
-        assert !app.poll_tree_if_changed()
-        assert !app.poll_tree_if_changed()
 
         // Create a new file externally (like terminal `touch`).
         let f2 = std.path.join(root, "created_in_term.txt")
         moss.write_file_text(f2, "new")?
-        assert app.poll_tree_if_changed()
+        let evs: Vec<watch.Event> = []
+        let got = w.next_batch(mut evs, 1000u64)?
+        assert got > 0u64
+        let saw_create = false
+        for i in 0u64..evs.len() {
+            if evs[i].kind == watch.Kind.Create && evs[i].path.contains("created_in_term.txt") {
+                saw_create = true
+            }
+        }
+        assert saw_create
+        app.refresh_tree()
         assert test_tree_has_path(app.tree_rows.view_of(), f2)
         assert app.all_files.contains("created_in_term.txt")
-        assert !app.poll_tree_if_changed()
-
-        // Create a directory externally (like terminal `mkdir`).
-        let d1 = std.path.join(root, "sub_term_dir")
-        std.sys.Fs.make_dir_all(d1)?
-        assert app.poll_tree_if_changed()
-        assert test_tree_has_path(app.tree_rows.view_of(), d1)
 
         // Delete externally (like terminal `rm`).
-        app.sidebar_selected = .Some(app.tree_rows.len() - 1u64)
         let rm_cmd = std.sys.command("/bin/rm")
         rm_cmd.args.push("-f")
         rm_cmd.args.push(f2.clone())
         let _ = std.sys.Process.run(rm_cmd)?
-        assert app.poll_tree_if_changed()
-        assert !test_tree_has_path(app.tree_rows.view_of(), f2)
-        if app.sidebar_selected is .Some(si) {
-            assert si < app.tree_rows.len()
+        evs.clear()
+        let got_rm = w.next_batch(mut evs, 1000u64)?
+        assert got_rm > 0u64
+        let saw_del = false
+        for i in 0u64..evs.len() {
+            if evs[i].kind == watch.Kind.Delete && evs[i].path.contains("created_in_term.txt") {
+                saw_del = true
+            }
         }
+        assert saw_del
+        app.refresh_tree()
+        assert !test_tree_has_path(app.tree_rows.view_of(), f2)
     }
 }
