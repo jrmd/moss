@@ -2508,6 +2508,11 @@ pub fn build_hover_req(id: u64, path: str, pos_utf16: moss.Pos) -> str {
     build_text_doc_pos_req(id, "textDocument/hover", path, pos_utf16)
 }
 
+/// MOSS-50: Build a `textDocument/signatureHelp` LSP request.
+pub fn build_signature_help_req(id: u64, path: str, pos_utf16: moss.Pos) -> str {
+    build_text_doc_pos_req(id, "textDocument/signatureHelp", path, pos_utf16)
+}
+
 pub fn build_completion_req(id: u64, path: str, pos_utf16: moss.Pos, trigger: str) -> str {
     let w = std.json.Writer.new()
     w.begin_object()
@@ -2912,6 +2917,79 @@ pub fn parse_hover_response(json_text: str) -> Option<str> fails { std.json.Bad 
         }
     }
     .None
+}
+
+/// MOSS-50: Parse an LSP `textDocument/signatureHelp` response into a `SignatureHelpView`.
+pub fn parse_signature_help_response(json_text: str, source: str, cursor_line: u64, cursor_col: u64) -> Option<moss.SignatureHelpView> fails { std.json.Bad } {
+    let root = std.json.Value.parse(json_text)?
+    let .Some(res) = root.get_view("result") else { return .None }
+    if res.is_null() { return .None }
+    let .Some(sigs) = res.get_view("signatures") else { return .None }
+    if !sigs.is_array() || sigs.len() == 0u64 { return .None }
+    let active_sig = lsp_val_u64(res, "activeSignature") ?? 0u64
+    let sig_idx = if active_sig < sigs.len() { active_sig } else { 0u64 }
+    let .Some(sig) = sigs.at_view(sig_idx) else { return .None }
+    let label = lsp_val_str(sig, "label") ?? ""
+    if label.is_empty() { return .None }
+    let active_param = lsp_val_u64(sig, "activeParameter") ?? (lsp_val_u64(res, "activeParameter") ?? 0u64)
+
+    let doc = ""
+    if sig.get_view("documentation") is .Some(dv) {
+        if dv.as_str() is .Some(s) { doc = s }
+        else if lsp_val_str(dv, "value") is .Some(v) { doc = v }
+    }
+
+    let p_starts: Vec<u64> = []
+    let p_ends: Vec<u64> = []
+    if sig.get_view("parameters") is .Some(pv) {
+        if pv.is_array() {
+            let search_from = 0u64
+            let paren_opt: Option<u64> = try { .Some(label.find("(")?) } catch { NotFound { .. } => .None }
+            if paren_opt is .Some(op) {
+                search_from = op + 1u64
+            }
+            for i in 0u64..pv.len() {
+                let .Some(param) = pv.at_view(i) else { continue }
+                if param.get_view("label") is .Some(lv) {
+                    if lv.is_array() && lv.len() >= 2u64 {
+                        let s = if lv.at_view(0u64) is .Some(v) { v.as_u64() ?? 0u64 } else { 0u64 }
+                        let e = if lv.at_view(1u64) is .Some(v) { v.as_u64() ?? 0u64 } else { 0u64 }
+                        p_starts.push(s)
+                        p_ends.push(e)
+                    } else if lv.as_str() is .Some(ps) {
+                        if !ps.is_empty() {
+                            let found: Option<u64> = try { .Some(label.find_from(ps, search_from)?) } catch { NotFound { .. } => .None }
+                            if found is .Some(off) {
+                                p_starts.push(off)
+                                p_ends.push(off + ps.len())
+                                search_from = off + ps.len()
+                            } else {
+                                p_starts.push(0u64)
+                                p_ends.push(0u64)
+                            }
+                        } else {
+                            p_starts.push(0u64)
+                            p_ends.push(0u64)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    .Some(moss.SignatureHelpView {
+        label
+        active_param
+        param_starts: p_starts
+        param_ends: p_ends
+        doc
+        sig_idx
+        sig_total: sigs.len()
+        source: source.clone()
+        line: cursor_line
+        col: cursor_col
+        pinned: false
+    })
 }
 
 pub fn lsp_kind_to_completion_kind(k: u64) -> moss.CompletionKind {
