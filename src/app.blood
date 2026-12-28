@@ -235,6 +235,9 @@ pub struct App {
     config_mtime_global: u64 = 0u64
     config_mtime_project: u64 = 0u64
     config_poll_ticks: u64 = 0u64
+    tree_poll_ticks: u64 = 0u64
+    tree_dir_stamp: u64 = 0u64
+    tree_dir_stamp_init: bool = false
     auto_save_idle_ticks: u64 = 0u64
 
     // UI chrome & status
@@ -4285,12 +4288,91 @@ pub fn App.handle_scroll(mut app: moss.App, raw_dx: i32, raw_dy: i32, mods: u32)
     0i32
 }
 
+@overflow(wrap)
+priv fn fnv_mix_u64(h: u64, v: u64) -> u64 {
+    let x = h ^ v
+    x * 1099511628211u64
+}
+
+priv fn fnv_mix_str(h: u64, s: str) -> u64 {
+    let b = std.bytes.of_str(s)
+    let x = h
+    for i in 0u64..b.len() {
+        x = fnv_mix_u64(x, b[i].to_u64())
+    }
+    x
+}
+
+/// Computes a fast FNV-1a fingerprint of the root and expanded directories' metadata
+/// (`modified`, `changed`, `nlink`, and missing-dir sentinel) so external `touch`/`rm`/`mkdir`/`mv`
+/// updates in the terminal or Finder refresh the sidebar automatically.
+pub fn compute_tree_dir_stamp(tree: moss.ProjectTree) -> u64 needs { std.sys.Fs } {
+    let h: u64 = 14695981039346656037u64
+    let seen: Set<str> = Set.new()
+    let dirs: Vec<str> = []
+    if tree.root.len() > 0u64 {
+        let r = std.path.normalize(tree.root)
+        if seen.insert(r.clone()) { dirs.push(r) }
+    }
+    for i in 0u64..tree.extra_roots.len() {
+        let r = std.path.normalize(tree.extra_roots[i])
+        if r.len() > 0u64 && seen.insert(r.clone()) { dirs.push(r) }
+    }
+    let exp_items = tree.expanded_dirs.items_view()
+    for i in 0u64..exp_items.len() {
+        if dirs.len() >= 256u64 { break }
+        let d = std.path.normalize(exp_items[i])
+        if d.len() > 0u64 && seen.insert(d.clone()) { dirs.push(d) }
+    }
+    for i in 0u64..dirs.len() {
+        let d = dirs[i]
+        h = fnv_mix_str(h, d)
+        h = fnv_mix_u64(h, 0xFFu64)
+        let st_opt: Option<std.sys.Stat> = try { .Some(std.sys.Fs.stat(d)?) } catch { std.sys.IoError { .. } => .None }
+        match st_opt {
+            .Some(st) => {
+                h = fnv_mix_u64(h, st.modified.ns.to_u64())
+                h = fnv_mix_u64(h, st.changed.ns.to_u64())
+                h = fnv_mix_u64(h, st.nlink)
+            }
+            .None => {
+                h = fnv_mix_u64(h, 0xDEAD_BEEFu64)
+            }
+        }
+    }
+    h
+}
+
+/// Checks whether any root or expanded directory changed on disk and refreshes `app.tree` if so.
+pub fn App.poll_tree_if_changed(mut app: moss.App) -> bool needs { std.sys.Fs } {
+    if app.tree.root.is_empty() && app.tree.extra_roots.len() == 0u64 { return false }
+    let stamp = moss.compute_tree_dir_stamp(app.tree)
+    if !app.tree_dir_stamp_init {
+        app.tree_dir_stamp = stamp
+        app.tree_dir_stamp_init = true
+        return false
+    }
+    if stamp == app.tree_dir_stamp { return false }
+    app.refresh_tree()
+    if app.sidebar_selected is .Some(si) {
+        if app.tree_rows.len() == 0u64 {
+            app.sidebar_selected = .None
+        } else if si >= app.tree_rows.len() {
+            app.sidebar_selected = .Some(app.tree_rows.len() - 1u64)
+        }
+    }
+    app.tree_dir_stamp = moss.compute_tree_dir_stamp(app.tree)
+    true
+}
+
 pub fn App.refresh_tree(mut app: moss.App) needs { std.sys.Fs } {
     app.clear_drag()
     moss.refresh(mut app.tree)
     app.tree_rows = moss.visible_entries(app.tree)
     app.all_files = collect_all_files(app.tree)
     app.ws_todos_dirty = true
+    app.tree_dir_stamp = moss.compute_tree_dir_stamp(app.tree)
+    app.tree_dir_stamp_init = true
     app.clamp_tree_scroll()
     app.dirty_frame = true
 }
@@ -10105,6 +10187,12 @@ pub fn run_gui(args: moss.CliArgs) -> u8 needs { std.sys.Host, ui.WindowHost, mo
         if app.config_poll_ticks >= 60u64 {
             app.config_poll_ticks = 0u64
             app.reload_config_if_changed()
+        }
+        // Poll root & expanded directory metadata (~0.5s) so terminal touch/rm/mkdir/mv refresh sidebar.
+        app.tree_poll_ticks += 1u64
+        if app.tree_poll_ticks >= 30u64 && !app.editor_dragging && !app.drag_active {
+            app.tree_poll_ticks = 0u64
+            let _ = app.poll_tree_if_changed()
         }
         app.todos_poll_ticks += 1u64
         if app.todos_poll_ticks >= 120u64 && !app.editor_dragging && !app.drag_active {
