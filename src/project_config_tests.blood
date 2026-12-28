@@ -528,3 +528,142 @@ test "broad auto roots are blocked from recursive scanning" {
         assert moss.scan_project_comment_tags(["/", ""], 32u64).len() == 0u64
     }
 }
+
+test "config phase 2 fields merge clamping and round-trip" {
+    let base = moss.default_config()
+    assert !base.formatter_prefer_lsp
+    assert base.inlay_hints
+    assert base.php_server == "intelephense"
+    assert base.php_wordpress_stubs
+    assert base.php_stubs_path == "~/.config/moss/stubs/wordpress"
+    assert base.swift_lsp_path.is_empty()
+    assert base.disabled_lsps.is_empty()
+    assert base.lsp_command_overrides.is_empty()
+    assert base.formatter_overrides.is_empty()
+
+    let partial = r#"{
+        "formatter_prefer_lsp": true,
+        "inlay_hints": false,
+        "php_server": "  PHPACTOR  ",
+        "php_wordpress_stubs": false,
+        "php_stubs_path": "  ~/stubs/wp  ",
+        "swift_lsp_path": "  /opt/swift/sourcekit-lsp  ",
+        "disabled_lsps": ["rust", "zig"],
+        "lsp_command_overrides": [{"lang": "php", "command": "phpactor language-server"}],
+        "formatter_overrides": [{"lang": "html", "command": "prettier --tab-width 4"}]
+    }"#
+    let merged = moss.merge_config_json(base, partial)
+    assert merged.formatter_prefer_lsp
+    assert !merged.inlay_hints
+    assert merged.php_server == "phpactor"
+    assert !merged.php_wordpress_stubs
+    assert merged.php_stubs_path == "~/stubs/wp"
+    assert merged.swift_lsp_path == "/opt/swift/sourcekit-lsp"
+    assert merged.disabled_lsps == ["rust", "zig"]
+    assert merged.lsp_command_overrides.len() == 1u64
+    assert merged.lsp_command_overrides[0u64].lang == "php"
+    assert merged.formatter_overrides.len() == 1u64
+    assert merged.formatter_overrides[0u64].command == "prettier --tab-width 4"
+
+    // Wrong types are safely ignored
+    let bad = r#"{"inlay_hints": "yes", "php_server": 42, "disabled_lsps": "not-an-array"}"#
+    let merged_bad = moss.merge_config_json(base, bad)
+    assert merged_bad.inlay_hints
+    assert merged_bad.php_server == "intelephense"
+    assert merged_bad.disabled_lsps.is_empty()
+
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("moss-cfg-p2-")?
+        defer td.close_quiet()
+        let path = std.path.join(td.path(), "config.json")
+        moss.save_config(merged, path)?
+        let reloaded = moss.load_config_from_paths(path, "")
+        assert reloaded.formatter_prefer_lsp
+        assert !reloaded.inlay_hints
+        assert reloaded.php_server == "phpactor"
+        assert reloaded.disabled_lsps == ["rust", "zig"]
+        assert reloaded.lsp_command_overrides.len() == 1u64
+        assert reloaded.formatter_overrides.len() == 1u64
+    }
+}
+
+test "config encode_config_diff_json writes only changed keys" {
+    let base = moss.default_config()
+    assert moss.encode_config_diff_json(base, base) == "{}"
+
+    let target = base.clone()
+    target.tab_width = 8u64
+    target.inlay_hints = false
+    target.php_server = "phpactor"
+    target.disabled_lsps = ["json"]
+    target.lsp_command_overrides = [moss.LspCommandOverride { lang: "go", command: "gopls serve" }]
+    target.formatter_overrides = [moss.FormatterOverride { lang: "php", command: "pint" }]
+
+    let diff = moss.encode_config_diff_json(base, target)
+    assert diff.contains("\"tab_width\":8")
+    assert diff.contains("\"inlay_hints\":false")
+    assert diff.contains("\"php_server\":\"phpactor\"")
+    assert diff.contains("\"disabled_lsps\":[\"json\"]")
+    assert diff.contains("\"lsp_command_overrides\"")
+    assert diff.contains("\"formatter_overrides\"")
+    // Unchanged fields must NOT appear in diff
+    assert !diff.contains("font_family")
+    assert !diff.contains("theme")
+    assert !diff.contains("terminal_shell")
+    assert !diff.contains("formatter_prefer_lsp")
+
+    // Re-applying diff onto base reproduces target changes
+    let applied = moss.merge_config_json(base, diff)
+    assert applied.tab_width == 8u64
+    assert !applied.inlay_hints
+    assert applied.php_server == "phpactor"
+    assert applied.disabled_lsps == ["json"]
+    assert applied.lsp_command_overrides == target.lsp_command_overrides
+    assert applied.formatter_overrides == target.formatter_overrides
+}
+
+test "config lint_on_save and linter_overrides merge diff and round-trip" {
+    let base = moss.default_config()
+    assert base.lint_on_save
+    assert base.linter_overrides.is_empty()
+
+    let partial = r#"{
+        "lint_on_save": false,
+        "linter_overrides": [{"lang": "typescript", "command": "oxlint --format json {file}"}]
+    }"#
+    let merged = moss.merge_config_json(base, partial)
+    assert !merged.lint_on_save
+    assert merged.linter_overrides.len() == 1u64
+    assert merged.linter_overrides[0u64].lang == "typescript"
+    assert merged.linter_overrides[0u64].command == "oxlint --format json {file}"
+
+    // Wrong types are safely ignored
+    let bad = r#"{"lint_on_save": "nope", "linter_overrides": "bad"}"#
+    let merged_bad = moss.merge_config_json(base, bad)
+    assert merged_bad.lint_on_save
+    assert merged_bad.linter_overrides.is_empty()
+
+    // Diff includes only changed keys
+    assert moss.encode_config_diff_json(base, base) == "{}"
+    let diff = moss.encode_config_diff_json(base, merged)
+    assert diff.contains("\"lint_on_save\":false")
+    assert diff.contains("\"linter_overrides\"")
+    assert !diff.contains("font_family")
+    assert !diff.contains("format_on_save")
+
+    // Re-applying diff onto base matches merged
+    let reapplied = moss.merge_config_json(base, diff)
+    assert !reapplied.lint_on_save
+    assert reapplied.linter_overrides == merged.linter_overrides
+
+    // Save/load round-trip
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("moss-cfg-lint-")?
+        defer td.close_quiet()
+        let path = std.path.join(td.path(), "config.json")
+        moss.save_config(merged, path)?
+        let reloaded = moss.load_config_from_paths(path, "")
+        assert !reloaded.lint_on_save
+        assert reloaded.linter_overrides == merged.linter_overrides
+    }
+}
