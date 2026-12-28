@@ -3,7 +3,9 @@
 #include "moss_window.h"
 
 #import <AppKit/AppKit.h>
+#import <objc/runtime.h>
 #include <limits.h>
+#include <math.h>
 #include <spawn.h>
 #include <stdlib.h>
 #include <string.h>
@@ -166,6 +168,213 @@ void moss_set_window_movable(int movable) {
                 target.movable = m;
                 target.movableByWindowBackground = NO;
             }
+        };
+
+        if ([NSThread isMainThread]) {
+            applyBlock();
+        } else {
+            dispatch_async(dispatch_get_main_queue(), applyBlock);
+        }
+    }
+}
+
+static const char kMossTitlebarAlignerKey = 0;
+
+@interface MossTitlebarAligner : NSObject
+@property (nonatomic, weak) NSWindow *window;
+@property (nonatomic, weak) NSView *observedContainer;
+@property (nonatomic, weak) NSView *observedTitlebar;
+@property (nonatomic, weak) NSView *observedCloseBtn;
+@property (nonatomic, assign) CGFloat targetHeight;
+@property (nonatomic, assign) BOOL hasOffsets;
+@property (nonatomic, assign) CGFloat minOffsetX;
+@property (nonatomic, assign) CGFloat zoomOffsetX;
+@property (nonatomic, assign) BOOL applying;
+- (instancetype)initWithWindow:(NSWindow *)window targetHeight:(CGFloat)targetHeight;
+- (void)apply;
+@end
+
+@implementation MossTitlebarAligner
+
+- (instancetype)initWithWindow:(NSWindow *)window targetHeight:(CGFloat)targetHeight {
+    self = [super init];
+    if (self) {
+        _window = window;
+        _targetHeight = targetHeight;
+        NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
+        NSArray<NSNotificationName> *names = @[
+            NSWindowDidResizeNotification,
+            NSWindowDidEndLiveResizeNotification,
+            NSWindowDidMoveNotification,
+            NSWindowDidBecomeKeyNotification,
+            NSWindowDidResignKeyNotification,
+            NSWindowDidExitFullScreenNotification,
+            NSWindowDidChangeScreenNotification,
+            NSWindowDidChangeBackingPropertiesNotification,
+        ];
+        for (NSNotificationName name in names) {
+            [nc addObserver:self selector:@selector(handleWindowNotification:) name:name object:window];
+        }
+    }
+    return self;
+}
+
+- (void)dealloc {
+    [[NSNotificationCenter defaultCenter] removeObserver:self];
+}
+
+- (void)watchView:(NSView *)view slot:(__weak NSView **)slot {
+    NSView *prev = *slot;
+    if (prev == view) return;
+    NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
+    if (prev != nil) {
+        [nc removeObserver:self name:NSViewFrameDidChangeNotification object:prev];
+    }
+    *slot = view;
+    if (view != nil) {
+        view.postsFrameChangedNotifications = YES;
+        [nc addObserver:self selector:@selector(handleFrameChanged:) name:NSViewFrameDidChangeNotification object:view];
+    }
+}
+
+- (void)handleWindowNotification:(NSNotification *)note {
+    [self apply];
+    if ([note.name isEqualToString:NSWindowDidExitFullScreenNotification]) {
+        __weak MossTitlebarAligner *weakSelf = self;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [weakSelf apply];
+        });
+    }
+}
+
+- (void)handleFrameChanged:(NSNotification *)note {
+    (void)note;
+    [self apply];
+}
+
+- (void)apply {
+    if (self.applying) return;
+    NSWindow *win = self.window;
+    if (win == nil) return;
+    if ((win.styleMask & NSWindowStyleMaskFullScreen) != 0) return;
+
+    NSButton *closeBtn = [win standardWindowButton:NSWindowCloseButton];
+    NSButton *minBtn = [win standardWindowButton:NSWindowMiniaturizeButton];
+    NSButton *zoomBtn = [win standardWindowButton:NSWindowZoomButton];
+    if (closeBtn == nil || minBtn == nil || zoomBtn == nil) return;
+
+    NSView *tb = closeBtn.superview;
+    NSView *tbc = tb.superview;
+    NSView *theme = tbc.superview;
+    if (tb == nil || tbc == nil || theme == nil) return;
+
+    [self watchView:tbc slot:&_observedContainer];
+    [self watchView:tb slot:&_observedTitlebar];
+    [self watchView:closeBtn slot:&_observedCloseBtn];
+
+    CGFloat barH = self.targetHeight;
+    if (barH <= 0.0) return;
+    CGFloat maxH = theme.bounds.size.height;
+    if (maxH > 0.0 && barH > maxH) {
+        barH = maxH;
+    }
+
+    self.applying = YES;
+    @try {
+        CGFloat desiredTbcY = theme.isFlipped ? 0.0 : (theme.bounds.size.height - barH);
+        NSRect tbcF = tbc.frame;
+        if (fabs(tbcF.size.height - barH) > 0.25 || fabs(tbcF.origin.y - desiredTbcY) > 0.25) {
+            tbcF.origin.y = desiredTbcY;
+            tbcF.size.height = barH;
+            tbc.frame = tbcF;
+        }
+
+        CGFloat desiredTbY = 0.0;
+        NSRect tbF = tb.frame;
+        if (fabs(tbF.size.height - barH) > 0.25 || fabs(tbF.origin.y - desiredTbY) > 0.25) {
+            tbF.origin.y = desiredTbY;
+            tbF.size.height = barH;
+            tb.frame = tbF;
+        }
+
+        if (!self.hasOffsets) {
+            CGFloat mOff = minBtn.frame.origin.x - closeBtn.frame.origin.x;
+            CGFloat zOff = zoomBtn.frame.origin.x - closeBtn.frame.origin.x;
+            if (mOff > 0.0 && zOff > mOff) {
+                self.minOffsetX = mOff;
+                self.zoomOffsetX = zOff;
+                self.hasOffsets = YES;
+            }
+        }
+
+        CGFloat desiredCloseX = (barH - closeBtn.frame.size.height) * 0.5;
+        if (desiredCloseX < 9.0) desiredCloseX = 9.0;
+        if (desiredCloseX > 16.0) desiredCloseX = 16.0;
+
+        NSButton *btns[3] = { closeBtn, minBtn, zoomBtn };
+        for (int i = 0; i < 3; i++) {
+            NSRect f = btns[i].frame;
+            CGFloat newY = (barH - f.size.height) * 0.5;
+            CGFloat newX = f.origin.x;
+            if (self.hasOffsets) {
+                if (i == 0) newX = desiredCloseX;
+                else if (i == 1) newX = desiredCloseX + self.minOffsetX;
+                else newX = desiredCloseX + self.zoomOffsetX;
+            }
+            if (fabs(f.origin.y - newY) > 0.25 || fabs(f.origin.x - newX) > 0.25) {
+                f.origin.x = newX;
+                f.origin.y = newY;
+                btns[i].frame = f;
+            }
+        }
+    } @finally {
+        self.applying = NO;
+    }
+}
+
+@end
+
+static NSWindow *moss_titlebar_target_window(void) {
+    if (NSApp == nil) return nil;
+    NSWindow *target = NSApp.keyWindow ?: NSApp.mainWindow;
+    if (target == nil) {
+        for (NSWindow *win in [NSApp windows]) {
+            if (win.isVisible && [win standardWindowButton:NSWindowCloseButton] != nil) {
+                target = win;
+                break;
+            }
+        }
+    }
+    if (target == nil) {
+        for (NSWindow *win in [NSApp windows]) {
+            if ([win standardWindowButton:NSWindowCloseButton] != nil) {
+                target = win;
+                break;
+            }
+        }
+    }
+    return target;
+}
+
+void moss_set_titlebar_height(double height_pt) {
+    @autoreleasepool {
+        if (NSApp == nil || height_pt <= 0.0 || !isfinite(height_pt)) return;
+        CGFloat clamped = (CGFloat)height_pt;
+        if (clamped < 24.0) clamped = 24.0;
+        if (clamped > 120.0) clamped = 120.0;
+
+        void (^applyBlock)(void) = ^{
+            NSWindow *target = moss_titlebar_target_window();
+            if (target == nil) return;
+
+            MossTitlebarAligner *aligner = objc_getAssociatedObject(target, &kMossTitlebarAlignerKey);
+            if (aligner == nil) {
+                aligner = [[MossTitlebarAligner alloc] initWithWindow:target targetHeight:clamped];
+                objc_setAssociatedObject(target, &kMossTitlebarAlignerKey, aligner, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            } else {
+                aligner.targetHeight = clamped;
+            }
+            [aligner apply];
         };
 
         if ([NSThread isMainThread]) {

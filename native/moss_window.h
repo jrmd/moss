@@ -49,6 +49,14 @@ int moss_trash_item(const char *path);
  */
 void moss_set_window_movable(int movable);
 
+/*
+ * Aligns the native macOS titlebar container and traffic-light window buttons
+ * vertically within a custom titlebar height in window points (e.g. `tab_bar_h * ui_scale`).
+ * Stays synchronized across resize, key changes, and fullscreen exit.
+ * Safe no-op if `NSApp` is nil or `height_pt <= 0`.
+ */
+void moss_set_titlebar_height(double height_pt);
+
 #ifdef __cplusplus
 }
 #endif
