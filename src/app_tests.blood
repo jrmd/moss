@@ -1159,3 +1159,69 @@ test "terminal selection signed scroll tracking and off-viewport clipping" {
         assert app.term_sel_head_row == 2i64
     }
 }
+
+test "sidebar move to trash context menu, keyboard shortcut, and 2-button confirm modal" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("moss_trash_ui_")?
+        defer td.close() catch { std.sys.IoError { .. } => () }
+        let root = td.path()
+        let file_a = std.path.join(root, "bye.txt")
+        moss.write_file_text(file_a, "goodbye")?
+
+        let app = moss.App.new(moss.default_config(), moss.theme_moss_dark(), root)
+
+        // Root context menu does NOT expose "sb:delete".
+        app.open_sidebar_ctx_menu(40.0, 40.0, root, true, true)
+        assert !app.ctx_menu_ids.contains("sb:delete")
+        app.close_ctx_menu()
+
+        // File context menu exposes "sb:delete" and opens DeleteFile confirm modal.
+        app.open_sidebar_ctx_menu(40.0, 40.0, file_a, false, false)
+        let del_idx: Option<u64> = .None
+        for i in 0u64..app.ctx_menu_ids.len() {
+            if app.ctx_menu_ids[i] == "sb:delete" { del_idx = .Some(i); break }
+        }
+        assert del_idx is .Some(_)
+        if del_idx is .Some(di) {
+            let _ = app.exec_ctx_menu_row(di)
+        }
+        assert app.confirm_action is .Some(moss.ConfirmAction.DeleteFile(_, _))
+
+        // Cancel clears confirm without queuing trash.
+        app.resolve_confirm(0u64)
+        assert app.confirm_action.is_none()
+        assert app.want_trash_path.is_empty()
+
+        // Confirm queues want_trash_path; choice 1 (discard) does not.
+        app.request_delete_item(file_a, false)
+        app.resolve_confirm(1u64)
+        assert app.want_trash_path.is_empty()
+        app.request_delete_item(file_a, false)
+        app.resolve_confirm(2u64)
+        assert app.want_trash_path == std.path.normalize(file_a)
+        assert !app.want_trash_is_dir
+        app.want_trash_path = ""
+
+        // Sidebar keyboard Backspace/Delete opens DeleteFile confirm on non-root entry.
+        let file_row: Option<u64> = .None
+        for i in 0u64..app.tree_rows.len() {
+            if app.tree_rows[i].path == std.path.normalize(file_a) { file_row = .Some(i); break }
+        }
+        assert file_row is .Some(_)
+        if file_row is .Some(ri) {
+            app.sidebar_focused = true
+            app.sidebar_selected = .Some(ri)
+            app.handle_sidebar_key(moss.KeyEvent { code: moss.VIM_KEY_BACKSPACE })
+            assert app.confirm_action is .Some(moss.ConfirmAction.DeleteFile(_, _))
+            app.resolve_confirm(0u64)
+        }
+
+        // 2-button hit_confirm_btn_for geometry ignores hidden middle button.
+        let m = app.metrics()
+        let box_r = moss.confirm_modal_rect(m)
+        let by = box_r.bottom() - 40.0
+        let cv = moss.ConfirmModalView { title: "Move file to Trash?", message: "msg", primary_label: "Move to Trash", discard_label: "", cancel_label: "Cancel" }
+        assert moss.hit_confirm_btn_for(m, cv, box_r.right() - 60.0, by) == .Some(2u64)
+        assert moss.hit_confirm_btn_for(m, cv, box_r.right() - 170.0, by) == .Some(0u64)
+    }
+}

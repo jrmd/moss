@@ -131,3 +131,17 @@ int moss_realpath(const char *path, char *out_buf, int out_cap) {
     if (realpath(path, resolved) == NULL) return 0;
     return copy_path_out(resolved, out_buf, out_cap);
 }
+
+int moss_trash_item(const char *path) {
+    if (path == NULL || path[0] == '\0') return -1;
+
+    @autoreleasepool {
+        NSString *nsPath = [NSString stringWithUTF8String:path];
+        if (!nsPath) return -1;
+        NSURL *url = [NSURL fileURLWithPath:nsPath];
+        if (!url) return -1;
+        NSError *err = nil;
+        BOOL ok = [[NSFileManager defaultManager] trashItemAtURL:url resultingItemURL:nil error:&err];
+        return ok ? 0 : -1;
+    }
+}

@@ -36,6 +36,12 @@ int moss_spawn_new_window(const char *exe_path, const char *arg_path);
  */
 int moss_realpath(const char *path, char *out_buf, int out_cap);
 
+/*
+ * Moves a file or directory to the macOS Trash via `NSFileManager`.
+ * Returns 0 on success, -1 on failure.
+ */
+int moss_trash_item(const char *path);
+
 #ifdef __cplusplus
 }
 #endif

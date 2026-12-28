@@ -36,6 +36,7 @@ pub extern service MossWindowSys {
     fn activate_app() = "moss_activate_app"
     fn spawn_new_window(exe_path: std.ffi.CStr, arg_path: Option<std.ffi.CStr>) -> i32 = "moss_spawn_new_window"
     fn realpath(path: std.ffi.CStr, @ptr mut out_buf: [u8], out_cap: i32) -> i32 = "moss_realpath"
+    fn trash_item(path: std.ffi.CStr) -> i32 = "moss_trash_item"
 }
 
 // ============================================================================
@@ -68,6 +69,7 @@ pub enum ConfirmAction {
     CloseOthers(u64)
     CloseRight(u64)
     CloseAll
+    DeleteFile(str, bool)
     Quit
 }
 
@@ -294,6 +296,8 @@ pub struct App {
     want_pick_folder: bool = false
     want_new_window: bool = false
     want_new_window_path: str = ""
+    want_trash_path: str = ""
+    want_trash_is_dir: bool = false
     lsp_status: str = ""
     lsp_servers: Vec<moss.LspServerInfo> = []
     lsp_popover_open: bool = false
@@ -2154,6 +2158,11 @@ pub fn App.handle_sidebar_key(mut app: moss.App, ev: moss.KeyEvent) needs { std.
             app.sidebar_focused = false
         }
         app.dirty_frame = true
+    } else if ev.code == moss.VIM_KEY_BACKSPACE || ev.code == moss.VIM_KEY_DELETE || ev.code == 8u32 {
+        let entry = app.tree_rows[sel].clone()
+        if !entry.is_root && entry.path.len() > 0u64 {
+            app.request_delete_item(entry.path, entry.is_dir)
+        }
     }
 }
 
@@ -2973,7 +2982,32 @@ pub fn App.request_close_all(mut app: moss.App) {
     app.close_buffers_by_pred(.None, .None, true)
 }
 
-/// Resolves the active confirmation modal (`0` = Cancel, `1` = Don't Save, `2` = Save & Continue).
+pub fn App.request_delete_item(mut app: moss.App, path: str, is_dir: bool) {
+    let norm = std.path.normalize(path)
+    if norm.is_empty() { return }
+    let name = moss.buf_basename(norm)
+    let kind_lbl = if is_dir { "folder" } else { "file" }
+    app.clear_all_drags()
+    app.confirm_action = .Some(moss.ConfirmAction.DeleteFile(norm, is_dir))
+    app.confirm_title = "Move ${kind_lbl} to Trash?"
+    app.confirm_msg = "\"${name}\" will be moved to the macOS Trash. You can restore it from Finder."
+    app.dirty_frame = true
+}
+
+priv fn App.close_buffers_under_path(mut app: moss.App, path: str, is_dir: bool) {
+    let norm = std.path.normalize(path)
+    let prefix = if norm.ends_with("/") { norm.clone() } else { "${norm}/" }
+    let i = app.buffers.len()
+    while i > 0u64 {
+        i -= 1u64
+        let bp = std.path.normalize(app.buffers[i].path)
+        if bp == norm || (is_dir && bp.starts_with(prefix)) {
+            app.close_buffer_at(i, true)
+        }
+    }
+}
+
+/// Resolves the active confirmation modal (`0` = Cancel, `1` = Don't Save, `2` = Save / Primary).
 pub fn App.resolve_confirm(mut app: moss.App, choice: u64) needs { std.sys.Fs, std.sys.Env } {
     let act_opt = app.confirm_action.clone()
     app.confirm_action = .None
@@ -3007,6 +3041,12 @@ pub fn App.resolve_confirm(mut app: moss.App, choice: u64) needs { std.sys.Fs, s
         .CloseAll => {
             if should_save { app.save_dirty_matching(.None, .None) }
             app.close_buffers_by_pred(.None, .None, true)
+        }
+        .DeleteFile(path, is_dir) => {
+            if choice == 2u64 {
+                app.want_trash_path = path
+                app.want_trash_is_dir = is_dir
+            }
         }
         .Quit => {
             if should_save { app.save_dirty_matching(.None, .None) }
@@ -3047,6 +3087,12 @@ pub fn App.open_sidebar_ctx_menu(mut app: moss.App, px: f32, py: f32, path: str,
         "sb:new_file", "sb:new_folder", "sep", "sb:rename",
         "sb:cut", "sb:copy", "sb:paste", "sep", "sb:copy_path",
     ]
+    if !is_root && path.len() > 0u64 {
+        items.push(moss.PopupItemView { label: "", badge: "sep" })
+        ids.push("sep")
+        items.push(moss.PopupItemView { label: "Move to Trash…", badge: "danger" })
+        ids.push("sb:delete")
+    }
     if is_root && app.project_roots.len() > 1u64 {
         items.push(moss.PopupItemView { label: "", badge: "sep" })
         ids.push("sep")
@@ -3227,6 +3273,8 @@ pub fn App.exec_ctx_menu_row(mut app: moss.App, idx: u64) -> Option<str> needs {
         }
     } else if id == "sb:copy_path" || id == "tab:copy_path" {
         if path.len() > 0u64 { return .Some("clip:$path") }
+    } else if id == "sb:delete" {
+        app.request_delete_item(path, is_dir)
     } else if id == "sb:rm_root" {
         app.remove_folder_from_project(path)
     } else if id == "tab:close" {
@@ -6056,10 +6104,11 @@ pub fn App.handle_editor_key(mut app: moss.App, ev: moss.KeyEvent) -> Option<str
         }
         return .None
     }
-    if app.confirm_action is .Some(_) {
+    if app.confirm_action is .Some(act) {
+        let is_del = act is .DeleteFile(_, _)
         if ev.code == moss.VIM_KEY_ESCAPE { app.resolve_confirm(0u64) }
         else if ev.code == moss.VIM_KEY_ENTER { app.resolve_confirm(2u64) }
-        else if ev.text == "d" || ev.text == "D" { app.resolve_confirm(1u64) }
+        else if !is_del && (ev.text == "d" || ev.text == "D") { app.resolve_confirm(1u64) }
         return .None
     }
     if app.handle_dropdown_key(ev) {
@@ -6649,16 +6698,24 @@ pub fn render_app_frame(mut app: moss.App, win_w: f32, win_h: f32) -> moss.DrawL
     } else {
         .None
     }
-    let confirm_view: Option<moss.ConfirmModalView> = if app.confirm_action is .Some(_) {
-        .Some(moss.ConfirmModalView {
-            title: app.confirm_title.clone()
-            message: app.confirm_msg.clone()
-            primary_label: "Save"
-            discard_label: "Don't Save"
-            cancel_label: "Cancel"
-        })
-    } else {
-        .None
+    let confirm_view: Option<moss.ConfirmModalView> = match app.confirm_action {
+        .Some(act) => match act {
+            .DeleteFile(_, _) => .Some(moss.ConfirmModalView {
+                title: app.confirm_title.clone()
+                message: app.confirm_msg.clone()
+                primary_label: "Move to Trash"
+                discard_label: ""
+                cancel_label: "Cancel"
+            })
+            _ => .Some(moss.ConfirmModalView {
+                title: app.confirm_title.clone()
+                message: app.confirm_msg.clone()
+                primary_label: "Save"
+                discard_label: "Don't Save"
+                cancel_label: "Cancel"
+            })
+        }
+        .None => .None
     }
 
     let split_count = app.editor_split_tree.leaf_count()
@@ -8226,6 +8283,15 @@ priv fn native_spawn_new_window(exe_path: str, arg_path: str) -> bool needs { mo
     rc == 0i32
 }
 
+priv fn native_trash_item(path: str) -> bool needs { moss.MossWindowSys, std.mem.Arena } {
+    if path.trim().is_empty() { return false }
+    let rc = try {
+        let p_c = std.ffi.CStr.from_str(path.trim())?
+        moss.MossWindowSys.trash_item(p_c)
+    } catch { _ => -1i32 }
+    rc == 0i32
+}
+
 priv fn close_term_wakes_for_id(mut wake_ids: Vec<u64>, mut wakes: Vec<ui.FdWake>, target_id: u64) needs { ui.WindowHost } {
     let next_ids: Vec<u64> = []
     let next_wakes: Vec<ui.FdWake> = Vec.new_linear<ui.FdWake>()
@@ -9088,6 +9154,28 @@ pub fn run_gui(args: moss.CliArgs) -> u8 needs { std.sys.Host, ui.WindowHost, mo
                 app.dirty_frame = true
             }
         }
+        if app.want_trash_path.len() > 0u64 {
+            let tp = app.want_trash_path.clone()
+            let t_is_dir = app.want_trash_is_dir
+            app.want_trash_path = ""
+            app.want_trash_is_dir = false
+            let tname = moss.buf_basename(tp)
+            if native_trash_item(tp) {
+                app.close_buffers_under_path(tp, t_is_dir)
+                if app.sidebar_clip_path == tp || (t_is_dir && app.sidebar_clip_path.starts_with("${tp}/")) {
+                    app.sidebar_clip_path = ""
+                    app.sidebar_clip_cut = false
+                }
+                app.ws_todos_dirty = true
+                app.refresh_tree()
+                app.status_msg = "Moved $tname to Trash"
+                app.status_is_err = false
+            } else {
+                app.status_msg = "Could not move $tname to Trash"
+                app.status_is_err = true
+            }
+            app.dirty_frame = true
+        }
         if app.term_want_respawn {
             app.term_want_respawn = false
             app.clear_term_selection()
@@ -9409,8 +9497,24 @@ pub fn run_gui(args: moss.CliArgs) -> u8 needs { std.sys.Host, ui.WindowHost, mo
                         }
                         app.dirty_frame = true
                     }
-                } else if app.confirm_action is .Some(_) {
-                    if moss.hit_confirm_btn(m, px, py) is .Some(choice) {
+                } else if app.confirm_action is .Some(cact) {
+                    let cv = match cact {
+                        .DeleteFile(_, _) => moss.ConfirmModalView {
+                            title: app.confirm_title.clone()
+                            message: app.confirm_msg.clone()
+                            primary_label: "Move to Trash"
+                            discard_label: ""
+                            cancel_label: "Cancel"
+                        }
+                        _ => moss.ConfirmModalView {
+                            title: app.confirm_title.clone()
+                            message: app.confirm_msg.clone()
+                            primary_label: "Save"
+                            discard_label: "Don't Save"
+                            cancel_label: "Cancel"
+                        }
+                    }
+                    if moss.hit_confirm_btn_for(m, cv, px, py) is .Some(choice) {
                         app.resolve_confirm(choice)
                     }
                 } else if app.ctx_menu_active {
@@ -9864,10 +9968,11 @@ pub fn run_gui(args: moss.CliArgs) -> u8 needs { std.sys.Host, ui.WindowHost, mo
                 } else if app.lsp_popover_open && kev.code == moss.VIM_KEY_ESCAPE {
                     app.lsp_popover_open = false
                     app.dirty_frame = true
-                } else if app.confirm_action is .Some(_) {
+                } else if app.confirm_action is .Some(cact) {
+                    let is_del = cact is .DeleteFile(_, _)
                     if kev.code == moss.VIM_KEY_ESCAPE { app.resolve_confirm(0u64) }
                     else if kev.code == moss.VIM_KEY_ENTER { app.resolve_confirm(2u64) }
-                    else if kev.text == "d" || kev.text == "D" { app.resolve_confirm(1u64) }
+                    else if !is_del && (kev.text == "d" || kev.text == "D") { app.resolve_confirm(1u64) }
                 } else if app.handle_dropdown_key(kev) {
                 } else if app.ctx_menu_active && kev.code == moss.VIM_KEY_ESCAPE {
                     app.close_ctx_menu()
