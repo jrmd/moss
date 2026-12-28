@@ -317,3 +317,72 @@ test "TerminalPane resize_px caches dimensions and stays consistent with resize"
         pane.resize_px(120u32, 40u32, 10u32, 20u32)
     }
 }
+
+priv fn snap_row_trimmed(snap: moss.TerminalSnapshot, row: u32) -> str {
+    let buf: Vec<u8> = []
+    if row >= snap.rows { return "" }
+    let base = row.to_u64() * snap.cols.to_u64()
+    for c in 0u32..snap.cols {
+        let idx = base + c.to_u64()
+        if idx >= snap.cells.len() { break }
+        let cell = snap.cells[idx]
+        if (cell.flags & moss.TERM_FLAG_WIDE_TAIL) != 0u32 { continue }
+        let cp = if cell.cp == 0u32 { 32u32 } else { cell.cp }
+        if cp < 0x80u32 { buf.push(cp.to_u8()) }
+    }
+    while buf.len() > 0u64 && buf[buf.len() - 1u64] == 32u8 {
+        let _ = buf.pop() catch { _ => 0u8 }
+    }
+    std.text.from_utf8_slice(buf.view_of()) ?? ""
+}
+
+test "TerminalPane sets TERM=xterm-256color, clear succeeds, and backspace visually erases" {
+    provide { moss.GhosttyTermSys, std.mem.Arena, std.sys.Clock.Live } {
+        let cmd: [str] = ["/bin/sh", "-i"]
+        let pane = try {
+            moss.TerminalPane.spawn_cmd(80u32, 24u32, 200u64, cmd, "/tmp")?
+        } catch {
+            _ => {
+                assert false
+                moss.TerminalPane {}
+            }
+        }
+        assert pane.is_alive()
+
+        // Verify TERM=xterm-256color.
+        let _ = pane.send_str("echo TERM_VAL=$$TERM\r")
+        pump_until_match(mut pane, "TERM_VAL=xterm-256color", 200u64)
+        assert snap_contains(pane.snapshot(), "TERM_VAL=xterm-256color")
+
+        // Verify `clear` works cleanly without "unknown terminal type".
+        let _ = pane.send_str("clear; echo AFTER_CLEAR\r")
+        pump_until_match(mut pane, "AFTER_CLEAR", 200u64)
+        let after_clear = pane.snapshot()
+        assert snap_contains(after_clear, "AFTER_CLEAR")
+        assert !snap_contains(after_clear, "unknown terminal type")
+
+        // Send a fresh prompt line, then type "abcd\x7f\x7f" and verify "cd" is erased visually.
+        let _ = pane.send_str("PS1='> '\r")
+        pump_until_match(mut pane, "> ", 150u64)
+        // Clear screen again to isolate the backspace line cleanly.
+        let _ = pane.send_str("clear\r")
+        std.sys.Clock.sleep(std.time.Duration { ns: 120_000_000i64 })
+        let _ = pane.pump()
+        let _ = pane.send_str("abcd\x7f\x7f")
+        pump_until_match(mut pane, "ab", 150u64)
+        std.sys.Clock.sleep(std.time.Duration { ns: 80_000_000i64 })
+        let _ = pane.pump()
+        let bs_snap = pane.snapshot()
+        let cur_row_txt = snap_row_trimmed(bs_snap, bs_snap.cursor_row)
+        assert cur_row_txt.ends_with("ab")
+        assert !cur_row_txt.contains("abcd")
+        assert !cur_row_txt.contains("abc")
+        // Cursor sits immediately after "b" (col == length of prompt + "ab").
+        assert bs_snap.cursor_col.to_u64() == cur_row_txt.len()
+
+        let _ = pane.send_str("\r")
+        let _ = pane.send_str("exit 0\r")
+        pump_until_match(mut pane, "", 100u64)
+        pane.close()
+    }
+}

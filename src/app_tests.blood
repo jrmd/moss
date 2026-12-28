@@ -953,3 +953,95 @@ test "audit regression: focus cleanup, non-vim mode, terminal cancel & settings 
         assert !app.term_menu_open
     }
 }
+
+priv fn make_test_term_snap(lines: [str], cols: u32) -> moss.TerminalSnapshot {
+    let rows = lines.len().to_u32()
+    let cells: Vec<moss.TerminalCell> = []
+    for r in 0u32..rows {
+        let line = lines[r.to_u64()]
+        let lb = std.bytes.of_str(line)
+        for c in 0u32..cols {
+            let cp = if c.to_u64() < lb.len() { lb[c.to_u64()].to_u32() } else { 0u32 }
+            cells.push(moss.TerminalCell { cp, fg: 0xFFFFFFFFu32, bg: 0x000000FFu32, flags: 0u32 })
+        }
+    }
+    moss.TerminalSnapshot { cols, rows, cells: move cells }
+}
+
+test "terminal text selection helpers, clamping, wide tail, word bounds, and App copy/clear" {
+    provide { std.sys.Host } {
+        // normalize_term_sel orders forward, reverse multi-row, and reverse single-row.
+        assert moss.normalize_term_sel(1u32, 0u32, 4u32, 2u32) == (1u32, 0u32, 4u32, 2u32)
+        assert moss.normalize_term_sel(4u32, 2u32, 1u32, 0u32) == (1u32, 0u32, 4u32, 2u32)
+        assert moss.normalize_term_sel(5u32, 1u32, 2u32, 1u32) == (2u32, 1u32, 5u32, 1u32)
+
+        // term_cell_at_point clamps outside bounds and maps inside cells.
+        let m = moss.LayoutMetrics { term_cell_w: 8.0, term_line_h: 16.0 }
+        let grid = moss.Rect.new(16.0, 10.0, 80.0, 64.0)
+        assert moss.term_cell_at_point(grid, m, -10.0, -5.0, 10u32, 4u32) == (0u32, 0u32)
+        assert moss.term_cell_at_point(grid, m, 999.0, 999.0, 10u32, 4u32) == (9u32, 3u32)
+        assert moss.term_cell_at_point(grid, m, 16.0 + 2.5 * 8.0, 10.0 + 1.5 * 16.0, 10u32, 4u32) == (2u32, 1u32)
+        assert moss.term_cell_at_point(grid, m, 20.0, 20.0, 0u32, 4u32) == (0u32, 0u32)
+
+        // apply_term_selection_to_snap sets TERM_FLAG_SELECTED strictly inside range and clears outside.
+        let raw = make_test_term_snap(["hello world", "foo/bar:baz", "end"], 12u32)
+        raw.cells[0u64].flags = moss.TERM_FLAG_SELECTED
+        let sel = moss.apply_term_selection_to_snap(raw, 4u32, 1u32, 6u32, 0u32)
+        assert (sel.cells[0u64].flags & moss.TERM_FLAG_SELECTED) == 0u32
+        assert (sel.cells[5u64].flags & moss.TERM_FLAG_SELECTED) == 0u32
+        assert (sel.cells[6u64].flags & moss.TERM_FLAG_SELECTED) != 0u32
+        assert (sel.cells[11u64].flags & moss.TERM_FLAG_SELECTED) != 0u32
+        assert (sel.cells[12u64].flags & moss.TERM_FLAG_SELECTED) != 0u32
+        assert (sel.cells[16u64].flags & moss.TERM_FLAG_SELECTED) != 0u32
+        assert (sel.cells[17u64].flags & moss.TERM_FLAG_SELECTED) == 0u32
+
+        // extract_term_selection_text handles single-line, multi-line trailing-space trim, and reverse drag.
+        assert moss.extract_term_selection_text(raw, 0u32, 0u32, 4u32, 0u32) == "hello"
+        assert moss.extract_term_selection_text(raw, 4u32, 0u32, 0u32, 0u32) == "hello"
+        assert moss.extract_term_selection_text(raw, 6u32, 0u32, 11u32, 0u32) == "world"
+        assert moss.extract_term_selection_text(raw, 11u32, 2u32, 6u32, 0u32) == "world\nfoo/bar:baz\nend"
+
+        // Wide tail skip + cp==0 -> space (trimmed if trailing, preserved if internal).
+        let wsnap = make_test_term_snap(["aXb", "c"], 5u32)
+        wsnap.cells[1u64] = moss.TerminalCell { cp: 0x4E2Du32, flags: moss.TERM_FLAG_WIDE }
+        wsnap.cells[2u64] = moss.TerminalCell { cp: 0u32, flags: moss.TERM_FLAG_WIDE_TAIL }
+        wsnap.cells[3u64] = moss.TerminalCell { cp: 0u32, flags: 0u32 }
+        wsnap.cells[4u64] = moss.TerminalCell { cp: 98u32, flags: 0u32 }
+        assert moss.extract_term_selection_text(wsnap, 0u32, 0u32, 4u32, 0u32) == "a中 b"
+
+        // term_word_bounds_at expands over [A-Za-z0-9_./:-], whitespace, and punctuation.
+        assert moss.term_word_bounds_at(raw, 5u32, 1u32) == (0u32, 10u32)
+        assert moss.term_word_bounds_at(raw, 5u32, 0u32) == (5u32, 5u32)
+        assert moss.term_word_bounds_at(raw, 1u32, 0u32) == (0u32, 4u32)
+        assert moss.term_word_bounds_at(wsnap, 2u32, 0u32) == (0u32, 2u32)
+
+        // App.copy_term_selection / clear_term_selection / render_app_frame integration.
+        let td = std.r#test.TempDir.with_prefix("moss_tsel_")?
+        defer td.close_quiet()
+        let app = moss.App.new(moss.default_config(), moss.theme_moss_dark(), td.path())
+        let lid = app.active_term_leaf_id() ?? 0u64
+        for mi in 0u64..app.term_leaves_meta.len() {
+            if app.term_leaves_meta[mi].leaf_id == lid {
+                app.term_leaves_meta[mi].snap = .Some(raw.clone())
+                break
+            }
+        }
+        assert app.copy_term_selection() == ""
+        app.term_sel_leaf = lid
+        app.term_sel_active = true
+        app.term_sel_anchor_col = 6u32
+        app.term_sel_anchor_row = 0u32
+        app.term_sel_head_col = 10u32
+        app.term_sel_head_row = 0u32
+        assert app.copy_term_selection() == "world"
+
+        // Verify render_app_frame succeeds with active terminal selection highlighted.
+        app.show_term = true
+        let dl = moss.render_app_frame(mut app, 1440.0, 900.0)
+        assert dl.quads.len() > 10u64
+
+        app.clear_term_selection()
+        assert !app.term_sel_active && !app.term_sel_dragging && app.term_sel_leaf == 0u64
+        assert app.copy_term_selection() == ""
+    }
+}

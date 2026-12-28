@@ -260,6 +260,17 @@ pub struct App {
     term_div_drag_node: Option<u64> = .None
     term_div_drag_rect: moss.Rect = moss.Rect {}
     term_div_drag_axis: moss.SplitAxis = moss.SplitAxis.Columns
+    term_sel_leaf: u64 = 0u64
+    term_sel_active: bool = false
+    term_sel_dragging: bool = false
+    term_sel_anchor_col: u32 = 0u32
+    term_sel_anchor_row: u32 = 0u32
+    term_sel_head_col: u32 = 0u32
+    term_sel_head_row: u32 = 0u32
+    term_last_click_ns: u64 = 0u64
+    term_last_click_col: u32 = 0u32
+    term_last_click_row: u32 = 0u32
+    term_last_click_leaf: u64 = 0u64
     run_tasks: Vec<moss.RunTask> = []
     run_tasks_dirty: bool = true
 
@@ -572,6 +583,7 @@ priv fn App.clear_all_drags(mut app: moss.App) {
     app.term_drawer_dragging = false
     app.term_div_drag_node = .None
     app.editor_div_drag_node = .None
+    app.term_sel_dragging = false
     app.clear_drag()
 }
 
@@ -731,6 +743,9 @@ pub fn App.close_term_leaf(mut app: moss.App, leaf_id: u64) {
     }
     let .Some(ti) = tab_opt else { return }
     app.term_div_drag_node = .None
+    if app.term_sel_leaf == leaf_id {
+        app.clear_term_selection()
+    }
     cancel_pending_term_leaf(mut app, leaf_id)
     app.term_pending_closes.push(leaf_id)
     if app.term_leaf_meta_idx(leaf_id) is .Some(mi) {
@@ -766,8 +781,274 @@ pub fn App.select_term_tab(mut app: moss.App, tab_idx: u64) {
     app.sidebar_focused = false
     app.term_div_drag_node = .None
     app.term_menu_open = false
+    app.clear_term_selection()
     app.sync_active_term_compat()
     app.dirty_frame = true
+}
+
+// --- Pure Terminal Text Selection Helpers ---
+
+/// Orders `(anchor_col, anchor_row, head_col, head_row)` row-major into `(start_col, start_row, end_col, end_row)`.
+pub fn normalize_term_sel(acol: u32, arow: u32, hcol: u32, hrow: u32) -> (u32, u32, u32, u32) {
+    if arow < hrow || (arow == hrow && acol <= hcol) {
+        (acol, arow, hcol, hrow)
+    } else {
+        (hcol, hrow, acol, arow)
+    }
+}
+
+/// Maps window pixel coordinates `(px, py)` onto a clamped terminal cell `(col, row)` within `0..cols-1`, `0..rows-1`.
+pub fn term_cell_at_point(
+    grid: moss.Rect,
+    m: moss.LayoutMetrics,
+    px: f32,
+    py: f32,
+    cols: u32,
+    rows: u32,
+) -> (u32, u32) {
+    if cols == 0u32 || rows == 0u32 { return (0u32, 0u32) }
+    let cw = if m.term_cell_w > 4.0 { m.term_cell_w } else { 4.0 }
+    let lh = if m.term_line_h > 8.0 { m.term_line_h } else { 8.0 }
+    let rx = px - grid.x
+    let ry = py - grid.y
+    let col = if rx <= 0.0 {
+        0u32
+    } else {
+        let c = (rx / cw).to_u32()
+        if c >= cols { cols - 1u32 } else { c }
+    }
+    let row = if ry <= 0.0 {
+        0u32
+    } else {
+        let r = (ry / lh).to_u32()
+        if r >= rows { rows - 1u32 } else { r }
+    }
+    (col, row)
+}
+
+/// Returns a copy of `snap` with `TERM_FLAG_SELECTED` set strictly on the normalized inclusive selection range.
+pub fn apply_term_selection_to_snap(
+    snap: moss.TerminalSnapshot,
+    acol: u32,
+    arow: u32,
+    hcol: u32,
+    hrow: u32,
+) -> moss.TerminalSnapshot {
+    let (sc, sr, ec, er) = moss.normalize_term_sel(acol, arow, hcol, hrow)
+    let clear_mask: u32 = 0xFFFFFFFFu32 ^ moss.TERM_FLAG_SELECTED
+    let cols = snap.cols
+    let rows = snap.rows
+    let total = snap.cells.len()
+    let cells: Vec<moss.TerminalCell> = Vec.with_capacity<moss.TerminalCell>(total)
+    for r in 0u32..rows {
+        let row_base = r.to_u64() * cols.to_u64()
+        for c in 0u32..cols {
+            let idx = row_base + c.to_u64()
+            if idx >= total { break }
+            let cell = snap.cells[idx]
+            let in_sel = if r < sr || r > er {
+                false
+            } else if sr == er {
+                c >= sc && c <= ec
+            } else if r == sr {
+                c >= sc
+            } else if r == er {
+                c <= ec
+            } else {
+                true
+            }
+            let flags = if in_sel {
+                cell.flags | moss.TERM_FLAG_SELECTED
+            } else {
+                cell.flags & clear_mask
+            }
+            cells.push(moss.TerminalCell {
+                cp: cell.cp
+                fg: cell.fg
+                bg: cell.bg
+                flags
+            })
+        }
+    }
+    moss.TerminalSnapshot {
+        cols: snap.cols
+        rows: snap.rows
+        cells: move cells
+        cursor_col: snap.cursor_col
+        cursor_row: snap.cursor_row
+        cursor_visible: snap.cursor_visible
+        cursor_style: snap.cursor_style
+        title: snap.title.clone()
+        alive: snap.alive
+        scroll_offset: snap.scroll_offset
+    }
+}
+
+priv fn push_term_utf8_cp(mut out: Vec<u8>, cp: u32) {
+    if cp < 0x80u32 {
+        out.push(cp.to_u8())
+    } else if cp < 0x800u32 {
+        out.push((0xC0u32 | (cp >> 6u32)).to_u8())
+        out.push((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else if cp < 0x10000u32 {
+        if cp >= 0xD800u32 && cp <= 0xDFFFu32 { return }
+        out.push((0xE0u32 | (cp >> 12u32)).to_u8())
+        out.push((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        out.push((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else if cp <= 0x10FFFFu32 {
+        out.push((0xF0u32 | (cp >> 18u32)).to_u8())
+        out.push((0x80u32 | ((cp >> 12u32) & 0x3Fu32)).to_u8())
+        out.push((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        out.push((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    }
+}
+
+/// Extracts UTF-8 text from the normalized inclusive selection range, skipping wide-char tails,
+/// turning `cp == 0` into `' '`, trimming trailing spaces per row, and joining rows with `"\n"`.
+pub fn extract_term_selection_text(
+    snap: moss.TerminalSnapshot,
+    acol: u32,
+    arow: u32,
+    hcol: u32,
+    hrow: u32,
+) -> str {
+    if snap.cols == 0u32 || snap.rows == 0u32 || snap.cells.len() == 0u64 { return "" }
+    let (sc, sr, ec, er) = moss.normalize_term_sel(acol, arow, hcol, hrow)
+    if sr >= snap.rows { return "" }
+    let er_clamped = if er >= snap.rows { snap.rows - 1u32 } else { er }
+    let total = snap.cells.len()
+    let out = ""
+    let row_buf: Vec<u8> = []
+    for r in sr..=er_clamped {
+        if r > sr {
+            out.push("\n")
+        }
+        let c_start = if r == sr { sc } else { 0u32 }
+        let c_end = if r == er { ec } else { snap.cols - 1u32 }
+        if c_end >= snap.cols { c_end = snap.cols - 1u32 }
+        if c_start > c_end { continue }
+        row_buf.clear()
+        let row_base = r.to_u64() * snap.cols.to_u64()
+        for c in c_start..=c_end {
+            let idx = row_base + c.to_u64()
+            if idx >= total { break }
+            let cell = snap.cells[idx]
+            if (cell.flags & moss.TERM_FLAG_WIDE_TAIL) != 0u32 { continue }
+            let cp = if cell.cp == 0u32 { 32u32 } else { cell.cp }
+            push_term_utf8_cp(mut row_buf, cp)
+        }
+        while row_buf.len() > 0u64 && row_buf[row_buf.len() - 1u64] == 32u8 {
+            let _ = row_buf.pop() catch { _ => 0u8 }
+        }
+        if row_buf.len() > 0u64 {
+            out.push(std.text.from_utf8_slice(row_buf.view_of()) ?? "")
+        }
+    }
+    out
+}
+
+priv fn term_char_class(cp: u32) -> u8 {
+    if cp == 0u32 || cp == 32u32 || cp == 9u32 || cp == 10u32 || cp == 13u32 {
+        0u8
+    } else if (cp >= 65u32 && cp <= 90u32)
+        || (cp >= 97u32 && cp <= 122u32)
+        || (cp >= 48u32 && cp <= 57u32)
+        || cp == 95u32
+        || cp == 46u32
+        || cp == 47u32
+        || cp == 58u32
+        || cp == 45u32
+        || cp >= 128u32 {
+        1u8
+    } else {
+        2u8
+    }
+}
+
+/// Expands left and right from `(col, row)` over matching character class (`[A-Za-z0-9_./:-]` / non-ASCII word chars, whitespace, or punctuation).
+pub fn term_word_bounds_at(snap: moss.TerminalSnapshot, col: u32, row: u32) -> (u32, u32) {
+    if snap.cols == 0u32 || snap.rows == 0u32 || row >= snap.rows { return (0u32, 0u32) }
+    let c = if col >= snap.cols { snap.cols - 1u32 } else { col }
+    while c > 0u32 {
+        if snap.cell_at(c, row) is .Some(cell) {
+            if (cell.flags & moss.TERM_FLAG_WIDE_TAIL) != 0u32 {
+                c -= 1u32
+                continue
+            }
+        }
+        break
+    }
+    let target_cp = match snap.cell_at(c, row) {
+        .Some(cell) => cell.cp
+        .None => return (0u32, 0u32)
+    }
+    let target_cls = term_char_class(target_cp)
+    let left = c
+    while left > 0u32 {
+        let probe = left - 1u32
+        while probe > 0u32 {
+            if snap.cell_at(probe, row) is .Some(pc) {
+                if (pc.flags & moss.TERM_FLAG_WIDE_TAIL) != 0u32 {
+                    probe -= 1u32
+                    continue
+                }
+            }
+            break
+        }
+        let p_cp = match snap.cell_at(probe, row) {
+            .Some(pc) => pc.cp
+            .None => break
+        }
+        if term_char_class(p_cp) != target_cls { break }
+        left = probe
+    }
+    let right = c
+    while right + 1u32 < snap.cols {
+        let next = right + 1u32
+        let nc = match snap.cell_at(next, row) {
+            .Some(cell) => cell
+            .None => break
+        }
+        if (nc.flags & moss.TERM_FLAG_WIDE_TAIL) != 0u32 {
+            right = next
+            continue
+        }
+        if term_char_class(nc.cp) != target_cls { break }
+        right = next
+    }
+    (left, right)
+}
+
+/// Clears any active or in-progress terminal text selection.
+pub fn App.clear_term_selection(mut app: moss.App) {
+    let was = app.term_sel_active || app.term_sel_dragging
+    app.term_sel_leaf = 0u64
+    app.term_sel_active = false
+    app.term_sel_dragging = false
+    app.term_sel_anchor_col = 0u32
+    app.term_sel_anchor_row = 0u32
+    app.term_sel_head_col = 0u32
+    app.term_sel_head_row = 0u32
+    if was {
+        app.dirty_frame = true
+    }
+}
+
+/// Extracts the currently selected terminal text from `term_leaves_meta` for `term_sel_leaf`, or `""` if inactive.
+pub fn App.copy_term_selection(app: moss.App) -> str {
+    if !app.term_sel_active || app.term_sel_leaf == 0u64 { return "" }
+    if app.term_leaf_meta_idx(app.term_sel_leaf) is .Some(mi) {
+        if app.term_leaves_meta[mi].snap is .Some(snap) {
+            return moss.extract_term_selection_text(
+                snap,
+                app.term_sel_anchor_col,
+                app.term_sel_anchor_row,
+                app.term_sel_head_col,
+                app.term_sel_head_row,
+            )
+        }
+    }
+    ""
 }
 
 pub fn App.close_term_menu(mut app: moss.App) {
@@ -6427,7 +6708,19 @@ pub fn render_app_frame(mut app: moss.App, win_w: f32, win_h: f32) -> moss.DrawL
             let snap_opt: Option<moss.TerminalSnapshot> = .None
             if app.term_leaf_meta_idx(lr.leaf_id) is .Some(mi) {
                 alive = app.term_leaves_meta[mi].alive
-                snap_opt = app.term_leaves_meta[mi].snap.clone()
+                if app.term_leaves_meta[mi].snap is .Some(raw_snap) {
+                    if app.term_sel_active && app.term_sel_leaf == lr.leaf_id {
+                        snap_opt = .Some(moss.apply_term_selection_to_snap(
+                            raw_snap,
+                            app.term_sel_anchor_col,
+                            app.term_sel_anchor_row,
+                            app.term_sel_head_col,
+                            app.term_sel_head_row,
+                        ))
+                    } else {
+                        snap_opt = .Some(raw_snap.clone())
+                    }
+                }
             }
             term_leaf_views.push(moss.TermLeafView {
                 leaf_id: lr.leaf_id
@@ -6504,7 +6797,20 @@ pub fn render_app_frame(mut app: moss.App, win_w: f32, win_h: f32) -> moss.DrawL
         lsp_servers: app.lsp_servers.clone()
         lsp_popover_open: app.lsp_popover_open
         inlay_hints_enabled: app.cfg.inlay_hints
-        term: app.term_snapshot.clone()
+        term: if app.term_sel_active && app.active_term_leaf_id() == .Some(app.term_sel_leaf) {
+            match app.term_snapshot {
+                .Some(raw_snap) => .Some(moss.apply_term_selection_to_snap(
+                    raw_snap,
+                    app.term_sel_anchor_col,
+                    app.term_sel_anchor_row,
+                    app.term_sel_head_col,
+                    app.term_sel_head_row,
+                ))
+                .None => .None
+            }
+        } else {
+            app.term_snapshot.clone()
+        }
         term_focused: app.term_focused
         term_title: app.term_title.clone()
         term_title_w: app.term_title_w
@@ -7590,7 +7896,7 @@ priv fn key_code_to_term_code(vim_code: u32) -> u32 {
     if vim_code == moss.VIM_KEY_ENTER { moss.KEY_RETURN }
     else if vim_code == moss.VIM_KEY_TAB { moss.KEY_TAB }
     else if vim_code == moss.VIM_KEY_SPACE { moss.KEY_SPACE }
-    else if vim_code == moss.VIM_KEY_BACKSPACE { moss.KEY_DELETE }
+    else if vim_code == moss.VIM_KEY_BACKSPACE || vim_code == 8u32 { moss.KEY_DELETE }
     else if vim_code == moss.VIM_KEY_ESCAPE { moss.KEY_ESCAPE }
     else if vim_code == moss.VIM_KEY_DELETE { moss.KEY_FORWARD_DELETE }
     else if vim_code == moss.VIM_KEY_HOME { moss.KEY_HOME }
@@ -8157,6 +8463,7 @@ priv fn handle_key_on_term_leaf(
     tkev: moss.KeyEvent,
 ) needs { ui.WindowHost, moss.GhosttyTermSys } {
     let exited = false
+    let sent_bytes = false
     let next_ids: Vec<u64> = []
     let next_panes: Vec<moss.TerminalPane> = Vec.new_linear<moss.TerminalPane>()
     while panes.len_linear() > 0u64 {
@@ -8164,7 +8471,12 @@ priv fn handle_key_on_term_leaf(
             let p = panes.pop_linear()?
             let id = try { pane_ids.pop()? } catch { _ => 0u64 }
             if id == target_id {
-                p.handle_key(tkev)
+                let bytes = moss.encode_key(tkev, p.app_cursor())
+                if bytes.len() > 0u64 {
+                    sent_bytes = true
+                    p.scroll_bottom()
+                    let _ = p.send_bytes(bytes[..])
+                }
                 let pr = p.pump()
                 if pr < 0i32 {
                     exited = true
@@ -8184,6 +8496,9 @@ priv fn handle_key_on_term_leaf(
     let old_p = std.mem.replace(mut panes, move next_panes)
     old_p.drain_with { move p => p.close() }
     pane_ids = move next_ids
+    if sent_bytes {
+        app.clear_term_selection()
+    }
     if exited {
         close_term_wakes_for_id(mut wake_ids, mut wakes, target_id)
         app.sync_active_term_compat()
@@ -8712,6 +9027,7 @@ pub fn run_gui(args: moss.CliArgs) -> u8 needs { std.sys.Host, ui.WindowHost, mo
         }
         if app.term_want_respawn {
             app.term_want_respawn = false
+            app.clear_term_selection()
             app.ensure_term_tab_exists()
             if app.active_term_leaf_id() is .Some(lid) {
                 let rcwd = if app.term_leaf_meta_idx(lid) is .Some(mi) {
@@ -8914,6 +9230,30 @@ pub fn run_gui(args: moss.CliArgs) -> u8 needs { std.sys.Host, ui.WindowHost, mo
                         let ratio = moss.SplitTree.ratio_from_pointer(drec, app.pointer_x, app.pointer_y)
                         let _ = app.editor_split_tree.set_divider_ratio(node_idx, ratio)
                         app.dirty_frame = true
+                    } else if app.term_sel_dragging {
+                        if app.active_term_tab < app.term_tabs.len() {
+                            let m = app.metrics()
+                            let tbounds = term_drawer_bounds(app_layout(app))
+                            let lid = app.term_sel_leaf
+                            if app.term_tabs[app.active_term_tab].tree.leaf_rect(tbounds, 40.0, 1.0, lid) is .Some(lrect) {
+                                let grid = moss.term_leaf_grid(lrect)
+                                let (cols, rows) = if app.term_leaf_meta_idx(lid) is .Some(mi) {
+                                    match app.term_leaves_meta[mi].snap {
+                                        .Some(s) => (s.cols, s.rows)
+                                        .None => moss.term_leaf_grid_size(lrect, m)
+                                    }
+                                } else {
+                                    moss.term_leaf_grid_size(lrect, m)
+                                }
+                                let (col, row) = moss.term_cell_at_point(grid, m, app.pointer_x, app.pointer_y, cols, rows)
+                                if !app.term_sel_active || col != app.term_sel_head_col || row != app.term_sel_head_row {
+                                    app.term_sel_head_col = col
+                                    app.term_sel_head_row = row
+                                    app.term_sel_active = true
+                                    app.dirty_frame = true
+                                }
+                            }
+                        }
                     } else if app.editor_dragging {
                         app.handle_code_drag_move(app.pointer_x, app.pointer_y)
                     } else {
@@ -8927,9 +9267,11 @@ pub fn run_gui(args: moss.CliArgs) -> u8 needs { std.sys.Host, ui.WindowHost, mo
                 app.pointer_y = uy
                 let had_drag = app.editor_dragging
                     || app.term_drawer_dragging
+                    || app.term_sel_dragging
                     || app.term_div_drag_node.is_some()
                     || app.editor_div_drag_node.is_some()
                 app.term_drawer_dragging = false
+                app.term_sel_dragging = false
                 app.term_div_drag_node = .None
                 app.editor_div_drag_node = .None
                 app.editor_dragging = false
@@ -9252,6 +9594,54 @@ pub fn run_gui(args: moss.CliArgs) -> u8 needs { std.sys.Host, ui.WindowHost, mo
                             } else if app.term_tabs[app.active_term_tab].tree.leaf_at(tbounds, 40.0, 1.0, px, py) is .Some(lid) {
                                 app.term_tabs[app.active_term_tab].active_leaf = lid
                                 app.sync_active_term_compat()
+                                if app.term_tabs[app.active_term_tab].tree.leaf_rect(tbounds, 40.0, 1.0, lid) is .Some(lrect) {
+                                    let grid = moss.term_leaf_grid(lrect)
+                                    let (cols, rows) = if app.term_leaf_meta_idx(lid) is .Some(mi) {
+                                        match app.term_leaves_meta[mi].snap {
+                                            .Some(s) => (s.cols, s.rows)
+                                            .None => moss.term_leaf_grid_size(lrect, m)
+                                        }
+                                    } else {
+                                        moss.term_leaf_grid_size(lrect, m)
+                                    }
+                                    let (col, row) = moss.term_cell_at_point(grid, m, px, py, cols, rows)
+                                    let is_dbl = app.term_last_click_leaf == lid
+                                        && app.term_last_click_col == col
+                                        && app.term_last_click_row == row
+                                        && app.term_last_click_ns > 0u64
+                                        && ev.t_ns >= app.term_last_click_ns
+                                        && (ev.t_ns - app.term_last_click_ns) <= 350_000_000u64
+                                    app.term_last_click_ns = ev.t_ns
+                                    app.term_last_click_col = col
+                                    app.term_last_click_row = row
+                                    app.term_last_click_leaf = lid
+                                    if is_dbl {
+                                        let (wc0, wc1) = if app.term_leaf_meta_idx(lid) is .Some(mi) {
+                                            match app.term_leaves_meta[mi].snap {
+                                                .Some(s) => moss.term_word_bounds_at(s, col, row)
+                                                .None => (col, col)
+                                            }
+                                        } else {
+                                            (col, col)
+                                        }
+                                        app.term_sel_leaf = lid
+                                        app.term_sel_anchor_col = wc0
+                                        app.term_sel_anchor_row = row
+                                        app.term_sel_head_col = wc1
+                                        app.term_sel_head_row = row
+                                        app.term_sel_active = true
+                                        app.term_sel_dragging = false
+                                        app.term_last_click_ns = 0u64
+                                    } else {
+                                        app.term_sel_leaf = lid
+                                        app.term_sel_anchor_col = col
+                                        app.term_sel_anchor_row = row
+                                        app.term_sel_head_col = col
+                                        app.term_sel_head_row = row
+                                        app.term_sel_dragging = true
+                                        app.term_sel_active = false
+                                    }
+                                }
                             }
                         }
                         if !handled_div {
@@ -9431,6 +9821,13 @@ pub fn run_gui(args: moss.CliArgs) -> u8 needs { std.sys.Host, ui.WindowHost, mo
                     } else if !app.settings_active && !app.sidebar_focused && !app.picker_active {
                         let clip = sh.clipboard_read() ?? ""
                         handle_paste_text(mut app, clip)
+                    }
+                } else if app.term_focused && !app.picker_active && kev.mods.super && (kev.text == "c" || kev.text == "C") {
+                    if app.term_sel_active {
+                        let _ = sh.clipboard_write(app.copy_term_selection())
+                        app.status_msg = "Copied terminal selection"
+                        app.status_is_err = false
+                        app.dirty_frame = true
                     }
                 } else if !app.term_focused && !app.settings_active && !app.sidebar_focused && !app.picker_active && kev.mods.super && kev.text == "c" {
                     let _ = sh.clipboard_write(copy_active_selection_or_line(app))

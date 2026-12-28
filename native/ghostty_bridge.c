@@ -363,7 +363,7 @@ uint64_t bled_term_new_cmd(
     ghostty_terminal_set(t->terminal, GHOSTTY_TERMINAL_OPT_SIZE, (const void *)on_size_query);
     ghostty_terminal_set(t->terminal, GHOSTTY_TERMINAL_OPT_XTVERSION, (const void *)on_xtversion);
 
-    const char *tn = "xterm-ghostty";
+    const char *tn = "xterm-256color";
     GhosttyString tn_str = { .ptr = (const uint8_t *)tn, .len = strlen(tn) };
     ghostty_terminal_set(t->terminal, GHOSTTY_TERMINAL_OPT_TERMINFO_NAME, &tn_str);
 
@@ -449,9 +449,9 @@ uint64_t bled_term_new_cmd(
             (void)chdir(cwd);
         }
 
-        setenv("TERM", "xterm-ghostty", 1);
+        setenv("TERM", "xterm-256color", 1);
         setenv("COLORTERM", "truecolor", 1);
-        setenv("TERM_PROGRAM", "bled", 1);
+        setenv("TERM_PROGRAM", "moss", 1);
         if (getenv("LANG") == NULL) {
             setenv("LANG", "en_US.UTF-8", 1);
         }
