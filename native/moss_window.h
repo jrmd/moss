@@ -1,0 +1,43 @@
+#ifndef MOSS_WINDOW_H
+#define MOSS_WINDOW_H
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/*
+ * Shows a native macOS folder picker (`NSOpenPanel`) configured for choosing a
+ * single directory (with directory creation enabled).
+ * Safe no-op returning 0 if `NSApp` is nil, not running (headless), cancelled,
+ * or if `out_buf` is NULL / too small.
+ * Writes the selected NUL-terminated UTF-8 path into `out_buf` and returns the
+ * byte length written (excluding NUL).
+ */
+int moss_pick_folder(const char *prompt, const char *default_dir, char *out_buf, int out_cap);
+
+/*
+ * Brings the application to the foreground and orders its first visible window
+ * key and front. Safe no-op if `NSApp` is nil.
+ */
+void moss_activate_app(void);
+
+/*
+ * Launches a detached new window process via `posix_spawn`:
+ *   exe_path --new-window [arg_path]
+ * Omits `arg_path` when NULL or empty. Does not call `waitpid`.
+ * Returns 0 on success, -1 on failure.
+ */
+int moss_spawn_new_window(const char *exe_path, const char *arg_path);
+
+/*
+ * Resolves `path` with POSIX `realpath` into `out_buf` (capacity `out_cap`).
+ * Writes a NUL-terminated UTF-8 path and returns the byte length written
+ * (excluding NUL), or 0 on failure / if it does not fit.
+ */
+int moss_realpath(const char *path, char *out_buf, int out_cap);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* MOSS_WINDOW_H */
