@@ -1,0 +1,260 @@
+/// Unit tests for `src/git.blood`.
+namespace moss
+
+priv fn git_test_run(root: str, args: [str]) needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let cmd = std.sys.command("git")
+    cmd.args.push("-C")
+    cmd.args.push(root.clone())
+    for i in 0u64..args.len() {
+        cmd.args.push(args[i].clone())
+    }
+    let _ = std.sys.Process.run(cmd)?
+}
+
+test "git_status_letter returns expected indicators" {
+    assert moss.git_status_letter(.Modified) == "M"
+    assert moss.git_status_letter(.Added) == "A"
+    assert moss.git_status_letter(.Deleted) == "D"
+    assert moss.git_status_letter(.Renamed) == "R"
+    assert moss.git_status_letter(.Untracked) == "U"
+    assert moss.git_status_letter(.Conflicted) == "!"
+    assert moss.git_status_letter(.Unknown) == "?"
+}
+
+test "compute_file_diff handles identical, CRLF, and trailing newline equivalence" {
+    assert moss.compute_file_diff("", "").hunks.len() == 0u64
+    assert moss.compute_file_diff("a\nb\nc\n", "a\nb\nc\n").marks.len() == 0u64
+    assert moss.compute_file_diff("a\r\nb\r\nc\r\n", "a\nb\nc").marks.len() == 0u64
+    assert moss.compute_file_diff("a\nb", "a\nb\n").hunks.len() == 0u64
+}
+
+test "compute_file_diff handles added, deleted, and modified lines" {
+    // Pure insertion
+    let added = moss.compute_file_diff("a\nd\n", "a\nb\nc\nd\n")
+    assert added.hunks.len() == 1u64
+    assert added.hunks[0u64].old_start == 1u64
+    assert added.hunks[0u64].old_count == 0u64
+    assert added.hunks[0u64].new_start == 1u64
+    assert added.hunks[0u64].new_count == 2u64
+    assert added.hunks[0u64].header == "@@ -1,0 +2,2 @@"
+    assert moss.mark_for_line(added.marks, 0u64).is_none()
+    assert moss.mark_for_line(added.marks, 1u64) == .Some(.Added)
+    assert moss.mark_for_line(added.marks, 2u64) == .Some(.Added)
+    assert moss.mark_for_line(added.marks, 3u64).is_none()
+
+    // Pure deletion
+    let deleted = moss.compute_file_diff("a\nb\nc\nd\n", "a\nd\n")
+    assert deleted.hunks.len() == 1u64
+    assert deleted.hunks[0u64].old_count == 2u64
+    assert deleted.hunks[0u64].new_count == 0u64
+    assert deleted.hunks[0u64].new_start == 1u64
+    assert deleted.hunks[0u64].header == "@@ -2,2 +1,0 @@"
+    assert moss.mark_for_line(deleted.marks, 1u64) == .Some(.Deleted)
+
+    // Deletion at EOF clamps mark to last existing line
+    let del_eof = moss.compute_file_diff("a\nb\nc\n", "a\nb\n")
+    assert del_eof.marks.len() == 1u64
+    assert del_eof.marks[0u64] == moss.DiffGutterMark { line: 1u64, kind: .Deleted }
+
+    // Deletion of entire file places tick at line 0
+    let del_all = moss.compute_file_diff("a\nb\n", "")
+    assert del_all.marks.len() == 1u64
+    assert del_all.marks[0u64] == moss.DiffGutterMark { line: 0u64, kind: .Deleted }
+
+    // Replacement with extra added line
+    let replaced = moss.compute_file_diff("a\nb\nc\n", "a\nB\nX\nc\n")
+    assert replaced.hunks.len() == 1u64
+    assert replaced.hunks[0u64].old_count == 1u64
+    assert replaced.hunks[0u64].new_count == 2u64
+    assert replaced.hunks[0u64].header == "@@ -2,1 +2,2 @@"
+    assert moss.mark_for_line(replaced.marks, 1u64) == .Some(.Modified)
+    assert moss.mark_for_line(replaced.marks, 2u64) == .Some(.Added)
+}
+
+test "compute_file_diff emits multiple hunks and falls back for huge middle slices" {
+    let head = "h1\nold_a\nkeep1\nkeep2\nold_b\ntail\n"
+    let work = "h1\nnew_a\nkeep1\nkeep2\nnew_b1\nnew_b2\ntail\n"
+    let diff = moss.compute_file_diff(head, work)
+    assert diff.hunks.len() == 2u64
+    assert diff.hunks[0u64].old_start == 1u64 && diff.hunks[0u64].new_start == 1u64
+    assert diff.hunks[1u64].old_start == 4u64 && diff.hunks[1u64].new_start == 4u64
+    assert moss.mark_for_line(diff.marks, 1u64) == .Some(.Modified)
+    assert moss.mark_for_line(diff.marks, 2u64).is_none()
+    assert moss.mark_for_line(diff.marks, 4u64) == .Some(.Modified)
+    assert moss.mark_for_line(diff.marks, 5u64) == .Some(.Added)
+
+    // Large middle slice (> 250_000 DP cells: 520 * 520 = 270_400) falls back to single replace hunk
+    let big_head = ""
+    let big_work = ""
+    for i in 0u64..520u64 {
+        big_head.push("old_$i\n")
+        big_work.push("new_$i\n")
+    }
+    let big_diff = moss.compute_file_diff(big_head, big_work)
+    assert big_diff.hunks.len() == 1u64
+    assert big_diff.hunks[0u64].old_count == 520u64
+    assert big_diff.hunks[0u64].new_count == 520u64
+    assert big_diff.marks.len() == 520u64
+    assert big_diff.marks[0u64].kind == .Modified
+    assert big_diff.marks[519u64].kind == .Modified
+}
+
+test "hunk_at_line and revert_hunk_in_text round-trip back to head_text" {
+    let head = "line0\nline1\nline2\nline3\nline4\n"
+    let work = "line0\nMOD1\nline2\nline4\n"
+    let diff = moss.compute_file_diff(head, work)
+    assert diff.hunks.len() == 2u64
+
+    let .Some(h0) = moss.hunk_at_line(diff, 1u64) else {
+        assert false
+        return
+    }
+    assert h0.header == "@@ -2,1 +2,1 @@"
+    assert moss.hunk_at_line(diff, 2u64).is_some()
+
+    let after_h1 = moss.revert_hunk_in_text(work, diff.hunks[1u64])
+    let after_both = moss.revert_hunk_in_text(after_h1, diff.hunks[0u64])
+    assert after_both == head
+
+    // Revert preserves CRLF style
+    let crlf_head = "a\r\nb\r\nc\r\n"
+    let crlf_work = "a\r\nB\r\nc\r\n"
+    let crlf_diff = moss.compute_file_diff(crlf_head, crlf_work)
+    assert moss.revert_hunk_in_text(crlf_work, crlf_diff.hunks[0u64]) == crlf_head
+
+    // Pure deletion adjacent lookup at EOF
+    let eof_diff = moss.compute_file_diff("a\nb\nc\n", "a\nb\n")
+    assert moss.hunk_at_line(eof_diff, 1u64).is_some()
+    let restored = moss.revert_hunk_in_text("a\nb\n", eof_diff.hunks[0u64])
+    assert restored == "a\nb\nc\n"
+}
+
+test "parse_git_status_v2 handles branch, detached, ab, MM, rename, conflict, and untracked" {
+    let sample = std.text.join([
+        "# branch.oid 1234567890abcdef"
+        "# branch.head main"
+        "# branch.ab +3 -2"
+        "1 MM N... 100644 100644 100644 aaa bbb src/my file.blood"
+        "1 A. N... 000000 100644 100644 000 ccc src/new.blood"
+        "2 R. N... 100644 100644 100644 ddd eee R100 src/renamed.blood\tsrc/old.blood"
+        "u UU N... 100644 100644 100644 100644 111 222 333 src/conflict.blood"
+        "? src/untracked.blood"
+    ], "\n")
+    let st = moss.parse_git_status_v2("/repo", sample)
+    assert st.is_repo
+    assert st.root == "/repo"
+    assert st.branch == "main"
+    assert !st.detached
+    assert st.ahead == 3u64
+    assert st.behind == 2u64
+    assert st.staged.len() == 3u64
+    assert st.unstaged.len() == 3u64
+    assert st.total_changes() == 6u64
+
+    assert st.staged[0u64].rel_path == "src/my file.blood"
+    assert st.staged[0u64].path == "/repo/src/my file.blood"
+    assert st.staged[0u64].status == .Modified
+    assert st.staged[0u64].staged
+
+    assert st.staged[1u64].rel_path == "src/new.blood"
+    assert st.staged[1u64].status == .Added
+
+    assert st.staged[2u64].rel_path == "src/renamed.blood"
+    assert st.staged[2u64].status == .Renamed
+
+    assert st.unstaged[0u64].rel_path == "src/my file.blood"
+    assert st.unstaged[0u64].status == .Modified
+    assert !st.unstaged[0u64].staged
+
+    assert st.unstaged[1u64].rel_path == "src/conflict.blood"
+    assert st.unstaged[1u64].status == .Conflicted
+
+    assert st.unstaged[2u64].rel_path == "src/untracked.blood"
+    assert st.unstaged[2u64].status == .Untracked
+
+    let detached = moss.parse_git_status_v2("/repo", "# branch.head (detached)\n")
+    assert detached.detached
+    assert detached.branch == "(detached)"
+    assert detached.total_changes() == 0u64
+}
+
+test "real temp-dir git repo end-to-end operations" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("moss-git-")?
+        defer td.close_quiet()
+
+        let dir = td.path()
+        moss.git_test_run(dir, ["init", "-b", "main"])?
+        moss.git_test_run(dir, ["config", "user.name", "Moss Test"])?
+        moss.git_test_run(dir, ["config", "user.email", "moss@example.com"])?
+        moss.git_test_run(dir, ["config", "commit.gpgsign", "false"])?
+
+        let .Some(root) = moss.git_repo_root(dir) else {
+            assert false
+            return
+        }
+
+        let hello_path = std.path.join(dir, "hello.txt")
+        let initial_text = "alpha\nbeta\ngamma\n"
+        std.sys.write_text(hello_path, initial_text)?
+
+        assert moss.git_stage_file(root, "hello.txt").ok
+        let c1 = moss.git_commit(root, "initial commit")
+        assert c1.ok
+
+        let s0 = moss.git_status(root)
+        assert s0.is_repo
+        assert s0.branch == "main"
+        assert s0.total_changes() == 0u64
+
+        // Untracked file has no HEAD text
+        let extra_path = std.path.join(dir, "extra.txt")
+        std.sys.write_text(extra_path, "new\n")?
+        assert moss.git_head_file_text(root, extra_path).is_none()
+
+        // Modify tracked file and verify HEAD text + diff + stage + unstage + discard
+        let modified_text = "alpha\nBETA\ngamma\n"
+        std.sys.write_text(hello_path, modified_text)?
+        let .Some(head_text) = moss.git_head_file_text(root, hello_path) else {
+            assert false
+            return
+        }
+        assert head_text == initial_text
+        let file_diff = moss.compute_file_diff(head_text, modified_text)
+        assert moss.mark_for_line(file_diff.marks, 1u64) == .Some(.Modified)
+
+        assert moss.git_stage_file(root, "hello.txt").ok
+        let s1 = moss.git_status(root)
+        assert s1.staged.len() == 1u64 && s1.staged[0u64].rel_path == "hello.txt"
+
+        assert moss.git_unstage_file(root, "hello.txt").ok
+        let s2 = moss.git_status(root)
+        assert s2.staged.len() == 0u64
+        assert s2.unstaged.len() == 2u64
+
+        assert moss.git_discard_file(root, "hello.txt").ok
+        let after_discard = std.sys.Fs.read_text(hello_path)?
+        assert after_discard == initial_text
+
+        // Stage all + commit
+        std.sys.write_text(hello_path, "alpha\nBETA2\ngamma\n")?
+        assert moss.git_stage_all(root).ok
+        assert moss.git_commit(root, "update files").ok
+        assert moss.git_status(root).total_changes() == 0u64
+
+        // Create & switch branches
+        assert moss.git_create_branch(root, "feature").ok
+        let b1 = moss.git_list_branches(root)
+        assert b1.len() == 2u64
+        let saw_feature_current = false
+        for i in 0u64..b1.len() {
+            if b1[i].0 == "feature" && b1[i].1 {
+                saw_feature_current = true
+            }
+        }
+        assert saw_feature_current
+
+        assert moss.git_checkout_branch(root, "main").ok
+        assert moss.git_status(root).branch == "main"
+    }
+}

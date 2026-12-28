@@ -1,0 +1,681 @@
+/// Pure-Blood Git CLI service and inline line-diff/hunk engine for Moss.
+namespace moss
+
+priv const DIFF_MAX_DP_CELLS: u64 = 250000u64
+
+/// Classification of a file's Git status in a porcelain v2 report.
+@derive(Copy, Eq, Show)
+pub enum GitFileStatus {
+    Modified
+    Added
+    Deleted
+    Renamed
+    Untracked
+    Conflicted
+    Unknown
+}
+
+/// Single staged or unstaged change entry inside a Git repository.
+@derive(Eq, Show)
+pub struct GitChangeEntry {
+    path: str = ""
+    rel_path: str = ""
+    status: moss.GitFileStatus = moss.GitFileStatus.Modified
+    staged: bool = false
+}
+
+/// Parsed snapshot of a Git repository's branch and working-tree status.
+@derive(Eq, Show)
+pub struct GitRepoStatus {
+    is_repo: bool = false
+    root: str = ""
+    branch: str = ""
+    detached: bool = false
+    ahead: u64 = 0u64
+    behind: u64 = 0u64
+    staged: Vec<moss.GitChangeEntry> = []
+    unstaged: Vec<moss.GitChangeEntry> = []
+}
+
+/// Returns the combined count of staged and unstaged change entries.
+pub fn GitRepoStatus.total_changes(s: moss.GitRepoStatus) -> u64 {
+    s.staged.len() + s.unstaged.len()
+}
+
+/// Gutter marker kind for an inline line diff.
+@derive(Copy, Eq, Show)
+pub enum DiffMarkKind {
+    Added
+    Modified
+    Deleted
+}
+
+/// Single 0-based line marker for the editor gutter.
+@derive(Copy, Eq, Show)
+pub struct DiffGutterMark {
+    line: u64 = 0u64
+    kind: moss.DiffMarkKind = moss.DiffMarkKind.Added
+}
+
+/// Contiguous changed hunk between `HEAD` text and working buffer text.
+/// `old_start` and `new_start` are 0-based line indices; `header` uses 1-based unified-diff display.
+@derive(Eq, Show)
+pub struct DiffHunk {
+    old_start: u64 = 0u64
+    old_count: u64 = 0u64
+    new_start: u64 = 0u64
+    new_count: u64 = 0u64
+    header: str = ""
+    removed: Vec<str> = []
+    added: Vec<str> = []
+}
+
+/// Full diff result containing gutter marks and hunk details for a file.
+@derive(Eq, Show)
+pub struct FileDiff {
+    marks: Vec<moss.DiffGutterMark> = []
+    hunks: Vec<moss.DiffHunk> = []
+}
+
+/// Result of a mutating Git CLI command.
+@derive(Eq, Show)
+pub struct GitResult {
+    ok: bool = false
+    message: str = ""
+}
+
+/// Maps a [[moss.GitFileStatus]] to its compact single-character indicator.
+pub fn git_status_letter(st: moss.GitFileStatus) -> str {
+    match st {
+        .Modified => "M"
+        .Added => "A"
+        .Deleted => "D"
+        .Renamed => "R"
+        .Untracked => "U"
+        .Conflicted => "!"
+        .Unknown => "?"
+    }
+}
+
+priv fn git_split_lines(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = text.len()
+    if n == 0u64 { return out }
+    let start = 0u64
+    let i = 0u64
+    while i < n {
+        if text.byte(i) == 10u8 {
+            let end = if i > start && text.byte(i - 1u64) == 13u8 { i - 1u64 } else { i }
+            out.push(text[start..end].clone())
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    if start < n {
+        let end = if n > start && text.byte(n - 1u64) == 13u8 { n - 1u64 } else { n }
+        out.push(text[start..end].clone())
+    }
+    out
+}
+
+priv fn git_hunk_header(old_start: u64, old_count: u64, new_start: u64, new_count: u64) -> str {
+    let old_disp = if old_count == 0u64 { old_start } else { old_start + 1u64 }
+    let new_disp = if new_count == 0u64 { new_start } else { new_start + 1u64 }
+    "@@ -$old_disp,$old_count +$new_disp,$new_count @@"
+}
+
+priv fn git_push_hunk(
+    mut diff: moss.FileDiff,
+    head_lines: [str],
+    work_lines: [str],
+    old_start: u64,
+    old_count: u64,
+    new_start: u64,
+    new_count: u64
+) {
+    if old_count == 0u64 && new_count == 0u64 { return }
+    let removed: Vec<str> = []
+    for k in 0u64..old_count {
+        removed.push(head_lines[old_start + k].clone())
+    }
+    let added: Vec<str> = []
+    for k in 0u64..new_count {
+        added.push(work_lines[new_start + k].clone())
+    }
+    let header = moss.git_hunk_header(old_start, old_count, new_start, new_count)
+    diff.hunks.push(moss.DiffHunk {
+        old_start
+        old_count
+        new_start
+        new_count
+        header
+        removed
+        added
+    })
+
+    if old_count == 0u64 {
+        for k in 0u64..new_count {
+            diff.marks.push(moss.DiffGutterMark { line: new_start + k, kind: .Added })
+        }
+    } else if new_count == 0u64 {
+        let wlen = work_lines.len()
+        let mark_line = if wlen == 0u64 {
+            0u64
+        } else if new_start >= wlen {
+            wlen - 1u64
+        } else {
+            new_start
+        }
+        diff.marks.push(moss.DiffGutterMark { line: mark_line, kind: .Deleted })
+    } else {
+        let mod_count = std.num.min(old_count, new_count)
+        for k in 0u64..mod_count {
+            diff.marks.push(moss.DiffGutterMark { line: new_start + k, kind: .Modified })
+        }
+        for k in mod_count..new_count {
+            diff.marks.push(moss.DiffGutterMark { line: new_start + k, kind: .Added })
+        }
+    }
+}
+
+/// Computes inline gutter marks and unified-style hunks between `head_text` and `work_text`.
+/// Safe on unsaved buffers and falls back to a single replacement hunk for very large middle diffs.
+pub fn compute_file_diff(head_text: str, work_text: str) -> moss.FileDiff {
+    let diff = moss.FileDiff {}
+    if head_text == work_text { return diff }
+
+    let head_lines = moss.git_split_lines(head_text)
+    let work_lines = moss.git_split_lines(work_text)
+    let old_len = head_lines.len()
+    let new_len = work_lines.len()
+
+    let prefix = 0u64
+    while prefix < old_len && prefix < new_len && head_lines[prefix] == work_lines[prefix] {
+        prefix += 1u64
+    }
+    if prefix == old_len && prefix == new_len { return diff }
+
+    let suffix = 0u64
+    let max_suffix = std.num.min(old_len - prefix, new_len - prefix)
+    while suffix < max_suffix && head_lines[old_len - 1u64 - suffix] == work_lines[new_len - 1u64 - suffix] {
+        suffix += 1u64
+    }
+
+    let m = old_len - prefix - suffix
+    let n = new_len - prefix - suffix
+
+    if m == 0u64 || n == 0u64 {
+        moss.git_push_hunk(mut diff, head_lines, work_lines, prefix, m, prefix, n)
+        return diff
+    }
+
+    let rows = m + 1u64
+    let cols = n + 1u64
+    if rows > moss.DIFF_MAX_DP_CELLS / cols {
+        moss.git_push_hunk(mut diff, head_lines, work_lines, prefix, m, prefix, n)
+        return diff
+    }
+
+    let dp = Vec.filled<u32>(rows * cols, 0u32)
+    let i = m
+    while i > 0u64 {
+        i -= 1u64
+        let j = n
+        while j > 0u64 {
+            j -= 1u64
+            let cell = if head_lines[prefix + i] == work_lines[prefix + j] {
+                dp[(i + 1u64) * cols + (j + 1u64)] + 1u32
+            } else {
+                let down = dp[(i + 1u64) * cols + j]
+                let right = dp[i * cols + (j + 1u64)]
+                if down >= right { down } else { right }
+            }
+            dp[i * cols + j] = cell
+        }
+    }
+
+    let oi = 0u64
+    let nj = 0u64
+    let hunk_oi = 0u64
+    let hunk_nj = 0u64
+    while oi < m && nj < n {
+        if head_lines[prefix + oi] == work_lines[prefix + nj] {
+            if oi > hunk_oi || nj > hunk_nj {
+                moss.git_push_hunk(
+                    mut diff,
+                    head_lines,
+                    work_lines,
+                    prefix + hunk_oi,
+                    oi - hunk_oi,
+                    prefix + hunk_nj,
+                    nj - hunk_nj
+                )
+            }
+            oi += 1u64
+            nj += 1u64
+            hunk_oi = oi
+            hunk_nj = nj
+        } else if dp[(oi + 1u64) * cols + nj] >= dp[oi * cols + (nj + 1u64)] {
+            oi += 1u64
+        } else {
+            nj += 1u64
+        }
+    }
+    if m > hunk_oi || n > hunk_nj {
+        moss.git_push_hunk(
+            mut diff,
+            head_lines,
+            work_lines,
+            prefix + hunk_oi,
+            m - hunk_oi,
+            prefix + hunk_nj,
+            n - hunk_nj
+        )
+    }
+    diff
+}
+
+/// Returns the gutter mark kind for 0-based `line`, if any.
+pub fn mark_for_line(marks: [moss.DiffGutterMark], line: u64) -> Option<moss.DiffMarkKind> {
+    for i in 0u64..marks.len() {
+        if marks[i].line == line {
+            return .Some(marks[i].kind)
+        }
+    }
+    .None
+}
+
+/// Finds the diff hunk covering 0-based `line` (or adjacent to a deletion marker at `line`).
+pub fn hunk_at_line(diff: moss.FileDiff, line: u64) -> Option<moss.DiffHunk> {
+    for i in 0u64..diff.hunks.len() {
+        let h = diff.hunks.get_view(i)
+        if h is .Some(hv) {
+            if hv.new_count > 0u64 && line >= hv.new_start && line < hv.new_start + hv.new_count {
+                return diff.hunks.get_cloned(i)
+            }
+        }
+    }
+    for i in 0u64..diff.hunks.len() {
+        let h = diff.hunks.get_view(i)
+        if h is .Some(hv) {
+            if hv.new_count == 0u64 {
+                if line == hv.new_start || (hv.new_start > 0u64 && line == hv.new_start - 1u64) {
+                    return diff.hunks.get_cloned(i)
+                }
+            }
+        }
+    }
+    .None
+}
+
+/// Reverts `hunk` inside `work_text`, replacing its new lines with `hunk.removed`
+/// while preserving `work_text`'s newline style (`\n` vs `\r\n` and trailing newline).
+pub fn revert_hunk_in_text(work_text: str, hunk: moss.DiffHunk) -> str {
+    let uses_crlf = work_text.contains("\r\n")
+    let eol = if uses_crlf { "\r\n" } else { "\n" }
+    let has_trailing_nl = work_text.ends_with("\n")
+
+    let lines = moss.git_split_lines(work_text)
+    let start = std.num.min(hunk.new_start, lines.len())
+    let end = std.num.min(start + hunk.new_count, lines.len())
+
+    let out_lines: Vec<str> = []
+    for i in 0u64..start {
+        out_lines.push(lines[i].clone())
+    }
+    for i in 0u64..hunk.removed.len() {
+        out_lines.push(hunk.removed[i].clone())
+    }
+    for i in end..lines.len() {
+        out_lines.push(lines[i].clone())
+    }
+
+    if out_lines.is_empty() { return "" }
+    let result = std.text.join(out_lines, eol)
+    if has_trailing_nl {
+        result.push(eol)
+    }
+    result
+}
+
+priv fn git_status_from_code(b: u8) -> moss.GitFileStatus {
+    if b == 77u8 || b == 84u8 {
+        .Modified
+    } else if b == 65u8 || b == 67u8 {
+        .Added
+    } else if b == 68u8 {
+        .Deleted
+    } else if b == 82u8 {
+        .Renamed
+    } else if b == 85u8 {
+        .Conflicted
+    } else if b == 63u8 {
+        .Untracked
+    } else {
+        .Unknown
+    }
+}
+
+priv fn git_field_after_n_spaces(line: str, count: u64) -> Option<str> {
+    let seen = 0u64
+    let i = 0u64
+    let n = line.len()
+    while i < n {
+        if line.byte(i) == 32u8 {
+            seen += 1u64
+            if seen == count {
+                if i + 1u64 <= n {
+                    return .Some(line[(i + 1u64)..n].clone())
+                }
+                return .None
+            }
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn git_make_entry(root: str, rel_path: str, status: moss.GitFileStatus, staged: bool) -> moss.GitChangeEntry {
+    let full = if root.is_empty() { rel_path.clone() } else { std.path.join(root, rel_path) }
+    moss.GitChangeEntry {
+        path: full
+        rel_path: rel_path.clone()
+        status
+        staged
+    }
+}
+
+priv fn git_parse_branch_ab(mut status: moss.GitRepoStatus, rest: str) {
+    let parts = rest.split(" ")
+    for i in 0u64..parts.len() {
+        let tok = parts[i].trim()
+        if tok.starts_with("+") {
+            let num_str = tok[1u64..tok.len()].clone()
+            let v = std.num.parse_u64(num_str) catch {
+                std.Malformed { .. } => 0u64
+                std.Overflow { .. } => 0u64
+            }
+            status.ahead = v
+        } else if tok.starts_with("-") {
+            let num_str = tok[1u64..tok.len()].clone()
+            let v = std.num.parse_u64(num_str) catch {
+                std.Malformed { .. } => 0u64
+                std.Overflow { .. } => 0u64
+            }
+            status.behind = v
+        }
+    }
+}
+
+/// Parses the output of `git status --porcelain=v2 -b` into a [[moss.GitRepoStatus]].
+pub fn parse_git_status_v2(root: str, output: str) -> moss.GitRepoStatus {
+    let status = moss.GitRepoStatus {
+        is_repo: true
+        root: root.clone()
+    }
+    let lines = moss.git_split_lines(output)
+    for i in 0u64..lines.len() {
+        let line = lines[i]
+        if line.is_empty() { continue }
+        if line.starts_with("# branch.head ") {
+            let name = line[14u64..line.len()].trim()
+            if name == "(detached)" {
+                status.detached = true
+                status.branch = "(detached)"
+            } else {
+                status.detached = false
+                status.branch = name
+            }
+        } else if line.starts_with("# branch.ab ") {
+            moss.git_parse_branch_ab(mut status, line[12u64..line.len()])
+        } else if line.starts_with("1 ") {
+            if line.len() >= 4u64 {
+                let x = line.byte(2u64)
+                let y = line.byte(3u64)
+                if moss.git_field_after_n_spaces(line, 8u64) is .Some(rel) {
+                    if x != 46u8 {
+                        status.staged.push(moss.git_make_entry(root, rel.clone(), moss.git_status_from_code(x), true))
+                    }
+                    if y != 46u8 {
+                        status.unstaged.push(moss.git_make_entry(root, rel, moss.git_status_from_code(y), false))
+                    }
+                }
+            }
+        } else if line.starts_with("2 ") {
+            if line.len() >= 4u64 {
+                let x = line.byte(2u64)
+                let y = line.byte(3u64)
+                if moss.git_field_after_n_spaces(line, 9u64) is .Some(rest) {
+                    let tab_pos = rest.find("\t") catch { NotFound { .. } => rest.len() }
+                    let rel = rest[0u64..tab_pos].clone()
+                    if x != 46u8 {
+                        let st = if x == 82u8 { moss.GitFileStatus.Renamed } else { moss.git_status_from_code(x) }
+                        status.staged.push(moss.git_make_entry(root, rel.clone(), st, true))
+                    }
+                    if y != 46u8 {
+                        let st = if y == 82u8 { moss.GitFileStatus.Renamed } else { moss.git_status_from_code(y) }
+                        status.unstaged.push(moss.git_make_entry(root, rel, st, false))
+                    }
+                }
+            }
+        } else if line.starts_with("u ") {
+            if moss.git_field_after_n_spaces(line, 10u64) is .Some(rel) {
+                status.unstaged.push(moss.git_make_entry(root, rel, .Conflicted, false))
+            }
+        } else if line.starts_with("? ") {
+            let rel = line[2u64..line.len()].clone()
+            status.unstaged.push(moss.git_make_entry(root, rel, .Untracked, false))
+        }
+    }
+    status
+}
+
+priv fn git_cmd(root: str) -> std.sys.Command {
+    let cmd = std.sys.command("git")
+    cmd.args.push("-C")
+    cmd.args.push(root.clone())
+    cmd
+}
+
+priv fn git_io_error_message(e: std.sys.IoError) -> str {
+    let reason = match e.kind {
+        .NotFound => "not found"
+        .Denied => "permission denied"
+        .Exists => "already exists"
+        .NotDir => "not a directory"
+        .IsDir => "is a directory"
+        .Invalid => "invalid argument"
+        .Other { code } => "io error $code"
+        .NotEmpty => "not empty"
+        .TimedOut => "timed out"
+        .BrokenPipe => "broken pipe"
+        .UnexpectedEof => "unexpected eof"
+        .WouldBlock => "would block"
+        .NotPermitted => "operation not permitted"
+    }
+    if e.path.is_empty() { reason } else { "$reason: ${e.path}" }
+}
+
+priv fn git_nonzero_message(e: std.sys.Nonzero) -> str {
+    let err = e.output.stderr.trim()
+    if !err.is_empty() { return err }
+    let out = e.output.stdout.trim()
+    if !out.is_empty() { return out }
+    match e.output.status {
+        .Code { code } => "git exited with status $code"
+        .Signal { number } => "git terminated by signal $number"
+        .Unknown => "git failed with unknown status"
+    }
+}
+
+priv fn git_run_result(cmd: std.sys.Command, ok_msg: str) -> moss.GitResult needs { std.sys.Process } {
+    let out = std.sys.Process.run(cmd) catch {
+        std.sys.Nonzero { output } => return moss.GitResult { ok: false, message: moss.git_nonzero_message(std.sys.Nonzero { output }) }
+        std.sys.IoError { kind, path } => return moss.GitResult { ok: false, message: moss.git_io_error_message(std.sys.IoError { kind, path }) }
+    }
+    let msg = if ok_msg.is_empty() { out.stdout.trim() } else { ok_msg.clone() }
+    moss.GitResult { ok: true, message: msg }
+}
+
+priv fn git_rel_path(root: str, abs_path: str) -> Option<str> {
+    let rel = std.path.relative(root, abs_path)
+    if rel.is_empty() || rel == "." || rel == ".." || rel.starts_with("../") {
+        if root.starts_with("/private/") && !abs_path.starts_with("/private/") {
+            let alt = std.path.relative(root, "/private$abs_path")
+            if !alt.is_empty() && alt != "." && alt != ".." && !alt.starts_with("../") {
+                return .Some(alt)
+            }
+        } else if !root.starts_with("/private/") && abs_path.starts_with("/private/") {
+            let alt = std.path.relative("/private$root", abs_path)
+            if !alt.is_empty() && alt != "." && alt != ".." && !alt.starts_with("../") {
+                return .Some(alt)
+            }
+        }
+        return .None
+    }
+    .Some(rel)
+}
+
+/// Returns the Git repository top-level directory containing `dir`, or `.None` if not in a repo.
+pub fn git_repo_root(dir: str) -> Option<str> needs { std.sys.Process } {
+    if dir.is_empty() { return .None }
+    let cmd = moss.git_cmd(dir)
+    cmd.args.push("rev-parse")
+    cmd.args.push("--show-toplevel")
+    let out = std.sys.Process.run(cmd) catch {
+        std.sys.Nonzero { .. } => return .None
+        std.sys.IoError { .. } => return .None
+    }
+    let root = out.stdout.trim()
+    if root.is_empty() { .None } else { .Some(root) }
+}
+
+/// Queries `git status --porcelain=v2 -b` for `root`. Returns `is_repo: false` on failure.
+pub fn git_status(root: str) -> moss.GitRepoStatus needs { std.sys.Process } {
+    if root.is_empty() { return moss.GitRepoStatus {} }
+    let cmd = moss.git_cmd(root)
+    cmd.args.push("status")
+    cmd.args.push("--porcelain=v2")
+    cmd.args.push("-b")
+    let out = std.sys.Process.run(cmd) catch {
+        std.sys.Nonzero { .. } => return moss.GitRepoStatus {}
+        std.sys.IoError { .. } => return moss.GitRepoStatus {}
+    }
+    moss.parse_git_status_v2(root, out.stdout)
+}
+
+/// Reads the `HEAD` revision contents of `abs_path` relative to `root`, or `.None` if unavailable.
+pub fn git_head_file_text(root: str, abs_path: str) -> Option<str> needs { std.sys.Process } {
+    if root.is_empty() || abs_path.is_empty() { return .None }
+    let .Some(rel) = moss.git_rel_path(root, abs_path) else { return .None }
+    let cmd = moss.git_cmd(root)
+    cmd.args.push("show")
+    cmd.args.push("HEAD:$rel")
+    let out = std.sys.Process.run(cmd) catch {
+        std.sys.Nonzero { .. } => return .None
+        std.sys.IoError { .. } => return .None
+    }
+    .Some(out.stdout)
+}
+
+/// Lists local branches as `(branch_name, is_current)` pairs.
+pub fn git_list_branches(root: str) -> Vec<(str, bool)> needs { std.sys.Process } {
+    let branches: Vec<(str, bool)> = []
+    if root.is_empty() { return branches }
+    let cmd = moss.git_cmd(root)
+    cmd.args.push("branch")
+    cmd.args.push("--format=%(HEAD)%09%(refname:short)")
+    let out = std.sys.Process.run(cmd) catch {
+        std.sys.Nonzero { .. } => return branches
+        std.sys.IoError { .. } => return branches
+    }
+    let lines = moss.git_split_lines(out.stdout)
+    for i in 0u64..lines.len() {
+        let line = lines[i]
+        if line.is_empty() { continue }
+        let tab = line.find("\t") catch { NotFound { .. } => continue }
+        let head = line[0u64..tab].trim()
+        let name = line[(tab + 1u64)..line.len()].trim()
+        if !name.is_empty() {
+            branches.push((name, head == "*"))
+        }
+    }
+    branches
+}
+
+/// Stages a single file path relative to `root` (`git add -- <rel_path>`).
+pub fn git_stage_file(root: str, rel_path: str) -> moss.GitResult needs { std.sys.Process } {
+    let cmd = moss.git_cmd(root)
+    cmd.args.push("add")
+    cmd.args.push("--")
+    cmd.args.push(rel_path.clone())
+    moss.git_run_result(cmd, "Staged $rel_path")
+}
+
+/// Unstages a single file path relative to `root` (`git restore --staged -- <rel_path>`).
+pub fn git_unstage_file(root: str, rel_path: str) -> moss.GitResult needs { std.sys.Process } {
+    let cmd = moss.git_cmd(root)
+    cmd.args.push("restore")
+    cmd.args.push("--staged")
+    cmd.args.push("--")
+    cmd.args.push(rel_path.clone())
+    moss.git_run_result(cmd, "Unstaged $rel_path")
+}
+
+/// Discards unstaged working-tree changes to `rel_path` (`git restore -- <rel_path>`).
+pub fn git_discard_file(root: str, rel_path: str) -> moss.GitResult needs { std.sys.Process } {
+    let cmd = moss.git_cmd(root)
+    cmd.args.push("restore")
+    cmd.args.push("--")
+    cmd.args.push(rel_path.clone())
+    moss.git_run_result(cmd, "Discarded changes in $rel_path")
+}
+
+/// Stages all changes in `root` (`git add -A`).
+pub fn git_stage_all(root: str) -> moss.GitResult needs { std.sys.Process } {
+    let cmd = moss.git_cmd(root)
+    cmd.args.push("add")
+    cmd.args.push("-A")
+    moss.git_run_result(cmd, "Staged all changes")
+}
+
+/// Creates a commit with `message` (`git commit -m <message>`).
+pub fn git_commit(root: str, message: str) -> moss.GitResult needs { std.sys.Process } {
+    let cmd = moss.git_cmd(root)
+    cmd.args.push("commit")
+    cmd.args.push("-m")
+    cmd.args.push(message.clone())
+    moss.git_run_result(cmd, "")
+}
+
+/// Switches to an existing branch (`git switch <branch>`).
+pub fn git_checkout_branch(root: str, branch: str) -> moss.GitResult needs { std.sys.Process } {
+    let cmd = moss.git_cmd(root)
+    cmd.args.push("switch")
+    cmd.args.push(branch.clone())
+    moss.git_run_result(cmd, "Switched to $branch")
+}
+
+/// Creates and switches to a new branch (`git switch -c <branch>`).
+pub fn git_create_branch(root: str, branch: str) -> moss.GitResult needs { std.sys.Process } {
+    let cmd = moss.git_cmd(root)
+    cmd.args.push("switch")
+    cmd.args.push("-c")
+    cmd.args.push(branch.clone())
+    moss.git_run_result(cmd, "Created and switched to $branch")
+}
+
+/// Pulls fast-forward-only updates from upstream (`git pull --ff-only`).
+pub fn git_pull(root: str) -> moss.GitResult needs { std.sys.Process } {
+    let cmd = moss.git_cmd(root)
+    cmd.args.push("pull")
+    cmd.args.push("--ff-only")
+    moss.git_run_result(cmd, "")
+}
+
+/// Pushes current branch to upstream (`git push`).
+pub fn git_push(root: str) -> moss.GitResult needs { std.sys.Process } {
+    let cmd = moss.git_cmd(root)
+    cmd.args.push("push")
+    moss.git_run_result(cmd, "")
+}
