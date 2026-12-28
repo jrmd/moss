@@ -1263,3 +1263,356 @@ test "dropdown_rect and hit_dropdown_row clamp, right-align, and skip headers an
     }
     assert ov_runs >= 4u64
 }
+
+test "dropdown_rect flips strictly above anchor_top_y when near window bottom" {
+    let m = moss.LayoutMetrics { win_w: 1440.0, win_h: 900.0 }
+    let items: Vec<moss.DropdownItemView> = [
+        moss.DropdownItemView { id: "a", label: "New Terminal" },
+        moss.DropdownItemView { id: "b", label: "Split Right" },
+        moss.DropdownItemView { id: "c", label: "Split Down" },
+    ]
+    let dv = moss.DropdownView {
+        anchor_x: 1300.0
+        anchor_y: 860.0
+        anchor_top_y: 830.0
+        width: 220.0
+        align_right: true
+        items: move items
+    }
+    let r = moss.dropdown_rect(m, dv)
+    assert r.bottom() <= 830.0 - 4.0
+    assert r.bottom() == 826.0
+
+    // Fallback when anchor_top_y is 0.0 uses anchor_y.
+    let dv_no_top = moss.DropdownView {
+        anchor_x: 1300.0
+        anchor_y: 860.0
+        width: 220.0
+        align_right: true
+        items: [
+            moss.DropdownItemView { id: "a", label: "New Terminal" },
+            moss.DropdownItemView { id: "b", label: "Split Right" },
+        ]
+    }
+    let r2 = moss.dropdown_rect(m, dv_no_top)
+    assert r2.bottom() == 856.0
+}
+
+test "draw_editor and draw_editor_pane hide cursor when sidebar_focused and non-vim mode uses thin bar" {
+    let m = moss.LayoutMetrics { win_w: 1440.0, win_h: 900.0, show_sidebar: true, show_term: false }
+    let layout = moss.compute_layout(m, false, 10u64)
+    let theme = sample_theme()
+
+    // Helper: count cursor quads inside a code area matching cursor/cursor_insert fill or stroke.
+    let dl_focused = moss.build_frame(layout, m, theme, moss.RenderScene {
+        code_lines: [moss.CodeLineView { line_num: 0u64, text: "let x = 1", is_cursor_line: true, extra_carets: [4u64] }]
+        cursor: moss.Pos.new(0u64, 0u64)
+        sidebar_focused: false
+    }, 16u32, 0u32)
+    let dl_sidebar = moss.build_frame(layout, m, theme, moss.RenderScene {
+        code_lines: [moss.CodeLineView { line_num: 0u64, text: "let x = 1", is_cursor_line: true, extra_carets: [4u64] }]
+        cursor: moss.Pos.new(0u64, 0u64)
+        sidebar_focused: true
+    }, 16u32, 0u32)
+    assert dl_focused.quads.len() == dl_sidebar.quads.len() + 2u64
+
+    // Split panes: focused pane hides cursor + extra caret when sidebar_focused == true.
+    let ep = layout.editor_pane
+    let half_w = (ep.w - 1.0) * 0.5
+    let r_left = moss.Rect.new(ep.x, ep.y, half_w, ep.h)
+    let r_right = moss.Rect.new(ep.x + half_w + 1.0, ep.y, half_w, ep.h)
+    let dl_pane_vis = moss.build_frame(layout, m, theme, moss.RenderScene {
+        editor_panes: [
+            moss.EditorPaneView {
+                pane_id: 1u64
+                rect: r_left
+                focused: true
+                code_lines: [moss.CodeLineView { line_num: 0u64, text: "fn a()", is_cursor_line: true, extra_carets: [3u64] }]
+                cursor: moss.Pos.new(0u64, 0u64)
+            },
+            moss.EditorPaneView {
+                pane_id: 2u64
+                rect: r_right
+                focused: false
+                code_lines: [moss.CodeLineView { line_num: 0u64, text: "fn b()" }]
+            },
+        ]
+        sidebar_focused: false
+    }, 16u32, 0u32)
+    let dl_pane_hid = moss.build_frame(layout, m, theme, moss.RenderScene {
+        editor_panes: [
+            moss.EditorPaneView {
+                pane_id: 1u64
+                rect: r_left
+                focused: true
+                code_lines: [moss.CodeLineView { line_num: 0u64, text: "fn a()", is_cursor_line: true, extra_carets: [3u64] }]
+                cursor: moss.Pos.new(0u64, 0u64)
+            },
+            moss.EditorPaneView {
+                pane_id: 2u64
+                rect: r_right
+                focused: false
+                code_lines: [moss.CodeLineView { line_num: 0u64, text: "fn b()" }]
+            },
+        ]
+        sidebar_focused: true
+    }, 16u32, 0u32)
+    assert dl_pane_vis.quads.len() == dl_pane_hid.quads.len() + 2u64
+
+    // Non-Vim mode renders a thin 2px bar (NOT a hollow Vim block) even in Command / SearchFwd / SearchBwd.
+    let modes: [moss.EditorMode; 3] = [moss.EditorMode.Command, moss.EditorMode.SearchFwd, moss.EditorMode.SearchBwd]
+    for mi in 0u64..3u64 {
+        let dl_nv = moss.build_frame(layout, m, theme, moss.RenderScene {
+            code_lines: [moss.CodeLineView { line_num: 0u64, text: "let x = 1", is_cursor_line: true }]
+            cursor: moss.Pos.new(0u64, 0u64)
+            vim_mode: false
+            status: moss.StatusView { mode: modes[mi], vim_mode: false }
+        }, 16u32, 0u32)
+        let saw_thin = false
+        let saw_block = false
+        for qi in 0u64..dl_nv.quads.len() {
+            let q = dl_nv.quads[qi]
+            let arr = std.simd.f32x4.to_array(q.rect)
+            if arr[0u64] >= layout.code_area.x && arr[1u64] >= layout.code_area.y && arr[1u64] < layout.code_area.bottom() {
+                if arr[2u64] == 2.0 && arr[3u64] > 10.0 { saw_thin = true }
+                if arr[2u64] == m.cell_w && arr[3u64] > 10.0 { saw_block = true }
+            }
+        }
+        assert saw_thin
+        assert !saw_block
+    }
+}
+
+test "draw_tab_bar shows Settings tab when settings is open over split panes" {
+    let m = moss.LayoutMetrics { win_w: 1440.0, win_h: 900.0, show_sidebar: true, show_term: false }
+    let layout = moss.compute_layout(m, false, 10u64)
+    let ep = layout.editor_pane
+    let half_w = (ep.w - 1.0) * 0.5
+    let scene = moss.RenderScene {
+        tabs: [
+            moss.TabView { title: "main.blood", active: false },
+            moss.TabView { title: "Settings", active: true },
+        ]
+        editor_panes: [
+            moss.EditorPaneView { pane_id: 1u64, rect: moss.Rect.new(ep.x, ep.y, half_w, ep.h), focused: true },
+            moss.EditorPaneView { pane_id: 2u64, rect: moss.Rect.new(ep.x + half_w + 1.0, ep.y, half_w, ep.h), focused: false },
+        ]
+        settings: .Some(moss.SettingsView { category: 0u64 })
+    }
+    let dl = moss.build_frame(layout, m, sample_theme(), scene, 16u32, 0u32)
+    let raw = dl.text.to_str()?
+    let saw_settings_in_bar = false
+    for i in 0u64..dl.runs.len() {
+        let r = dl.runs[i]
+        let txt = raw[r.byte_off.to_u64()..(r.byte_off + r.byte_len).to_u64()]
+        let arr = std.simd.f32x4.to_array(run_rect_val(r))
+        if txt == "Settings" && arr[1u64] < layout.tab_bar.bottom() {
+            saw_settings_in_bar = true
+            break
+        }
+    }
+    assert saw_settings_in_bar
+}
+
+test "pane_tab_max_scroll_x and pane_tab_scroll_to_show clamp and reveal active tab" {
+    let bar_w: f32 = 400.0
+    assert moss.pane_tab_max_scroll_x(bar_w, 0u64) == 0.0
+    assert moss.pane_tab_max_scroll_x(bar_w, 2u64) == 0.0
+    let max_s = moss.pane_tab_max_scroll_x(bar_w, 8u64)
+    assert max_s > 0.0
+    assert moss.pane_tab_scroll_to_show(bar_w, 8u64, 0.0, 7u64) == max_s
+    assert moss.pane_tab_scroll_to_show(bar_w, 8u64, max_s, 0u64) == 0.0
+    assert moss.pane_tab_scroll_to_show(bar_w, 8u64, 9999.0, 4u64) <= max_s
+
+    // Render overflowing split pane tab bar and verify edge cue rects emit at left/right boundaries.
+    let m = moss.LayoutMetrics { win_w: 1440.0, win_h: 900.0, show_sidebar: false, show_term: false }
+    let layout = moss.compute_layout(m, false, 10u64)
+    let p_tabs: Vec<moss.TabView> = []
+    for i in 0u64..8u64 {
+        p_tabs.push(moss.TabView { title: "p_$i.blood", active: i == 4u64 })
+    }
+    let mid_s = max_s * 0.5
+    let r_left = moss.Rect.new(layout.editor_pane.x, layout.editor_pane.y, bar_w, layout.editor_pane.h)
+    let r_right = moss.Rect.new(layout.editor_pane.x + bar_w + 1.0, layout.editor_pane.y, bar_w, layout.editor_pane.h)
+    let dl = moss.build_frame(layout, m, sample_theme(), moss.RenderScene {
+        editor_panes: [
+            moss.EditorPaneView { pane_id: 1u64, rect: r_left, focused: true, tabs: move p_tabs, tab_scroll_x: mid_s },
+            moss.EditorPaneView { pane_id: 2u64, rect: r_right, focused: false },
+        ]
+    }, 16u32, 0u32)
+    let saw_left_cue = false
+    let saw_right_cue = false
+    for qi in 0u64..dl.quads.len() {
+        let q = dl.quads[qi]
+        let arr = std.simd.f32x4.to_array(q.rect)
+        if arr[2u64] == 1.5 && arr[3u64] == moss.PANE_TAB_H && arr[1u64] == r_left.y {
+            if arr[0u64] == r_left.x { saw_left_cue = true }
+            if arr[0u64] > r_left.x + 200.0 { saw_right_cue = true }
+        }
+    }
+    assert saw_left_cue && saw_right_cue
+}
+
+test "emit_code_range expands tabs to spaces aligned to 4-col stops" {
+    let m = moss.LayoutMetrics { win_w: 1440.0, win_h: 900.0, show_sidebar: false, show_term: false }
+    let layout = moss.compute_layout(m, false, 10u64)
+    let dl = moss.build_frame(layout, m, sample_theme(), moss.RenderScene {
+        code_lines: [
+            moss.CodeLineView { line_num: 0u64, text: "\tab\tc" },
+        ]
+        line_count: 1u64
+    }, 16u32, 0u32)
+    let raw = dl.text.to_str()?
+    let saw_expanded = false
+    for i in 0u64..dl.runs.len() {
+        let r = dl.runs[i]
+        let txt = raw[r.byte_off.to_u64()..(r.byte_off + r.byte_len).to_u64()]
+        if txt == "    ab  c" {
+            saw_expanded = true
+        }
+        assert !txt.contains("\t")
+    }
+    assert saw_expanded
+}
+
+test "selection ending right before inlay hint excludes hint pill width and comment tag pills render with hints" {
+    let m = moss.LayoutMetrics { win_w: 1440.0, win_h: 900.0, cell_w: 8.0, line_h: 24.0, font_size: 14.0, show_sidebar: false, show_term: false }
+    let layout = moss.compute_layout(m, false, 10u64)
+    let theme = sample_theme()
+
+    let line_txt = "let x = foo(1)"
+    let hint_at_end = moss.InlayHint { col: 5u64, label: ": i32", kind: moss.InlayHintKind.Type }
+    let hint_fs = 12.5
+    let hint_cw = m.cell_w * (hint_fs / m.font_size)
+    assert moss.inlay_hint_offset_before([hint_at_end.clone()], 5u64, hint_cw) > 0.0
+    assert moss.inlay_hint_offset_before_strict([hint_at_end.clone()], 5u64, hint_cw) == 0.0
+    assert moss.inlay_hint_offset_before_strict([hint_at_end.clone()], 6u64, hint_cw) == moss.inlay_hint_pill_width(hint_at_end.clone(), hint_cw)
+
+    // Selection [0, 5) ends right before the hint anchored at col 5 -> width must be exactly 5 * cell_w (40px)!
+    let dl = moss.build_frame(layout, m, theme, moss.RenderScene {
+        code_lines: [
+            moss.CodeLineView {
+                line_num: 0u64
+                text: line_txt
+                sel_range: .Some((0u64, 5u64))
+                diag_ranges: [(0u64, 5u64, moss.DiagSeverity.Warning)]
+                inlay_hints: [hint_at_end]
+            },
+        ]
+        line_count: 1u64
+        inlay_hints_enabled: true
+    }, 16u32, 0u32)
+    let sel_fill = expected_quad_fill(theme.bg_selection)
+    let diag_fill = expected_quad_fill(theme.diag_warning)
+    let saw_sel = false
+    let saw_diag = false
+    for qi in 0u64..dl.quads.len() {
+        let q = dl.quads[qi]
+        let arr = std.simd.f32x4.to_array(q.rect)
+        let f = std.simd.f16x4.to_array(q.fill)
+        if arr[1u64] >= layout.code_area.y && arr[1u64] < layout.code_area.bottom() {
+            if fill_eq(f, sel_fill) {
+                assert arr[2u64] == 40.0
+                saw_sel = true
+            }
+            if fill_eq(f, diag_fill) && arr[3u64] == 2.0 {
+                assert arr[2u64] == 40.0
+                saw_diag = true
+            }
+        }
+    }
+    assert saw_sel
+    assert saw_diag
+
+    // Comment tag pill (TODO:) must still render on a line that also has an inlay hint!
+    let cmt_line = "let x = 1 // TODO: check type"
+    let (toks, _) = moss.lex_line(.Blood, cmt_line, moss.LexState.initial())
+    let tg = moss.CommentTag {
+        path: "a.blood"
+        line: 0u64
+        start: 13u64
+        end: 18u64
+        kind: moss.CommentTagKind.Todo
+        label: "TODO"
+        message: "check type"
+    }
+    let dl_cmt = moss.build_frame(layout, m, theme, moss.RenderScene {
+        code_lines: [
+            moss.CodeLineView {
+                line_num: 0u64
+                text: cmt_line
+                tokens: move toks
+                tag_hits: [tg]
+                inlay_hints: [moss.InlayHint { col: 5u64, label: ": u64", kind: moss.InlayHintKind.Type }]
+            },
+        ]
+        line_count: 1u64
+        inlay_hints_enabled: true
+    }, 16u32, 0u32)
+    let raw_cmt = dl_cmt.text.to_str()?
+    assert raw_cmt.contains(": u64")
+    assert raw_cmt.contains("TODO:")
+    let todo_fill = expected_quad_fill(moss.rgba(moss.color_r(theme.diag_warning), moss.color_g(theme.diag_warning), moss.color_b(theme.diag_warning), 40u8))
+    let todo_border = expected_quad_fill(moss.rgba(moss.color_r(theme.diag_warning), moss.color_g(theme.diag_warning), moss.color_b(theme.diag_warning), 80u8))
+    let saw_tag_pill = false
+    for qi in 0u64..dl_cmt.quads.len() {
+        let q = dl_cmt.quads[qi]
+        let f = std.simd.f16x4.to_array(q.fill)
+        let b = std.simd.f16x4.to_array(q.second_ink)
+        if fill_eq(f, todo_fill) && fill_eq(b, todo_border) {
+            saw_tag_pill = true
+        }
+    }
+    assert saw_tag_pill
+
+    // Soft-wrap: an inlay hint anchored at seg_end moves to the next wrapped row alongside a cursor at seg_end.
+    let wm = moss.LayoutMetrics { win_w: 360.0, win_h: 400.0, cell_w: 8.0, line_h: 20.0, font_size: 14.0, show_sidebar: false, show_term: false }
+    let wlayout = moss.compute_layout(wm, false, 10u64)
+    let wcols = moss.code_area_cols(wlayout.code_area.w, wm.cell_w)
+    let wline = "alpha beta gamma delta epsilon zeta eta theta"
+    let wsegs = moss.wrap_line_segments(wline, wcols)
+    assert wsegs.len() >= 2u64
+    let boundary = wsegs[0u64].1
+    let dl_wh = moss.build_frame(wlayout, wm, theme, moss.RenderScene {
+        code_lines: [
+            moss.CodeLineView {
+                line_num: 0u64
+                text: wline
+                is_cursor_line: true
+                inlay_hints: [moss.InlayHint { col: boundary, label: ": T", kind: moss.InlayHintKind.Type }]
+            },
+        ]
+        line_count: 1u64
+        cursor: moss.Pos.new(0u64, boundary)
+        wrap: true
+        inlay_hints_enabled: true
+    }, 16u32, 0u32)
+    let raw_wh = dl_wh.text.to_str()?
+    let hint_y: f32 = -1.0
+    let cursor_y: f32 = -1.0
+    for ri in 0u64..dl_wh.runs.len() {
+        let r = dl_wh.runs[ri]
+        let txt = raw_wh[r.byte_off.to_u64()..(r.byte_off + r.byte_len).to_u64()]
+        if txt == ": T" {
+            let arr = std.simd.f32x4.to_array(run_rect_val(r))
+            hint_y = arr[1u64]
+        }
+    }
+    for qi in 0u64..dl_wh.quads.len() {
+        let q = dl_wh.quads[qi]
+        let arr = std.simd.f32x4.to_array(q.rect)
+        if arr[0u64] >= wlayout.code_area.x && arr[1u64] >= wlayout.code_area.y && arr[2u64] == wm.cell_w && arr[3u64] > 10.0 {
+            cursor_y = arr[1u64]
+        }
+    }
+    assert hint_y > wlayout.code_area.y + 16.0 + wm.line_h - 1.0
+    assert cursor_y > wlayout.code_area.y + 16.0 + wm.line_h - 1.0
+
+    // Shared completion_box_rect_in / hit_completion_row_in anchor accurately to a custom split pane rect.
+    let pane_code = moss.Rect.new(720.0, 70.0, 600.0, 500.0)
+    let cov = moss.OverlayView { items: [moss.PopupItemView { label: "alpha" }, moss.PopupItemView { label: "beta" }] }
+    let box_r = moss.completion_box_rect_in(pane_code, m.win_w, m.win_h, m, 760.0, 120.0, cov.clone())
+    assert box_r.x == 750.0
+    assert box_r.y == 120.0 + m.line_h + 4.0
+    assert moss.hit_completion_row_in(pane_code, m.win_w, m.win_h, m, box_r.x + 20.0, box_r.y + 16.0, 760.0, 120.0, cov) == .Some(0u64)
+}
