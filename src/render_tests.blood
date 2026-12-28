@@ -286,8 +286,12 @@ test "hit-testing helpers match unified layout geometry" {
     assert moss.hit_tree_row(layout, 20.0, layout.sidebar.bottom() - 10.0, 26.0, 0.0) == .None
 
     assert moss.hit_term_close(layout, layout.term_header.right() - 20.0, layout.term_header.y + 15.0)
-    assert moss.hit_term_split(layout, layout.term_header.right() - 46.0, layout.term_header.y + 15.0)
-    assert moss.hit_term_plus(layout, layout.term_header.right() - 72.0, layout.term_header.y + 15.0)
+    assert moss.hit_term_maximize(layout, layout.term_header.right() - 46.0, layout.term_header.y + 15.0)
+    assert moss.hit_term_split_rows(layout, layout.term_header.right() - 72.0, layout.term_header.y + 15.0)
+    assert moss.hit_term_split(layout, layout.term_header.right() - 98.0, layout.term_header.y + 15.0)
+    assert moss.hit_term_plus(layout, layout.term_header.right() - 124.0, layout.term_header.y + 15.0)
+    let plus_r = moss.term_plus_btn_rect(layout.term_header)
+    assert plus_r.contains(layout.term_header.right() - 124.0, layout.term_header.y + 15.0)
 
     let p = moss.hit_code_pos(layout, m, layout.code_area.x + 30.0, layout.code_area.y + 68.0, 10u64, 2u64)
     assert p is .Some(pos) && pos.line == 12u64 && pos.col >= 3u64
@@ -1029,4 +1033,233 @@ test "build_frame renders lsp popover after command bar" {
     }
     assert cmd_idx != std.u64.MAX
     assert pop_idx > cmd_idx
+}
+
+test "compute_layout_ex maximizes terminal drawer cleanly" {
+    let m = moss.LayoutMetrics { win_w: 1440.0, win_h: 900.0, show_sidebar: true, show_term: true, term_h: 184.0 }
+    let l_norm = moss.compute_layout_ex(m, false, 100u64, false)
+    let l_max = moss.compute_layout_ex(m, false, 100u64, true)
+    assert l_norm == moss.compute_layout(m, false, 100u64)
+    assert l_max.editor_pane.h == 0.0
+    assert l_max.breadcrumb.h == 0.0
+    assert l_max.gutter.h == 0.0
+    assert l_max.code_area.h == 0.0
+    assert l_max.term_pane.y == l_norm.editor_pane.y
+    assert l_max.term_pane.h == l_norm.editor_pane.h + l_norm.term_pane.h
+    assert l_max.term_pane.bottom() == l_max.status_bar.y
+    assert l_max.term_grid.h > l_norm.term_grid.h
+
+    // Hidden terminal stays collapsed even if term_maximized is true.
+    let m_hidden = moss.LayoutMetrics { win_w: 1440.0, win_h: 900.0, show_sidebar: true, show_term: false }
+    let l_hidden = moss.compute_layout_ex(m_hidden, false, 100u64, true)
+    assert l_hidden.term_pane.h == 0.0
+    assert l_hidden.editor_pane.h > 0.0
+}
+
+test "wrap_line_segments handles short, word break, hard break, utf8 and soft wrap emits extra visual rows" {
+    // Short line or zero width returns single full span.
+    let s0 = moss.wrap_line_segments("hello", 20u64)
+    assert s0.len() == 1u64 && s0[0u64] == (0u64, 5u64)
+    let s1 = moss.wrap_line_segments("hello world", 0u64)
+    assert s1.len() == 1u64 && s1[0u64] == (0u64, 11u64)
+
+    // Word break prefers space near end of window.
+    let s2 = moss.wrap_line_segments("alpha beta gamma delta", 12u64)
+    assert s2.len() == 2u64
+    assert s2[0u64] == (0u64, 11u64)
+    assert s2[1u64] == (11u64, 22u64)
+
+    // Hard break on long unspaced multi-byte UTF-8 stays on valid char boundaries.
+    let utf8_line = "éééééééééé"
+    let s3 = moss.wrap_line_segments(utf8_line, 4u64)
+    assert s3.len() == 3u64
+    assert utf8_line.is_char_boundary(s3[0u64].1)
+    assert utf8_line.is_char_boundary(s3[1u64].0)
+    assert utf8_line.is_char_boundary(s3[1u64].1)
+    assert utf8_line.is_char_boundary(s3[2u64].0)
+    assert s3[2u64].1 == utf8_line.len()
+
+    // Soft-wrapped editor frame emits continuation visual row without duplicating line number.
+    let m = moss.LayoutMetrics { win_w: 420.0, win_h: 400.0, cell_w: 8.0, line_h: 20.0, show_sidebar: false, show_term: false }
+    let layout = moss.compute_layout(m, false, 10u64)
+    let cols = moss.code_area_cols(layout.code_area.w, m.cell_w)
+    assert cols >= 12u64
+    let long_txt = "one two three four five six seven eight nine ten eleven twelve thirteen"
+    let expected_segs = moss.wrap_line_segments(long_txt, cols)
+    assert expected_segs.len() >= 2u64
+
+    let cur_col = long_txt.len() - 2u64
+    let dl_wrap = moss.build_frame(layout, m, sample_theme(), moss.RenderScene {
+        code_lines: [moss.CodeLineView { line_num: 0u64, text: long_txt, is_cursor_line: true }]
+        line_count: 1u64
+        cursor: moss.Pos.new(0u64, cur_col)
+        wrap: true
+    }, 16u32, 0u32)
+    let raw = dl_wrap.text.to_str()?
+    let ln1_count: u64 = 0u64
+    let first_y: f32 = -1.0
+    let second_y: f32 = -1.0
+    for i in 0u64..dl_wrap.runs.len() {
+        let r = dl_wrap.runs[i]
+        let txt = raw[r.byte_off.to_u64()..(r.byte_off + r.byte_len).to_u64()]
+        let arr = std.simd.f32x4.to_array(run_rect_val(r))
+        if arr[1u64] >= layout.code_area.y && arr[1u64] < layout.code_area.bottom() {
+            if txt == "1" && arr[0u64] < layout.code_area.x {
+                ln1_count += 1u64
+            }
+            if arr[0u64] >= layout.code_area.x {
+                if first_y < 0.0 { first_y = arr[1u64] }
+                else if arr[1u64] > first_y + 10.0 && second_y < 0.0 { second_y = arr[1u64] }
+            }
+        }
+    }
+    assert ln1_count == 1u64
+    assert second_y > first_y
+}
+
+test "multi-pane editor_panes render and hit-test tabs, close, split buttons, and status splits" {
+    let m = moss.LayoutMetrics { win_w: 1440.0, win_h: 900.0, show_sidebar: true, show_term: false }
+    let layout = moss.compute_layout(m, false, 100u64)
+    let ep = layout.editor_pane
+    let half_w = (ep.w - 1.0) * 0.5
+    let r_left = moss.Rect.new(ep.x, ep.y, half_w, ep.h)
+    let r_right = moss.Rect.new(ep.x + half_w + 1.0, ep.y, half_w, ep.h)
+    let div = moss.DividerView { rect: moss.Rect.new(ep.x + half_w, ep.y, 1.0, ep.h), is_row: false, hovered: true }
+
+    let (tb, g, ca) = moss.pane_sub_rects(r_left, 50u64, m.cell_w, true)
+    assert tb.h == moss.PANE_TAB_H
+    assert g.y == tb.bottom()
+    assert ca.x == g.right()
+    assert g.w + ca.w == r_left.w
+
+    let tw = moss.pane_tab_w(r_left.w, 2u64)
+    assert tw >= 96.0 && tw <= 196.0
+    assert moss.hit_pane_tab(r_left, r_left.x + 24.0, r_left.y + 16.0, 2u64, 0.0) == .Some(0u64)
+    assert moss.hit_pane_tab(r_left, r_left.x + tw + 24.0, r_left.y + 16.0, 2u64, 0.0) == .Some(1u64)
+    assert moss.hit_pane_tab_close(r_left, r_left.x + tw - 8.0, r_left.y + 16.0, 2u64, 0.0) == .Some(0u64)
+    assert moss.hit_pane_btn(r_left, r_left.right() - 18.0, r_left.y + 16.0) == .Some("close")
+    assert moss.hit_pane_btn(r_left, r_left.right() - 44.0, r_left.y + 16.0) == .Some("split_rows")
+    assert moss.hit_pane_btn(r_left, r_left.right() - 70.0, r_left.y + 16.0) == .Some("split_cols")
+
+    let scene = moss.RenderScene {
+        tabs: [moss.TabView { title: "GLOBAL_HIDDEN.blood", active: true }]
+        editor_panes: [
+            moss.EditorPaneView {
+                pane_id: 1u64
+                rect: r_left
+                focused: true
+                tabs: [moss.TabView { title: "left.blood", active: true, dirty: true }]
+                code_lines: [moss.CodeLineView { line_num: 0u64, text: "fn left_fn()", is_cursor_line: true }]
+            },
+            moss.EditorPaneView {
+                pane_id: 2u64
+                rect: r_right
+                focused: false
+                tabs: [moss.TabView { title: "right.blood", active: true }]
+                code_lines: [moss.CodeLineView { line_num: 0u64, text: "fn right_fn()", is_cursor_line: false }]
+            },
+        ]
+        editor_dividers: [div]
+        split_count: 2u64
+        sidebar_focused: true
+        sidebar_selected: .Some(0u64)
+        tree_rows: [moss.TreeRowView { label: "src", depth: 0u64, is_dir: true }]
+    }
+    let dl = moss.build_frame(layout, m, sample_theme(), scene, 16u32, 0u32)
+    let raw = dl.text.to_str()?
+    assert !raw.contains("GLOBAL_HIDDEN.blood")
+    assert raw.contains("left.blood")
+    assert raw.contains("right.blood")
+    assert raw.contains("fn left_fn()")
+    assert raw.contains("fn right_fn()")
+    assert raw.contains("2 splits")
+}
+
+test "multi-tab terminal tree renders leaves, dividers, and matches hit helpers" {
+    let m = moss.LayoutMetrics { win_w: 1440.0, win_h: 900.0, show_sidebar: true, show_term: true, term_h: 220.0 }
+    let layout = moss.compute_layout(m, false, 40u64)
+
+    assert moss.hit_term_drawer_divider(layout, layout.term_pane.x + 120.0, layout.term_pane.y)
+    assert !moss.hit_term_drawer_divider(layout, layout.term_pane.x + 120.0, layout.term_pane.y + 30.0)
+
+    let ttabs: Vec<moss.TermTabView> = [
+        moss.TermTabView { tab_id: 1u64, title: "zsh", title_w: 20.0, active: true, alive: true },
+        moss.TermTabView { tab_id: 2u64, title: "build", title_w: 30.0, active: false, alive: false },
+    ]
+    assert moss.hit_term_tab(layout, layout.term_header.x + 42.0, layout.term_header.y + 15.0, ttabs.view_of()) == .Some(0u64)
+    assert moss.hit_term_tab(layout, layout.term_header.x + 82.0, layout.term_header.y + 15.0, ttabs.view_of()) == .Some(1u64)
+    assert moss.hit_term_tab(layout, layout.term_header.right() - 20.0, layout.term_header.y + 15.0, ttabs.view_of()) == .None
+
+    let body_y = layout.term_header.bottom()
+    let body_h = layout.term_pane.bottom() - body_y
+    let half_w = (layout.term_pane.w - 1.0) * 0.5
+    let l1 = moss.Rect.new(layout.term_pane.x, body_y, half_w, body_h)
+    let l2 = moss.Rect.new(layout.term_pane.x + half_w + 1.0, body_y, half_w, body_h)
+    let (lc, lr) = moss.term_leaf_grid_size(l1, m)
+    assert lc > 20u32 && lr >= 5u32
+
+    let dl = moss.build_frame(layout, m, sample_theme(), moss.RenderScene {
+        term_focused: true
+        term_tabs: move ttabs
+        term_leaves: [
+            moss.TermLeafView { leaf_id: 1u64, rect: l1, focused: true, alive: true, snap: .Some(mk_term_snap("LEAF_ONE")) },
+            moss.TermLeafView { leaf_id: 2u64, rect: l2, focused: false, alive: true, snap: .Some(mk_term_snap("LEAF_TWO")) },
+        ]
+        term_dividers: [moss.DividerView { rect: moss.Rect.new(layout.term_pane.x + half_w, body_y, 1.0, body_h), is_row: false, hovered: false }]
+    }, 16u32, 0u32)
+    let raw = dl.text.to_str()?
+    assert raw.contains("zsh")
+    assert raw.contains("build")
+    assert raw.contains("LEAF_ONE")
+    assert raw.contains("LEAF_TWO")
+}
+
+priv fn mk_term_snap(label: str) -> moss.TerminalSnapshot {
+    let cells: Vec<moss.TerminalCell> = []
+    for i in 0u64..label.len() {
+        cells.push(moss.TerminalCell { cp: label.byte(i).to_u32(), fg: 0u32, bg: 0x171C19FFu32, flags: 0u32 })
+    }
+    moss.TerminalSnapshot { cols: label.len().to_u32(), rows: 1u32, cells: move cells, alive: true }
+}
+
+test "dropdown_rect and hit_dropdown_row clamp, right-align, and skip headers and separators" {
+    let m = moss.LayoutMetrics { win_w: 1440.0, win_h: 900.0 }
+    let items: Vec<moss.DropdownItemView> = [
+        moss.DropdownItemView { label: "NEW", is_header: true },
+        moss.DropdownItemView { id: "new_tab", label: "New Terminal", detail: "⌘T", icon: "plus", active: true },
+        moss.DropdownItemView { is_sep: true },
+        moss.DropdownItemView { id: "split_r", label: "Split Right", icon: "rectangle.split.2x1" },
+    ]
+    let dv = moss.DropdownView {
+        anchor_x: 1430.0
+        anchor_y: 120.0
+        width: 240.0
+        align_right: true
+        items: move items
+        selected_idx: .Some(3u64)
+    }
+    let r = moss.dropdown_rect(m, dv)
+    assert r.right() == 1430.0
+    assert r.x == 1190.0
+    assert r.y == 120.0
+
+    // Header row (5..27) and separator row (55..64) return None; real rows return 1 and 3.
+    assert moss.hit_dropdown_row(m, dv, r.x + 40.0, r.y + 12.0) == .None
+    assert moss.hit_dropdown_row(m, dv, r.x + 40.0, r.y + 5.0 + 22.0 + 14.0) == .Some(1u64)
+    assert moss.hit_dropdown_row(m, dv, r.x + 40.0, r.y + 5.0 + 22.0 + 28.0 + 4.0) == .None
+    assert moss.hit_dropdown_row(m, dv, r.x + 40.0, r.y + 5.0 + 22.0 + 28.0 + 9.0 + 14.0) == .Some(3u64)
+
+    // Render dropdown and verify overlay flags and strings.
+    let layout = moss.compute_layout(m, false, 10u64)
+    let dl = moss.build_frame(layout, m, sample_theme(), moss.RenderScene { term_menu: .Some(dv) }, 16u32, 0u32)
+    let raw = dl.text.to_str()?
+    assert raw.contains("NEW")
+    assert raw.contains("New Terminal")
+    assert raw.contains("Split Right")
+    assert raw.contains("⌘T")
+    let ov_runs: u64 = 0u64
+    for i in 0u64..dl.runs.len() {
+        if (dl.runs[i].align & moss.TEXT_ALIGN_OVERLAY) != 0u8 { ov_runs += 1u64 }
+    }
+    assert ov_runs >= 4u64
 }
