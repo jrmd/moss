@@ -258,6 +258,10 @@ priv fn sort_dir_entries(mut items: Vec<std.sys.DirEntry>) {
     }
 }
 
+priv fn canonical_dir_path(path: str) -> str needs { std.sys.Fs } {
+    std.path.resolve(path) catch { std.sys.IoError { .. } => std.path.normalize(path) }
+}
+
 priv fn scan_dir_recursive(
     dir: str,
     rel_prefix: str,
@@ -266,6 +270,7 @@ priv fn scan_dir_recursive(
     expanded_dirs: Set<str>,
     max_files: u64,
     mut file_count: u64,
+    mut visited_dirs: Set<str>,
     mut entries: Vec<moss.FileEntry>,
     mut all_files: Vec<str>
 ) needs { std.sys.Fs } {
@@ -290,7 +295,25 @@ priv fn scan_dir_recursive(
             rp.push(item.name)
             rp
         }
-        let is_dir = item.kind == .Dir
+        let is_dir = false
+        let canon_dir = ""
+        if item.kind == .Dir {
+            is_dir = true
+            canon_dir = canonical_dir_path(full_path)
+        } else if item.kind == .Symlink {
+            let target_opt: Option<str> = try {
+                .Some(std.path.resolve(full_path)?)
+            } catch {
+                std.sys.IoError { .. } => .None
+            }
+            let .Some(target) = target_opt else { continue }
+            if moss.is_dir(target) {
+                is_dir = true
+                canon_dir = target
+            } else if !path_exists_quiet(target) {
+                continue
+            }
+        }
         let is_exp = is_dir && expanded_dirs.contains(full_path)
         entries.push(moss.FileEntry {
             path: full_path.clone()
@@ -301,17 +324,21 @@ priv fn scan_dir_recursive(
             expanded: is_exp
         })
         if is_dir {
-            scan_dir_recursive(
-                full_path,
-                rel_path,
-                depth + 1u64,
-                ignored,
-                expanded_dirs,
-                max_files,
-                mut file_count,
-                mut entries,
-                mut all_files
-            )
+            if !visited_dirs.contains(canon_dir) {
+                let _ = visited_dirs.insert(canon_dir)
+                scan_dir_recursive(
+                    full_path,
+                    rel_path,
+                    depth + 1u64,
+                    ignored,
+                    expanded_dirs,
+                    max_files,
+                    mut file_count,
+                    mut visited_dirs,
+                    mut entries,
+                    mut all_files
+                )
+            }
         } else {
             all_files.push(rel_path)
             file_count += 1u64
@@ -329,6 +356,8 @@ priv fn scan_tree_with_state(
     let all_files: Vec<str> = []
     let file_count: u64 = 0u64
     let clean_root = std.path.normalize(root)
+    let visited_dirs: Set<str> = Set.new()
+    let _ = visited_dirs.insert(canonical_dir_path(clean_root))
     scan_dir_recursive(
         clean_root,
         "",
@@ -337,6 +366,7 @@ priv fn scan_tree_with_state(
         expanded_dirs,
         max_files,
         mut file_count,
+        mut visited_dirs,
         mut entries,
         mut all_files
     )
@@ -426,6 +456,8 @@ priv fn scan_multi_tree_with_state(
         })
         // Per-root file budget so one large repo cannot starve sibling roots.
         let root_file_count: u64 = 0u64
+        let visited_dirs: Set<str> = Set.new()
+        let _ = visited_dirs.insert(canonical_dir_path(r))
         scan_dir_recursive(
             r,
             rname,
@@ -434,6 +466,7 @@ priv fn scan_multi_tree_with_state(
             next_exp,
             max_files,
             mut root_file_count,
+            mut visited_dirs,
             mut entries,
             mut all_files,
         )
@@ -454,12 +487,15 @@ pub fn scan_multi_tree(roots: [str], max_files: u64) -> moss.ProjectTree needs {
     let ignored = moss.default_ignored_dirs()
     let expanded: Set<str> = Set.new()
     let safe_roots: Vec<str> = []
+    let seen_canon: Set<str> = Set.new()
     for i in 0u64..roots.len() {
         let raw = roots[i].trim()
         if raw.is_empty() { continue }
         let norm = std.path.normalize(raw)
         if norm.is_empty() || norm == "/" { continue }
-        if !safe_roots.contains(norm) {
+        let canon = canonical_dir_path(norm)
+        if !seen_canon.contains(canon) {
+            let _ = seen_canon.insert(canon)
             safe_roots.push(norm)
         }
     }

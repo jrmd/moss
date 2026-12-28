@@ -667,3 +667,88 @@ test "config lint_on_save and linter_overrides merge diff and round-trip" {
         assert reloaded.linter_overrides == merged.linter_overrides
     }
 }
+
+test "session state round-trip with and without term_h default" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("moss-sess-")?
+        defer td.close_quiet()
+        let spath = std.path.join(td.path(), "session.json")
+
+        // Legacy session JSON without `term_h` decodes with default `184.0`
+        let legacy = r#"{"project_name":"demo","roots":["/tmp/demo"],"tabs":[],"active_tab_path":"","show_sidebar":true,"show_term":false}"#
+        moss.write_file_text(spath, legacy)?
+        let loaded_legacy = moss.load_session(spath)
+        assert loaded_legacy.is_some()
+        if loaded_legacy is .Some(s) {
+            assert s.project_name == "demo"
+            assert s.show_sidebar
+            assert !s.show_term
+            assert s.term_h == 184.0
+        }
+
+        // Save/load round-trip preserves custom `term_h`
+        let custom = moss.SessionState {
+            project_name: "bled"
+            roots: ["/tmp/bled"]
+            tabs: [moss.SessionTab { path: "/tmp/bled/src/main.blood", line: 10u64, col: 2u64 }]
+            active_tab_path: "/tmp/bled/src/main.blood"
+            show_sidebar: false
+            show_term: true
+            term_h: 240.5
+        }
+        moss.save_session(custom, spath)?
+        let reloaded = moss.load_session(spath)
+        assert reloaded == .Some(custom)
+    }
+}
+
+test "project scan follows symlinked dirs with cycle guard and canonical dedup" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("moss-sym-")?
+        defer td.close_quiet()
+        let base = td.path()
+        let root = std.path.join(base, "root")
+        let ext = std.path.join(base, "external")
+        moss.create_dir(std.path.join(root, "sub"))?
+        moss.create_dir(ext)?
+        moss.write_file_text(std.path.join(root, "a.blood"), "fn a() {}")?
+        moss.write_file_text(std.path.join(ext, "ext_file.blood"), "fn e() {}")?
+
+        // Create: root/link_ext -> external, root/sub/loop -> root, root/sub/bad -> nonexistent, base/root_alias -> root
+        let ln1 = std.sys.command("ln")
+        ln1.args.push("-s")
+        ln1.args.push(ext.clone())
+        ln1.args.push(std.path.join(root, "link_ext"))
+        let _ = std.sys.Process.run(ln1)?
+
+        let ln2 = std.sys.command("ln")
+        ln2.args.push("-s")
+        ln2.args.push(root.clone())
+        ln2.args.push(std.path.join(root, "sub/loop"))
+        let _ = std.sys.Process.run(ln2)?
+
+        let ln3 = std.sys.command("ln")
+        ln3.args.push("-s")
+        ln3.args.push(std.path.join(base, "does-not-exist"))
+        ln3.args.push(std.path.join(root, "sub/bad"))
+        let _ = std.sys.Process.run(ln3)?
+
+        let alias = std.path.join(base, "root_alias")
+        let ln4 = std.sys.command("ln")
+        ln4.args.push("-s")
+        ln4.args.push(root.clone())
+        ln4.args.push(alias.clone())
+        let _ = std.sys.Process.run(ln4)?
+
+        let tree = moss.scan_tree(root, 200u64)
+        // Must terminate and include both a.blood and link_ext/ext_file.blood, without infinite recursion or broken symlink
+        assert tree.all_files.contains("a.blood")
+        assert tree.all_files.contains("link_ext/ext_file.blood")
+        assert tree.all_files.len() == 2u64
+
+        // Multi-root canonical dedup collapses root and root_alias into a single root
+        let multi = moss.scan_multi_tree([root.clone(), alias], 200u64)
+        assert multi.extra_roots.len() == 0u64
+        assert multi.all_files.len() == 2u64
+    }
+}
