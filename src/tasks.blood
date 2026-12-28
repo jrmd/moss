@@ -1,0 +1,476 @@
+/// Auto-detected project run tasks for Blood, Node/JS, Composer/PHP, Rust, and Go workspaces.
+namespace moss
+
+priv const TASKS_MAX_COUNT: u64 = 24u64
+
+/// Runnable task discovered from a project manifest (`package.blood`, `package.json`, etc.).
+@derive(Eq, Show)
+pub struct RunTask {
+    name: str = ""
+    label: str = ""
+    command: str = ""
+    cwd: str = ""
+    source: str = ""
+}
+
+priv fn tasks_exists(path: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false }
+}
+
+priv fn tasks_read_text(path: str) -> str needs { std.sys.Fs } {
+    std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => ""
+        std.Malformed { .. } => ""
+    }
+}
+
+priv fn tasks_trim_trailing_slash(p: str) -> str {
+    let trimmed = p.trim()
+    let end = trimmed.len()
+    loop (e: u64 = end) {
+        if e > 1u64 && trimmed.byte(e - 1u64) == 47u8 {
+            continue(e - 1u64)
+        }
+        if e == trimmed.len() { return trimmed }
+        return trimmed[0u64..e].clone()
+    }
+}
+
+priv fn tasks_basename(path: str) -> str {
+    let p = moss.tasks_trim_trailing_slash(path)
+    if p.is_empty() || p == "/" { return "" }
+    let i = p.len()
+    loop (idx: u64 = i) {
+        if idx == 0u64 { return p }
+        let b = p.byte(idx - 1u64)
+        if b == 47u8 || b == 92u8 {
+            return p[idx..p.len()].clone()
+        }
+        continue(idx - 1u64)
+    }
+}
+
+priv fn tasks_make_label(root_name: str, task_name: str, multi_root: bool) -> str {
+    if multi_root && !root_name.is_empty() {
+        "$root_name: $task_name"
+    } else {
+        task_name.clone()
+    }
+}
+
+priv fn tasks_is_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
+}
+
+priv fn tasks_skip_ws(s: str, start: u64) -> u64 {
+    let i = start
+    let n = s.len()
+    while i < n && moss.tasks_is_ws(s.byte(i)) {
+        i += 1u64
+    }
+    i
+}
+
+priv fn tasks_hex_val(b: u8) -> Option<u32> {
+    if b >= 48u8 && b <= 57u8 {
+        .Some((b - 48u8).to_u32())
+    } else if b >= 65u8 && b <= 70u8 {
+        .Some((b - 55u8).to_u32())
+    } else if b >= 97u8 && b <= 102u8 {
+        .Some((b - 87u8).to_u32())
+    } else {
+        .None
+    }
+}
+
+priv fn tasks_parse_hex4(s: str, start: u64) -> Option<u32> {
+    if start + 4u64 > s.len() { return .None }
+    let .Some(d0) = moss.tasks_hex_val(s.byte(start)) else { return .None }
+    let .Some(d1) = moss.tasks_hex_val(s.byte(start + 1u64)) else { return .None }
+    let .Some(d2) = moss.tasks_hex_val(s.byte(start + 2u64)) else { return .None }
+    let .Some(d3) = moss.tasks_hex_val(s.byte(start + 3u64)) else { return .None }
+    .Some((d0 << 12u32) | (d1 << 8u32) | (d2 << 4u32) | d3)
+}
+
+priv fn tasks_push_utf8(mut out: std.bytes.Bytes, cp: u32) {
+    if cp <= 0x7Fu32 {
+        out.push_byte(cp.to_u8())
+    } else if cp <= 0x7FFu32 {
+        out.push_byte((0xC0u32 | (cp >> 6u32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else if cp <= 0xFFFFu32 {
+        out.push_byte((0xE0u32 | (cp >> 12u32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else if cp <= 0x10FFFFu32 {
+        out.push_byte((0xF0u32 | (cp >> 18u32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 12u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    }
+}
+
+/// Parses a JSON string starting at `start` (which must point to `"`).
+/// Returns `.Some((decoded, next_pos))` or `.None` on malformed/unterminated input.
+priv fn tasks_parse_json_string(s: str, start: u64) -> Option<(str, u64)> {
+    let n = s.len()
+    if start >= n || s.byte(start) != 34u8 { return .None }
+    let out = std.bytes.Bytes.new()
+    let i = start + 1u64
+    while i < n {
+        let b = s.byte(i)
+        if b == 34u8 {
+            let decoded = out.to_str() catch { std.Malformed { .. } => return .None }
+            return .Some((decoded, i + 1u64))
+        }
+        if b == 92u8 {
+            if i + 1u64 >= n { return .None }
+            let esc = s.byte(i + 1u64)
+            if esc == 34u8 {
+                out.push_byte(34u8)
+                i += 2u64
+            } else if esc == 92u8 {
+                out.push_byte(92u8)
+                i += 2u64
+            } else if esc == 47u8 {
+                out.push_byte(47u8)
+                i += 2u64
+            } else if esc == 98u8 {
+                out.push_byte(8u8)
+                i += 2u64
+            } else if esc == 102u8 {
+                out.push_byte(12u8)
+                i += 2u64
+            } else if esc == 110u8 {
+                out.push_byte(10u8)
+                i += 2u64
+            } else if esc == 114u8 {
+                out.push_byte(13u8)
+                i += 2u64
+            } else if esc == 116u8 {
+                out.push_byte(9u8)
+                i += 2u64
+            } else if esc == 117u8 {
+                let .Some(u1) = moss.tasks_parse_hex4(s, i + 2u64) else { return .None }
+                i += 6u64
+                if u1 >= 0xD800u32 && u1 <= 0xDBFFu32 && i + 6u64 <= n && s.byte(i) == 92u8 && s.byte(i + 1u64) == 117u8 {
+                    let .Some(u2) = moss.tasks_parse_hex4(s, i + 2u64) else { return .None }
+                    if u2 >= 0xDC00u32 && u2 <= 0xDFFFu32 {
+                        let cp = 0x10000u32 + (((u1 - 0xD800u32) << 10u32) | (u2 - 0xDC00u32))
+                        moss.tasks_push_utf8(mut out, cp)
+                        i += 6u64
+                    } else {
+                        return .None
+                    }
+                } else {
+                    moss.tasks_push_utf8(mut out, u1)
+                }
+            } else {
+                return .None
+            }
+        } else if b < 0x20u8 {
+            return .None
+        } else {
+            out.push_byte(b)
+            i += 1u64
+        }
+    }
+    .None
+}
+
+/// Skips any JSON value starting at `start` (after whitespace), handling strings, escapes,
+/// and nested `{}`/`[]` structures safely. Returns `.None` on malformed/unterminated input.
+priv fn tasks_skip_json_value(s: str, start: u64) -> Option<u64> {
+    let n = s.len()
+    let i = moss.tasks_skip_ws(s, start)
+    if i >= n { return .None }
+    let first = s.byte(i)
+    if first == 34u8 {
+        let .Some((_, next)) = moss.tasks_parse_json_string(s, i) else { return .None }
+        return .Some(next)
+    }
+    if first == 123u8 || first == 91u8 {
+        let depth: u64 = 1u64
+        let pos = i + 1u64
+        let in_str = false
+        while pos < n {
+            let b = s.byte(pos)
+            if in_str {
+                if b == 92u8 {
+                    if pos + 1u64 >= n { return .None }
+                    pos += 2u64
+                    continue
+                }
+                if b == 34u8 {
+                    in_str = false
+                }
+                pos += 1u64
+                continue
+            }
+            if b == 34u8 {
+                in_str = true
+                pos += 1u64
+            } else if b == 123u8 || b == 91u8 {
+                depth += 1u64
+                pos += 1u64
+            } else if b == 125u8 || b == 93u8 {
+                depth -= 1u64
+                pos += 1u64
+                if depth == 0u64 { return .Some(pos) }
+            } else {
+                pos += 1u64
+            }
+        }
+        return .None
+    }
+    // Primitive token (number, true, false, null): advance until delimiter or whitespace.
+    let pos = i
+    while pos < n {
+        let b = s.byte(pos)
+        if moss.tasks_is_ws(b) || b == 44u8 || b == 125u8 || b == 93u8 {
+            break
+        }
+        pos += 1u64
+    }
+    if pos == i { return .None }
+    .Some(pos)
+}
+
+/// Parses string key/value pairs inside a JSON object starting at `{`.
+/// Non-string values are safely skipped. Malformed syntax stops parsing cleanly.
+priv fn tasks_parse_string_object(s: str, start: u64) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let n = s.len()
+    let i = moss.tasks_skip_ws(s, start)
+    if i >= n || s.byte(i) != 123u8 { return out }
+    i = moss.tasks_skip_ws(s, i + 1u64)
+    if i < n && s.byte(i) == 125u8 { return out }
+
+    while i < n {
+        let .Some((key, after_key)) = moss.tasks_parse_json_string(s, i) else { break }
+        i = moss.tasks_skip_ws(s, after_key)
+        if i >= n || s.byte(i) != 58u8 { break }
+        i = moss.tasks_skip_ws(s, i + 1u64)
+        if i >= n { break }
+
+        if s.byte(i) == 34u8 {
+            let .Some((val, after_val)) = moss.tasks_parse_json_string(s, i) else { break }
+            if !key.is_empty() {
+                out.push((key, val))
+            }
+            i = moss.tasks_skip_ws(s, after_val)
+        } else {
+            let .Some(after_val) = moss.tasks_skip_json_value(s, i) else { break }
+            i = moss.tasks_skip_ws(s, after_val)
+        }
+
+        if i >= n { break }
+        let sep = s.byte(i)
+        if sep == 44u8 {
+            i = moss.tasks_skip_ws(s, i + 1u64)
+            // Tolerate trailing comma before `}`.
+            if i < n && s.byte(i) == 125u8 { break }
+        } else if sep == 125u8 {
+            break
+        } else {
+            break
+        }
+    }
+    out
+}
+
+/// Pure JSON scanner that extracts string key-value pairs from a top-level `"scripts": { ... }` object.
+/// Handles escaped quotes and whitespace, safely ignores non-string values, and never crashes on malformed JSON.
+pub fn parse_json_scripts(json_text: str) -> Vec<(str, str)> {
+    let n = json_text.len()
+    let i = moss.tasks_skip_ws(json_text, 0u64)
+    if i >= n || json_text.byte(i) != 123u8 { return [] }
+    i = moss.tasks_skip_ws(json_text, i + 1u64)
+    if i < n && json_text.byte(i) == 125u8 { return [] }
+
+    while i < n {
+        let .Some((key, after_key)) = moss.tasks_parse_json_string(json_text, i) else { return [] }
+        i = moss.tasks_skip_ws(json_text, after_key)
+        if i >= n || json_text.byte(i) != 58u8 { return [] }
+        i = moss.tasks_skip_ws(json_text, i + 1u64)
+        if i >= n { return [] }
+
+        if key == "scripts" && json_text.byte(i) == 123u8 {
+            return moss.tasks_parse_string_object(json_text, i)
+        }
+        let .Some(after_val) = moss.tasks_skip_json_value(json_text, i) else { return [] }
+        i = moss.tasks_skip_ws(json_text, after_val)
+        if i >= n { return [] }
+        let sep = json_text.byte(i)
+        if sep == 44u8 {
+            i = moss.tasks_skip_ws(json_text, i + 1u64)
+            if i < n && json_text.byte(i) == 125u8 { return [] }
+        } else {
+            return []
+        }
+    }
+    []
+}
+
+/// Detects the JS package manager for `root` by checking lockfiles in priority order:
+/// `bun.lock` / `bun.lockb` -> `"bun"`, `pnpm-lock.yaml` -> `"pnpm"`, `yarn.lock` -> `"yarn"`, else `"npm"`.
+pub fn detect_js_package_manager(root: str) -> str needs { std.sys.Fs } {
+    if moss.tasks_exists(std.path.join(root, "bun.lock")) || moss.tasks_exists(std.path.join(root, "bun.lockb")) {
+        return "bun"
+    }
+    if moss.tasks_exists(std.path.join(root, "pnpm-lock.yaml")) {
+        return "pnpm"
+    }
+    if moss.tasks_exists(std.path.join(root, "yarn.lock")) {
+        return "yarn"
+    }
+    "npm"
+}
+
+priv fn tasks_push_task(
+    mut out: Vec<moss.RunTask>,
+    name: str,
+    command: str,
+    cwd: str,
+    source: str,
+    root_name: str,
+    multi_root: bool,
+) {
+    if out.len() >= moss.TASKS_MAX_COUNT { return }
+    out.push(moss.RunTask {
+        name: name.clone()
+        label: moss.tasks_make_label(root_name, name, multi_root)
+        command: command.clone()
+        cwd: cwd.clone()
+        source: source.clone()
+    })
+}
+
+priv fn tasks_js_script_cmd(pm: str, script_name: str) -> str {
+    if pm == "bun" {
+        "bun run $script_name"
+    } else if pm == "pnpm" {
+        "pnpm $script_name"
+    } else if pm == "yarn" {
+        "yarn $script_name"
+    } else {
+        "npm run $script_name"
+    }
+}
+
+priv fn tasks_dedupe_roots(project_roots: [str]) -> Vec<str> {
+    let seen: Set<str> = Set.new()
+    let unique: Vec<str> = []
+    for raw in project_roots {
+        let cleaned = moss.tasks_trim_trailing_slash(raw)
+        if cleaned.is_empty() { continue }
+        if seen.insert(cleaned.clone()) {
+            unique.push(cleaned)
+        }
+    }
+    unique
+}
+
+/// Scans deduplicated `project_roots` for Blood, Node/JS, Composer/PHP, Rust, and Go run tasks.
+/// Caps returned tasks at 24 and prefixes labels with root basename when multiple roots are provided.
+pub fn detect_run_tasks(project_roots: [str]) -> Vec<moss.RunTask> needs { std.sys.Fs } {
+    let unique = moss.tasks_dedupe_roots(project_roots)
+    let multi_root = unique.len() > 1u64
+    let out: Vec<moss.RunTask> = []
+
+    for root in unique {
+        if out.len() >= moss.TASKS_MAX_COUNT { break }
+        let root_name = moss.tasks_basename(root)
+
+        // Blood project
+        let blood_source = if moss.tasks_exists(std.path.join(root, "package.blood")) {
+            "package.blood"
+        } else if moss.tasks_exists(std.path.join(root, "workspace.blood")) {
+            "workspace.blood"
+        } else {
+            ""
+        }
+        if !blood_source.is_empty() {
+            moss.tasks_push_task(mut out, "check", "blood check", root, blood_source, root_name, multi_root)
+            moss.tasks_push_task(mut out, "test", "blood test", root, blood_source, root_name, multi_root)
+            moss.tasks_push_task(mut out, "build", "blood build", root, blood_source, root_name, multi_root)
+            moss.tasks_push_task(mut out, "lint", "blood lint", root, blood_source, root_name, multi_root)
+        }
+
+        // Node / JS project
+        let pkg_json = std.path.join(root, "package.json")
+        if out.len() < moss.TASKS_MAX_COUNT && moss.tasks_exists(pkg_json) {
+            let pm = moss.detect_js_package_manager(root)
+            let scripts = moss.parse_json_scripts(moss.tasks_read_text(pkg_json))
+            for pair in scripts {
+                if out.len() >= moss.TASKS_MAX_COUNT { break }
+                let (name, cmd_body) = pair
+                if name.is_empty() || cmd_body.trim().is_empty() { continue }
+                let full_cmd = moss.tasks_js_script_cmd(pm, name)
+                moss.tasks_push_task(mut out, name, full_cmd, root, "package.json", root_name, multi_root)
+            }
+        }
+
+        // Composer / PHP project
+        let composer_json = std.path.join(root, "composer.json")
+        if out.len() < moss.TASKS_MAX_COUNT && moss.tasks_exists(composer_json) {
+            let scripts = moss.parse_json_scripts(moss.tasks_read_text(composer_json))
+            for pair in scripts {
+                if out.len() >= moss.TASKS_MAX_COUNT { break }
+                let (name, cmd_body) = pair
+                if name.is_empty() || cmd_body.trim().is_empty() { continue }
+                moss.tasks_push_task(mut out, name, "composer run $name", root, "composer.json", root_name, multi_root)
+            }
+        }
+
+        // Rust project
+        if out.len() < moss.TASKS_MAX_COUNT && moss.tasks_exists(std.path.join(root, "Cargo.toml")) {
+            moss.tasks_push_task(mut out, "check", "cargo check", root, "Cargo.toml", root_name, multi_root)
+            moss.tasks_push_task(mut out, "test", "cargo test", root, "Cargo.toml", root_name, multi_root)
+            moss.tasks_push_task(mut out, "build", "cargo build", root, "Cargo.toml", root_name, multi_root)
+        }
+
+        // Go project
+        if out.len() < moss.TASKS_MAX_COUNT && moss.tasks_exists(std.path.join(root, "go.mod")) {
+            moss.tasks_push_task(mut out, "build", "go build ./...", root, "go.mod", root_name, multi_root)
+            moss.tasks_push_task(mut out, "test", "go test ./...", root, "go.mod", root_name, multi_root)
+        }
+    }
+
+    out
+}
+
+priv fn tasks_find_by_priority(tasks: [moss.RunTask], names: [str]) -> Option<moss.RunTask> {
+    for want in names {
+        for t in tasks {
+            if t.name == want {
+                return .Some(t.clone())
+            }
+        }
+    }
+    .None
+}
+
+/// Returns the best default test task across `project_roots`, if one is detected.
+pub fn find_default_test_task(project_roots: [str]) -> Option<moss.RunTask> needs { std.sys.Fs } {
+    let tasks = moss.detect_run_tasks(project_roots)
+    let exact = moss.tasks_find_by_priority(tasks, ["test", "test:unit"])
+    if exact.is_some() { return exact }
+    for t in tasks {
+        if t.name.starts_with("test:") {
+            return .Some(t.clone())
+        }
+    }
+    for t in tasks {
+        if t.name.starts_with("test") {
+            return .Some(t.clone())
+        }
+    }
+    .None
+}
+
+/// Returns the best default check/typecheck/lint task across `project_roots`, if one is detected.
+pub fn find_default_check_task(project_roots: [str]) -> Option<moss.RunTask> needs { std.sys.Fs } {
+    let tasks = moss.detect_run_tasks(project_roots)
+    moss.tasks_find_by_priority(tasks, ["check", "typecheck", "type-check", "lint", "build"])
+}

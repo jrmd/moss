@@ -1,0 +1,208 @@
+/// Unit tests for `src/split_tree.blood`.
+namespace moss
+
+priv fn st_approx(a: f32, b: f32) -> bool {
+    let d = if a > b { a - b } else { b - a }
+    d <= 0.5
+}
+
+test "split_tree single leaf basics and refuses closing last leaf" {
+    let t = moss.SplitTree.new(10u64)
+    assert t.leaf_count() == 1u64
+    assert t.contains_leaf(10u64)
+    assert !t.contains_leaf(99u64)
+    assert t.first_leaf() == .Some(10u64)
+    assert t.leaf_ids() == [10u64]
+    assert t.close_leaf(10u64).is_none()
+    assert t.leaf_count() == 1u64
+
+    let bounds = moss.Rect.new(10.0, 20.0, 800.0, 600.0)
+    let layout = t.compute_layout(bounds, 50.0, 1.0)
+    assert layout.leaves.len() == 1u64
+    assert layout.dividers.len() == 0u64
+    assert layout.leaves[0u64].leaf_id == 10u64
+    assert layout.leaves[0u64].rect == bounds
+    assert t.leaf_at(bounds, 50.0, 1.0, 100.0, 100.0) == .Some(10u64)
+    assert t.leaf_at(bounds, 50.0, 1.0, 5.0, 100.0).is_none()
+    assert t.leaf_rect(bounds, 50.0, 1.0, 10u64) == .Some(bounds)
+    assert t.leaf_rect(bounds, 50.0, 1.0, 42u64).is_none()
+}
+
+test "split_tree split validation, ratio clamping, and ordering" {
+    let t = moss.SplitTree.new(1u64)
+    // Missing target fails.
+    assert !t.split_leaf(99u64, 2u64, moss.SplitAxis.Columns, 0.5)
+    // Valid split succeeds.
+    assert t.split_leaf(1u64, 2u64, moss.SplitAxis.Columns, 0.5)
+    // Duplicate new_leaf_id fails.
+    assert !t.split_leaf(1u64, 2u64, moss.SplitAxis.Rows, 0.5)
+    assert !t.split_leaf(2u64, 1u64, moss.SplitAxis.Rows, 0.5)
+    // Split leaf 2 vertically (stacked rows) with ratio clamped low.
+    assert t.split_leaf(2u64, 3u64, moss.SplitAxis.Rows, 0.01)
+    assert t.leaf_count() == 3u64
+    assert t.leaf_ids() == [1u64, 2u64, 3u64]
+    assert t.first_leaf() == .Some(1u64)
+
+    let bounds = moss.Rect.new(0.0, 0.0, 1001.0, 601.0)
+    let layout = t.compute_layout(bounds, 10.0, 1.0)
+    assert layout.leaves.len() == 3u64
+    assert layout.dividers.len() == 2u64
+
+    let r1 = t.leaf_rect(bounds, 10.0, 1.0, 1u64)
+    let r2 = t.leaf_rect(bounds, 10.0, 1.0, 2u64)
+    let r3 = t.leaf_rect(bounds, 10.0, 1.0, 3u64)
+    let .Some(b1) = r1 else {
+        assert false
+        return
+    }
+    let .Some(b2) = r2 else {
+        assert false
+        return
+    }
+    let .Some(b3) = r3 else {
+        assert false
+        return
+    }
+
+    // Columns: 500 + 1 + 500 = 1001
+    assert moss.st_approx(b1.w, 500.0)
+    assert moss.st_approx(b2.w, 500.0)
+    assert moss.st_approx(b3.w, 500.0)
+    assert moss.st_approx(b2.x, 501.0)
+    // Rows clamped to 0.15 of 600 = 90
+    assert moss.st_approx(b2.h, 90.0)
+    assert moss.st_approx(b3.h, 510.0)
+    assert moss.st_approx(b3.y, 91.0)
+    assert b1.w + 1.0 + b2.w == bounds.w
+    assert b2.h + 1.0 + b3.h == bounds.h
+}
+
+test "split_tree close promotes sibling at root and nested levels" {
+    let t = moss.SplitTree.new(1u64)
+    assert t.split_leaf(1u64, 2u64, moss.SplitAxis.Columns, 0.5)
+    assert t.split_leaf(2u64, 3u64, moss.SplitAxis.Rows, 0.5)
+    assert t.split_leaf(3u64, 4u64, moss.SplitAxis.Columns, 0.5)
+    assert t.leaf_ids() == [1u64, 2u64, 3u64, 4u64]
+
+    // Close nested leaf 3 -> sibling 4 promoted into row slot.
+    let f1 = t.close_leaf(3u64)
+    assert f1 == .Some(4u64)
+    assert !t.contains_leaf(3u64)
+    assert t.leaf_ids() == [1u64, 2u64, 4u64]
+
+    // Close leaf 1 (child of root) -> promotes right subtree, focuses first leaf (2).
+    let f2 = t.close_leaf(1u64)
+    assert f2 == .Some(2u64)
+    assert !t.contains_leaf(1u64)
+    assert t.leaf_ids() == [2u64, 4u64]
+
+    // Close unknown leaf returns None without mutating tree.
+    assert t.close_leaf(777u64).is_none()
+    assert t.leaf_count() == 2u64
+
+    // Close leaf 4 -> back to single leaf 2.
+    let f3 = t.close_leaf(4u64)
+    assert f3 == .Some(2u64)
+    assert t.leaf_ids() == [2u64]
+    assert t.close_leaf(2u64).is_none()
+}
+
+test "split_tree layout respects min_size and never produces negative dimensions" {
+    let t = moss.SplitTree.new(1u64)
+    assert t.split_leaf(1u64, 2u64, moss.SplitAxis.Columns, 0.15)
+    let bounds = moss.Rect.new(0.0, 0.0, 401.0, 200.0)
+    // 0.15 * 400 = 60, bumped up to min_size = 120.
+    let layout = t.compute_layout(bounds, 120.0, 1.0)
+    assert moss.st_approx(layout.leaves[0u64].rect.w, 120.0)
+    assert moss.st_approx(layout.leaves[1u64].rect.w, 280.0)
+
+    // Tiny container smaller than divider and min_size never goes negative.
+    let tiny = moss.Rect.new(0.0, 0.0, 0.5, 0.0)
+    let tlayout = t.compute_layout(tiny, 120.0, 4.0)
+    for lr in tlayout.leaves {
+        assert lr.rect.w >= 0.0
+        assert lr.rect.h >= 0.0
+    }
+    for d in tlayout.dividers {
+        assert d.rect.w >= 0.0
+        assert d.rect.h >= 0.0
+    }
+}
+
+test "split_tree hit_divider, ratio_from_pointer, and set_divider_ratio" {
+    let t = moss.SplitTree.new(1u64)
+    assert t.split_leaf(1u64, 2u64, moss.SplitAxis.Columns, 0.5)
+    assert t.split_leaf(2u64, 3u64, moss.SplitAxis.Rows, 0.5)
+
+    let bounds = moss.Rect.new(100.0, 50.0, 801.0, 401.0)
+    // Column divider sits at x=500..501, y=50..451.
+    let d_col = t.hit_divider(bounds, 20.0, 1.0, 503.0, 200.0, 4.0)
+    let .Some(col_div) = d_col else {
+        assert false
+        return
+    }
+    assert col_div.axis == moss.SplitAxis.Columns
+    assert moss.st_approx(col_div.rect.x, 500.0)
+
+    // Far away misses.
+    assert t.hit_divider(bounds, 20.0, 1.0, 200.0, 200.0, 4.0).is_none()
+
+    // Drag column divider to 25% of 800 => x = 100 + 200 + 0.5.
+    let r25 = moss.SplitTree.ratio_from_pointer(col_div, 300.5, 200.0)
+    assert moss.st_approx(r25, 0.25)
+    // Extreme pointer clamps to 0.15..0.85.
+    assert moss.SplitTree.ratio_from_pointer(col_div, 0.0, 200.0) == 0.15
+    assert moss.SplitTree.ratio_from_pointer(col_div, 5000.0, 200.0) == 0.85
+
+    assert t.set_divider_ratio(col_div.node_idx, 0.99)
+    let r1 = t.leaf_rect(bounds, 20.0, 1.0, 1u64)
+    let .Some(b1) = r1 else {
+        assert false
+        return
+    }
+    assert moss.st_approx(b1.w, 800.0 * 0.85)
+
+    // Setting ratio on a leaf node or invalid index returns false.
+    let layout = t.compute_layout(bounds, 20.0, 1.0)
+    assert !t.set_divider_ratio(999u64, 0.5)
+    let leaf_node_idx = t.nodes[col_div.node_idx].first
+    assert !t.set_divider_ratio(leaf_node_idx, 0.5)
+    assert layout.dividers.len() == 2u64
+}
+
+test "split_tree focus_direction navigates 2x2 grid and nested panes" {
+    // Layout:
+    //   [ 1 | 2 ]
+    //   [ 3 | 4 ]
+    let t = moss.SplitTree.new(1u64)
+    assert t.split_leaf(1u64, 2u64, moss.SplitAxis.Columns, 0.5)
+    assert t.split_leaf(1u64, 3u64, moss.SplitAxis.Rows, 0.5)
+    assert t.split_leaf(2u64, 4u64, moss.SplitAxis.Rows, 0.5)
+
+    let bounds = moss.Rect.new(0.0, 0.0, 1001.0, 601.0)
+    assert t.focus_direction(bounds, 10.0, 1.0, 1u64, "right") == .Some(2u64)
+    assert t.focus_direction(bounds, 10.0, 1.0, 1u64, "down") == .Some(3u64)
+    assert t.focus_direction(bounds, 10.0, 1.0, 1u64, "left").is_none()
+    assert t.focus_direction(bounds, 10.0, 1.0, 1u64, "up").is_none()
+
+    assert t.focus_direction(bounds, 10.0, 1.0, 4u64, "left") == .Some(3u64)
+    assert t.focus_direction(bounds, 10.0, 1.0, 4u64, "up") == .Some(2u64)
+    assert t.focus_direction(bounds, 10.0, 1.0, 4u64, "right").is_none()
+    assert t.focus_direction(bounds, 10.0, 1.0, 4u64, "down").is_none()
+
+    // Works with zero-width dividers too.
+    assert t.focus_direction(bounds, 10.0, 0.0, 2u64, "left") == .Some(1u64)
+    assert t.focus_direction(bounds, 10.0, 0.0, 3u64, "up") == .Some(1u64)
+
+    // Invalid direction or unknown leaf returns None.
+    assert t.focus_direction(bounds, 10.0, 1.0, 1u64, "diag").is_none()
+    assert t.focus_direction(bounds, 10.0, 1.0, 99u64, "right").is_none()
+
+    // leaf_at matches computed quadrants.
+    assert t.leaf_at(bounds, 10.0, 1.0, 100.0, 100.0) == .Some(1u64)
+    assert t.leaf_at(bounds, 10.0, 1.0, 800.0, 100.0) == .Some(2u64)
+    assert t.leaf_at(bounds, 10.0, 1.0, 100.0, 500.0) == .Some(3u64)
+    assert t.leaf_at(bounds, 10.0, 1.0, 800.0, 500.0) == .Some(4u64)
+    // On the exact 1px divider itself, leaf_at returns None.
+    assert t.leaf_at(bounds, 10.0, 1.0, 500.0, 100.0).is_none()
+}

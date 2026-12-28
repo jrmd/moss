@@ -1,0 +1,471 @@
+/// Reusable arena-based binary split tree shared by Editor split panes and Terminal split trees.
+namespace moss
+
+priv const SPLIT_MIN_RATIO: f32 = 0.15
+priv const SPLIT_MAX_RATIO: f32 = 0.85
+
+/// Orientation of an internal split branch.
+/// `Columns` splits side-by-side (left / right); `Rows` splits stacked (top / bottom).
+@derive(Copy, Eq, Show)
+pub enum SplitAxis {
+    Columns
+    Rows
+}
+
+/// Arena slot for either a leaf pane or an internal split branch.
+@derive(Copy, Eq, Show)
+pub struct SplitNode {
+    is_leaf: bool = true
+    leaf_id: u64 = 0u64
+    axis: moss.SplitAxis = moss.SplitAxis.Columns
+    ratio: f32 = 0.5
+    first: u64 = 0u64
+    second: u64 = 0u64
+    alive: bool = true
+}
+
+/// Computed screen rect for a single visible leaf pane.
+@derive(Copy, Eq, Show)
+pub struct SplitLeafRect {
+    leaf_id: u64 = 0u64
+    rect: moss.Rect = moss.Rect {}
+}
+
+/// Computed screen rect and owning branch metadata for a split divider.
+@derive(Copy, Eq, Show)
+pub struct SplitDividerRect {
+    node_idx: u64 = 0u64
+    axis: moss.SplitAxis = moss.SplitAxis.Columns
+    rect: moss.Rect = moss.Rect {}
+    parent_rect: moss.Rect = moss.Rect {}
+}
+
+/// Complete layout output of a `SplitTree`: leaf panes and interactive dividers.
+pub struct SplitLayout {
+    leaves: Vec<moss.SplitLeafRect> = []
+    dividers: Vec<moss.SplitDividerRect> = []
+}
+
+/// Arena-backed binary tree of split panes.
+pub struct SplitTree {
+    nodes: Vec<moss.SplitNode> = []
+    root: u64 = 0u64
+}
+
+priv fn split_min_f32(a: f32, b: f32) -> f32 {
+    if a < b { a } else { b }
+}
+
+priv fn split_max_f32(a: f32, b: f32) -> f32 {
+    if a > b { a } else { b }
+}
+
+priv fn split_abs_f32(x: f32) -> f32 {
+    if x < 0.0 { 0.0 - x } else { x }
+}
+
+priv fn split_clamp_ratio(ratio: f32) -> f32 {
+    if !(ratio == ratio) { return 0.5 }
+    if ratio < moss.SPLIT_MIN_RATIO {
+        moss.SPLIT_MIN_RATIO
+    } else if ratio > moss.SPLIT_MAX_RATIO {
+        moss.SPLIT_MAX_RATIO
+    } else {
+        ratio
+    }
+}
+
+priv fn split_node_opt(t: moss.SplitTree, idx: u64) -> Option<moss.SplitNode> {
+    let .Some(n) = t.nodes.get_cloned(idx) else { return .None }
+    if !n.alive { return .None }
+    .Some(n)
+}
+
+priv fn split_count_leaves_in(t: moss.SplitTree, idx: u64) -> u64 {
+    let .Some(n) = moss.split_node_opt(t, idx) else { return 0u64 }
+    if n.is_leaf { return 1u64 }
+    moss.split_count_leaves_in(t, n.first) + moss.split_count_leaves_in(t, n.second)
+}
+
+priv fn split_collect_leaf_ids(t: moss.SplitTree, idx: u64, mut out: Vec<u64>) {
+    let .Some(n) = moss.split_node_opt(t, idx) else { return }
+    if n.is_leaf {
+        out.push(n.leaf_id)
+        return
+    }
+    moss.split_collect_leaf_ids(t, n.first, mut out)
+    moss.split_collect_leaf_ids(t, n.second, mut out)
+}
+
+priv fn split_first_leaf_in(t: moss.SplitTree, idx: u64) -> Option<u64> {
+    let .Some(n) = moss.split_node_opt(t, idx) else { return .None }
+    if n.is_leaf { return .Some(n.leaf_id) }
+    let first = moss.split_first_leaf_in(t, n.first)
+    if first.is_some() { return first }
+    moss.split_first_leaf_in(t, n.second)
+}
+
+priv fn split_find_leaf_idx(t: moss.SplitTree, idx: u64, leaf_id: u64) -> Option<u64> {
+    let .Some(n) = moss.split_node_opt(t, idx) else { return .None }
+    if n.is_leaf {
+        return if n.leaf_id == leaf_id { .Some(idx) } else { .None }
+    }
+    let found = moss.split_find_leaf_idx(t, n.first, leaf_id)
+    if found.is_some() { return found }
+    moss.split_find_leaf_idx(t, n.second, leaf_id)
+}
+
+priv fn split_find_parent_idx(t: moss.SplitTree, cur_idx: u64, child_idx: u64) -> Option<u64> {
+    let .Some(n) = moss.split_node_opt(t, cur_idx) else { return .None }
+    if n.is_leaf { return .None }
+    if n.first == child_idx || n.second == child_idx { return .Some(cur_idx) }
+    let found = moss.split_find_parent_idx(t, n.first, child_idx)
+    if found.is_some() { return found }
+    moss.split_find_parent_idx(t, n.second, child_idx)
+}
+
+priv fn split_layout_node(
+    t: moss.SplitTree,
+    idx: u64,
+    rect: moss.Rect,
+    min_size: f32,
+    divider_px: f32,
+    mut out: moss.SplitLayout,
+) {
+    let .Some(n) = moss.split_node_opt(t, idx) else { return }
+    let safe_rect = moss.Rect.new(rect.x, rect.y, rect.w, rect.h)
+    if n.is_leaf {
+        out.leaves.push(moss.SplitLeafRect { leaf_id: n.leaf_id, rect: safe_rect })
+        return
+    }
+    let safe_min = if min_size > 0.0 { min_size } else { 0.0 }
+    let safe_div = if divider_px > 0.0 { divider_px } else { 0.0 }
+    let total = match n.axis {
+        .Columns => safe_rect.w
+        .Rows => safe_rect.h
+    }
+    let div_w = if safe_div <= total { safe_div } else { total }
+    let avail = moss.split_max_f32(0.0, total - div_w)
+    let raw_first = avail * moss.split_clamp_ratio(n.ratio)
+    let first_size = if avail >= safe_min * 2.0 {
+        let hi = avail - safe_min
+        if raw_first < safe_min {
+            safe_min
+        } else if raw_first > hi {
+            hi
+        } else {
+            raw_first
+        }
+    } else if raw_first < 0.0 {
+        0.0
+    } else if raw_first > avail {
+        avail
+    } else {
+        raw_first
+    }
+    let second_size = moss.split_max_f32(0.0, avail - first_size)
+    let (r1, dr, r2) = match n.axis {
+        .Columns => (
+            moss.Rect.new(safe_rect.x, safe_rect.y, first_size, safe_rect.h),
+            moss.Rect.new(safe_rect.x + first_size, safe_rect.y, div_w, safe_rect.h),
+            moss.Rect.new(safe_rect.x + first_size + div_w, safe_rect.y, second_size, safe_rect.h),
+        )
+        .Rows => (
+            moss.Rect.new(safe_rect.x, safe_rect.y, safe_rect.w, first_size),
+            moss.Rect.new(safe_rect.x, safe_rect.y + first_size, safe_rect.w, div_w),
+            moss.Rect.new(safe_rect.x, safe_rect.y + first_size + div_w, safe_rect.w, second_size),
+        )
+    }
+    out.dividers.push(moss.SplitDividerRect {
+        node_idx: idx
+        axis: n.axis
+        rect: dr
+        parent_rect: safe_rect
+    })
+    moss.split_layout_node(t, n.first, r1, safe_min, safe_div, mut out)
+    moss.split_layout_node(t, n.second, r2, safe_min, safe_div, mut out)
+}
+
+/// Creates a new `SplitTree` containing a single root leaf pane.
+pub fn SplitTree.new(initial_leaf_id: u64) -> moss.SplitTree {
+    moss.SplitTree {
+        nodes: [moss.SplitNode { is_leaf: true, leaf_id: initial_leaf_id, alive: true }]
+        root: 0u64
+    }
+}
+
+/// Returns the number of live leaf panes reachable from the root.
+pub fn SplitTree.leaf_count(t: moss.SplitTree) -> u64 {
+    moss.split_count_leaves_in(t, t.root)
+}
+
+/// Returns `true` if `leaf_id` is currently present as a live leaf in `t`.
+pub fn SplitTree.contains_leaf(t: moss.SplitTree, leaf_id: u64) -> bool {
+    moss.split_find_leaf_idx(t, t.root, leaf_id).is_some()
+}
+
+/// Returns all live leaf IDs in deterministic left-to-right / top-to-bottom order.
+pub fn SplitTree.leaf_ids(t: moss.SplitTree) -> Vec<u64> {
+    let out: Vec<u64> = []
+    moss.split_collect_leaf_ids(t, t.root, mut out)
+    out
+}
+
+/// Returns the first (leftmost / topmost) live leaf ID, if any.
+pub fn SplitTree.first_leaf(t: moss.SplitTree) -> Option<u64> {
+    moss.split_first_leaf_in(t, t.root)
+}
+
+/// Splits `target_leaf_id` into a branch whose first child keeps `target_leaf_id`
+/// and whose second child holds `new_leaf_id`. Ratio is clamped to `0.15..0.85`.
+/// Returns `false` if `target_leaf_id` does not exist or `new_leaf_id` already exists.
+pub fn SplitTree.split_leaf(
+    mut t: moss.SplitTree,
+    target_leaf_id: u64,
+    new_leaf_id: u64,
+    axis: moss.SplitAxis,
+    ratio: f32,
+) -> bool {
+    let .Some(target_idx) = moss.split_find_leaf_idx(t, t.root, target_leaf_id) else { return false }
+    if moss.split_find_leaf_idx(t, t.root, new_leaf_id).is_some() { return false }
+    let old_idx = t.nodes.len()
+    t.nodes.push(moss.SplitNode {
+        is_leaf: true
+        leaf_id: target_leaf_id
+        alive: true
+    })
+    let new_idx = t.nodes.len()
+    t.nodes.push(moss.SplitNode {
+        is_leaf: true
+        leaf_id: new_leaf_id
+        alive: true
+    })
+    t.nodes[target_idx] = moss.SplitNode {
+        is_leaf: false
+        leaf_id: 0u64
+        axis
+        ratio: moss.split_clamp_ratio(ratio)
+        first: old_idx
+        second: new_idx
+        alive: true
+    }
+    true
+}
+
+/// Closes `target_leaf_id`, promoting its sibling directly into the parent slot.
+/// Refuses to close the last remaining leaf (returns `.None`).
+/// Returns `.Some(focus_leaf_id)` pointing to the promoted sibling's first leaf.
+pub fn SplitTree.close_leaf(mut t: moss.SplitTree, target_leaf_id: u64) -> Option<u64> {
+    if t.leaf_count() <= 1u64 { return .None }
+    let .Some(target_idx) = moss.split_find_leaf_idx(t, t.root, target_leaf_id) else { return .None }
+    let .Some(parent_idx) = moss.split_find_parent_idx(t, t.root, target_idx) else { return .None }
+    let .Some(parent) = moss.split_node_opt(t, parent_idx) else { return .None }
+    let sibling_idx = if parent.first == target_idx { parent.second } else { parent.first }
+    t.nodes[target_idx].alive = false
+    t.nodes[parent_idx].alive = false
+    if parent_idx == t.root {
+        t.root = sibling_idx
+    } else {
+        let .Some(gp_idx) = moss.split_find_parent_idx(t, t.root, parent_idx) else { return .None }
+        if t.nodes[gp_idx].first == parent_idx {
+            t.nodes[gp_idx].first = sibling_idx
+        } else {
+            t.nodes[gp_idx].second = sibling_idx
+        }
+    }
+    moss.split_first_leaf_in(t, sibling_idx)
+}
+
+/// Computes non-overlapping leaf rects and divider rects within `bounds`.
+/// Respects `min_size` when the container fits both sides, and never returns negative sizes.
+pub fn SplitTree.compute_layout(
+    t: moss.SplitTree,
+    bounds: moss.Rect,
+    min_size: f32,
+    divider_px: f32,
+) -> moss.SplitLayout {
+    let out = moss.SplitLayout {}
+    moss.split_layout_node(t, t.root, bounds, min_size, divider_px, mut out)
+    out
+}
+
+/// Hit-tests all split dividers with perpendicular padding `grab_pad`.
+/// When multiple padded regions overlap, returns the divider closest to `(x, y)`.
+pub fn SplitTree.hit_divider(
+    t: moss.SplitTree,
+    bounds: moss.Rect,
+    min_size: f32,
+    divider_px: f32,
+    x: f32,
+    y: f32,
+    grab_pad: f32,
+) -> Option<moss.SplitDividerRect> {
+    let layout = t.compute_layout(bounds, min_size, divider_px)
+    let pad = if grab_pad > 0.0 { grab_pad } else { 0.0 }
+    let best: Option<moss.SplitDividerRect> = .None
+    let best_dist: f32 = 0.0
+    for d in layout.dividers {
+        let hit = match d.axis {
+            .Columns => {
+                x >= d.rect.x - pad
+                    && x < d.rect.x + d.rect.w + pad
+                    && y >= d.rect.y
+                    && y < d.rect.y + d.rect.h
+            }
+            .Rows => {
+                x >= d.rect.x
+                    && x < d.rect.x + d.rect.w
+                    && y >= d.rect.y - pad
+                    && y < d.rect.y + d.rect.h + pad
+            }
+        }
+        if hit {
+            let dist = match d.axis {
+                .Columns => moss.split_abs_f32(x - (d.rect.x + d.rect.w * 0.5))
+                .Rows => moss.split_abs_f32(y - (d.rect.y + d.rect.h * 0.5))
+            }
+            if best.is_none() || dist < best_dist {
+                best = .Some(d)
+                best_dist = dist
+            }
+        }
+    }
+    best
+}
+
+/// Updates the split ratio for internal branch `node_idx`, clamping to `0.15..0.85`.
+pub fn SplitTree.set_divider_ratio(mut t: moss.SplitTree, node_idx: u64, ratio: f32) -> bool {
+    let .Some(n) = moss.split_node_opt(t, node_idx) else { return false }
+    if n.is_leaf { return false }
+    t.nodes[node_idx].ratio = moss.split_clamp_ratio(ratio)
+    true
+}
+
+/// Maps a pointer position `(x, y)` to a clamped split ratio in `0.15..0.85` for `div`.
+pub fn SplitTree.ratio_from_pointer(div: moss.SplitDividerRect, x: f32, y: f32) -> f32 {
+    let raw = match div.axis {
+        .Columns => {
+            let avail = div.parent_rect.w - div.rect.w
+            if avail <= 0.0 { return 0.5 }
+            (x - div.parent_rect.x - div.rect.w * 0.5) / avail
+        }
+        .Rows => {
+            let avail = div.parent_rect.h - div.rect.h
+            if avail <= 0.0 { return 0.5 }
+            (y - div.parent_rect.y - div.rect.h * 0.5) / avail
+        }
+    }
+    moss.split_clamp_ratio(raw)
+}
+
+/// Finds the geometric neighbor of `cur_leaf_id` in direction `"left"|"right"|"up"|"down"`.
+/// Prefers candidates strictly in that direction with overlapping perpendicular range,
+/// selecting minimum primary-axis gap (tie-broken by center distance).
+pub fn SplitTree.focus_direction(
+    t: moss.SplitTree,
+    bounds: moss.Rect,
+    min_size: f32,
+    divider_px: f32,
+    cur_leaf_id: u64,
+    dir: str,
+) -> Option<u64> {
+    if dir != "left" && dir != "right" && dir != "up" && dir != "down" {
+        return .None
+    }
+    let layout = t.compute_layout(bounds, min_size, divider_px)
+    let cur_opt: Option<moss.Rect> = .None
+    for lr in layout.leaves {
+        if lr.leaf_id == cur_leaf_id {
+            cur_opt = .Some(lr.rect)
+        }
+    }
+    let .Some(cur) = cur_opt else { return .None }
+    let cx = cur.x + cur.w * 0.5
+    let cy = cur.y + cur.h * 0.5
+    let eps: f32 = 0.01
+    let best_id: Option<u64> = .None
+    let best_overlap = false
+    let best_gap: f32 = 0.0
+    let best_dist_sq: f32 = 0.0
+
+    for cand in layout.leaves {
+        if cand.leaf_id == cur_leaf_id { continue }
+        let r = cand.rect
+        let in_dir = match dir {
+            "left" => r.right() <= cur.x + eps && r.x < cur.x
+            "right" => r.x >= cur.right() - eps && r.right() > cur.right()
+            "up" => r.bottom() <= cur.y + eps && r.y < cur.y
+            "down" => r.y >= cur.bottom() - eps && r.bottom() > cur.bottom()
+            _ => false
+        }
+        if !in_dir { continue }
+        let perp_overlap = match dir {
+            "left" | "right" => moss.split_min_f32(cur.bottom(), r.bottom()) - moss.split_max_f32(cur.y, r.y)
+            _ => moss.split_min_f32(cur.right(), r.right()) - moss.split_max_f32(cur.x, r.x)
+        }
+        let has_overlap = perp_overlap > 0.0
+        let gap = match dir {
+            "left" => moss.split_max_f32(0.0, cur.x - r.right())
+            "right" => moss.split_max_f32(0.0, r.x - cur.right())
+            "up" => moss.split_max_f32(0.0, cur.y - r.bottom())
+            _ => moss.split_max_f32(0.0, r.y - cur.bottom())
+        }
+        let rx = r.x + r.w * 0.5
+        let ry = r.y + r.h * 0.5
+        let dx = rx - cx
+        let dy = ry - cy
+        let dist_sq = dx * dx + dy * dy
+
+        let take = if best_id.is_none() {
+            true
+        } else if has_overlap && !best_overlap {
+            true
+        } else if !has_overlap && best_overlap {
+            false
+        } else if gap + 0.5 < best_gap {
+            true
+        } else if moss.split_abs_f32(gap - best_gap) <= 0.5 {
+            dist_sq < best_dist_sq
+        } else {
+            false
+        }
+        if take {
+            best_id = .Some(cand.leaf_id)
+            best_overlap = has_overlap
+            best_gap = gap
+            best_dist_sq = dist_sq
+        }
+    }
+    best_id
+}
+
+/// Returns the computed rect for `leaf_id` within `bounds`, if present.
+pub fn SplitTree.leaf_rect(
+    t: moss.SplitTree,
+    bounds: moss.Rect,
+    min_size: f32,
+    divider_px: f32,
+    leaf_id: u64,
+) -> Option<moss.Rect> {
+    let layout = t.compute_layout(bounds, min_size, divider_px)
+    for lr in layout.leaves {
+        if lr.leaf_id == leaf_id { return .Some(lr.rect) }
+    }
+    .None
+}
+
+/// Returns the live leaf ID whose computed rect contains `(x, y)`, if any.
+pub fn SplitTree.leaf_at(
+    t: moss.SplitTree,
+    bounds: moss.Rect,
+    min_size: f32,
+    divider_px: f32,
+    x: f32,
+    y: f32,
+) -> Option<u64> {
+    let layout = t.compute_layout(bounds, min_size, divider_px)
+    for lr in layout.leaves {
+        if lr.rect.contains(x, y) { return .Some(lr.leaf_id) }
+    }
+    .None
+}

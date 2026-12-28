@@ -1,0 +1,153 @@
+/// Unit tests for `src/tasks.blood`.
+namespace moss
+
+priv fn tasks_test_write(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let parent = std.path.parent(path) catch { NotFound { .. } => "" }
+    if !parent.is_empty() {
+        std.sys.Fs.make_dir_all(parent)?
+    }
+    std.sys.write_text(path, text)?
+}
+
+test "parse_json_scripts extracts escaped strings and skips non-string values and nested scripts" {
+    let doc = r#"{
+      "name": "demo",
+      "config": {
+        "scripts": {
+          "ignored": "should-not-win"
+        }
+      },
+      "scripts": {
+        "dev": "vite --host \"0.0.0.0\"",
+        "test": "vitest run\n--reporter=verbose",
+        "bad_num": 42,
+        "bad_obj": { "nested": "x", "arr": [1, 2, "a}b"] },
+        "bad_arr": ["echo hi"],
+        "bad_bool": true,
+        "bad_null": null,
+        "unicode": "hi \u0041 \uD83D\uDE00",
+        "lint": "eslint ."
+      }
+    }"#
+    let pairs = moss.parse_json_scripts(doc)
+    assert pairs.len() == 4u64
+    assert pairs[0u64] == ("dev", "vite --host \"0.0.0.0\"")
+    assert pairs[1u64] == ("test", "vitest run\n--reporter=verbose")
+    assert pairs[2u64] == ("unicode", "hi A 😀")
+    assert pairs[3u64] == ("lint", "eslint .")
+}
+
+test "parse_json_scripts handles malformed JSON without crashing" {
+    assert moss.parse_json_scripts("").len() == 0u64
+    assert moss.parse_json_scripts("[]").len() == 0u64
+    assert moss.parse_json_scripts("{not json").len() == 0u64
+    assert moss.parse_json_scripts(r#"{"scripts": "not-an-object"}"#).len() == 0u64
+    assert moss.parse_json_scripts(r#"{"scripts": {"ok": "echo 1", "unterminated": "abc"#).len() == 1u64
+    assert moss.parse_json_scripts(r#"{"scripts": {"a": "b",}}"#).len() == 1u64
+}
+
+test "detect_js_package_manager respects lockfile priority" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("moss-pm-")?
+        defer td.close_quiet()
+
+        let empty_dir = std.path.join(td.path(), "empty")
+        std.sys.Fs.make_dir_all(empty_dir)?
+        assert moss.detect_js_package_manager(empty_dir) == "npm"
+
+        let yarn_dir = std.path.join(td.path(), "yarn")
+        moss.tasks_test_write(std.path.join(yarn_dir, "yarn.lock"), "")?
+        assert moss.detect_js_package_manager(yarn_dir) == "yarn"
+
+        let pnpm_dir = std.path.join(td.path(), "pnpm")
+        moss.tasks_test_write(std.path.join(pnpm_dir, "pnpm-lock.yaml"), "")?
+        moss.tasks_test_write(std.path.join(pnpm_dir, "yarn.lock"), "")?
+        assert moss.detect_js_package_manager(pnpm_dir) == "pnpm"
+
+        let bun_dir = std.path.join(td.path(), "bun")
+        moss.tasks_test_write(std.path.join(bun_dir, "bun.lock"), "")?
+        moss.tasks_test_write(std.path.join(bun_dir, "pnpm-lock.yaml"), "")?
+        assert moss.detect_js_package_manager(bun_dir) == "bun"
+
+        let bunb_dir = std.path.join(td.path(), "bunb")
+        moss.tasks_test_write(std.path.join(bunb_dir, "bun.lockb"), "")?
+        assert moss.detect_js_package_manager(bunb_dir) == "bun"
+    }
+}
+
+test "detect_run_tasks discovers blood, js, composer, rust, and go tasks" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("moss-tasks-")?
+        defer td.close_quiet()
+
+        // Blood root
+        let blood_dir = std.path.join(td.path(), "my-blood")
+        moss.tasks_test_write(std.path.join(blood_dir, "package.blood"), "Package { name: \"x\" }\n")?
+        let btasks = moss.detect_run_tasks([blood_dir.clone()])
+        assert btasks.len() == 4u64
+        assert btasks[0u64].name == "check" && btasks[0u64].label == "check" && btasks[0u64].command == "blood check" && btasks[0u64].source == "package.blood"
+        assert btasks[1u64].name == "test" && btasks[1u64].command == "blood test"
+        assert btasks[2u64].name == "build" && btasks[2u64].command == "blood build"
+        assert btasks[3u64].name == "lint" && btasks[3u64].command == "blood lint"
+        let bt = moss.find_default_test_task([blood_dir.clone()])
+        let bc = moss.find_default_check_task([blood_dir])
+        assert bt.is_some() && bt.unwrap_or(moss.RunTask {}).command == "blood test"
+        assert bc.is_some() && bc.unwrap_or(moss.RunTask {}).command == "blood check"
+
+        // JS root with pnpm
+        let js_dir = std.path.join(td.path(), "web")
+        moss.tasks_test_write(std.path.join(js_dir, "pnpm-lock.yaml"), "")?
+        moss.tasks_test_write(std.path.join(js_dir, "package.json"), r#"{"scripts":{"dev":"vite","typecheck":"tsc --noEmit","test:unit":"vitest"}}"#)?
+        let jtasks = moss.detect_run_tasks([js_dir.clone()])
+        assert jtasks.len() == 3u64
+        assert jtasks[0u64].command == "pnpm dev"
+        assert jtasks[1u64].command == "pnpm typecheck"
+        assert jtasks[2u64].command == "pnpm test:unit"
+        assert moss.find_default_check_task([js_dir.clone()]).unwrap_or(moss.RunTask {}).command == "pnpm typecheck"
+        assert moss.find_default_test_task([js_dir]).unwrap_or(moss.RunTask {}).command == "pnpm test:unit"
+
+        // Composer root
+        let php_dir = std.path.join(td.path(), "api")
+        moss.tasks_test_write(std.path.join(php_dir, "composer.json"), r#"{"scripts":{"lint":"phpstan","empty":"   "}}"#)?
+        let ptasks = moss.detect_run_tasks([php_dir])
+        assert ptasks.len() == 1u64
+        assert ptasks[0u64].command == "composer run lint" && ptasks[0u64].source == "composer.json"
+
+        // Rust + Go roots combined (multi-root prefixes labels, deduplicates roots)
+        let rs_dir = std.path.join(td.path(), "crate")
+        moss.tasks_test_write(std.path.join(rs_dir, "Cargo.toml"), "[package]\nname = \"crate\"\n")?
+        let go_dir = std.path.join(td.path(), "svc")
+        moss.tasks_test_write(std.path.join(go_dir, "go.mod"), "module example.com/svc\n")?
+
+        let mtasks = moss.detect_run_tasks([rs_dir.clone(), rs_dir, go_dir])
+        assert mtasks.len() == 5u64
+        assert mtasks[0u64].label == "crate: check" && mtasks[0u64].command == "cargo check"
+        assert mtasks[3u64].label == "svc: build" && mtasks[3u64].command == "go build ./..."
+        assert mtasks[4u64].label == "svc: test" && mtasks[4u64].command == "go test ./..."
+    }
+}
+
+test "detect_run_tasks caps total returned tasks at 24" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("moss-cap-")?
+        defer td.close_quiet()
+
+        let json_buf = std.bytes.Bytes.new()
+        json_buf.push_str("{\"scripts\":{")
+        for i in 0u64..30u64 {
+            if i > 0u64 {
+                json_buf.push_str(",")
+            }
+            json_buf.push_str("\"s")
+            json_buf.push_u64(i)
+            json_buf.push_str("\":\"echo ok\"")
+        }
+        json_buf.push_str("}}")
+        let body = json_buf.to_str()?
+        moss.tasks_test_write(std.path.join(td.path(), "package.json"), body)?
+
+        let tasks = moss.detect_run_tasks([td.path()])
+        assert tasks.len() == 24u64
+        assert tasks[0u64].command == "npm run s0"
+    }
+}
