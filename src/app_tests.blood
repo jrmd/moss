@@ -661,8 +661,8 @@ test "phase 4 save_as safety, ws_dropdown actions, sidebar keyboard nav, wrap cl
         app.execute_ws_dropdown_item(idx_nw ?? 0u64)
         assert app.want_new_window
         app.execute_ws_dropdown_item(idx_mp ?? 0u64)
-        assert app.picker_active && app.picker_kind == moss.PickerKind.Projects
-        app.close_picker()
+        assert app.projects_modal_open
+        app.close_projects_modal()
 
         // Sidebar keyboard navigation: Down/Up/Right(expand)/Left(collapse)/Enter(open)/Esc.
         app.refresh_tree()
@@ -1506,5 +1506,277 @@ test "phase 5 git commit key, branch dropdown nav, toggle actions, and cmd sugge
         app.vim.cmd_buf = "commit"
         let cdl = moss.render_app_frame(mut app, 1440.0, 900.0)
         assert cdl.text.to_str()?.contains("Focus Git commit message")
+    }
+}
+
+test "phase 5a: rename terminal tab prompt and context menu" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("moss_p5a_term_")?
+        defer td.close_quiet()
+        let app = moss.App.new(moss.default_config(), moss.theme_moss_dark(), td.path())
+        if app.term_tabs.len() == 0u64 {
+            let _ = app.new_term_tab(td.path(), "", "")
+        }
+        assert app.term_tabs.len() == 1u64
+        assert app.term_tab_display_title(0u64) == "zsh"
+
+        // Right-click context menu on terminal tab includes Rename… with id term_tab:rename.
+        app.open_term_tab_ctx_menu(100.0, 600.0, 0u64)
+        assert app.ctx_menu_active
+        let rename_idx: Option<u64> = .None
+        for i in 0u64..app.ctx_menu_ids.len() {
+            if app.ctx_menu_ids[i] == "term_tab:rename" {
+                rename_idx = .Some(i)
+                break
+            }
+        }
+        assert rename_idx.is_some()
+        assert app.ctx_menu_items[rename_idx ?? 0u64].label == "Rename…"
+
+        // Executing Rename… opens inline prompt prefilled with current title.
+        let _ = app.exec_ctx_menu_row(rename_idx ?? 0u64)
+        assert !app.ctx_menu_active
+        assert app.file_prompt_mode == "rename_term_tab"
+        assert app.vim.mode == moss.EditorMode.Command
+        assert app.vim.cmd_buf == "zsh"
+
+        // Frame renders "Rename terminal:" prompt title.
+        let pdl = moss.render_app_frame(mut app, 1440.0, 900.0)
+        assert pdl.text.to_str()?.contains("Rename terminal:")
+
+        // Submitting new title sets custom_title.
+        app.vim.cmd_buf = "  server logs  "
+        let _ = app.handle_editor_key(moss.KeyEvent { code: moss.VIM_KEY_ENTER })
+        assert app.term_tabs[0u64].custom_title == "server logs"
+        assert app.term_tab_display_title(0u64) == "server logs"
+        assert app.file_prompt_mode.is_empty()
+
+        // Clearing prompt resets custom_title back to live PTY title.
+        app.open_term_tab_ctx_menu(100.0, 600.0, 0u64)
+        let _ = app.exec_ctx_menu_row(rename_idx ?? 0u64)
+        app.vim.cmd_buf = "   "
+        let _ = app.handle_editor_key(moss.KeyEvent { code: moss.VIM_KEY_ENTER })
+        assert app.term_tabs[0u64].custom_title == ""
+        assert app.term_tab_display_title(0u64) == "zsh"
+
+        // Split tab closed via term_tab:close removes entire tab cleanly.
+        let _ = app.new_term_tab(td.path(), "", "worker")
+        assert app.term_tabs.len() == 2u64
+        let _ = app.split_active_term(moss.SplitAxis.Columns, "")
+        assert app.term_tabs[1u64].tree.leaf_count() == 2u64
+        app.open_term_tab_ctx_menu(100.0, 600.0, 1u64)
+        let close_idx: u64 = 0u64
+        for i in 0u64..app.ctx_menu_ids.len() {
+            if app.ctx_menu_ids[i] == "term_tab:close" { close_idx = i; break }
+        }
+        let _ = app.exec_ctx_menu_row(close_idx)
+        assert app.term_tabs.len() == 1u64
+    }
+}
+
+test "phase 5a: manage projects modal CRUD, toggle, rename, remove root, delete" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("moss_p5a_proj_")?
+        defer td.close_quiet()
+        let dir_a = std.path.join(td.path(), "alpha")
+        let dir_b = std.path.join(td.path(), "beta")
+        let dir_c = std.path.join(td.path(), "gamma")
+        moss.create_dir(dir_a)?
+        moss.create_dir(dir_b)?
+        moss.create_dir(dir_c)?
+
+        let app = moss.App.new(moss.default_config(), moss.theme_moss_dark(), dir_a)
+        app.projects_file = std.path.join(td.path(), "projects.json")
+        app.active_project_name = "Alpha"
+        app.project_roots = [dir_a.clone(), dir_b.clone()]
+        app.projects = [
+            moss.ProjectDef { name: "Alpha", roots: [dir_a.clone(), dir_b.clone()] },
+            moss.ProjectDef { name: "Gamma", roots: [dir_c.clone()] },
+        ]
+        moss.save_projects(app.projects.view_of(), app.projects_file)?
+
+        // open_projects_modal closes overlays and expands active project by default.
+        app.ws_dropdown_open = true
+        app.picker_active = true
+        app.open_projects_modal()
+        assert app.projects_modal_open
+        assert !app.ws_dropdown_open && !app.picker_active
+        assert app.projects_modal_expanded == .Some(0u64)
+
+        // Render modal headlessly and verify title & project names.
+        let dl = moss.render_app_frame(mut app, 1440.0, 900.0)
+        let raw = dl.text.to_str()?
+        assert raw.contains("Manage Projects")
+        assert raw.contains("Alpha")
+        assert raw.contains("Gamma")
+
+        // Toggle row 0 collapses it; clicking again expands it.
+        let card = moss.projects_modal_rect(app.metrics())
+        assert app.handle_projects_modal_click(card.x + 80.0, card.y + 48.0 + 8.0 + 19.0)
+        assert app.projects_modal_expanded is .None
+        assert app.handle_projects_modal_click(card.x + 80.0, card.y + 48.0 + 8.0 + 19.0)
+        assert app.projects_modal_expanded == .Some(0u64)
+
+        // Rename active project via inline prompt ("rename_project").
+        app.file_prompt_mode = "rename_project"
+        app.file_prompt_src = "Alpha"
+        app.vim.mode = moss.EditorMode.Command
+        app.vim.cmd_buf = "Alpha"
+        let pdl = moss.render_app_frame(mut app, 1440.0, 900.0)
+        assert pdl.text.to_str()?.contains("Rename project:")
+        app.vim.cmd_buf = "Alpha Renamed"
+        let _ = app.handle_editor_key(moss.KeyEvent { code: moss.VIM_KEY_ENTER })
+        assert app.projects[0u64].name == "Alpha Renamed"
+        assert app.active_project_name == "Alpha Renamed"
+
+        // Add folder to named project.
+        assert app.add_folder_to_project_named("Alpha Renamed", dir_c)
+        assert app.projects[0u64].roots.len() == 3u64
+        assert app.project_roots.len() == 3u64
+
+        // Remove second root from active project syncs active roots.
+        assert app.remove_root_from_project_at(0u64, 1u64)
+        assert app.projects[0u64].roots.len() == 2u64
+        assert app.project_roots.len() == 2u64
+
+        // Delete non-active project removes it and persists projects.json.
+        app.delete_project_at(1u64)
+        assert app.projects.len() == 1u64
+        assert app.projects_modal_expanded is .None
+        let loaded = moss.load_projects(app.projects_file)
+        assert loaded.len() == 1u64 && loaded[0u64].name == "Alpha Renamed"
+
+        // Escape closes modal when no inline prompt is active.
+        let _ = app.handle_editor_key(moss.KeyEvent { code: moss.VIM_KEY_ESCAPE })
+        assert !app.projects_modal_open
+    }
+}
+
+test "phase 5a: tab drag and drop reorder, split pane reorder, and drag to split" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("moss_p5a_dnd_")?
+        defer td.close_quiet()
+        let pa = std.path.join(td.path(), "a.blood")
+        let pb = std.path.join(td.path(), "b.blood")
+        let pc = std.path.join(td.path(), "c.blood")
+        moss.write_file_text(pa, "fn a() {}\nfn a2() {}\n")?
+        moss.write_file_text(pb, "fn b() {}\nfn b2() {}\n")?
+        moss.write_file_text(pc, "fn c() {}\nfn c2() {}\n")?
+
+        let app = moss.App.new(moss.default_config(), moss.theme_moss_dark(), td.path())
+        app.open_file_at(pa, 0u64, 0u64)
+        app.open_file_at(pb, 0u64, 0u64)
+        app.open_file_at(pc, 0u64, 0u64)
+        assert app.buffers.len() == 3u64
+        assert app.active_buf == 2u64
+
+        // 1. Single-pane global bar reorder: move tab 0 ("a.blood") to end (insert_idx = 3).
+        app.tab_drag_active = true
+        app.tab_drag_src_pane = 0u64
+        app.tab_drag_src_idx = 0u64
+        app.tab_drag_buf_idx = 0u64
+        app.tab_drag_kind = moss.TabDropKind.Reorder
+        app.tab_drag_target_pane = 0u64
+        app.tab_drag_insert_idx = 3u64
+        assert app.finish_tab_drag()
+        assert app.buffers[0u64].title == "b.blood"
+        assert app.buffers[1u64].title == "c.blood"
+        assert app.buffers[2u64].title == "a.blood"
+        // active_buf followed "c.blood" from idx 2 -> idx 1.
+        assert app.buffers[app.active_buf].title == "c.blood"
+        assert !app.tab_drag_active
+
+        // 2. Drag tab 2 ("a.blood") onto Right edge from single-pane -> splits into 2 panes!
+        app.tab_drag_active = true
+        app.tab_drag_src_pane = 0u64
+        app.tab_drag_src_idx = 2u64
+        app.tab_drag_buf_idx = 2u64
+        app.tab_drag_kind = moss.TabDropKind.Right
+        app.tab_drag_target_pane = app.active_pane_id
+        assert app.finish_tab_drag()
+        assert app.editor_split_tree.leaf_count() == 2u64
+        let right_pane = app.active_pane_id
+        assert right_pane != 1u64
+        assert app.buffers[app.active_buf].title == "a.blood"
+
+        // 3. Reorder inside split pane 1 keeps parallel tab_cursors/scrolls aligned!
+        let p1_idx: u64 = 0u64
+        for pi in 0u64..app.editor_panes.len() {
+            if app.editor_panes[pi].pane_id == 1u64 { p1_idx = pi; break }
+        }
+        app.editor_panes[p1_idx].tabs = [0u64, 1u64]
+        app.editor_panes[p1_idx].tab_cursors = [moss.Pos.new(1u64, 2u64), moss.Pos.new(0u64, 5u64)]
+        app.editor_panes[p1_idx].tab_scroll_lines = [10u64, 20u64]
+        app.editor_panes[p1_idx].tab_scroll_cols = [3u64, 7u64]
+        app.editor_panes[p1_idx].active_tab = 0u64
+        app.tab_drag_active = true
+        app.tab_drag_src_pane = 1u64
+        app.tab_drag_src_idx = 0u64
+        app.tab_drag_buf_idx = 0u64
+        app.tab_drag_kind = moss.TabDropKind.Reorder
+        app.tab_drag_target_pane = 1u64
+        app.tab_drag_insert_idx = 2u64
+        assert app.finish_tab_drag()
+        let p1_after: u64 = 0u64
+        for pi in 0u64..app.editor_panes.len() {
+            if app.editor_panes[pi].pane_id == 1u64 { p1_after = pi; break }
+        }
+        assert app.editor_panes[p1_after].tabs[0u64] == 1u64
+        assert app.editor_panes[p1_after].tabs[1u64] == 0u64
+        assert app.editor_panes[p1_after].tab_cursors[0u64] == moss.Pos.new(0u64, 5u64)
+        assert app.editor_panes[p1_after].tab_cursors[1u64] == moss.Pos.new(1u64, 2u64)
+        assert app.editor_panes[p1_after].tab_scroll_lines[0u64] == 20u64
+        assert app.editor_panes[p1_after].tab_scroll_lines[1u64] == 10u64
+        assert app.editor_panes[p1_after].active_tab == 1u64
+
+        // Render tab drag overlay headlessly.
+        app.tab_drag_active = true
+        app.tab_drag_buf_idx = 0u64
+        app.tab_drag_kind = moss.TabDropKind.Left
+        app.tab_drag_target_rect = moss.Rect.new(224.0, 38.0, 400.0, 600.0)
+        let dl = moss.render_app_frame(mut app, 1440.0, 900.0)
+        assert dl.text.to_str()?.contains("b.blood")
+        app.tab_drag_active = false
+        app.tab_drag_kind = moss.TabDropKind.None
+    }
+}
+
+test "phase 5a: adjust_ui_scale increment, decrement, reset, and clamping" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("moss_p5a_scale_")?
+        defer td.close_quiet()
+        let app = moss.App.new(moss.default_config(), moss.theme_moss_dark(), td.path())
+        assert app.cfg.ui_scale == 1.0
+
+        app.adjust_ui_scale(0.1, false)
+        assert app.cfg.ui_scale > 1.09 && app.cfg.ui_scale < 1.11
+        assert app.status_msg == "UI scale: 110%"
+
+        app.adjust_ui_scale(-0.1, false)
+        assert app.cfg.ui_scale > 0.99 && app.cfg.ui_scale < 1.01
+        assert app.status_msg == "UI scale: 100%"
+
+        // Clamp down at 0.75.
+        for _ in 0u64..10u64 {
+            app.adjust_ui_scale(-0.1, false)
+        }
+        assert app.cfg.ui_scale == moss.UI_SCALE_MIN
+        assert app.status_msg == "UI scale: 75%"
+
+        // Step up from 0.75 lands cleanly on 0.8.
+        app.adjust_ui_scale(0.1, false)
+        assert app.cfg.ui_scale > 0.79 && app.cfg.ui_scale < 0.81
+
+        // Clamp up at 2.0.
+        for _ in 0u64..20u64 {
+            app.adjust_ui_scale(0.1, false)
+        }
+        assert app.cfg.ui_scale == moss.UI_SCALE_MAX
+        assert app.status_msg == "UI scale: 200%"
+
+        // Reset returns to 1.0.
+        app.adjust_ui_scale(0.0, true)
+        assert app.cfg.ui_scale == 1.0
+        assert app.status_msg == "UI scale: 100%"
     }
 }

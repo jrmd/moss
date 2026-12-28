@@ -275,6 +275,9 @@ pub struct App {
     term_last_click_col: u32 = 0u32
     term_last_click_row: u32 = 0u32
     term_last_click_leaf: u64 = 0u64
+    term_last_tab_click_ns: u64 = 0u64
+    term_last_tab_click_idx: u64 = 0u64
+    ctx_menu_term_tab_idx: u64 = 0u64
     run_tasks: Vec<moss.RunTask> = []
     run_tasks_dirty: bool = true
 
@@ -287,6 +290,31 @@ pub struct App {
     editor_div_drag_node: Option<u64> = .None
     editor_div_drag_rect: moss.Rect = moss.Rect {}
     editor_div_drag_axis: moss.SplitAxis = moss.SplitAxis.Columns
+
+    // MOSS-53: Editor tab drag & drop (reorder, move across splits, drop on edge to split)
+    tab_drag_active: bool = false
+    tab_drag_pending: bool = false
+    tab_drag_src_pane: u64 = 0u64
+    tab_drag_src_idx: u64 = 0u64
+    tab_drag_buf_idx: u64 = 0u64
+    tab_drag_start_x: f32 = 0.0
+    tab_drag_start_y: f32 = 0.0
+    tab_drag_x: f32 = 0.0
+    tab_drag_y: f32 = 0.0
+    tab_drag_kind: moss.TabDropKind = moss.TabDropKind.None
+    tab_drag_target_pane: u64 = 0u64
+    tab_drag_target_rect: moss.Rect = moss.Rect {}
+    tab_drag_insert_idx: u64 = 0u64
+    tab_drag_insert_x: f32 = 0.0
+    tab_drag_insert_y: f32 = 0.0
+    tab_drag_insert_h: f32 = 0.0
+
+    // MOSS-52: Manage Projects modal
+    projects_modal_open: bool = false
+    projects_modal_expanded: Option<u64> = .None
+    projects_modal_scroll_y: f32 = 0.0
+    pending_add_folder_project: str = ""
+    want_pick_folder_mode: str = "open"
 
     // MOSS-14: Workspace switcher dropdown, recent projects, folder picker & multi-window
     ws_dropdown_open: bool = false
@@ -615,6 +643,7 @@ priv fn App.clear_all_drags(mut app: moss.App) {
     app.term_div_drag_node = .None
     app.editor_div_drag_node = .None
     app.term_sel_dragging = false
+    app.clear_tab_drag()
     app.clear_drag()
 }
 
@@ -1847,12 +1876,13 @@ pub fn App.execute_ws_dropdown_item(mut app: moss.App, idx: u64) needs { std.sys
     let id = app.ws_dropdown_items[idx].id.clone()
     app.close_ws_dropdown()
     if id == "action:open_folder" {
+        app.want_pick_folder_mode = "open"
         app.want_pick_folder = true
     } else if id == "action:new_window" {
         app.want_new_window = true
         app.want_new_window_path = app.project_root.clone()
     } else if id == "action:manage_projects" {
-        app.open_picker(.Projects)
+        app.open_projects_modal()
     } else if id.starts_with("recent:") {
         let dir = moss.str_slice(id, 7u64, id.len())
         app.add_project_dir(dir)
@@ -3789,6 +3819,652 @@ pub fn App.open_editor_ctx_menu(mut app: moss.App, px: f32, py: f32) {
     app.dirty_frame = true
 }
 
+// --- MOSS-51: Terminal tab title helper & right-click context menu ---
+
+pub fn App.term_tab_display_title(app: moss.App, tab_idx: u64) -> str {
+    if tab_idx >= app.term_tabs.len() { return "zsh" }
+    let tab = app.term_tabs[tab_idx]
+    if tab.custom_title.len() > 0u64 { return tab.custom_title.clone() }
+    if app.term_leaf_meta_idx(tab.active_leaf) is .Some(mi) {
+        if app.term_leaves_meta[mi].title.len() > 0u64 {
+            return app.term_leaves_meta[mi].title.clone()
+        }
+    }
+    "zsh"
+}
+
+pub fn App.open_term_tab_ctx_menu(mut app: moss.App, px: f32, py: f32, tab_idx: u64) {
+    app.ctx_menu_active = true
+    app.ctx_menu_x = px
+    app.ctx_menu_y = py
+    app.ctx_menu_term_tab_idx = tab_idx
+    app.ctx_menu_hover = .None
+    app.ctx_menu_items = [
+        moss.PopupItemView { label: "Rename…" },
+        moss.PopupItemView { label: "New Terminal" },
+        moss.PopupItemView { label: "Split Right" },
+        moss.PopupItemView { label: "Split Down" },
+        moss.PopupItemView { label: "", badge: "sep" },
+        moss.PopupItemView { label: "Close Tab" },
+    ]
+    app.ctx_menu_ids = ["term_tab:rename", "term_tab:new", "term_tab:split_cols", "term_tab:split_rows", "sep", "term_tab:close"]
+    app.dirty_frame = true
+}
+
+// --- MOSS-52: Manage Projects modal controller ---
+
+priv fn App.build_projects_modal_view(app: moss.App) -> moss.ProjectsModalView {
+    moss.ProjectsModalView {
+        projects: app.projects.clone()
+        expanded_idx: app.projects_modal_expanded
+        active_name: app.active_project_name.clone()
+        scroll_y: app.projects_modal_scroll_y
+    }
+}
+
+priv fn App.clamp_projects_modal_scroll(mut app: moss.App) {
+    let max_s = moss.projects_modal_max_scroll_y(app.metrics(), app.build_projects_modal_view())
+    if app.projects_modal_scroll_y < 0.0 {
+        app.projects_modal_scroll_y = 0.0
+    } else if app.projects_modal_scroll_y > max_s {
+        app.projects_modal_scroll_y = max_s
+    }
+}
+
+pub fn App.open_projects_modal(mut app: moss.App) {
+    app.ws_dropdown_open = false
+    app.term_menu_open = false
+    app.git_branch_dropdown_open = false
+    app.ctx_menu_active = false
+    app.picker_active = false
+    app.lsp_popover_open = false
+    app.hunk_peek = .None
+    let valid_exp = match app.projects_modal_expanded {
+        .Some(i) => i < app.projects.len()
+        .None => false
+    }
+    if !valid_exp {
+        app.projects_modal_expanded = .None
+        let act_low = std.text.ascii_lower_str(app.active_project_name.trim())
+        if act_low.len() > 0u64 {
+            for i in 0u64..app.projects.len() {
+                if std.text.ascii_lower_str(app.projects[i].name.trim()) == act_low {
+                    app.projects_modal_expanded = .Some(i)
+                    break
+                }
+            }
+        }
+    }
+    app.projects_modal_open = true
+    app.clamp_projects_modal_scroll()
+    app.dirty_frame = true
+}
+
+pub fn App.close_projects_modal(mut app: moss.App) {
+    app.projects_modal_open = false
+    app.dirty_frame = true
+}
+
+pub fn App.rename_project_named(mut app: moss.App, old_name: str, new_name_raw: str) -> bool needs { std.sys.Fs, std.sys.Env } {
+    let new_name = new_name_raw.trim()
+    if new_name.is_empty() { return false }
+    let old_low = std.text.ascii_lower_str(old_name.trim())
+    let new_low = std.text.ascii_lower_str(new_name)
+    let found_idx: Option<u64> = .None
+    for i in 0u64..app.projects.len() {
+        let cur_low = std.text.ascii_lower_str(app.projects[i].name.trim())
+        if cur_low == old_low {
+            found_idx = .Some(i)
+        } else if cur_low == new_low {
+            app.status_msg = "Project already exists: $new_name"
+            app.status_is_err = true
+            app.dirty_frame = true
+            return false
+        }
+    }
+    let .Some(pi) = found_idx else { return false }
+    app.projects[pi].name = new_name.clone()
+    if std.text.ascii_lower_str(app.active_project_name.trim()) == old_low {
+        app.active_project_name = new_name.clone()
+    }
+    app.save_projects_file()
+    app.status_msg = "Renamed project to $new_name"
+    app.status_is_err = false
+    app.dirty_frame = true
+    true
+}
+
+pub fn App.add_folder_to_project_named(mut app: moss.App, proj_name: str, dir_raw: str) -> bool needs { std.sys.Fs, std.sys.Env } {
+    let expanded = expand_tilde_path(dir_raw)
+    let target = moss.resolve_path_abs(expanded, app.project_root)
+    if !moss.is_dir(target) {
+        app.status_msg = "Folder not found: $dir_raw"
+        app.status_is_err = true
+        app.dirty_frame = true
+        return false
+    }
+    let target_low = std.text.ascii_lower_str(proj_name.trim())
+    let found_idx: Option<u64> = .None
+    for i in 0u64..app.projects.len() {
+        if std.text.ascii_lower_str(app.projects[i].name.trim()) == target_low {
+            found_idx = .Some(i)
+            break
+        }
+    }
+    let .Some(pi) = found_idx else { return false }
+    if !moss.add_root_to_project(mut app.projects[pi], target) {
+        app.status_msg = "Folder already in project"
+        app.status_is_err = false
+        app.dirty_frame = true
+        return false
+    }
+    let is_active = std.text.ascii_lower_str(app.active_project_name.trim()) == target_low
+    if is_active {
+        app.project_roots = app.projects[pi].roots.clone()
+        app.sync_tree_from_roots()
+    }
+    app.save_projects_file()
+    app.status_msg = "Added folder ${moss.buf_basename(target)} to ${app.projects[pi].name}"
+    app.status_is_err = false
+    app.dirty_frame = true
+    true
+}
+
+pub fn App.remove_root_from_project_at(mut app: moss.App, proj_idx: u64, root_idx: u64) -> bool needs { std.sys.Fs, std.sys.Env } {
+    if proj_idx >= app.projects.len() { return false }
+    if root_idx >= app.projects[proj_idx].roots.len() { return false }
+    let target_root = app.projects[proj_idx].roots[root_idx].clone()
+    let pname = app.projects[proj_idx].name.clone()
+    if !moss.remove_root_from_project(mut app.projects[proj_idx], target_root) {
+        app.status_msg = "Project must keep at least one folder"
+        app.status_is_err = true
+        app.dirty_frame = true
+        return false
+    }
+    let is_active = std.text.ascii_lower_str(app.active_project_name.trim()) == std.text.ascii_lower_str(pname.trim())
+    if is_active {
+        app.project_roots = app.projects[proj_idx].roots.clone()
+        app.sync_tree_from_roots()
+    }
+    app.save_projects_file()
+    app.clamp_projects_modal_scroll()
+    app.status_msg = "Removed folder ${moss.buf_basename(target_root)} from $pname"
+    app.status_is_err = false
+    app.dirty_frame = true
+    true
+}
+
+pub fn App.delete_project_at(mut app: moss.App, proj_idx: u64) needs { std.sys.Fs, std.sys.Env } {
+    if proj_idx >= app.projects.len() { return }
+    let pname = app.projects[proj_idx].name.clone()
+    let _ = try { let _ = app.projects.remove(proj_idx)?; true } catch { _ => false }
+    app.save_projects_file()
+    app.projects_modal_expanded = .None
+    app.clamp_projects_modal_scroll()
+    app.status_msg = "Deleted project $pname"
+    app.status_is_err = false
+    app.dirty_frame = true
+}
+
+pub fn App.handle_projects_modal_click(mut app: moss.App, px: f32, py: f32) -> bool needs { std.sys.Fs, std.sys.Env } {
+    if !app.projects_modal_open { return false }
+    let pm = app.build_projects_modal_view()
+    if moss.hit_projects_modal(app.metrics(), pm, px, py) is .Some((act, pi, ri)) {
+        if act == "outside" || act == "close" {
+            app.close_projects_modal()
+        } else if act == "new_project" {
+            app.want_pick_folder_mode = "new_project"
+            app.want_pick_folder = true
+        } else if act == "toggle" {
+            app.projects_modal_expanded = if app.projects_modal_expanded == .Some(pi) { .None } else { .Some(pi) }
+            app.clamp_projects_modal_scroll()
+            app.dirty_frame = true
+        } else if act == "open" && pi < app.projects.len() {
+            let p = app.projects[pi].clone()
+            app.close_projects_modal()
+            app.activate_project_def(p)
+        } else if act == "rename" && pi < app.projects.len() {
+            let pname = app.projects[pi].name.clone()
+            app.start_file_prompt("rename_project", "", pname.clone(), pname)
+        } else if act == "add_folder" && pi < app.projects.len() {
+            app.pending_add_folder_project = app.projects[pi].name.clone()
+            app.want_pick_folder_mode = "add_to_project"
+            app.want_pick_folder = true
+        } else if act == "delete" {
+            app.delete_project_at(pi)
+        } else if act == "remove_root" {
+            let _ = app.remove_root_from_project_at(pi, ri)
+        }
+    }
+    true
+}
+
+// --- MOSS-53: Editor tab drag & drop (reorder, cross-pane move, edge split) ---
+
+priv fn clamp_f32_app(v: f32, lo: f32, hi: f32) -> f32 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+priv fn min_f32_app(a: f32, b: f32) -> f32 { if a < b { a } else { b } }
+
+priv fn global_tab_bar_geom(layout: moss.EditorLayout, tab_count: u64) -> (f32, f32, f32) {
+    let lw = if layout.sidebar.w > 0.0 { layout.sidebar.w } else { min_f32_app(204.0, layout.tab_bar.w) }
+    let right_edge = if layout.tab_bar.w > 340.0 {
+        layout.tab_bar.right() - 12.0 - 24.0 - 6.0 - 24.0 - 6.0 - 54.0 - 10.0
+    } else {
+        layout.tab_bar.right() - 12.0
+    }
+    let strip_x = layout.tab_bar.x + lw
+    let strip_w = max_f32_app(right_edge - strip_x, 0.0)
+    let tw = if tab_count == 0u64 { 124.0 } else { clamp_f32_app(strip_w / tab_count.to_f32(), 124.0, 196.0) }
+    (strip_x, strip_w, tw)
+}
+
+priv fn split_tree_swap_parent_children(mut t: moss.SplitTree, leaf_a: u64, leaf_b: u64) {
+    for i in 0u64..t.nodes.len() {
+        let n = t.nodes[i]
+        if n.alive && !n.is_leaf && n.first < t.nodes.len() && n.second < t.nodes.len() {
+            let nf = t.nodes[n.first]
+            let ns = t.nodes[n.second]
+            if nf.alive && nf.is_leaf && ns.alive && ns.is_leaf && nf.leaf_id == leaf_a && ns.leaf_id == leaf_b {
+                t.nodes[i].first = n.second
+                t.nodes[i].second = n.first
+                return
+            }
+        }
+    }
+}
+
+priv fn adjusted_insert_pos(src_idx: u64, insert_idx: u64, new_len: u64) -> u64 {
+    let adj = if insert_idx > src_idx { insert_idx - 1u64 } else { insert_idx }
+    if adj > new_len { new_len } else { adj }
+}
+
+priv fn App.clear_tab_drag(mut app: moss.App) {
+    let was = app.tab_drag_active
+    app.tab_drag_active = false
+    app.tab_drag_pending = false
+    app.tab_drag_src_pane = 0u64
+    app.tab_drag_src_idx = 0u64
+    app.tab_drag_buf_idx = 0u64
+    app.tab_drag_kind = moss.TabDropKind.None
+    app.tab_drag_target_pane = 0u64
+    app.tab_drag_target_rect = moss.Rect {}
+    app.tab_drag_insert_idx = 0u64
+    app.tab_drag_insert_x = 0.0
+    app.tab_drag_insert_y = 0.0
+    app.tab_drag_insert_h = 0.0
+    if was {
+        app.dirty_frame = true
+    }
+}
+
+priv fn App.begin_tab_drag(mut app: moss.App, src_pane: u64, src_idx: u64, buf_idx: u64, px: f32, py: f32) {
+    app.tab_drag_pending = true
+    app.tab_drag_active = false
+    app.tab_drag_src_pane = src_pane
+    app.tab_drag_src_idx = src_idx
+    app.tab_drag_buf_idx = buf_idx
+    app.tab_drag_start_x = px
+    app.tab_drag_start_y = py
+    app.tab_drag_x = px
+    app.tab_drag_y = py
+    app.tab_drag_kind = moss.TabDropKind.None
+    app.tab_drag_target_pane = 0u64
+    app.tab_drag_target_rect = moss.Rect {}
+    app.tab_drag_insert_idx = 0u64
+    app.tab_drag_insert_h = 0.0
+}
+
+priv fn App.update_tab_drag(mut app: moss.App, px: f32, py: f32) {
+    if app.tab_drag_pending {
+        let dx = px - app.tab_drag_start_x
+        let dy = py - app.tab_drag_start_y
+        if dx * dx + dy * dy <= 36.0 { return }
+        app.tab_drag_pending = false
+        app.tab_drag_active = true
+        app.editor_dragging = false
+        app.hover_active = false
+        app.comp_active = false
+    }
+    if !app.tab_drag_active { return }
+    app.tab_drag_x = px
+    app.tab_drag_y = py
+    app.tab_drag_kind = moss.TabDropKind.None
+    app.tab_drag_target_pane = 0u64
+    app.tab_drag_target_rect = moss.Rect {}
+    app.tab_drag_insert_idx = 0u64
+    app.tab_drag_insert_h = 0.0
+
+    let layout = app_layout(app)
+    let is_split = app.editor_split_tree.leaf_count() > 1u64 && !app.editor_maximized
+    if !is_split {
+        if layout.tab_bar.contains(px, py) && app.buffers.len() > 0u64 {
+            let n = app.buffers.len()
+            let (strip_x, strip_w, tw) = global_tab_bar_geom(layout, n)
+            let max_s = max_f32_app(n.to_f32() * tw - strip_w, 0.0)
+            let sx = clamp_f32_app(app.tab_scroll_x, 0.0, max_s)
+            let rel = px - strip_x + sx
+            let raw_slot = if rel <= 0.0 { 0u64 } else { (rel / tw + 0.5).to_u64() }
+            let ins = if raw_slot > n { n } else { raw_slot }
+            let ix = clamp_f32_app(strip_x + ins.to_f32() * tw - sx, strip_x, strip_x + strip_w)
+            app.tab_drag_kind = moss.TabDropKind.Reorder
+            app.tab_drag_target_pane = 0u64
+            app.tab_drag_insert_idx = ins
+            app.tab_drag_insert_x = ix
+            app.tab_drag_insert_y = layout.tab_bar.y + 4.0
+            app.tab_drag_insert_h = max_f32_app(layout.tab_bar.h - 8.0, 0.0)
+        } else if layout.editor_pane.contains(px, py) {
+            let (dk, dr) = moss.compute_tab_drop_preview(layout.editor_pane, px, py)
+            app.tab_drag_kind = dk
+            app.tab_drag_target_pane = app.active_pane_id
+            app.tab_drag_target_rect = dr
+        }
+    } else if layout.editor_pane.contains(px, py) {
+        if app.editor_split_tree.leaf_at(layout.editor_pane, 80.0, 1.0, px, py) is .Some(pid) {
+            if app.editor_split_tree.leaf_rect(layout.editor_pane, 80.0, 1.0, pid) is .Some(pr) {
+                if py >= pr.y && py < pr.y + moss.PANE_TAB_H {
+                    let n: u64 = 0u64
+                    let sx_raw: f32 = 0.0
+                    if app.editor_pane_idx(pid) is .Some(pi) {
+                        n = app.editor_panes[pi].tabs.len()
+                        sx_raw = app.editor_panes[pi].tab_scroll_x
+                    }
+                    let strip_w = max_f32_app(pr.w - (if pr.w > 220.0 { 90.0 } else { 8.0 }), 0.0)
+                    let tw = moss.pane_tab_w(pr.w, n)
+                    let max_s = max_f32_app(n.to_f32() * tw - strip_w, 0.0)
+                    let sx = clamp_f32_app(sx_raw, 0.0, max_s)
+                    let rel = px - pr.x + sx
+                    let raw_slot = if rel <= 0.0 { 0u64 } else { (rel / tw + 0.5).to_u64() }
+                    let ins = if raw_slot > n { n } else { raw_slot }
+                    let ix = clamp_f32_app(pr.x + ins.to_f32() * tw - sx, pr.x, pr.x + strip_w)
+                    app.tab_drag_kind = moss.TabDropKind.Reorder
+                    app.tab_drag_target_pane = pid
+                    app.tab_drag_insert_idx = ins
+                    app.tab_drag_insert_x = ix
+                    app.tab_drag_insert_y = pr.y + 4.0
+                    app.tab_drag_insert_h = max_f32_app(moss.PANE_TAB_H - 8.0, 0.0)
+                } else {
+                    let (dk, dr) = moss.compute_tab_drop_preview(pr, px, py)
+                    app.tab_drag_kind = dk
+                    app.tab_drag_target_pane = pid
+                    app.tab_drag_target_rect = dr
+                }
+            }
+        }
+    }
+    app.dirty_frame = true
+}
+
+priv fn remap_moved_idx(old: u64, src_idx: u64, dst: u64) -> u64 {
+    if old == src_idx { return dst }
+    if src_idx < dst {
+        if old > src_idx && old <= dst { old - 1u64 } else { old }
+    } else {
+        if old >= dst && old < src_idx { old + 1u64 } else { old }
+    }
+}
+
+priv fn App.move_buffer_order(mut app: moss.App, src_idx: u64, insert_idx: u64) -> bool {
+    let n = app.buffers.len()
+    if n <= 1u64 || src_idx >= n { return false }
+    let dst = adjusted_insert_pos(src_idx, insert_idx, n - 1u64)
+    if dst == src_idx { return false }
+    let active_bi = app.active_buf
+    let moved_b = try { app.buffers.remove(src_idx)? } catch { _ => return false }
+    let moved_c = try { app.buf_caches.remove(src_idx)? } catch { _ => moss.BufferCache {} }
+    let _ = try { app.buffers.insert(dst, move moved_b)?; true } catch { _ => false }
+    let _ = try { app.buf_caches.insert(dst, move moved_c)?; true } catch { _ => false }
+    // Remap active_buf and every pane's tab buffer indices.
+    app.active_buf = remap_moved_idx(active_bi, src_idx, dst)
+    for pi in 0u64..app.editor_panes.len() {
+        for ti in 0u64..app.editor_panes[pi].tabs.len() {
+            app.editor_panes[pi].tabs[ti] = remap_moved_idx(app.editor_panes[pi].tabs[ti], src_idx, dst)
+        }
+    }
+    app.ensure_active_tab_visible()
+    app.dirty_frame = true
+    true
+}
+
+priv fn App.reorder_pane_tab(mut app: moss.App, pane_id: u64, src_idx: u64, insert_idx: u64) -> bool {
+    let .Some(pi) = app.editor_pane_idx(pane_id) else { return false }
+    ensure_pane_tab_arrays(mut app.editor_panes[pi])
+    let n = app.editor_panes[pi].tabs.len()
+    if n <= 1u64 || src_idx >= n { return false }
+    let dst = adjusted_insert_pos(src_idx, insert_idx, n - 1u64)
+    if dst == src_idx { return false }
+    let act = app.editor_panes[pi].active_tab
+    let mb = try { app.editor_panes[pi].tabs.remove(src_idx)? } catch { _ => return false }
+    let mc = try { app.editor_panes[pi].tab_cursors.remove(src_idx)? } catch { _ => moss.Pos.zero() }
+    let msl = try { app.editor_panes[pi].tab_scroll_lines.remove(src_idx)? } catch { _ => 0u64 }
+    let msc = try { app.editor_panes[pi].tab_scroll_cols.remove(src_idx)? } catch { _ => 0u64 }
+    let _ = try { app.editor_panes[pi].tabs.insert(dst, mb)?; true } catch { _ => false }
+    let _ = try { app.editor_panes[pi].tab_cursors.insert(dst, mc)?; true } catch { _ => false }
+    let _ = try { app.editor_panes[pi].tab_scroll_lines.insert(dst, msl)?; true } catch { _ => false }
+    let _ = try { app.editor_panes[pi].tab_scroll_cols.insert(dst, msc)?; true } catch { _ => false }
+    if act == src_idx {
+        app.editor_panes[pi].active_tab = dst
+    } else if src_idx < dst && act > src_idx && act <= dst {
+        app.editor_panes[pi].active_tab -= 1u64
+    } else if dst < src_idx && act >= dst && act < src_idx {
+        app.editor_panes[pi].active_tab += 1u64
+    }
+    app.dirty_frame = true
+    true
+}
+
+priv fn App.move_tab_between_panes(
+    mut app: moss.App,
+    src_pane: u64,
+    src_idx: u64,
+    dst_pane: u64,
+    insert_idx_opt: Option<u64>,
+) -> bool {
+    if src_pane == dst_pane { return false }
+    app.sync_active_pane_from_app()
+    let .Some(spi) = app.editor_pane_idx(src_pane) else { return false }
+    ensure_pane_tab_arrays(mut app.editor_panes[spi])
+    if src_idx >= app.editor_panes[spi].tabs.len() { return false }
+    let buf_idx = app.editor_panes[spi].tabs[src_idx]
+    let saved_cur = app.editor_panes[spi].tab_cursors[src_idx]
+    let saved_sl = app.editor_panes[spi].tab_scroll_lines[src_idx]
+    let saved_sc = app.editor_panes[spi].tab_scroll_cols[src_idx]
+    let src_had_only_one = app.editor_panes[spi].tabs.len() <= 1u64
+
+    // Remove from source pane (or close it if it was the last tab and multiple panes exist).
+    if src_had_only_one {
+        if app.editor_split_tree.leaf_count() > 1u64 {
+            let _ = app.close_editor_pane(src_pane)
+        } else {
+            return false
+        }
+    } else {
+        app.close_tab_in_pane(src_pane, src_idx)
+    }
+
+    let .Some(dpi) = app.editor_pane_idx(dst_pane) else { return false }
+    ensure_pane_tab_arrays(mut app.editor_panes[dpi])
+    // Check if buf_idx is already in destination pane.
+    let existing: Option<u64> = .None
+    for ti in 0u64..app.editor_panes[dpi].tabs.len() {
+        if app.editor_panes[dpi].tabs[ti] == buf_idx {
+            existing = .Some(ti)
+            break
+        }
+    }
+    if existing is .Some(ei) {
+        if insert_idx_opt is .Some(ins) {
+            let _ = app.reorder_pane_tab(dst_pane, ei, ins)
+            let new_len = app.editor_panes[dpi].tabs.len()
+            let adj = adjusted_insert_pos(ei, ins, if new_len > 0u64 { new_len - 1u64 } else { 0u64 })
+            app.editor_panes[dpi].active_tab = adj
+        } else {
+            app.editor_panes[dpi].active_tab = ei
+        }
+    } else {
+        let len = app.editor_panes[dpi].tabs.len()
+        let ins = match insert_idx_opt {
+            .Some(raw) => if raw > len { len } else { raw }
+            .None => len
+        }
+        let _ = try { app.editor_panes[dpi].tabs.insert(ins, buf_idx)?; true } catch { _ => false }
+        let _ = try { app.editor_panes[dpi].tab_cursors.insert(ins, saved_cur)?; true } catch { _ => false }
+        let _ = try { app.editor_panes[dpi].tab_scroll_lines.insert(ins, saved_sl)?; true } catch { _ => false }
+        let _ = try { app.editor_panes[dpi].tab_scroll_cols.insert(ins, saved_sc)?; true } catch { _ => false }
+        app.editor_panes[dpi].active_tab = ins
+    }
+    pane_load_active_tab_view(mut app.editor_panes[dpi])
+    app.active_pane_id = dst_pane
+    app.load_active_pane_into_app()
+    app.term_focused = false
+    app.sidebar_focused = false
+    app.dirty_frame = true
+    true
+}
+
+pub fn App.finish_tab_drag(mut app: moss.App) -> bool {
+    let was_active = app.tab_drag_active
+    let src_pane = app.tab_drag_src_pane
+    let src_idx = app.tab_drag_src_idx
+    let buf_idx = app.tab_drag_buf_idx
+    let kind = app.tab_drag_kind
+    let target_pane = app.tab_drag_target_pane
+    let insert_idx = app.tab_drag_insert_idx
+    app.clear_tab_drag()
+    if !was_active || kind == .None || buf_idx >= app.buffers.len() { return false }
+
+    match kind {
+        .None => false
+        .Reorder => {
+            if src_pane == 0u64 && target_pane == 0u64 {
+                app.move_buffer_order(src_idx, insert_idx)
+            } else if src_pane == target_pane && src_pane > 0u64 {
+                app.reorder_pane_tab(src_pane, src_idx, insert_idx)
+            } else if target_pane > 0u64 && src_pane > 0u64 {
+                app.move_tab_between_panes(src_pane, src_idx, target_pane, .Some(insert_idx))
+            } else {
+                false
+            }
+        }
+        .Center => {
+            if target_pane > 0u64 && src_pane > 0u64 && src_pane != target_pane {
+                app.move_tab_between_panes(src_pane, src_idx, target_pane, .None)
+            } else {
+                false
+            }
+        }
+        .Left | .Right | .Top | .Bottom => {
+            let axis = if kind == .Left || kind == .Right { moss.SplitAxis.Columns } else { moss.SplitAxis.Rows }
+            let place_first = kind == .Left || kind == .Top
+            let tgt_id = if target_pane > 0u64 { target_pane } else { app.active_pane_id }
+            app.sync_active_pane_from_app()
+            let saved_cur = app.buffers[buf_idx].cursor
+            let saved_sl: u64 = 0u64
+            let saved_sc: u64 = 0u64
+            let src_single_tab_split = false
+            if src_pane > 0u64 {
+                if app.editor_pane_idx(src_pane) is .Some(spi) {
+                    ensure_pane_tab_arrays(mut app.editor_panes[spi])
+                    if src_idx < app.editor_panes[spi].tabs.len() {
+                        saved_cur = app.editor_panes[spi].tab_cursors[src_idx]
+                        saved_sl = app.editor_panes[spi].tab_scroll_lines[src_idx]
+                        saved_sc = app.editor_panes[spi].tab_scroll_cols[src_idx]
+                    }
+                    src_single_tab_split = src_pane == tgt_id && app.editor_panes[spi].tabs.len() <= 1u64
+                }
+            } else if buf_idx == app.active_buf {
+                saved_sl = app.scroll_line
+                saved_sc = app.scroll_col
+            }
+            if src_single_tab_split { return false }
+
+            let new_id = app.next_editor_pane_id
+            app.next_editor_pane_id += 1u64
+            if !app.editor_split_tree.split_leaf(tgt_id, new_id, axis, 0.5) {
+                return false
+            }
+            if place_first {
+                split_tree_swap_parent_children(mut app.editor_split_tree, tgt_id, new_id)
+            }
+            app.editor_panes.push(moss.EditorPaneState {
+                pane_id: new_id
+                tabs: [buf_idx]
+                tab_cursors: [saved_cur]
+                tab_scroll_lines: [saved_sl]
+                tab_scroll_cols: [saved_sc]
+                active_tab: 0u64
+                scroll_line: saved_sl
+                scroll_col: saved_sc
+                cursor: saved_cur
+            })
+            if src_pane == 0u64 {
+                // Single-pane drag-to-split: original pane keeps the other buffers if any.
+                if app.buffers.len() > 1u64 {
+                    if app.editor_pane_idx(tgt_id) is .Some(tpi) {
+                        let keep_tabs: Vec<u64> = []
+                        let keep_curs: Vec<moss.Pos> = []
+                        let keep_sls: Vec<u64> = []
+                        let keep_scs: Vec<u64> = []
+                        for bi in 0u64..app.buffers.len() {
+                            if bi == buf_idx { continue }
+                            keep_tabs.push(bi)
+                            keep_curs.push(app.buffers[bi].cursor)
+                            keep_sls.push(0u64)
+                            keep_scs.push(0u64)
+                        }
+                        if keep_tabs.len() > 0u64 {
+                            app.editor_panes[tpi].tabs = move keep_tabs
+                            app.editor_panes[tpi].tab_cursors = move keep_curs
+                            app.editor_panes[tpi].tab_scroll_lines = move keep_sls
+                            app.editor_panes[tpi].tab_scroll_cols = move keep_scs
+                            app.editor_panes[tpi].active_tab = 0u64
+                            pane_load_active_tab_view(mut app.editor_panes[tpi])
+                        }
+                    }
+                }
+            } else if app.editor_pane_idx(src_pane) is .Some(spi) {
+                if app.editor_panes[spi].tabs.len() > 1u64 {
+                    app.close_tab_in_pane(src_pane, src_idx)
+                } else if src_pane != tgt_id && app.editor_split_tree.leaf_count() > 2u64 {
+                    let _ = app.close_editor_pane(src_pane)
+                }
+            }
+            app.editor_maximized = false
+            app.active_pane_id = new_id
+            app.load_active_pane_into_app()
+            app.term_focused = false
+            app.sidebar_focused = false
+            app.hover_active = false
+            app.comp_active = false
+            app.dirty_frame = true
+            true
+        }
+    }
+}
+
+// --- MOSS-55: UI Scaling ---
+
+pub fn App.adjust_ui_scale(mut app: moss.App, delta: f32, reset: bool) needs { std.sys.Fs, std.sys.Env } {
+    let next = if reset {
+        1.0
+    } else if app.cfg.ui_scale <= moss.UI_SCALE_MIN + 0.001 && delta > 0.0 {
+        0.8
+    } else {
+        let snapped = ((app.cfg.ui_scale * 10.0 + 0.5).to_i64()).to_f32() / 10.0
+        snapped + delta
+    }
+    let clamped = if next < moss.UI_SCALE_MIN { moss.UI_SCALE_MIN }
+        else if next > moss.UI_SCALE_MAX { moss.UI_SCALE_MAX }
+        else { next }
+    app.cfg.ui_scale = clamped
+    let pct = (clamped * 100.0 + 0.5).to_u64()
+    app.persist_config()
+    app.status_msg = "UI scale: ${pct}%"
+    app.status_is_err = false
+    app.dirty_frame = true
+}
+
 priv fn App.start_file_prompt(mut app: moss.App, mode: str, dir: str, src: str, initial: str) {
     app.term_focused = false
     app.file_prompt_mode = mode.clone()
@@ -3800,7 +4476,7 @@ priv fn App.start_file_prompt(mut app: moss.App, mode: str, dir: str, src: str, 
     app.dirty_frame = true
 }
 
-priv fn App.submit_file_prompt(mut app: moss.App) needs { std.sys.Fs, std.sys.Process } {
+priv fn App.submit_file_prompt(mut app: moss.App) needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
     let mode = app.file_prompt_mode.clone()
     let dir = app.file_prompt_dir.clone()
     let src = app.file_prompt_src.clone()
@@ -3811,6 +4487,23 @@ priv fn App.submit_file_prompt(mut app: moss.App) needs { std.sys.Fs, std.sys.Pr
     app.vim.mode = if app.vim.vim_mode { moss.EditorMode.Normal } else { moss.EditorMode.Insert }
     app.vim.cmd_buf = ""
     app.vim.cmd_cursor = 0u64
+
+    if mode == "rename_term_tab" {
+        let ti_opt: Option<u64> = try { .Some(std.num.parse_u64(src)?) } catch { _ => .None }
+        if ti_opt is .Some(ti) {
+            if ti < app.term_tabs.len() {
+                app.term_tabs[ti].custom_title = entered.clone()
+                if app.term_leaf_meta_idx(app.term_tabs[ti].active_leaf) is .Some(mi) {
+                    app.term_leaves_meta[mi].title_w = 0.0
+                }
+                app.sync_active_term_compat()
+                app.status_msg = if entered.is_empty() { "Reset terminal tab title" } else { "Renamed terminal tab to $entered" }
+                app.status_is_err = false
+            }
+        }
+        app.dirty_frame = true
+        return
+    }
     if entered.is_empty() { app.dirty_frame = true; return }
 
     if mode == "new_file" {
@@ -3864,6 +4557,17 @@ priv fn App.submit_file_prompt(mut app: moss.App) needs { std.sys.Fs, std.sys.Pr
                 app.status_is_err = true
             }
         }
+    } else if mode == "rename_project" {
+        let _ = app.rename_project_named(src, entered)
+    } else if mode == "new_project" {
+        if dir.len() > 0u64 && moss.is_dir(dir) {
+            let proj = moss.ProjectDef { name: entered.clone(), roots: [std.path.normalize(dir)] }
+            app.projects = moss.upsert_project(app.projects.view_of(), proj)
+            app.save_projects_file()
+            app.projects_modal_expanded = .Some(0u64)
+            app.status_msg = "Created project $entered"
+            app.status_is_err = false
+        }
     } else if mode == "new_branch" {
         if app.git_repo_root.len() > 0u64 {
             let res = moss.git_create_branch(app.git_repo_root, entered)
@@ -3888,6 +4592,7 @@ pub fn App.exec_ctx_menu_row(mut app: moss.App, idx: u64) -> Option<str> needs {
     let path = app.ctx_menu_path.clone()
     let is_dir = app.ctx_menu_is_dir
     let tab_idx = app.ctx_menu_tab_idx
+    let term_tab_idx = app.ctx_menu_term_tab_idx
     app.close_ctx_menu()
     let target_dir = if is_dir { path.clone() } else {
         let p_opt: Option<str> = try { .Some(std.path.parent(path)?) } catch { NotFound { .. } => .None }
@@ -3955,6 +4660,31 @@ pub fn App.exec_ctx_menu_row(mut app: moss.App, idx: u64) -> Option<str> needs {
         let _ = app.apply_action(.GotoDef)
     } else if id == "ed:hover" {
         let _ = app.apply_action(.Hover)
+    } else if id == "term_tab:rename" {
+        if term_tab_idx < app.term_tabs.len() {
+            let cur_title = app.term_tab_display_title(term_tab_idx)
+            app.start_file_prompt("rename_term_tab", "", "$term_tab_idx", cur_title)
+        }
+    } else if id == "term_tab:new" {
+        let _ = app.new_term_tab("", "", "")
+        app.term_focused = true
+    } else if id == "term_tab:split_cols" {
+        if term_tab_idx < app.term_tabs.len() {
+            app.select_term_tab(term_tab_idx)
+            let _ = app.split_active_term(moss.SplitAxis.Columns, "")
+        }
+    } else if id == "term_tab:split_rows" {
+        if term_tab_idx < app.term_tabs.len() {
+            app.select_term_tab(term_tab_idx)
+            let _ = app.split_active_term(moss.SplitAxis.Rows, "")
+        }
+    } else if id == "term_tab:close" {
+        if term_tab_idx < app.term_tabs.len() {
+            let lids = app.term_tabs[term_tab_idx].tree.leaf_ids()
+            for li in 0u64..lids.len() {
+                app.close_term_leaf(lids[li])
+            }
+        }
     }
     app.dirty_frame = true
     .None
@@ -4883,6 +5613,17 @@ pub fn App.handle_scroll(mut app: moss.App, raw_dx: i32, raw_dy: i32, mods: u32)
         }
         return 0i32
     }
+    if app.projects_modal_open {
+        let delta = if precise { dy } else { dy * 2.0 }
+        app.projects_modal_scroll_y += delta
+        app.clamp_projects_modal_scroll()
+        app.dirty_frame = true
+        if is_end {
+            app.scroll_accum_y = 0.0
+            app.scroll_accum_x = 0.0
+        }
+        return 0i32
+    }
     if app.picker_active && app.picker_items.len() > 0u64 {
         let step: i64 = if precise {
             app.scroll_accum_y += dy / 40.0
@@ -5390,6 +6131,10 @@ pub fn App.handle_settings_click(mut app: moss.App, px: f32, py: f32) -> bool ne
                 let p = app.active_settings_path()
                 app.settings_active = false
                 app.open_file_at(p, 0u64, 0u64)
+            } else if row == 5u64 {
+                if side < 0i32 { app.adjust_ui_scale(-0.1, false) }
+                else if side == 0i32 { app.adjust_ui_scale(0.0, true) }
+                else { app.adjust_ui_scale(0.1, false) }
             }
             return true
         }
@@ -6505,6 +7250,7 @@ pub fn App.apply_action(mut app: moss.App, action: moss.EditorAction) -> Option<
             app.want_new_window_path = app.project_root.clone()
         }
         .OpenFolder => {
+            app.want_pick_folder_mode = "open"
             app.want_pick_folder = true
         }
         .RunTask => {
@@ -6968,6 +7714,12 @@ pub fn App.handle_editor_key(mut app: moss.App, ev: moss.KeyEvent) -> Option<str
             app.submit_file_prompt()
             return .None
         }
+    }
+    if app.projects_modal_open {
+        if ev.code == moss.VIM_KEY_ESCAPE {
+            app.close_projects_modal()
+        }
+        return .None
     }
     if app.sidebar_focused && !app.is_cmd_bar_visible() {
         app.handle_sidebar_key(ev)
@@ -7521,6 +8273,9 @@ pub fn render_app_frame(mut app: moss.App, win_w: f32, win_h: f32) -> moss.DrawL
     let cmd_title = if app.file_prompt_mode == "new_file" { "New file:" }
         else if app.file_prompt_mode == "new_folder" { "New folder:" }
         else if app.file_prompt_mode == "rename" { "Rename:" }
+        else if app.file_prompt_mode == "rename_term_tab" { "Rename terminal:" }
+        else if app.file_prompt_mode == "new_project" { "New project name:" }
+        else if app.file_prompt_mode == "rename_project" { "Rename project:" }
         else { "" }
     let cmd_sugs: Vec<moss.PopupItemView> = if show_cmd && is_ex_cmd && app.file_prompt_mode.is_empty() {
         cmd_suggestions_for(app.vim.cmd_buf)
@@ -7711,6 +8466,26 @@ pub fn render_app_frame(mut app: moss.App, win_w: f32, win_h: f32) -> moss.DrawL
     let branch_dropdown_view = app.build_branch_dropdown_view(layout)
     let hunk_peek_view = app.hunk_peek.clone()
 
+    let projects_modal_view: Option<moss.ProjectsModalView> = if app.projects_modal_open {
+        .Some(app.build_projects_modal_view())
+    } else {
+        .None
+    }
+    let tab_drag_view: Option<moss.TabDragView> = if app.tab_drag_active && app.tab_drag_buf_idx < app.buffers.len() {
+        .Some(moss.TabDragView {
+            label: app.buffers[app.tab_drag_buf_idx].title.clone()
+            x: app.tab_drag_x
+            y: app.tab_drag_y
+            kind: app.tab_drag_kind
+            target_rect: app.tab_drag_target_rect
+            insert_x: app.tab_drag_insert_x
+            insert_y: app.tab_drag_insert_y
+            insert_h: app.tab_drag_insert_h
+        })
+    } else {
+        .None
+    }
+
     let scene = moss.RenderScene {
         tabs: move tabs
         tab_scroll_x: app.tab_scroll_x
@@ -7747,6 +8522,8 @@ pub fn render_app_frame(mut app: moss.App, win_w: f32, win_h: f32) -> moss.DrawL
         ctx_menu: move ctx_view
         confirm: move confirm_view
         install_sheet: app.install_sheet.clone()
+        projects_modal: move projects_modal_view
+        tab_drag: move tab_drag_view
         lsp_servers: app.lsp_servers.clone()
         lsp_popover_open: app.lsp_popover_open
         inlay_hints_enabled: app.cfg.inlay_hints
@@ -10040,6 +10817,7 @@ pub fn run_gui(args: moss.CliArgs) -> u8 needs { std.sys.Host, std.os.Libc, ui.W
     let last_theme_name = app.theme.name.clone()
     let last_font_family = app.cfg.font_family.clone()
     let last_font_size = app.cfg.font_size
+    let last_ui_scale: f32 = 0.0
     let last_line_height = app.cfg.line_height
     let last_ligatures = app.cfg.ligatures
     let last_term_font_family = app.cfg.terminal_font_family.clone()
@@ -10057,9 +10835,33 @@ pub fn run_gui(args: moss.CliArgs) -> u8 needs { std.sys.Host, std.os.Libc, ui.W
         }
         if app.want_pick_folder {
             app.want_pick_folder = false
+            let pick_mode = app.want_pick_folder_mode.clone()
+            app.want_pick_folder_mode = "open"
+            let pending_proj = app.pending_add_folder_project.clone()
+            app.pending_add_folder_project = ""
             let def_dir = if app.project_root.trim().len() > 0u64 { app.project_root.clone() } else { home.clone() }
-            if native_pick_folder("Open Folder", def_dir) is .Some(picked) {
-                app.add_project_dir(picked)
+            let prompt = if pick_mode == "new_project" { "New Project Folder" }
+                else if pick_mode == "add_to_project" { "Add Folder to Project" }
+                else { "Open Folder" }
+            if native_pick_folder(prompt, def_dir) is .Some(picked) {
+                if pick_mode == "new_project" {
+                    let norm = std.path.normalize(picked)
+                    let pname = moss.buf_basename(norm)
+                    if pname.len() > 0u64 && moss.is_dir(norm) {
+                        let proj = moss.ProjectDef { name: pname.clone(), roots: [norm] }
+                        app.projects = moss.upsert_project(app.projects.view_of(), proj)
+                        app.save_projects_file()
+                        app.projects_modal_expanded = .Some(0u64)
+                        app.clamp_projects_modal_scroll()
+                        app.status_msg = "Created project $pname"
+                        app.status_is_err = false
+                        app.dirty_frame = true
+                    }
+                } else if pick_mode == "add_to_project" {
+                    let _ = app.add_folder_to_project_named(pending_proj, picked)
+                } else {
+                    app.add_project_dir(picked)
+                }
             }
         }
         if app.want_new_window {
@@ -10154,6 +10956,16 @@ pub fn run_gui(args: moss.CliArgs) -> u8 needs { std.sys.Host, std.os.Libc, ui.W
             last_theme_name = app.theme.name.clone()
             let _ = sh.set_theme(if app.theme.is_light { ui.tokens.Theme.Light } else { ui.tokens.Theme.Dark })
             apply_theme_all_term_panes(mut term_handle_ids, mut term_panes, app.theme)
+        }
+        if app.cfg.ui_scale != last_ui_scale {
+            last_ui_scale = app.cfg.ui_scale
+            let scale_milli = (app.cfg.ui_scale * 1000.0 + 0.5).to_u64()
+            let _ = sh.set_ui_scale(scale_milli)
+            register_editor_font(mut sh, mut app)
+            app.clamp_tree_scroll()
+            app.ensure_scroll_visible()
+            app.ensure_active_tab_visible()
+            app.dirty_frame = true
         }
         if app.cfg.font_family != last_font_family
             || app.cfg.font_size != last_font_size
@@ -10370,6 +11182,8 @@ pub fn run_gui(args: moss.CliArgs) -> u8 needs { std.sys.Host, std.os.Libc, ui.W
                                 }
                             }
                         }
+                    } else if app.tab_drag_pending || app.tab_drag_active {
+                        app.update_tab_drag(app.pointer_x, app.pointer_y)
                     } else if app.editor_dragging {
                         app.handle_code_drag_move(app.pointer_x, app.pointer_y)
                     } else {
@@ -10414,6 +11228,11 @@ pub fn run_gui(args: moss.CliArgs) -> u8 needs { std.sys.Host, std.os.Libc, ui.W
                 app.term_div_drag_node = .None
                 app.editor_div_drag_node = .None
                 app.editor_dragging = false
+                if app.tab_drag_active {
+                    let _ = app.finish_tab_drag()
+                } else {
+                    app.tab_drag_pending = false
+                }
                 if had_drag {
                     app.dirty_frame = true
                 }
@@ -10554,6 +11373,19 @@ pub fn run_gui(args: moss.CliArgs) -> u8 needs { std.sys.Host, std.os.Libc, ui.W
                         app.close_picker()
                     }
                     app.dirty_frame = true
+                } else if app.projects_modal_open {
+                    if app.is_cmd_bar_visible() && layout.cmd_bar.contains(px, py) {
+                    } else if app.file_prompt_mode.len() > 0u64 {
+                        app.file_prompt_mode = ""
+                        app.file_prompt_dir = ""
+                        app.file_prompt_src = ""
+                        app.vim.mode = if app.cfg.vim_mode { moss.EditorMode.Normal } else { moss.EditorMode.Insert }
+                        app.vim.cmd_buf = ""
+                        app.vim.cmd_cursor = 0u64
+                        let _ = app.handle_projects_modal_click(px, py)
+                    } else {
+                        let _ = app.handle_projects_modal_click(px, py)
+                    }
                 } else {
                     let is_split = app.editor_split_tree.leaf_count() > 1u64 && !app.editor_maximized
                     let show_global_tab_bar = app.settings_active || !is_split
@@ -10641,6 +11473,8 @@ pub fn run_gui(args: moss.CliArgs) -> u8 needs { std.sys.Host, std.os.Libc, ui.W
                             if ti < app.buffers.len() {
                                 app.open_tab_ctx_menu(px, py, ti)
                             }
+                        } else if app.show_term && moss.hit_term_tab(layout, px, py, build_term_tab_views(app).view_of()) is .Some(tti) {
+                            app.open_term_tab_ctx_menu(px, py, tti)
                         } else if !app.settings_active && app.sidebar_tab == 0u64 && layout.sidebar.contains(px, py) {
                             let row_h = moss.tree_row_h(m)
                             if moss.hit_tree_row(layout, px, py, row_h, app.tree_scroll_y) is .Some(ri) {
@@ -10731,8 +11565,9 @@ pub fn run_gui(args: moss.CliArgs) -> u8 needs { std.sys.Host, std.os.Libc, ui.W
                         app.term_focused = false
                         if (is_welcome && app.settings_active && ti == 0u64) || (app.settings_active && ti == app.buffers.len()) {
                             app.dirty_frame = true
-                        } else if !is_welcome {
+                        } else if !is_welcome && ti < app.buffers.len() {
                             app.switch_buffer(ti)
+                            app.begin_tab_drag(0u64, ti, ti, px, py)
                         }
                     } else if app.handle_settings_click(px, py) {
                     } else if app.handle_sidebar_drag_start(px, py) {
@@ -10764,7 +11599,19 @@ pub fn run_gui(args: moss.CliArgs) -> u8 needs { std.sys.Host, std.os.Libc, ui.W
                             app.open_term_menu()
                         }
                     } else if app.show_term && moss.hit_term_tab(layout, px, py, build_term_tab_views(app).view_of()) is .Some(tti) {
-                        app.select_term_tab(tti)
+                        let is_dbl_tab = app.term_last_tab_click_idx == tti
+                            && app.term_last_tab_click_ns > 0u64
+                            && ev.t_ns >= app.term_last_tab_click_ns
+                            && (ev.t_ns - app.term_last_tab_click_ns) <= 350_000_000u64
+                        if is_dbl_tab {
+                            app.term_last_tab_click_ns = 0u64
+                            let cur_t = app.term_tab_display_title(tti)
+                            app.start_file_prompt("rename_term_tab", "", "$tti", cur_t)
+                        } else {
+                            app.term_last_tab_click_ns = ev.t_ns
+                            app.term_last_tab_click_idx = tti
+                            app.select_term_tab(tti)
+                        }
                     } else if moss.hit_term_header(layout, px, py) {
                         app.term_focused = true
                         app.sidebar_focused = false
@@ -10910,6 +11757,12 @@ pub fn run_gui(args: moss.CliArgs) -> u8 needs { std.sys.Host, std.os.Libc, ui.W
                                         app.close_tab_in_pane(pid, ci)
                                     } else if moss.hit_pane_tab(pr, px, py, p_tab_count, p_tab_sx) is .Some(ti) {
                                         app.select_tab_in_pane(pid, ti)
+                                        if app.editor_pane_idx(pid) is .Some(pidx) {
+                                            if ti < app.editor_panes[pidx].tabs.len() {
+                                                let tbi = app.editor_panes[pidx].tabs[ti]
+                                                app.begin_tab_drag(pid, ti, tbi, px, py)
+                                            }
+                                        }
                                     } else {
                                         app.focus_editor_pane(pid)
                                         let (_, p_code) = app.active_editor_pane_and_code_rects()
@@ -11009,9 +11862,18 @@ pub fn run_gui(args: moss.CliArgs) -> u8 needs { std.sys.Host, std.os.Libc, ui.W
                     app.want_new_window = true
                     app.want_new_window_path = app.project_root.clone()
                 } else if kev.mods.super && (kev.text == "o" || kev.text == "O") {
+                    app.want_pick_folder_mode = "open"
                     app.want_pick_folder = true
+                } else if kev.mods.super && (kev.text == "=" || kev.text == "+") {
+                    app.adjust_ui_scale(0.1, false)
+                } else if kev.mods.super && (kev.text == "-" || kev.text == "_") {
+                    app.adjust_ui_scale(-0.1, false)
+                } else if kev.mods.super && kev.text == "0" {
+                    app.adjust_ui_scale(0.0, true)
                 } else if kev.mods.super && kev.text == "," {
                     app.toggle_settings()
+                } else if app.projects_modal_open && app.file_prompt_mode.is_empty() && kev.code == moss.VIM_KEY_ESCAPE {
+                    app.close_projects_modal()
                 } else if app.picker_active && kev.code == moss.VIM_KEY_ESCAPE {
                     app.close_picker()
                 } else if app.settings_active && kev.code == moss.VIM_KEY_ESCAPE {
