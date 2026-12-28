@@ -705,3 +705,251 @@ test "phase 4 save_as safety, ws_dropdown actions, sidebar keyboard nav, wrap cl
         }
     }
 }
+
+test "audit regression: split-pane tab cursor/scroll preservation, close_tab_in_pane, and selection isolation" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("moss_aud_pane_")?
+        defer td.close() catch { std.sys.IoError { .. } => () }
+        let root = td.path()
+        let p_a = std.path.join(root, "a.blood")
+        let p_b = std.path.join(root, "b.blood")
+        let body = ""
+        for i in 0u64..40u64 {
+            body.push("let line_${i} = ${i}\n")
+        }
+        moss.write_file_text(p_a, body)?
+        moss.write_file_text(p_b, body)?
+
+        let app = moss.App.new(moss.default_config(), moss.theme_moss_dark(), root)
+        app.open_file_at(p_a, 0u64, 0u64)
+        app.buffers[0u64].cursor = moss.Pos.new(12u64, 4u64)
+        app.scroll_line = 9u64
+        app.scroll_col = 2u64
+
+        // Opening B saves A's cursor & scroll in pane 1's tab slot.
+        app.open_file_at(p_b, 0u64, 0u64)
+        app.buffers[1u64].cursor = moss.Pos.new(25u64, 6u64)
+        app.scroll_line = 20u64
+        app.scroll_col = 3u64
+
+        // Switch back to A via select_tab_in_pane -> preserves both A and B independently.
+        app.select_tab_in_pane(1u64, 0u64)
+        assert app.active_buf == 0u64
+        assert app.buffers[0u64].cursor == moss.Pos.new(12u64, 4u64)
+        assert app.scroll_line == 9u64
+        assert app.scroll_col == 2u64
+
+        // Switch back to B -> restores B's cursor & scroll (NOT overwritten by A).
+        app.select_tab_in_pane(1u64, 1u64)
+        assert app.active_buf == 1u64
+        assert app.buffers[1u64].cursor == moss.Pos.new(25u64, 6u64)
+        assert app.scroll_line == 20u64
+        assert app.scroll_col == 3u64
+
+        // Closing INACTIVE tab (A, idx 0) keeps active tab (B) cursor & scroll untouched.
+        app.close_tab_in_pane(1u64, 0u64)
+        assert app.active_buf == 1u64
+        assert app.buffers[1u64].cursor == moss.Pos.new(25u64, 6u64)
+        assert app.scroll_line == 20u64
+        assert app.scroll_col == 3u64
+
+        // Same buffer in 2 split panes: unfocused pane hides active pane selection & extra carets.
+        let p2 = app.split_active_editor_pane(moss.SplitAxis.Columns)
+        assert p2 != 1u64
+        app.buffers[1u64].selection_anchor = .Some(moss.Pos.new(25u64, 0u64))
+        app.buffers[1u64].cursor = moss.Pos.new(25u64, 8u64)
+        app.buffers[1u64].toggle_extra_cursor(moss.Pos.new(26u64, 2u64))
+        let foc_views = build_code_line_views(mut app, 1u64, 20u64, 10u64, app.buffers[1u64].cursor, true)
+        let unfoc_views = build_code_line_views(mut app, 1u64, 20u64, 10u64, moss.Pos.new(25u64, 0u64), false)
+        assert foc_views[5u64].sel_range.is_some()
+        assert foc_views[6u64].extra_carets.len() == 1u64
+        assert unfoc_views[5u64].sel_range.is_none()
+        assert unfoc_views[6u64].extra_carets.len() == 0u64
+
+        // close_buffers_by_pred (keep_idx) preserves splits instead of resetting to single pane!
+        app.buffers[1u64].clear_extra_cursors()
+        app.buffers[1u64].selection_anchor = .None
+        app.close_buffers_by_pred(.Some(1u64), .None, false)
+        assert app.editor_split_tree.leaf_count() == 2u64
+        assert app.buffers.len() == 1u64
+        assert app.active_buf == 0u64
+        assert app.editor_panes[0u64].tabs[0u64] == 0u64
+        assert app.editor_panes[1u64].tabs[0u64] == 0u64
+
+        // Top-row split-pane click coordinates fall inside pane 1's tab bar (not swallowed by breadcrumb/welcome).
+        let layout = app_layout(app)
+        let ep_layout = app.editor_split_tree.compute_layout(layout.editor_pane, 80.0, 1.0)
+        let pr0 = ep_layout.leaves[0u64].rect
+        assert moss.hit_pane_btn(pr0, pr0.right() - 12.0, pr0.y + 14.0) == .Some("close")
+        assert moss.hit_pane_tab(pr0, pr0.x + 20.0, pr0.y + 14.0, 1u64, 0.0) == .Some(0u64)
+        assert app.editor_split_tree.leaf_count() > 1u64 && !app.editor_maximized
+    }
+}
+
+test "audit regression: handle_scroll split pane isolation, wrap scroll_col, and settings/dropdown guards" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("moss_aud_scroll_")?
+        defer td.close() catch { std.sys.IoError { .. } => () }
+        let root = td.path()
+        let p_a = std.path.join(root, "long.txt")
+        let body = ""
+        for i in 0u64..80u64 {
+            body.push("line_${i}_abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz\n")
+        }
+        moss.write_file_text(p_a, body)?
+
+        let app = moss.App.new(moss.default_config(), moss.theme_moss_dark(), root)
+        app.win_w = 1440.0
+        app.win_h = 900.0
+        app.open_file_at(p_a, 0u64, 0u64)
+        app.cfg.wrap = true
+        app.scroll_line = 0u64
+        app.scroll_col = 0u64
+
+        // When wrap == true, horizontal scroll MUST NOT change scroll_col.
+        let layout = app_layout(app)
+        app.pointer_x = layout.code_area.x + 60.0
+        app.pointer_y = layout.code_area.y + 60.0
+        let _ = app.handle_scroll(-160i32, 0i32, 0u32)
+        assert app.scroll_col == 0u64
+
+        // Split pane: scrolling over unfocused pane 1 updates pane 1's scroll_line, NOT focused pane 2's.
+        app.cfg.wrap = false
+        let p2 = app.split_active_editor_pane(moss.SplitAxis.Columns)
+        assert app.active_pane_id == p2
+        let ep_layout = app.editor_split_tree.compute_layout(layout.editor_pane, 80.0, 1.0)
+        let pr1 = ep_layout.leaves[0u64].rect
+        app.pointer_x = pr1.x + 40.0
+        app.pointer_y = pr1.y + moss.PANE_TAB_H + 40.0
+        let _ = app.handle_scroll(0i32, -160i32, 0u32)
+        assert app.scroll_line == 0u64
+        assert app.editor_panes[0u64].scroll_line > 0u64
+
+        // Settings active (cat 0) swallows scroll so hidden terminal does NOT scroll.
+        app.show_term = true
+        app.open_settings()
+        app.settings_cat = 0u64
+        let tl = app_layout(app)
+        app.pointer_x = tl.term_pane.x + 40.0
+        app.pointer_y = tl.term_header.bottom() + 20.0
+        assert app.handle_scroll(0i32, -160i32, 0u32) == 0i32
+        app.settings_active = false
+
+        // Dropdown open swallows scroll so hidden terminal does NOT scroll.
+        app.open_ws_dropdown()
+        assert app.handle_scroll(0i32, -160i32, 0u32) == 0i32
+        app.close_ws_dropdown()
+
+        // Scrolling over term_header does NOT scroll the terminal body.
+        app.pointer_x = tl.term_header.x + 40.0
+        app.pointer_y = tl.term_header.y + 8.0
+        assert app.handle_scroll(0i32, -160i32, 0u32) == 0i32
+
+        // Soft-wrap click past EOL on non-last wrapped segment clamps to end of clicked segment.
+        app.close_editor_pane(p2)
+        app.cfg.wrap = true
+        app.win_w = 500.0
+        app.win_h = 800.0
+        app.scroll_line = 0u64
+        app.scroll_col = 0u64
+        let m = app.metrics()
+        let wl = app_layout(app)
+        let max_cols = moss.code_area_cols(wl.code_area.w, m.cell_w)
+        let segs = moss.wrap_line_segments(app.buffers[0u64].line(0u64), max_cols)
+        assert segs.len() > 1u64
+        let (_, seg0_end) = segs[0u64]
+        let far_right = wl.code_area.right() - 4.0
+        let pos_opt = hit_code_pos_in_rect_hints(app.buffers[0u64], wl.code_area, m, far_right, wl.code_area.y + 18.0, 0u64, 0u64, true, 0.0, false, "", app)
+        assert pos_opt is .Some(_)
+        if pos_opt is .Some(pos) {
+            assert pos.line == 0u64
+            assert pos.col < seg0_end
+        }
+    }
+}
+
+test "audit regression: focus cleanup, non-vim mode, terminal cancel & settings clear, dropdown keys" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("moss_aud_focus_")?
+        defer td.close() catch { std.sys.IoError { .. } => () }
+        let root = td.path()
+        let p_a = std.path.join(root, "edit.txt")
+        moss.write_file_text(p_a, "hello world\nsecond line\n")?
+
+        let cfg = moss.default_config()
+        cfg.vim_mode = false
+        let app = moss.App.new(cfg, moss.theme_moss_dark(), root)
+        app.open_file_at(p_a, 0u64, 0u64)
+        app.vim.mode = moss.EditorMode.Insert
+        app.vim.vim_mode = false
+
+        // Non-Vim mode preserved across cut, undo, and ToggleTerminal hide!
+        app.buffers[0u64].selection_anchor = .Some(moss.Pos.new(0u64, 0u64))
+        app.buffers[0u64].cursor = moss.Pos.new(0u64, 4u64)
+        let _ = cut_active_selection_or_line(mut app)
+        assert app.vim.mode == moss.EditorMode.Insert
+        undo_or_redo_active(mut app, false)
+        assert app.vim.mode == moss.EditorMode.Insert
+
+        // Terminal actions clear settings_active & sidebar_focused.
+        app.open_settings()
+        app.sidebar_focused = true
+        let _ = app.apply_action(.ToggleTerminal)
+        assert app.show_term && app.term_focused && !app.settings_active && !app.sidebar_focused
+        let _ = app.apply_action(.ToggleTerminal)
+        assert !app.show_term && !app.term_focused && app.vim.mode == moss.EditorMode.Insert
+
+        app.open_settings()
+        let _ = app.apply_action(.FocusTerminal)
+        assert app.show_term && app.term_focused && !app.settings_active
+
+        // handle_sidebar_click new file clears both term_focused and sidebar_focused.
+        let layout = app_layout(app)
+        app.term_focused = true
+        app.sidebar_focused = true
+        app.toggle_settings()
+        assert !app.sidebar_focused && !app.term_focused
+        app.sidebar_focused = true
+        app.term_focused = true
+        let _ = app.handle_code_click_in_rect(layout.editor_pane, layout.code_area, layout.code_area.x + 20.0, layout.code_area.y + 20.0, false, false)
+        assert !app.term_focused && !app.sidebar_focused
+
+        // Closing a terminal leaf cancels pending spawn & send for that leaf and clears term_div_drag_node.
+        let lid = app.new_term_tab("", "echo hi", "tmp")
+        app.term_pending_sends.push((lid, "ls\r"))
+        app.term_div_drag_node = .Some(0u64)
+        app.close_term_leaf(lid)
+        assert app.term_div_drag_node.is_none()
+        for i in 0u64..app.term_pending_spawns.len() {
+            assert app.term_pending_spawns[i].leaf_id != lid
+        }
+        for i in 0u64..app.term_pending_sends.len() {
+            assert app.term_pending_sends[i].0 != lid
+        }
+
+        // build_term_dropdown_view sets anchor_top_y to plus button's y.
+        app.show_term = true
+        app.open_term_menu()
+        let tl = app_layout(app)
+        let plus_r = moss.term_plus_btn_rect(tl.term_header)
+        let tv_opt = build_term_dropdown_view(app, tl)
+        assert tv_opt is .Some(_)
+        if tv_opt is .Some(tv) {
+            assert tv.anchor_top_y == plus_r.y
+        }
+
+        // Dropdown keyboard navigation skips headers/separators, consumes unrelated keys, Esc closes.
+        let sel0 = app.term_menu_selected ?? 0u64
+        assert app.handle_dropdown_key(moss.KeyEvent { code: moss.VIM_KEY_DOWN })
+        let sel1 = app.term_menu_selected ?? 0u64
+        assert sel1 != sel0
+        assert !app.term_menu_items[sel1].is_header && !app.term_menu_items[sel1].is_sep
+        assert app.handle_dropdown_key(moss.KeyEvent { code: moss.VIM_KEY_UP })
+        assert app.term_menu_selected == .Some(sel0)
+        // Unrelated key consumed while open.
+        assert app.handle_dropdown_key(moss.KeyEvent { text: "x" })
+        assert app.term_menu_open
+        assert app.handle_dropdown_key(moss.KeyEvent { code: moss.VIM_KEY_ESCAPE })
+        assert !app.term_menu_open
+    }
+}
