@@ -19,6 +19,12 @@ pub enum Lang {
     Swift
     Zig
     Lua
+    Html
+    Css
+    Scss
+    Sql
+    Xml
+    Php
     Plain
 }
 
@@ -29,6 +35,24 @@ pub enum MultiState {
     BlockString
     RawString
     CodeFence
+    HtmlComment
+    HtmlTag
+    CData
+    ProcessingInstr
+    DocComment
+    SingleQuoteString
+    DoubleQuoteString
+    DollarQuote
+    Heredoc
+    Nowdoc
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum EmbedLang {
+    None
+    Script
+    Style
+    Php
 }
 
 /// Cross-line lexer state carried from one line to the next.
@@ -37,6 +61,10 @@ pub struct LexState {
     kind: moss.MultiState = moss.MultiState.None
     hashes: u64 = 0u64
     depth: u64 = 0u64
+    embed: moss.EmbedLang = moss.EmbedLang.None
+    tag_hash: u64 = 0u64
+    tag_len: u64 = 0u64
+    quote: u8 = 0u8
 }
 
 pub fn LexState.initial() -> moss.LexState {
@@ -122,6 +150,28 @@ pub fn detect_lang(path: str) -> moss.Lang {
         "swift" => .Swift
         "zig" => .Zig
         "lua" => .Lua
+        "html" => .Html
+        "htm" => .Html
+        "xhtml" => .Html
+        "css" => .Css
+        "scss" => .Scss
+        "sass" => .Scss
+        "sql" => .Sql
+        "pgsql" => .Sql
+        "sqlite" => .Sql
+        "ddl" => .Sql
+        "dml" => .Sql
+        "xml" => .Xml
+        "svg" => .Xml
+        "plist" => .Xml
+        "xsl" => .Xml
+        "xsd" => .Xml
+        "csproj" => .Xml
+        "xaml" => .Xml
+        "php" => .Php
+        "phtml" => .Php
+        "php5" => .Php
+        "php8" => .Php
         _ => .Plain
     }
 }
@@ -144,6 +194,12 @@ pub fn lang_name(lang: moss.Lang) -> str {
         .Swift => "swift"
         .Zig => "zig"
         .Lua => "lua"
+        .Html => "html"
+        .Css => "css"
+        .Scss => "scss"
+        .Sql => "sql"
+        .Xml => "xml"
+        .Php => "php"
         .Plain => "plain"
     }
 }
@@ -167,6 +223,12 @@ pub fn lang_from_name(raw: str) -> Option<moss.Lang> {
         "swift" => .Some(.Swift)
         "zig" => .Some(.Zig)
         "lua" => .Some(.Lua)
+        "html" | "htm" | "xhtml" => .Some(.Html)
+        "css" => .Some(.Css)
+        "scss" | "sass" => .Some(.Scss)
+        "sql" | "pgsql" | "sqlite" | "ddl" | "dml" => .Some(.Sql)
+        "xml" | "svg" | "plist" | "xsl" | "xsd" | "csproj" | "xaml" => .Some(.Xml)
+        "php" | "phtml" | "php5" | "php8" => .Some(.Php)
         "plain" | "text" | "txt" => .Some(.Plain)
         _ => .None
     }
@@ -177,7 +239,7 @@ pub fn all_langs() -> Vec<moss.Lang> {
     [
         .Blood, .Json, .Toml, .Yaml, .Markdown, .Shell,
         .C, .Rust, .Go, .Python, .JavaScript, .TypeScript,
-        .Swift, .Zig, .Lua, .Plain,
+        .Swift, .Zig, .Lua, .Html, .Css, .Scss, .Sql, .Xml, .Php, .Plain,
     ]
 }
 
@@ -1778,6 +1840,1441 @@ fn lex_generic_line(lang: moss.Lang, line: str, state: moss.LexState) -> (Vec<mo
 }
 
 // ============================================================================
+// Phase 2 Lexers: HTML, XML, CSS, SCSS, SQL, PHP
+// ============================================================================
+
+@overflow(wrap)
+fn fnv1a_slice(line: str, start: u64, end: u64) -> u64 {
+    let h: u64 = 0xCBF29CE484222325u64
+    let i = start
+    while i < end {
+        h = h ^ line.byte(i).to_u64()
+        h = h * 0x100000001B3u64
+        i += 1u64
+    }
+    h
+}
+
+fn ascii_lower_byte_lex(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+fn match_at_ci(line: str, pos: u64, lit_lower: str) -> bool {
+    let ln = lit_lower.len()
+    if pos + ln > line.len() { return false }
+    for i in 0..ln {
+        if ascii_lower_byte_lex(line.byte(pos + i)) != lit_lower.byte(i) { return false }
+    }
+    true
+}
+
+fn find_lit_from(line: str, start: u64, lit: str) -> Option<u64> {
+    let n = line.len()
+    let ln = lit.len()
+    if ln == 0u64 || start + ln > n { return .None }
+    let i = start
+    while i + ln <= n {
+        if match_at(line, i, lit) {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+fn append_shifted(mut out: Vec<moss.SyntaxToken>, line_len: u64, toks: Vec<moss.SyntaxToken>, base: u64) {
+    for t in toks {
+        push_tok(mut out, line_len, base + t.start, base + t.end, t.kind)
+    }
+}
+
+fn is_tag_name_cont(b: u8) -> bool {
+    is_ident_cont(b) || b == 45u8 || b == 58u8 || b == 46u8
+}
+
+fn is_attr_name_cont(b: u8) -> bool {
+    is_ident_cont(b) || b == 45u8 || b == 58u8 || b == 46u8 || b == 64u8
+}
+
+fn find_embed_close(line: str, start: u64, tag_lower: str) -> Option<u64> {
+    let n = line.len()
+    let tn = tag_lower.len()
+    let i = start
+    while i + 2u64 + tn <= n {
+        if line.byte(i) == 60u8 && line.byte(i + 1u64) == 47u8 && match_at_ci(line, i + 2u64, tag_lower) {
+            let after = i + 2u64 + tn
+            if after >= n || !is_tag_name_cont(line.byte(after)) {
+                return .Some(i)
+            }
+        }
+        i += 1u64
+    }
+    .None
+}
+
+fn find_php_open(line: str, start: u64) -> Option<u64> {
+    let n = line.len()
+    let i = start
+    while i + 1u64 < n {
+        if line.byte(i) == 60u8 && line.byte(i + 1u64) == 63u8 {
+            if !match_at_ci(line, i + 2u64, "xml") {
+                return .Some(i)
+            }
+            let after = i + 5u64
+            if after < n && is_ident_cont(line.byte(after)) {
+                return .Some(i)
+            }
+        }
+        i += 1u64
+    }
+    .None
+}
+
+fn scan_markup_tag_body(
+    line: str,
+    start: u64,
+    is_pi: bool,
+    embed_in: moss.EmbedLang,
+    quote_in: u8,
+    mut out: Vec<moss.SyntaxToken>,
+) -> (u64, bool, moss.EmbedLang, u8) {
+    let n = line.len()
+    let i = start
+    let embed = embed_in
+    let quote = quote_in
+
+    if quote != 0u8 {
+        let j = i
+        while j < n {
+            if line.byte(j) == quote {
+                push_tok(mut out, n, i, j + 1u64, .String)
+                quote = 0u8
+                i = j + 1u64
+                break
+            }
+            j += 1u64
+        }
+        if quote != 0u8 {
+            push_tok(mut out, n, i, n, .String)
+            return (n, false, embed, quote)
+        }
+    }
+
+    while i < n {
+        let b = line.byte(i)
+        if is_ws(b) { i = skip_ws(line, i); continue }
+
+        if is_pi && b == 63u8 && i + 1u64 < n && line.byte(i + 1u64) == 62u8 {
+            push_tok(mut out, n, i, i + 2u64, .Punctuation)
+            return (i + 2u64, true, .None, 0u8)
+        }
+        if !is_pi && b == 47u8 && i + 1u64 < n && line.byte(i + 1u64) == 62u8 {
+            push_tok(mut out, n, i, i + 2u64, .Punctuation)
+            return (i + 2u64, true, .None, 0u8)
+        }
+        if !is_pi && b == 62u8 {
+            push_tok(mut out, n, i, i + 1u64, .Punctuation)
+            return (i + 1u64, true, embed, 0u8)
+        }
+        if b == 61u8 {
+            push_tok(mut out, n, i, i + 1u64, .Punctuation)
+            i += 1u64
+            continue
+        }
+        if b == 34u8 || b == 39u8 {
+            let j = i + 1u64
+            let closed = false
+            while j < n {
+                if line.byte(j) == b {
+                    j += 1u64
+                    closed = true
+                    break
+                }
+                j += 1u64
+            }
+            push_tok(mut out, n, i, j, .String)
+            if !closed {
+                return (n, false, embed, b)
+            }
+            i = j
+            continue
+        }
+        if is_ident_start(b) || b == 64u8 || b == 58u8 || b == 45u8 {
+            let j = i + 1u64
+            while j < n && is_attr_name_cont(line.byte(j)) { j += 1u64 }
+            push_tok(mut out, n, i, j, .Attribute)
+            i = j
+            continue
+        }
+        push_tok(mut out, n, i, i + 1u64, .Plain)
+        i += 1u64
+    }
+    (n, false, embed, 0u8)
+}
+
+fn lex_markup_line(line: str, state: moss.LexState, is_xml: bool) -> (Vec<moss.SyntaxToken>, moss.LexState) {
+    let n = line.len()
+    let out: Vec<moss.SyntaxToken> = []
+    let i = 0u64
+    let cur = state
+
+    while i < n || cur.embed == .Script || cur.embed == .Style {
+        // Handle embedded <script> / <style> inside HTML
+        if !is_xml && !(cur.kind is .HtmlTag) && (cur.embed == .Script || cur.embed == .Style) {
+            let close_tag = if cur.embed == .Script { "script" } else { "style" }
+            let inner_state = moss.LexState {
+                kind: cur.kind
+                hashes: cur.hashes
+                depth: cur.depth
+            }
+            if find_embed_close(line, i, close_tag) is .Some(close_pos) {
+                if close_pos > i {
+                    let sub = line[i..close_pos].clone()
+                    let (sub_toks, _st) = if cur.embed == .Script {
+                        lex_generic_line(.JavaScript, sub, inner_state)
+                    } else {
+                        lex_style_line(sub, inner_state, false)
+                    }
+                    append_shifted(mut out, n, sub_toks, i)
+                }
+                cur = moss.LexState.initial()
+                i = close_pos
+                continue
+            } else {
+                if i < n {
+                    let sub = line[i..n].clone()
+                    let (sub_toks, next_inner) = if cur.embed == .Script {
+                        lex_generic_line(.JavaScript, sub, inner_state)
+                    } else {
+                        lex_style_line(sub, inner_state, false)
+                    }
+                    append_shifted(mut out, n, sub_toks, i)
+                    return (out, moss.LexState {
+                        kind: next_inner.kind
+                        hashes: next_inner.hashes
+                        depth: next_inner.depth
+                        embed: cur.embed
+                    })
+                }
+                return (out, cur)
+            }
+        }
+
+        if i >= n { break }
+
+        // Multi-line comment continuation: <!-- ... -->
+        if cur.kind is .HtmlComment {
+            if find_lit_from(line, i, "-->") is .Some(end_pos) {
+                push_tok(mut out, n, i, end_pos + 3u64, .Comment)
+                i = end_pos + 3u64
+                cur = moss.LexState.initial()
+                continue
+            }
+            push_tok(mut out, n, i, n, .Comment)
+            return (out, moss.LexState { kind: .HtmlComment })
+        }
+
+        // Multi-line CDATA continuation: <![CDATA[ ... ]]>
+        if cur.kind is .CData {
+            if find_lit_from(line, i, "]]>") is .Some(end_pos) {
+                push_tok(mut out, n, i, end_pos, .String)
+                push_tok(mut out, n, end_pos, end_pos + 3u64, .Attribute)
+                i = end_pos + 3u64
+                cur = moss.LexState.initial()
+                continue
+            }
+            push_tok(mut out, n, i, n, .String)
+            return (out, moss.LexState { kind: .CData })
+        }
+
+        // Multi-line tag or processing instruction continuation
+        if cur.kind is .HtmlTag {
+            let (next_i, closed, next_embed, next_quote) = scan_markup_tag_body(
+                line, i, false, cur.embed, cur.quote, mut out
+            )
+            i = next_i
+            if !closed {
+                return (out, moss.LexState { kind: .HtmlTag, embed: next_embed, quote: next_quote })
+            }
+            cur = moss.LexState { kind: .None, embed: next_embed }
+            continue
+        }
+
+        if cur.kind is .ProcessingInstr {
+            let (next_i, closed, _next_embed, next_quote) = scan_markup_tag_body(
+                line, i, true, .None, cur.quote, mut out
+            )
+            i = next_i
+            if !closed {
+                return (out, moss.LexState { kind: .ProcessingInstr, quote: next_quote })
+            }
+            cur = moss.LexState.initial()
+            continue
+        }
+
+        let b = line.byte(i)
+        if b == 60u8 {
+            // Comment <!-- ... -->
+            if match_at(line, i, "<!--") {
+                if find_lit_from(line, i + 4u64, "-->") is .Some(end_pos) {
+                    push_tok(mut out, n, i, end_pos + 3u64, .Comment)
+                    i = end_pos + 3u64
+                    continue
+                }
+                push_tok(mut out, n, i, n, .Comment)
+                return (out, moss.LexState { kind: .HtmlComment })
+            }
+
+            // CDATA <![CDATA[ ... ]]>
+            if match_at(line, i, "<![CDATA[") {
+                push_tok(mut out, n, i, i + 9u64, .Attribute)
+                if find_lit_from(line, i + 9u64, "]]>") is .Some(end_pos) {
+                    push_tok(mut out, n, i + 9u64, end_pos, .String)
+                    push_tok(mut out, n, end_pos, end_pos + 3u64, .Attribute)
+                    i = end_pos + 3u64
+                    continue
+                }
+                push_tok(mut out, n, i + 9u64, n, .String)
+                return (out, moss.LexState { kind: .CData })
+            }
+
+            // Processing instruction <?xml ... ?>
+            if i + 1u64 < n && line.byte(i + 1u64) == 63u8 {
+                push_tok(mut out, n, i, i + 2u64, .Punctuation)
+                let j = i + 2u64
+                if j < n && is_ident_start(line.byte(j)) {
+                    let k = j + 1u64
+                    while k < n && is_tag_name_cont(line.byte(k)) { k += 1u64 }
+                    push_tok(mut out, n, j, k, .Macro)
+                    j = k
+                }
+                let (next_i, closed, _e, next_quote) = scan_markup_tag_body(
+                    line, j, true, .None, 0u8, mut out
+                )
+                i = next_i
+                if !closed {
+                    return (out, moss.LexState { kind: .ProcessingInstr, quote: next_quote })
+                }
+                continue
+            }
+
+            // Declaration <!DOCTYPE ...>, <!ENTITY ...>
+            if i + 1u64 < n && line.byte(i + 1u64) == 33u8 {
+                let j = i + 2u64
+                while j < n && is_ident_cont(line.byte(j)) { j += 1u64 }
+                push_tok(mut out, n, i, j, .Attribute)
+                let (next_i, closed, _e, next_quote) = scan_markup_tag_body(
+                    line, j, false, .None, 0u8, mut out
+                )
+                i = next_i
+                if !closed {
+                    return (out, moss.LexState { kind: .HtmlTag, embed: .None, quote: next_quote })
+                }
+                continue
+            }
+
+            // Closing tag </tag>
+            if i + 2u64 < n && line.byte(i + 1u64) == 47u8 && is_ident_start(line.byte(i + 2u64)) {
+                push_tok(mut out, n, i, i + 2u64, .Punctuation)
+                let j = i + 3u64
+                while j < n && is_tag_name_cont(line.byte(j)) { j += 1u64 }
+                push_tok(mut out, n, i + 2u64, j, .Keyword)
+                let (next_i, closed, _e, next_quote) = scan_markup_tag_body(
+                    line, j, false, .None, 0u8, mut out
+                )
+                i = next_i
+                if !closed {
+                    return (out, moss.LexState { kind: .HtmlTag, embed: .None, quote: next_quote })
+                }
+                continue
+            }
+
+            // Opening tag <tag ...>
+            if i + 1u64 < n && is_ident_start(line.byte(i + 1u64)) {
+                push_tok(mut out, n, i, i + 1u64, .Punctuation)
+                let j = i + 2u64
+                while j < n && is_tag_name_cont(line.byte(j)) { j += 1u64 }
+                let tag_lower = std.text.ascii_lower_str(line[i + 1u64..j].clone())
+                push_tok(mut out, n, i + 1u64, j, .Keyword)
+                let pending_embed: moss.EmbedLang = if !is_xml && tag_lower == "script" {
+                    .Script
+                } else if !is_xml && tag_lower == "style" {
+                    .Style
+                } else {
+                    .None
+                }
+                let (next_i, closed, next_embed, next_quote) = scan_markup_tag_body(
+                    line, j, false, pending_embed, 0u8, mut out
+                )
+                i = next_i
+                if !closed {
+                    return (out, moss.LexState { kind: .HtmlTag, embed: next_embed, quote: next_quote })
+                }
+                cur = moss.LexState { kind: .None, embed: next_embed }
+                continue
+            }
+        }
+
+        // Entity reference: &amp;, &#123;, &#x1F;
+        if b == 38u8 && i + 1u64 < n {
+            let j = i + 1u64
+            if line.byte(j) == 35u8 {
+                j += 1u64
+                if j < n && (line.byte(j) == 120u8 || line.byte(j) == 88u8) { j += 1u64 }
+                while j < n && is_hex_digit(line.byte(j)) { j += 1u64 }
+                if j < n && line.byte(j) == 59u8 && j > i + 2u64 {
+                    push_tok(mut out, n, i, j + 1u64, .Constant)
+                    i = j + 1u64
+                    continue
+                }
+            } else if is_ident_start(line.byte(j)) {
+                while j < n && is_ident_cont(line.byte(j)) { j += 1u64 }
+                if j < n && line.byte(j) == 59u8 {
+                    push_tok(mut out, n, i, j + 1u64, .Constant)
+                    i = j + 1u64
+                    continue
+                }
+            }
+        }
+
+        // Plain text chunk until next `<` or `&`
+        let j = i + 1u64
+        while j < n && line.byte(j) != 60u8 && line.byte(j) != 38u8 {
+            j += 1u64
+        }
+        push_tok(mut out, n, i, j, .Plain)
+        i = j
+    }
+
+    (out, cur)
+}
+
+// ============================================================================
+// CSS & SCSS Lexer
+// ============================================================================
+
+fn is_css_at_control_keyword(w: str) -> bool {
+    match w {
+        "mixin" | "include" | "use" | "forward" | "extend"
+        | "if" | "else" | "each" | "for" | "while"
+        | "function" | "return" | "debug" | "warn" | "error"
+        | "at-root" | "content" => true
+        _ => false
+    }
+}
+
+fn is_css_pseudo_name(w: str) -> bool {
+    match w {
+        "hover" | "focus" | "focus-visible" | "focus-within" | "active" | "visited" | "link"
+        | "root" | "before" | "after" | "first-child" | "last-child" | "nth-child"
+        | "nth-of-type" | "first-of-type" | "last-of-type" | "only-child" | "empty"
+        | "not" | "is" | "where" | "has" | "checked" | "disabled" | "enabled"
+        | "required" | "optional" | "valid" | "invalid" | "placeholder" | "selection"
+        | "target" | "default" | "indeterminate" | "read-only" | "read-write"
+        | "lang" | "dir" | "backdrop" | "marker" | "part" | "host" => true
+        _ => false
+    }
+}
+
+fn scan_css_string(line: str, start: u64, quote: u8) -> (u64, bool) {
+    let n = line.len()
+    let i = start
+    while i < n {
+        let b = line.byte(i)
+        if b == 92u8 {
+            if i + 1u64 < n { i += 2u64 } else { i += 1u64 }
+            continue
+        }
+        if b == quote {
+            return (i + 1u64, true)
+        }
+        i += 1u64
+    }
+    (n, false)
+}
+
+fn scan_css_number(line: str, start: u64) -> u64 {
+    let n = line.len()
+    let i = start
+    if i < n && line.byte(i) == 46u8 {
+        i += 1u64
+    }
+    while i < n && is_ascii_digit(line.byte(i)) { i += 1u64 }
+    if i + 1u64 < n && line.byte(i) == 46u8 && is_ascii_digit(line.byte(i + 1u64)) {
+        i += 1u64
+        while i < n && is_ascii_digit(line.byte(i)) { i += 1u64 }
+    }
+    // Optional unit (px, rem, em, %, vh, vw, s, ms, deg, fr, etc.)
+    if i < n && line.byte(i) == 37u8 {
+        return i + 1u64
+    }
+    if i < n && is_ascii_alpha(line.byte(i)) {
+        let j = i + 1u64
+        while j < n && is_ascii_alpha(line.byte(j)) { j += 1u64 }
+        return j
+    }
+    i
+}
+
+fn lex_style_line(line: str, state: moss.LexState, is_scss: bool) -> (Vec<moss.SyntaxToken>, moss.LexState) {
+    let n = line.len()
+    let out: Vec<moss.SyntaxToken> = []
+    let i = 0u64
+    let after_colon = false
+
+    if state.kind is .BlockComment {
+        let (end_pos, _d, closed) = scan_block_comment_end(line, 0u64, false, 1u64)
+        push_tok(mut out, n, 0u64, end_pos, .Comment)
+        if !closed { return (out, moss.LexState { kind: .BlockComment, depth: 1u64 }) }
+        i = end_pos
+    } else if state.kind is .SingleQuoteString {
+        let (end_pos, closed) = scan_css_string(line, 0u64, 39u8)
+        push_tok(mut out, n, 0u64, end_pos, .String)
+        if !closed { return (out, moss.LexState { kind: .SingleQuoteString }) }
+        i = end_pos
+    } else if state.kind is .DoubleQuoteString {
+        let (end_pos, closed) = scan_css_string(line, 0u64, 34u8)
+        push_tok(mut out, n, 0u64, end_pos, .String)
+        if !closed { return (out, moss.LexState { kind: .DoubleQuoteString }) }
+        i = end_pos
+    }
+
+    while i < n {
+        let b = line.byte(i)
+        if is_ws(b) { i = skip_ws(line, i); continue }
+
+        // Comments
+        if b == 47u8 && i + 1u64 < n {
+            if is_scss && line.byte(i + 1u64) == 47u8 {
+                let kind = if i + 2u64 < n && line.byte(i + 2u64) == 47u8 {
+                    moss.TokenKind.DocComment
+                } else {
+                    moss.TokenKind.Comment
+                }
+                push_tok(mut out, n, i, n, kind)
+                return (out, moss.LexState.initial())
+            }
+            if line.byte(i + 1u64) == 42u8 {
+                let (end_pos, _d, closed) = scan_block_comment_end(line, i + 2u64, false, 1u64)
+                push_tok(mut out, n, i, end_pos, .Comment)
+                if !closed {
+                    return (out, moss.LexState { kind: .BlockComment, depth: 1u64 })
+                }
+                i = end_pos
+                continue
+            }
+        }
+
+        // Strings
+        if b == 34u8 || b == 39u8 {
+            let (end_pos, closed) = scan_css_string(line, i + 1u64, b)
+            push_tok(mut out, n, i, end_pos, .String)
+            if !closed {
+                let st_kind = if b == 39u8 { moss.MultiState.SingleQuoteString } else { moss.MultiState.DoubleQuoteString }
+                return (out, moss.LexState { kind: st_kind })
+            }
+            i = end_pos
+            continue
+        }
+
+        // At-rules: @media, @import, @layer, and SCSS @mixin, @include, @use, @if, ...
+        if b == 64u8 && i + 1u64 < n && is_ident_start(line.byte(i + 1u64)) {
+            let j = i + 2u64
+            while j < n && (is_ident_cont(line.byte(j)) || line.byte(j) == 45u8) { j += 1u64 }
+            let name = std.text.ascii_lower_str(line[i + 1u64..j].clone())
+            let kind = if is_scss && is_css_at_control_keyword(name) {
+                moss.TokenKind.Keyword
+            } else {
+                moss.TokenKind.Attribute
+            }
+            push_tok(mut out, n, i, j, kind)
+            i = j
+            continue
+        }
+
+        // SCSS $variable
+        if is_scss && b == 36u8 && i + 1u64 < n && is_ident_start(line.byte(i + 1u64)) {
+            let j = i + 2u64
+            while j < n && (is_ident_cont(line.byte(j)) || line.byte(j) == 45u8) { j += 1u64 }
+            push_tok(mut out, n, i, j, .Variable)
+            i = j
+            continue
+        }
+
+        // !important / !default / !global / !optional
+        if b == 33u8 && i + 1u64 < n && is_ascii_alpha(line.byte(i + 1u64)) {
+            let j = i + 2u64
+            while j < n && is_ident_cont(line.byte(j)) { j += 1u64 }
+            let w = std.text.ascii_lower_str(line[i + 1u64..j].clone())
+            if w == "important" || (is_scss && (w == "default" || w == "global" || w == "optional")) {
+                push_tok(mut out, n, i, j, .Keyword)
+                i = j
+                continue
+            }
+        }
+
+        // Hex color (in value) vs #id selector
+        if b == 35u8 && i + 1u64 < n {
+            if is_scss && line.byte(i + 1u64) == 123u8 {
+                let j = i + 2u64
+                while j < n && line.byte(j) != 125u8 { j += 1u64 }
+                if j < n { j += 1u64 }
+                push_tok(mut out, n, i, j, .StringInterp)
+                i = j
+                continue
+            }
+            if is_ident_start(line.byte(i + 1u64)) || is_ascii_digit(line.byte(i + 1u64)) {
+                let j = i + 1u64
+                let all_hex = true
+                while j < n && (is_ident_cont(line.byte(j)) || line.byte(j) == 45u8) {
+                    if !is_hex_digit(line.byte(j)) { all_hex = false }
+                    j += 1u64
+                }
+                let hlen = j - (i + 1u64)
+                let is_hex_color = after_colon && all_hex && (hlen == 3u64 || hlen == 4u64 || hlen == 6u64 || hlen == 8u64)
+                let kind = if is_hex_color { moss.TokenKind.Constant } else { moss.TokenKind.Type }
+                push_tok(mut out, n, i, j, kind)
+                i = j
+                continue
+            }
+        }
+
+        // Numbers with units (including leading `.5`)
+        if is_ascii_digit(b) || (b == 46u8 && i + 1u64 < n && is_ascii_digit(line.byte(i + 1u64))) {
+            let e = scan_css_number(line, i)
+            push_tok(mut out, n, i, e, .Number)
+            i = e
+            continue
+        }
+
+        // Class selector `.foo`
+        if b == 46u8 && i + 1u64 < n && (is_ident_start(line.byte(i + 1u64)) || line.byte(i + 1u64) == 45u8) {
+            let j = i + 2u64
+            while j < n && (is_ident_cont(line.byte(j)) || line.byte(j) == 45u8) { j += 1u64 }
+            push_tok(mut out, n, i, j, .Type)
+            i = j
+            continue
+        }
+
+        // Pseudo-element / pseudo-class (`::before`, `:hover`)
+        if b == 58u8 && i + 1u64 < n && (line.byte(i + 1u64) == 58u8 || (!after_colon && is_ascii_alpha(line.byte(i + 1u64)))) {
+            let col_end = if line.byte(i + 1u64) == 58u8 { i + 2u64 } else { i + 1u64 }
+            let j = col_end
+            while j < n && (is_ident_cont(line.byte(j)) || line.byte(j) == 45u8) { j += 1u64 }
+            let pname = std.text.ascii_lower_str(line[col_end..j].clone())
+            if col_end == i + 2u64 || is_css_pseudo_name(pname) {
+                push_tok(mut out, n, i, j, .Variant)
+                i = j
+                continue
+            }
+        }
+
+        // SCSS nested parent selector `&`
+        if is_scss && b == 38u8 {
+            push_tok(mut out, n, i, i + 1u64, .Operator)
+            i += 1u64
+            continue
+        }
+
+        // Delimiters that reset/set declaration-value state
+        if b == 59u8 || b == 123u8 || b == 125u8 {
+            after_colon = false
+            push_tok(mut out, n, i, i + 1u64, .Punctuation)
+            i += 1u64
+            continue
+        }
+        if b == 58u8 {
+            after_colon = true
+            push_tok(mut out, n, i, i + 1u64, .Punctuation)
+            i += 1u64
+            continue
+        }
+
+        // Identifiers, custom properties `--foo`, property names `color:`, functions `rgb(`
+        if is_ident_start(b) || (b == 45u8 && i + 1u64 < n && (is_ident_start(line.byte(i + 1u64)) || line.byte(i + 1u64) == 45u8)) {
+            let j = i + 1u64
+            while j < n && (is_ident_cont(line.byte(j)) || line.byte(j) == 45u8) { j += 1u64 }
+            let after_ws = skip_ws(line, j)
+            let w = line[i..j]
+            let kind: moss.TokenKind = if after_ws < n && line.byte(after_ws) == 40u8 {
+                .Function
+            } else if !after_colon && after_ws < n && line.byte(after_ws) == 58u8 {
+                let p_after = skip_ws(line, after_ws + 1u64)
+                let is_pseudo = false
+                if p_after == after_ws + 1u64 && p_after < n {
+                    if line.byte(p_after) == 58u8 {
+                        is_pseudo = true
+                    } else if is_ascii_alpha(line.byte(p_after)) {
+                        let k = p_after + 1u64
+                        while k < n && (is_ident_cont(line.byte(k)) || line.byte(k) == 45u8) { k += 1u64 }
+                        if is_css_pseudo_name(std.text.ascii_lower_str(line[p_after..k].clone())) {
+                            is_pseudo = true
+                        }
+                    }
+                }
+                if is_pseudo { .Keyword } else { .Field }
+            } else if w.starts_with("--") {
+                .Variable
+            } else if is_scss && (w == "true" || w == "false") {
+                .Bool
+            } else if is_scss && w == "null" {
+                .Constant
+            } else if !after_colon {
+                .Keyword
+            } else {
+                .Constant
+            }
+            push_tok(mut out, n, i, j, kind)
+            i = j
+            continue
+        }
+
+        if is_op_char(b) {
+            let e = scan_op(line, i)
+            push_tok(mut out, n, i, e, .Operator)
+            i = e
+            continue
+        }
+        if is_punct_char(b) {
+            push_tok(mut out, n, i, i + 1u64, .Punctuation)
+            i += 1u64
+            continue
+        }
+
+        let j = i + 1u64
+        while j < n && (line.byte(j) & 0xC0u8) == 0x80u8 { j += 1u64 }
+        push_tok(mut out, n, i, j, .Plain)
+        i = j
+    }
+    (out, moss.LexState.initial())
+}
+
+// ============================================================================
+// SQL Lexer (with nested block comments, '...' strings, PostgreSQL $tag$...$tag$)
+// ============================================================================
+
+fn scan_sql_single_quote(line: str, start: u64) -> (u64, bool) {
+    let n = line.len()
+    let i = start
+    while i < n {
+        if line.byte(i) == 39u8 {
+            if i + 1u64 < n && line.byte(i + 1u64) == 39u8 {
+                i += 2u64
+                continue
+            }
+            return (i + 1u64, true)
+        }
+        i += 1u64
+    }
+    (n, false)
+}
+
+fn scan_sql_dollar_tag(line: str, start: u64) -> Option<u64> {
+    let n = line.len()
+    if start + 1u64 >= n || line.byte(start) != 36u8 { return .None }
+    if line.byte(start + 1u64) == 36u8 {
+        return .Some(start + 2u64)
+    }
+    if !is_ident_start(line.byte(start + 1u64)) { return .None }
+    let j = start + 2u64
+    while j < n && is_ident_cont(line.byte(j)) { j += 1u64 }
+    if j < n && line.byte(j) == 36u8 {
+        return .Some(j + 1u64)
+    }
+    .None
+}
+
+fn find_sql_dollar_close(line: str, start: u64, tag_hash: u64, tag_len: u64) -> Option<u64> {
+    let n = line.len()
+    if tag_len < 2u64 { return .None }
+    let i = start
+    while i + tag_len <= n {
+        if line.byte(i) == 36u8 && line.byte(i + tag_len - 1u64) == 36u8 {
+            if fnv1a_slice(line, i, i + tag_len) == tag_hash {
+                return .Some(i + tag_len)
+            }
+        }
+        i += 1u64
+    }
+    .None
+}
+
+fn sql_word_kind(word_lower: str) -> moss.TokenKind {
+    match word_lower {
+        "true" | "false" => .Bool
+        "null" => .Constant
+
+        "case" | "when" | "then" | "else" | "end" | "if" | "elsif"
+        | "loop" | "while" | "for" | "return" | "begin" | "commit"
+        | "rollback" | "raise" | "exception" => .KeywordControl
+
+        "select" | "from" | "where" | "join" | "inner" | "left" | "right"
+        | "full" | "outer" | "cross" | "natural" | "on" | "using" | "and"
+        | "or" | "not" | "in" | "is" | "like" | "ilike" | "between" | "exists"
+        | "as" | "distinct" | "all" | "union" | "intersect" | "except"
+        | "order" | "by" | "asc" | "desc" | "nulls" | "first" | "last"
+        | "group" | "having" | "limit" | "offset" | "fetch" | "insert" | "into"
+        | "values" | "update" | "set" | "delete" | "merge" | "create" | "alter"
+        | "drop" | "truncate" | "table" | "view" | "index" | "unique"
+        | "primary" | "foreign" | "key" | "references" | "constraint" | "check"
+        | "default" | "auto_increment" | "autoincrement" | "generated" | "always"
+        | "identity" | "with" | "recursive" | "returning" | "conflict" | "do"
+        | "nothing" | "cascade" | "restrict" | "grant" | "revoke" | "schema"
+        | "database" | "extension" | "type" | "enum" | "function" | "procedure"
+        | "trigger" | "explain" | "analyze" | "vacuum" | "pragma" | "declare"
+        | "language" | "over" | "partition" | "window" | "filter" | "cast"
+        | "collate" | "only" | "temp" | "temporary" | "replace" | "materialized"
+        | "concurrently" | "add" | "column" | "rename" | "to" | "stored"
+        | "virtual" | "lateral" | "within" | "rows" | "range" | "unbounded"
+        | "preceding" | "following" | "current" | "row" | "savepoint" => .Keyword
+
+        "int" | "integer" | "bigint" | "smallint" | "tinyint" | "int2" | "int4"
+        | "int8" | "numeric" | "decimal" | "real" | "double" | "precision"
+        | "float" | "float4" | "float8" | "bool" | "boolean" | "char" | "varchar"
+        | "text" | "bytea" | "blob" | "clob" | "uuid" | "json" | "jsonb" | "xml"
+        | "date" | "time" | "timestamp" | "timestamptz" | "interval" | "inet"
+        | "cidr" | "macaddr" | "array" | "tsvector" | "tsquery" | "void"
+        | "record" | "serial" | "bigserial" | "smallserial" | "serial4" | "serial8" => .Type
+
+        _ => .Variable
+    }
+}
+
+fn lex_sql_line(line: str, state: moss.LexState) -> (Vec<moss.SyntaxToken>, moss.LexState) {
+    let n = line.len()
+    let out: Vec<moss.SyntaxToken> = []
+    let i = 0u64
+
+    if state.kind is .BlockComment {
+        let init_d = if state.depth == 0u64 { 1u64 } else { state.depth }
+        let (end_pos, depth, closed) = scan_block_comment_end(line, 0u64, true, init_d)
+        push_tok(mut out, n, 0u64, end_pos, .Comment)
+        if !closed {
+            return (out, moss.LexState { kind: .BlockComment, depth })
+        }
+        i = end_pos
+    } else if state.kind is .SingleQuoteString {
+        let (end_pos, closed) = scan_sql_single_quote(line, 0u64)
+        push_tok(mut out, n, 0u64, end_pos, .String)
+        if !closed {
+            return (out, moss.LexState { kind: .SingleQuoteString })
+        }
+        i = end_pos
+    } else if state.kind is .DollarQuote {
+        if find_sql_dollar_close(line, 0u64, state.tag_hash, state.tag_len) is .Some(end_pos) {
+            push_tok(mut out, n, 0u64, end_pos, .String)
+            i = end_pos
+        } else {
+            push_tok(mut out, n, 0u64, n, .String)
+            return (out, state)
+        }
+    }
+
+    while i < n {
+        let b = line.byte(i)
+        if is_ws(b) { i = skip_ws(line, i); continue }
+
+        // Line comment: -- ...
+        if b == 45u8 && i + 1u64 < n && line.byte(i + 1u64) == 45u8 {
+            push_tok(mut out, n, i, n, .Comment)
+            return (out, moss.LexState.initial())
+        }
+
+        // Nested block comment: /* ... */
+        if b == 47u8 && i + 1u64 < n && line.byte(i + 1u64) == 42u8 {
+            let (end_pos, depth, closed) = scan_block_comment_end(line, i + 2u64, true, 1u64)
+            push_tok(mut out, n, i, end_pos, .Comment)
+            if !closed {
+                return (out, moss.LexState { kind: .BlockComment, depth })
+            }
+            i = end_pos
+            continue
+        }
+
+        // Single-quoted string with '' escape
+        if b == 39u8 {
+            let (end_pos, closed) = scan_sql_single_quote(line, i + 1u64)
+            push_tok(mut out, n, i, end_pos, .String)
+            if !closed {
+                return (out, moss.LexState { kind: .SingleQuoteString })
+            }
+            i = end_pos
+            continue
+        }
+
+        // Double-quoted or backtick-quoted identifiers
+        if b == 34u8 || b == 96u8 {
+            let j = i + 1u64
+            while j < n {
+                if line.byte(j) == b {
+                    if j + 1u64 < n && line.byte(j + 1u64) == b {
+                        j += 2u64
+                        continue
+                    }
+                    j += 1u64
+                    break
+                }
+                j += 1u64
+            }
+            push_tok(mut out, n, i, j, .Field)
+            i = j
+            continue
+        }
+
+        // PostgreSQL dollar-quoted strings $$...$$ / $tag$...$tag$ or $1 param
+        if b == 36u8 {
+            if scan_sql_dollar_tag(line, i) is .Some(tag_end) {
+                let tag_len = tag_end - i
+                let tag_hash = fnv1a_slice(line, i, tag_end)
+                if find_sql_dollar_close(line, tag_end, tag_hash, tag_len) is .Some(close_end) {
+                    push_tok(mut out, n, i, close_end, .String)
+                    i = close_end
+                    continue
+                }
+                push_tok(mut out, n, i, n, .String)
+                return (out, moss.LexState { kind: .DollarQuote, tag_hash, tag_len })
+            }
+            if i + 1u64 < n && is_ascii_digit(line.byte(i + 1u64)) {
+                let j = i + 2u64
+                while j < n && is_ascii_digit(line.byte(j)) { j += 1u64 }
+                push_tok(mut out, n, i, j, .Parameter)
+                i = j
+                continue
+            }
+        }
+
+        // Numbers
+        if is_ascii_digit(b) {
+            let e = scan_number(line, i, true, false)
+            push_tok(mut out, n, i, e, .Number)
+            i = e
+            continue
+        }
+
+        // Identifiers / keywords / types / functions
+        if is_ident_start(b) {
+            let j = i + 1u64
+            while j < n && is_ident_cont(line.byte(j)) { j += 1u64 }
+            let lower = std.text.ascii_lower_str(line[i..j].clone())
+            let kind = sql_word_kind(lower)
+            if kind is .Variable {
+                let after_ws = skip_ws(line, j)
+                if after_ws < n && line.byte(after_ws) == 40u8 {
+                    kind = .Function
+                }
+            }
+            push_tok(mut out, n, i, j, kind)
+            i = j
+            continue
+        }
+
+        // SQL operators (::, ->>, ->, #>>, #>, <>, @>, <@, ?|, ?&, etc.)
+        if match_at(line, i, "->>") || match_at(line, i, "#>>") || match_at(line, i, "!~*") {
+            push_tok(mut out, n, i, i + 3u64, .Operator)
+            i += 3u64
+            continue
+        }
+        if match_at(line, i, "::") || match_at(line, i, "<>") || match_at(line, i, "#>")
+            || match_at(line, i, "@>") || match_at(line, i, "<@") || match_at(line, i, "?|")
+            || match_at(line, i, "?&") || match_at(line, i, "~*") || match_at(line, i, "!~") {
+            push_tok(mut out, n, i, i + 2u64, .Operator)
+            i += 2u64
+            continue
+        }
+        if is_op_char(b) {
+            let e = scan_op(line, i)
+            push_tok(mut out, n, i, e, .Operator)
+            i = e
+            continue
+        }
+        if is_punct_char(b) {
+            push_tok(mut out, n, i, i + 1u64, .Punctuation)
+            i += 1u64
+            continue
+        }
+
+        let j = i + 1u64
+        while j < n && (line.byte(j) & 0xC0u8) == 0x80u8 { j += 1u64 }
+        push_tok(mut out, n, i, j, .Plain)
+        i = j
+    }
+    (out, moss.LexState.initial())
+}
+
+// ============================================================================
+// PHP Lexer (HTML outside <?php ... ?>, PHP inside, heredoc/nowdoc, WP helpers)
+// ============================================================================
+
+fn is_wp_helper(w: str) -> bool {
+    match w {
+        "add_action" | "add_filter" | "remove_action" | "remove_filter"
+        | "do_action" | "do_action_ref_array" | "apply_filters" | "apply_filters_ref_array"
+        | "has_action" | "has_filter" | "get_option" | "update_option"
+        | "delete_option" | "add_option" | "get_theme_mod" | "get_post" | "get_posts"
+        | "get_post_meta" | "update_post_meta" | "delete_post_meta" | "get_term"
+        | "get_terms" | "get_user_by" | "get_current_user_id" | "is_user_logged_in"
+        | "current_user_can" | "wp_enqueue_script" | "wp_enqueue_style"
+        | "wp_register_script" | "wp_register_style" | "wp_localize_script"
+        | "wp_add_inline_script" | "wp_head" | "wp_footer" | "wp_body_open"
+        | "wp_die" | "wp_redirect" | "wp_safe_redirect" | "wp_send_json"
+        | "wp_send_json_success" | "wp_send_json_error" | "wp_verify_nonce"
+        | "wp_create_nonce" | "wp_nonce_field" | "wp_insert_post" | "wp_update_post"
+        | "wp_delete_post" | "wp_remote_get" | "wp_remote_post" | "wp_remote_retrieve_body"
+        | "is_wp_error" | "register_post_type" | "register_taxonomy"
+        | "register_rest_route" | "register_block_type"
+        | "esc_html" | "esc_html__" | "esc_html_e" | "esc_attr" | "esc_attr__"
+        | "esc_attr_e" | "esc_url" | "esc_url_raw" | "esc_js" | "esc_textarea"
+        | "wp_kses" | "wp_kses_post" | "sanitize_text_field" | "sanitize_email"
+        | "sanitize_title" | "sanitize_key" | "absint" | "home_url" | "site_url"
+        | "admin_url" | "get_template_directory" | "get_template_directory_uri"
+        | "get_stylesheet_directory_uri" | "plugin_dir_path" | "plugin_dir_url"
+        | "load_plugin_textdomain" | "get_header" | "get_footer" | "get_sidebar"
+        | "get_template_part" | "the_title" | "the_content" | "the_permalink"
+        | "the_excerpt" | "have_posts" | "the_post" | "wp_reset_postdata"
+        | "is_admin" | "is_front_page" | "is_home" | "is_single" | "is_page"
+        | "is_archive" | "checked" | "selected" | "disabled" => true
+        _ => false
+    }
+}
+
+fn php_word_kind(word: str) -> moss.TokenKind {
+    let lower = std.text.ascii_lower_str(word)
+    match lower {
+        "true" | "false" => .Bool
+        "null" | "self" | "parent" => .Constant
+
+        "if" | "elseif" | "else" | "endif" | "switch" | "case" | "default"
+        | "endswitch" | "match" | "for" | "foreach" | "endfor" | "endforeach"
+        | "while" | "endwhile" | "do" | "break" | "continue" | "return"
+        | "yield" | "from" | "try" | "catch" | "finally" | "throw" | "goto" => .KeywordControl
+
+        "function" | "fn" | "class" | "trait" | "interface" | "enum" | "namespace"
+        | "use" | "public" | "private" | "protected" | "readonly" | "static"
+        | "final" | "abstract" | "const" | "var" | "global" | "extends"
+        | "implements" | "insteadof" | "new" | "clone" | "instanceof" | "echo"
+        | "print" | "include" | "include_once" | "require" | "require_once"
+        | "declare" | "as" | "isset" | "empty" | "unset" | "eval" | "list"
+        | "exit" | "die" | "and" | "or" | "xor" => .Keyword
+
+        "int" | "integer" | "float" | "double" | "string" | "bool" | "boolean"
+        | "array" | "object" | "mixed" | "void" | "never" | "callable"
+        | "iterable" => .Type
+
+        _ => {
+            if is_wp_helper(lower) {
+                .Macro
+            } else if word.len() > 0u64 && is_ascii_upper(word.byte(0u64)) {
+                .Type
+            } else {
+                .Variable
+            }
+        }
+    }
+}
+
+fn scan_php_interp_string(
+    line: str,
+    start: u64,
+    close_on_quote: bool,
+    interpolate: bool,
+    mut out: Vec<moss.SyntaxToken>,
+) -> (u64, bool) {
+    let n = line.len()
+    let i = start
+    let seg_start = start
+
+    while i < n {
+        let b = line.byte(i)
+        if b == 92u8 {
+            if i + 1u64 < n {
+                if interpolate {
+                    push_tok(mut out, n, seg_start, i, .String)
+                    push_tok(mut out, n, i, i + 2u64, .StringInterp)
+                    i += 2u64
+                    seg_start = i
+                } else {
+                    i += 2u64
+                }
+                continue
+            }
+            i += 1u64
+            continue
+        }
+        if close_on_quote && b == 34u8 {
+            push_tok(mut out, n, seg_start, i + 1u64, .String)
+            return (i + 1u64, true)
+        }
+        if interpolate && b == 123u8 && i + 1u64 < n && line.byte(i + 1u64) == 36u8 {
+            push_tok(mut out, n, seg_start, i, .String)
+            let j = i + 2u64
+            while j < n && line.byte(j) != 125u8 { j += 1u64 }
+            if j < n { j += 1u64 }
+            push_tok(mut out, n, i, j, .StringInterp)
+            i = j
+            seg_start = i
+            continue
+        }
+        if interpolate && b == 36u8 && i + 1u64 < n && is_ident_start(line.byte(i + 1u64)) {
+            push_tok(mut out, n, seg_start, i, .String)
+            let j = i + 2u64
+            while j < n && is_ident_cont(line.byte(j)) { j += 1u64 }
+            push_tok(mut out, n, i, j, .StringInterp)
+            i = j
+            seg_start = i
+            continue
+        }
+        i += 1u64
+    }
+    push_tok(mut out, n, seg_start, n, .String)
+    (n, false)
+}
+
+fn scan_php_single_quote(line: str, start: u64) -> (u64, bool) {
+    let n = line.len()
+    let i = start
+    while i < n {
+        let b = line.byte(i)
+        if b == 92u8 && i + 1u64 < n {
+            i += 2u64
+            continue
+        }
+        if b == 39u8 {
+            return (i + 1u64, true)
+        }
+        i += 1u64
+    }
+    (n, false)
+}
+
+fn scan_php_heredoc_open(line: str, start: u64) -> Option<(u64, u64, u64, bool)> {
+    // Returns (end_pos_of_header, tag_hash, tag_len, is_nowdoc)
+    let n = line.len()
+    if !match_at(line, start, "<<<") { return .None }
+    let i = skip_ws(line, start + 3u64)
+    if i >= n { return .None }
+    let quote: u8 = 0u8
+    if line.byte(i) == 39u8 || line.byte(i) == 34u8 {
+        quote = line.byte(i)
+        i += 1u64
+    }
+    if i >= n || !is_ident_start(line.byte(i)) { return .None }
+    let tag_start = i
+    let j = i + 1u64
+    while j < n && is_ident_cont(line.byte(j)) { j += 1u64 }
+    let tag_end = j
+    if quote != 0u8 {
+        if j >= n || line.byte(j) != quote { return .None }
+        j += 1u64
+    }
+    let after = skip_ws(line, j)
+    if after < n { return .None }
+    let tag_hash = fnv1a_slice(line, tag_start, tag_end)
+    let tag_len = tag_end - tag_start
+    .Some((j, tag_hash, tag_len, quote == 39u8))
+}
+
+fn match_php_heredoc_close(line: str, tag_hash: u64, tag_len: u64) -> Option<u64> {
+    let n = line.len()
+    let i = skip_ws(line, 0u64)
+    if i + tag_len > n { return .None }
+    if i + tag_len < n && is_ident_cont(line.byte(i + tag_len)) { return .None }
+    if fnv1a_slice(line, i, i + tag_len) != tag_hash { return .None }
+    .Some(i + tag_len)
+}
+
+fn lex_php_line(line: str, state: moss.LexState) -> (Vec<moss.SyntaxToken>, moss.LexState) {
+    let n = line.len()
+    let out: Vec<moss.SyntaxToken> = []
+    let i = 0u64
+    let cur = state
+
+    while i < n {
+        // HTML mode (outside <?php ... ?>)
+        if !(cur.embed is .Php) {
+            if find_php_open(line, i) is .Some(open_pos) {
+                if open_pos > i {
+                    let html_sub = line[i..open_pos].clone()
+                    let html_state = moss.LexState {
+                        kind: cur.kind
+                        hashes: cur.hashes
+                        depth: cur.depth
+                        embed: cur.embed
+                        quote: cur.quote
+                    }
+                    let (sub_toks, _st) = lex_markup_line(html_sub, html_state, false)
+                    append_shifted(mut out, n, sub_toks, i)
+                }
+                let tag_end = if match_at_ci(line, open_pos, "<?php") {
+                    open_pos + 5u64
+                } else if match_at(line, open_pos, "<?=") {
+                    open_pos + 3u64
+                } else {
+                    open_pos + 2u64
+                }
+                push_tok(mut out, n, open_pos, tag_end, .Macro)
+                i = tag_end
+                cur = moss.LexState { kind: .None, embed: .Php }
+                continue
+            }
+            let html_sub = line[i..n].clone()
+            let html_state = moss.LexState {
+                kind: cur.kind
+                hashes: cur.hashes
+                depth: cur.depth
+                embed: cur.embed
+                quote: cur.quote
+            }
+            let (sub_toks, next_html) = lex_markup_line(html_sub, html_state, false)
+            append_shifted(mut out, n, sub_toks, i)
+            return (out, next_html)
+        }
+
+        // PHP mode continuations
+        if cur.kind is .BlockComment || cur.kind is .DocComment {
+            let tok_kind = if cur.kind is .DocComment { moss.TokenKind.DocComment } else { moss.TokenKind.Comment }
+            let (end_pos, _d, closed) = scan_block_comment_end(line, i, false, 1u64)
+            push_tok(mut out, n, i, end_pos, tok_kind)
+            if !closed {
+                return (out, moss.LexState { kind: cur.kind, depth: 1u64, embed: .Php })
+            }
+            i = end_pos
+            cur = moss.LexState { kind: .None, embed: .Php }
+            continue
+        }
+
+        if cur.kind is .SingleQuoteString {
+            let (end_pos, closed) = scan_php_single_quote(line, i)
+            push_tok(mut out, n, i, end_pos, .String)
+            if !closed {
+                return (out, moss.LexState { kind: .SingleQuoteString, embed: .Php })
+            }
+            i = end_pos
+            cur = moss.LexState { kind: .None, embed: .Php }
+            continue
+        }
+
+        if cur.kind is .DoubleQuoteString {
+            let (end_pos, closed) = scan_php_interp_string(line, i, true, true, mut out)
+            if !closed {
+                return (out, moss.LexState { kind: .DoubleQuoteString, embed: .Php })
+            }
+            i = end_pos
+            cur = moss.LexState { kind: .None, embed: .Php }
+            continue
+        }
+
+        if cur.kind is .Heredoc || cur.kind is .Nowdoc {
+            if i == 0u64 {
+                if match_php_heredoc_close(line, cur.tag_hash, cur.tag_len) is .Some(end_pos) {
+                    push_tok(mut out, n, 0u64, end_pos, .String)
+                    i = end_pos
+                    cur = moss.LexState { kind: .None, embed: .Php }
+                    continue
+                }
+            }
+            let interp = cur.kind is .Heredoc
+            let (_end_pos, _closed) = scan_php_interp_string(line, i, false, interp, mut out)
+            return (out, cur)
+        }
+
+        // Main PHP loop
+        let after_member_op = false
+        while i < n {
+            let b = line.byte(i)
+            if is_ws(b) { i = skip_ws(line, i); continue }
+
+            // Closing PHP tag ?>
+            if b == 63u8 && i + 1u64 < n && line.byte(i + 1u64) == 62u8 {
+                push_tok(mut out, n, i, i + 2u64, .Macro)
+                i += 2u64
+                cur = moss.LexState.initial()
+                break
+            }
+
+            // Comments: //, ///, /*, /**
+            if b == 47u8 && i + 1u64 < n {
+                if line.byte(i + 1u64) == 47u8 {
+                    let kind = if i + 2u64 < n && line.byte(i + 2u64) == 47u8 {
+                        moss.TokenKind.DocComment
+                    } else {
+                        moss.TokenKind.Comment
+                    }
+                    if find_lit_from(line, i + 2u64, "?>") is .Some(close_pos) {
+                        push_tok(mut out, n, i, close_pos, kind)
+                        i = close_pos
+                        after_member_op = false
+                        continue
+                    }
+                    push_tok(mut out, n, i, n, kind)
+                    return (out, moss.LexState { kind: .None, embed: .Php })
+                }
+                if line.byte(i + 1u64) == 42u8 {
+                    let is_doc = i + 2u64 < n && line.byte(i + 2u64) == 42u8 && !(i + 3u64 < n && line.byte(i + 3u64) == 47u8)
+                    let tok_kind = if is_doc { moss.TokenKind.DocComment } else { moss.TokenKind.Comment }
+                    let st_kind = if is_doc { moss.MultiState.DocComment } else { moss.MultiState.BlockComment }
+                    let (end_pos, _d, closed) = scan_block_comment_end(line, i + 2u64, false, 1u64)
+                    push_tok(mut out, n, i, end_pos, tok_kind)
+                    if !closed {
+                        return (out, moss.LexState { kind: st_kind, depth: 1u64, embed: .Php })
+                    }
+                    i = end_pos
+                    after_member_op = false
+                    continue
+                }
+            }
+
+            // PHP 8 attribute #[...] vs `#` line comment
+            if b == 35u8 {
+                if i + 1u64 < n && line.byte(i + 1u64) == 91u8 {
+                    let j = i + 2u64
+                    let depth = 1u64
+                    while j < n && depth > 0u64 {
+                        if line.byte(j) == 91u8 { depth += 1u64 }
+                        else if line.byte(j) == 93u8 { depth -= 1u64 }
+                        j += 1u64
+                    }
+                    push_tok(mut out, n, i, j, .Attribute)
+                    i = j
+                    after_member_op = false
+                    continue
+                }
+                if find_lit_from(line, i + 1u64, "?>") is .Some(close_pos) {
+                    push_tok(mut out, n, i, close_pos, .Comment)
+                    i = close_pos
+                    after_member_op = false
+                    continue
+                }
+                push_tok(mut out, n, i, n, .Comment)
+                return (out, moss.LexState { kind: .None, embed: .Php })
+            }
+
+            // Heredoc / Nowdoc: <<<EOT / <<<'EOT' / <<<"EOT"
+            if match_at(line, i, "<<<") {
+                if scan_php_heredoc_open(line, i) is .Some((hdr_end, tag_hash, tag_len, is_nowdoc)) {
+                    push_tok(mut out, n, i, hdr_end, .String)
+                    let st_kind = if is_nowdoc { moss.MultiState.Nowdoc } else { moss.MultiState.Heredoc }
+                    return (out, moss.LexState { kind: st_kind, embed: .Php, tag_hash, tag_len })
+                }
+            }
+
+            // Single-quoted string
+            if b == 39u8 {
+                let (end_pos, closed) = scan_php_single_quote(line, i + 1u64)
+                push_tok(mut out, n, i, end_pos, .String)
+                if !closed {
+                    return (out, moss.LexState { kind: .SingleQuoteString, embed: .Php })
+                }
+                i = end_pos
+                after_member_op = false
+                continue
+            }
+
+            // Double-quoted interpolated string
+            if b == 34u8 {
+                push_tok(mut out, n, i, i + 1u64, .String)
+                let (end_pos, closed) = scan_php_interp_string(line, i + 1u64, true, true, mut out)
+                if !closed {
+                    return (out, moss.LexState { kind: .DoubleQuoteString, embed: .Php })
+                }
+                i = end_pos
+                after_member_op = false
+                continue
+            }
+
+            // Variables: $var / $this
+            if b == 36u8 && i + 1u64 < n && is_ident_start(line.byte(i + 1u64)) {
+                let j = i + 2u64
+                while j < n && is_ident_cont(line.byte(j)) { j += 1u64 }
+                let v = line[i..j]
+                let kind = if v == "$$this" { moss.TokenKind.Constant } else { moss.TokenKind.Variable }
+                push_tok(mut out, n, i, j, kind)
+                i = j
+                after_member_op = false
+                continue
+            }
+
+            // PHP member operators: ?->, ->, ::
+            if match_at(line, i, "?->") {
+                push_tok(mut out, n, i, i + 3u64, .Operator)
+                i += 3u64
+                after_member_op = true
+                continue
+            }
+            if match_at(line, i, "->") || match_at(line, i, "::") {
+                push_tok(mut out, n, i, i + 2u64, .Operator)
+                i += 2u64
+                after_member_op = true
+                continue
+            }
+
+            // Numbers
+            if is_ascii_digit(b) {
+                let e = scan_number(line, i, true, false)
+                push_tok(mut out, n, i, e, .Number)
+                i = e
+                after_member_op = false
+                continue
+            }
+
+            // Identifiers / keywords / WP helpers / member methods & fields
+            if is_ident_start(b) {
+                let j = i + 1u64
+                while j < n && is_ident_cont(line.byte(j)) { j += 1u64 }
+                let w = line[i..j]
+                let after_ws = skip_ws(line, j)
+                let is_call = after_ws < n && line.byte(after_ws) == 40u8
+                let kind: moss.TokenKind = if after_member_op {
+                    if is_call { .Method } else { .Field }
+                } else {
+                    let kw = php_word_kind(w)
+                    if kw is .Variable && is_call { .Function } else { kw }
+                }
+                push_tok(mut out, n, i, j, kind)
+                i = j
+                after_member_op = false
+                continue
+            }
+
+            // Multi-char PHP operators
+            if match_at(line, i, "===") || match_at(line, i, "!==") || match_at(line, i, "<=>")
+                || match_at(line, i, "??=") || match_at(line, i, "...") || match_at(line, i, "**=") {
+                push_tok(mut out, n, i, i + 3u64, .Operator)
+                i += 3u64
+                after_member_op = false
+                continue
+            }
+            if match_at(line, i, "**") || match_at(line, i, ".=") {
+                push_tok(mut out, n, i, i + 2u64, .Operator)
+                i += 2u64
+                after_member_op = false
+                continue
+            }
+            if is_op_char(b) {
+                let e = scan_op(line, i)
+                push_tok(mut out, n, i, e, .Operator)
+                i = e
+                after_member_op = false
+                continue
+            }
+            if is_punct_char(b) {
+                push_tok(mut out, n, i, i + 1u64, .Punctuation)
+                i += 1u64
+                after_member_op = false
+                continue
+            }
+
+            let j = i + 1u64
+            while j < n && (line.byte(j) & 0xC0u8) == 0x80u8 { j += 1u64 }
+            push_tok(mut out, n, i, j, .Plain)
+            i = j
+            after_member_op = false
+        }
+    }
+
+    (out, cur)
+}
+
+// ============================================================================
 // Public Entry Points
 // ============================================================================
 
@@ -1791,6 +3288,12 @@ pub fn lex_line(lang: moss.Lang, line: str, state: moss.LexState) -> (Vec<moss.S
         .Yaml => lex_yaml_line(line, state)
         .Markdown => lex_markdown_line(line, state)
         .Shell => lex_shell_line(line, state)
+        .Html => lex_markup_line(line, state, false)
+        .Xml => lex_markup_line(line, state, true)
+        .Css => lex_style_line(line, state, false)
+        .Scss => lex_style_line(line, state, true)
+        .Sql => lex_sql_line(line, state)
+        .Php => lex_php_line(line, state)
         .Plain => {
             let out: Vec<moss.SyntaxToken> = []
             if line.len() > 0u64 {
@@ -1857,6 +3360,10 @@ priv fn match_tag_prefix(line: str, pos: u64, limit: u64) -> Option<(u64, moss.C
 
 priv fn skip_comment_lead(line: str, start: u64, limit: u64) -> u64 {
     let p = start
+    // Skip leading HTML/XML comment opener `<!--`
+    if limit - p >= 4u64 && match_at(line, p, "<!--") {
+        p += 4u64
+    }
     // Skip leading comment delimiters: ///, //!, //, /*, #, --, or block-doc `*`
     while p < limit {
         let b = line.byte(p)
@@ -1878,6 +3385,9 @@ priv fn clean_tag_message(raw: str) -> str {
     let s = raw.trim()
     if s.ends_with("*/") && s.len() >= 2u64 {
         return s[0u64..s.len() - 2u64].trim()
+    }
+    if s.ends_with("-->") && s.len() >= 3u64 {
+        return s[0u64..s.len() - 3u64].trim()
     }
     s
 }
