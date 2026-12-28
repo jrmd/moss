@@ -281,6 +281,8 @@ pub struct LayoutMetrics {
     term_h: f32 = 184.0
     show_sidebar: bool = true
     show_term: bool = true
+    show_acp: bool = false
+    acp_w: f32 = 380.0
 }
 
 @derive(Eq, Show)
@@ -294,6 +296,7 @@ pub struct EditorLayout {
     term_pane: moss.Rect = moss.Rect {}
     term_header: moss.Rect = moss.Rect {}
     term_grid: moss.Rect = moss.Rect {}
+    acp_pane: moss.Rect = moss.Rect {}
     status_bar: moss.Rect = moss.Rect {}
     cmd_bar: moss.Rect = moss.Rect {}
 }
@@ -333,8 +336,11 @@ pub fn compute_layout_ex(
     let sb_w = min_f32(raw_sb_w, win_w * 0.55)
     let sidebar = moss.Rect.new(0.0, content_y, sb_w, content_h)
 
+    let raw_acp_w = if m.show_acp { clamp_f32(m.acp_w, 280.0, 720.0) } else { 0.0 }
+    let acp_w = min_f32(raw_acp_w, max_f32(win_w - sb_w - 180.0, 0.0))
     let main_x = sb_w
-    let main_w = max_f32(win_w - sb_w, 0.0)
+    let main_w = max_f32(win_w - sb_w - acp_w, 0.0)
+    let acp_pane = moss.Rect.new(main_x + main_w, content_y, acp_w, content_h)
 
     let term_h = if !m.show_term {
         0.0
@@ -384,6 +390,7 @@ pub fn compute_layout_ex(
         term_pane
         term_header
         term_grid
+        acp_pane
         status_bar
         cmd_bar
     }
@@ -955,6 +962,9 @@ pub struct SettingsView {
     scope_widths: [f32; 2] = [0.0, 0.0]
     linters_summary: str = ""
     formatter_summary: str = ""
+    acp_providers: Vec<moss.AcpProviderDef> = []
+    acp_mcps: Vec<moss.AcpMcpServer> = []
+    acp_skills_count: u64 = 0u64
 }
 
 @derive(Show)
@@ -1038,7 +1048,7 @@ pub struct RenderScene {
     tab_scroll_x: f32 = 0.0
     tree_rows: Vec<moss.TreeRowView> = []
     tree_scroll_y: f32 = 0.0
-    tree_title: str = "FILES"
+    tree_title: str = "Files"
     sidebar_tab: u64 = 0u64
     sidebar_tab_widths: [f32; 2] = [0.0, 0.0]
     sidebar_changes_tab_w: f32 = 0.0
@@ -1108,6 +1118,9 @@ pub struct RenderScene {
     sidebar_selected: Option<u64> = .None
     split_count: u64 = 1u64
     vim_mode: bool = true
+    acp: Option<moss.AcpDrawerView> = .None
+    acp_attention: Option<(moss.AcpThreadStatus, str)> = .None
+    sig_help: Option<moss.SignatureHelpView> = .None
 }
 
 // ============================================================================
@@ -2890,10 +2903,20 @@ priv fn draw_tab_bar(
         dl.icon(moss.Rect.new(tog.x + 5.0, tog.y + 5.0, 14.0, 14.0), tog, "sidebar.left", 12.5, 1u8, theme.fg_gutter, false)
     }
 
-    // Quiet right actions: ⌘K + Settings gear + ACP panel toggle (NO separate theme pill!).
+    // Quiet right actions: ⌘K + Settings gear + ACP sparkle toggle (NO separate theme pill!).
     let ag = agent_btn_rect(bar)
     if ag.w > 0.0 {
-        dl.icon(moss.Rect.new(ag.x + 5.0, ag.y + 5.0, 14.0, 14.0), ag, "sidebar.right", 12.5, 1u8, theme.fg_gutter, false)
+        let acp_open = if scene.acp is .Some(av) { av.open } else { false }
+        if acp_open {
+            dl.quad(ag, px.accent_dim, 0u32, 0.0, 5.0, bar)
+        }
+        dl.icon(moss.Rect.new(ag.x + 5.0, ag.y + 5.0, 14.0, 14.0), ag, "bubble.left", 12.0, 1u8, if acp_open { theme.accent } else { theme.fg_gutter }, false)
+        if !acp_open {
+            if scene.acp_attention is .Some((ast, _)) {
+                let dcol = acp_status_color(theme, ast)
+                dl.quad(moss.Rect.new(ag.right() - 6.0, ag.y + 2.0, 5.5, 5.5), dcol, theme.bg_status, 1.0, 2.75, bar)
+            }
+        }
     }
     let st = settings_btn_rect(bar)
     if st.w > 0.0 {
@@ -3176,9 +3199,9 @@ priv fn draw_todo_sidebar_body(
             if r.kind == 0u8 {
                 let is_ws = r.idx == 1u64
                 let hy = if is_ws { cy + 8.0 } else { cy }
-                let title = if is_ws { "WORKSPACE" } else { "THIS FILE" }
+                let title = if is_ws { "Workspace" } else { "This file" }
                 let cnt = if is_ws { scene.todo_ws_items.len() } else { scene.todo_file_items.len() }
-                dl.text_run(moss.Rect.new(sb.x + 14.0, hy, 120.0, 20.0), body_clip, title, 9.5, moss.FACE_UI_BOLD, theme.fg_gutter)
+                dl.text_run(moss.Rect.new(sb.x + 14.0, hy, 120.0, 20.0), body_clip, title, 11.0, moss.FACE_UI_MEDIUM, theme.fg_muted)
                 let cs = u64_to_str(cnt)
                 let cw = cs.len().to_f32() * 7.0 + 4.0
                 dl.text_run(moss.Rect.new(sb.right() - 14.0 - cw, hy, cw, 20.0), body_clip, cs, 10.0, code_face, theme.fg_gutter)
@@ -3301,9 +3324,9 @@ priv fn draw_git_sidebar_body(
                 let hy = if is_unstaged && staged_len > 0u64 { cy + 6.0 } else { cy }
                 let chev = if is_collapsed { "chevron.right" } else { "chevron.down" }
                 dl.icon(moss.Rect.new(sb.x + 8.0, hy + (GIT_SEC_H - 9.0) * 0.5, 9.0, 9.0), body_clip, chev, 8.0, 2u8, theme.fg_gutter, false)
-                let title = if is_unstaged { "UNSTAGED" } else { "STAGED" }
+                let title = if is_unstaged { "Unstaged" } else { "Staged" }
                 let cnt = if is_unstaged { gv.unstaged.len() } else { staged_len }
-                dl.text_run(moss.Rect.new(sb.x + 21.0, hy, 120.0, GIT_SEC_H), body_clip, title, 9.5, moss.FACE_UI_BOLD, theme.fg_gutter)
+                dl.text_run(moss.Rect.new(sb.x + 21.0, hy, 120.0, GIT_SEC_H), body_clip, title, 11.0, moss.FACE_UI_MEDIUM, theme.fg_muted)
                 let sec_btn = git_sec_action_rect(sb, hy)
                 let sec_ico = if is_unstaged { "plus" } else { "minus" }
                 dl.icon(moss.Rect.new(sec_btn.x + 4.0, sec_btn.y + 4.0, 10.0, 10.0), body_clip, sec_ico, 9.0, 2u8, theme.fg_gutter, false)
@@ -3548,7 +3571,7 @@ priv fn draw_sidebar(
         } else if is_kb_sel {
             dl.quad(pill, px.accent_dim, px.border_accent, 1.0, 6.0, body_clip)
         } else if row.active {
-            dl.quad(pill, px.bg_surface, theme.border, 1.0, 7.0, body_clip)
+            dl.quad(pill, theme.bg_cursor_line, 0u32, 0.0, 6.0, body_clip)
         } else if row.selected {
             dl.quad(pill, color_with_alpha(theme.bg_cursor_line, 200u8), 0u32, 0.0, 6.0, body_clip)
         }
@@ -3835,14 +3858,14 @@ priv fn draw_lsp_popover(
         else if st == moss.LspStatus.Missing { miss_n += 1u64 }
     }
     let badge_txt = if miss_n > 0u64 { "${active_n} active · ${miss_n} missing" } else { "${active_n} active" }
-    dl.text_run_overlay(moss.Rect.new(r.x + 136.0, r.y, 180.0, 38.0), r, badge_txt, 10.5, code_face, theme.fg_gutter)
-    dl.text_run_overlay(moss.Rect.new(r.right() - 42.0, r.y, 28.0, 38.0), r, "esc", 10.5, code_face, theme.fg_gutter)
+    dl.text_run_overlay(moss.Rect.new(r.x + 136.0, r.y, 180.0, 38.0), r, badge_txt, 11.0, moss.FACE_UI_REGULAR, theme.fg_gutter)
+    dl.text_run_overlay(moss.Rect.new(r.right() - 42.0, r.y, 28.0, 38.0), r, "esc", 11.0, moss.FACE_UI_REGULAR, theme.fg_gutter)
     dl.quad_overlay(moss.Rect.new(r.x, r.y + 37.0, r.w, 1.0), theme.border, 0u32, 0.0, 0.0, 0.0, 0.0, 0.0, r)
 
     // Inlay Hints quick toggle row
     let ty = r.y + 38.0
-    dl.text_run_overlay(moss.Rect.new(r.x + 14.0, ty, 120.0, 38.0), r, "Inlay Hints", 12.0, moss.FACE_UI_MEDIUM, theme.fg)
-    dl.text_run_overlay(moss.Rect.new(r.x + 92.0, ty, 180.0, 38.0), r, "parameter & type pills", 10.5, code_face, theme.fg_gutter)
+    dl.text_run_overlay(moss.Rect.new(r.x + 14.0, ty, 120.0, 38.0), r, "Inlay hints", 12.0, moss.FACE_UI_MEDIUM, theme.fg)
+    dl.text_run_overlay(moss.Rect.new(r.x + 92.0, ty, 180.0, 38.0), r, "Parameter and type hints", 11.0, moss.FACE_UI_REGULAR, theme.fg_gutter)
     let tog = moss.Rect.new(r.right() - 48.0, ty + 10.0, 34.0, 18.0)
     if scene.inlay_hints_enabled {
         dl.quad_overlay(tog, theme.accent, 0u32, 0.0, 9.0, 0.0, 0.0, 0.0, r)
@@ -3893,7 +3916,7 @@ priv fn draw_lsp_popover(
     // Footer
     let fy = r.bottom() - 30.0
     dl.quad_overlay(moss.Rect.new(r.x, fy, r.w, 1.0), theme.border, 0u32, 0.0, 0.0, 0.0, 0.0, 0.0, r)
-    dl.text_run_overlay(moss.Rect.new(r.right() - 140.0, fy, 128.0, 30.0), r, "Manage in Settings →", 11.0, moss.FACE_UI_MEDIUM, theme.accent)
+    dl.text_run_overlay(moss.Rect.new(r.right() - 128.0, fy, 116.0, 30.0), r, "Manage in Settings", 11.0, moss.FACE_UI_MEDIUM, theme.accent)
 }
 
 priv fn draw_code_segment_text(
@@ -4802,9 +4825,9 @@ priv fn draw_status_bar(
         let scope_txt = if sv.project_scope { "Project config (.moss)" } else { "Global config" }
         let note = if sv.status_note.len() > 0u64 { "${scope_txt}  ·  ${sv.status_note}" } else { "${scope_txt}  ·  saved" }
         dl.text_run(moss.Rect.new(lx, sb.y, max_f32(sb.w * 0.5, 0.0), sb.h), sb, note, fs, moss.FACE_UI_REGULAR, theme.fg_muted)
-        let hint = "⌘, close  ·  ESC editor"
+        let hint = "⌘, close  ·  Esc editor"
         let hw = hint.len().to_f32() * 6.8 + 8.0
-        dl.text_run(moss.Rect.new(sb.right() - hw - 12.0, sb.y, hw, sb.h), sb, hint, 10.5, code_face, theme.fg_gutter)
+        dl.text_run(moss.Rect.new(sb.right() - hw - 12.0, sb.y, hw, sb.h), sb, hint, 10.5, moss.FACE_UI_REGULAR, theme.fg_gutter)
         return
     }
 
@@ -4889,6 +4912,17 @@ priv fn draw_status_bar(
                 dl.icon(moss.Rect.new(dx, sb.y + (sb.h - 10.0) * 0.5, 10.0, 10.0), sb, "exclamationmark.triangle", 8.5, 1u8, theme.diag_warning, false)
                 dl.text_run(moss.Rect.new(dx + 12.0, sb.y, 18.0, sb.h), sb, "${st.warnings}", 10.5, code_face, theme.diag_warning)
             }
+        }
+    }
+    if scene.acp_attention is .Some((ast, albl)) {
+        let pw = clamp_f32(albl.len().to_f32() * 6.5 + 24.0, 68.0, 160.0)
+        rx -= pw + 8.0
+        if rx > min_x {
+            let acol = acp_status_color(theme, ast)
+            let pr = moss.Rect.new(rx, sb.y + (sb.h - 17.0) * 0.5, pw, 17.0)
+            dl.quad(pr, color_with_alpha(acol, 28u8), 0u32, 0.0, 4.0, sb)
+            dl.quad(moss.Rect.new(pr.x + 7.0, pr.y + 6.0, 5.0, 5.0), acol, 0u32, 0.0, 2.5, pr)
+            dl.text_run(moss.Rect.new(pr.x + 16.0, pr.y, max_f32(pr.w - 20.0, 0.0), pr.h), pr, albl, 10.5, moss.FACE_UI_MEDIUM, acol)
         }
     }
     let todo_r = status_todo_rect(layout, st)
@@ -5025,8 +5059,8 @@ priv fn draw_dropdown(
                 moss.Rect.new(box_r.x + 12.0, cy + 2.0, max_f32(box_r.w - 24.0, 0.0), rh - 2.0),
                 box_r,
                 item.label,
-                9.5,
-                moss.FACE_UI_BOLD,
+                11.0,
+                moss.FACE_UI_MEDIUM,
                 theme.fg_gutter,
             )
             cy += rh
@@ -5186,8 +5220,8 @@ priv fn draw_install_sheet(
     rect_ov(mut dl, moss.Rect.new(card.x, card.y + 75.0, card.w, 1.0), hairline, card)
 
     // Primary command section.
-    let p_lbl = if info.primary_label.len() > 0u64 { info.primary_label } else { "INSTALL COMMAND" }
-    dl.text_run_overlay(moss.Rect.new(r.primary_box.x, r.primary_box.y - 24.0, r.primary_box.w, 16.0), card, p_lbl, 10.0, moss.FACE_UI_BOLD, theme.fg_gutter)
+    let p_lbl = if info.primary_label.len() > 0u64 { info.primary_label } else { "Install command" }
+    dl.text_run_overlay(moss.Rect.new(r.primary_box.x, r.primary_box.y - 24.0, r.primary_box.w, 16.0), card, p_lbl, 11.5, moss.FACE_UI_MEDIUM, theme.fg_muted)
     dl.quad_overlay(r.primary_box, cmd_bg, border_strong, 1.0, 7.0, 0.0, 0.0, 0.0, card)
     let p_cmd_w = max_f32(r.primary_copy.x - r.primary_box.x - 24.0, 0.0)
     dl.text_run_overlay(moss.Rect.new(r.primary_box.x + 14.0, r.primary_box.y, p_cmd_w, r.primary_box.h), r.primary_box, info.primary_cmd, 12.0, code_face, theme.fg)
@@ -5196,8 +5230,8 @@ priv fn draw_install_sheet(
 
     // Optional secondary command section (e.g. WordPress stubs).
     if r.has_optional {
-        let o_lbl = if info.optional_label.len() > 0u64 { info.optional_label } else { "OPTIONAL" }
-        dl.text_run_overlay(moss.Rect.new(r.opt_box.x, r.opt_box.y - 24.0, r.opt_box.w, 16.0), card, o_lbl, 10.0, moss.FACE_UI_BOLD, theme.fg_gutter)
+        let o_lbl = if info.optional_label.len() > 0u64 { info.optional_label } else { "Optional" }
+        dl.text_run_overlay(moss.Rect.new(r.opt_box.x, r.opt_box.y - 24.0, r.opt_box.w, 16.0), card, o_lbl, 11.5, moss.FACE_UI_MEDIUM, theme.fg_muted)
         dl.quad_overlay(r.opt_box, cmd_bg, border_strong, 1.0, 7.0, 0.0, 0.0, 0.0, card)
         let o_cmd_w = max_f32(r.opt_copy.x - r.opt_box.x - 24.0, 0.0)
         dl.text_run_overlay(moss.Rect.new(r.opt_box.x + 14.0, r.opt_box.y, o_cmd_w, r.opt_box.h), r.opt_box, info.optional_cmd, 12.0, code_face, theme.fg)
@@ -5255,7 +5289,7 @@ priv fn draw_projects_modal(
     let max_scroll = moss.projects_modal_max_scroll_y(m, pm)
     let scroll = clamp_f32(pm.scroll_y, 0.0, max_scroll)
     if pm.projects.len() == 0u64 {
-        let msg = "No saved projects yet — click + New Project"
+        let msg = "No saved projects yet"
         let mw = min_f32(est_ui_text_w(msg, 12.5) + 12.0, max_f32(body.w - 32.0, 0.0))
         let mx = body.x + max_f32((body.w - mw) * 0.5, 16.0)
         let my = body.y + max_f32((body.h - 24.0) * 0.5, 0.0)
@@ -5349,7 +5383,7 @@ priv fn draw_projects_modal(
     let ftr_y = card.bottom() - PROJ_FTR_H
     rect_ov(mut dl, moss.Rect.new(card.x, ftr_y, card.w, PROJ_FTR_H), sub_bg, card)
     rect_ov(mut dl, moss.Rect.new(card.x, ftr_y, card.w, 1.0), hairline, card)
-    dl.text_run_overlay(moss.Rect.new(card.x + 16.0, ftr_y, max_f32(card.w - 32.0, 0.0), PROJ_FTR_H), card, "Click a project to switch · saved to ~/.config/moss/projects.json", 10.5, code_face, theme.fg_gutter)
+    dl.text_run_overlay(moss.Rect.new(card.x + 16.0, ftr_y, max_f32(card.w - 32.0, 0.0), PROJ_FTR_H), card, "Saved to ~/.config/moss/projects.json", 11.0, moss.FACE_UI_REGULAR, theme.fg_gutter)
 }
 
 priv fn draw_tab_drag_overlay(
@@ -5747,9 +5781,9 @@ priv fn draw_picker(
     rect_ov(mut dl, moss.Rect.new(box_r.x, ftr_y, box_r.w, PICKER_FTR_H), theme.bg_dark, box_r)
     rect_ov(mut dl, moss.Rect.new(box_r.x, ftr_y, box_r.w, 1.0), theme.border, box_r)
     let ftr_left = if ov.footer_left.len() > 0u64 { ov.footer_left } else { "↑↓ move   ⏎ open   tab switch   esc close" }
-    dl.text_run_overlay(moss.Rect.new(box_r.x + 16.0, ftr_y, max_f32(box_r.w - 110.0, 0.0), PICKER_FTR_H), box_r, ftr_left, 10.5, code_face, theme.fg_gutter)
+    dl.text_run_overlay(moss.Rect.new(box_r.x + 16.0, ftr_y, max_f32(box_r.w - 110.0, 0.0), PICKER_FTR_H), box_r, ftr_left, 11.0, moss.FACE_UI_REGULAR, theme.fg_gutter)
     let ftr_right = if ov.footer_right.len() > 0u64 { ov.footer_right } else { "${ov.items.len()} results" }
-    dl.text_run_overlay(moss.Rect.new(box_r.right() - 88.0, ftr_y, 72.0, PICKER_FTR_H), box_r, ftr_right, 10.5, code_face, theme.fg_gutter)
+    dl.text_run_overlay(moss.Rect.new(box_r.right() - 88.0, ftr_y, 72.0, PICKER_FTR_H), box_r, ftr_right, 11.0, moss.FACE_UI_REGULAR, theme.fg_gutter)
 }
 
 // ============================================================================
@@ -5786,15 +5820,15 @@ priv fn settings_swatch_rect(col: moss.Rect, idx: u64) -> moss.Rect {
     moss.Rect.new(x, y, sw_w, SETTINGS_SWATCH_H + SETTINGS_SWATCH_LABEL_H)
 }
 
-/// Returns settings sidebar category index (`0..4`: Appearance, Editor, Languages, Terminal, Keybindings).
+/// Returns settings sidebar category index (`0..5`: Appearance, Editor, Languages, Terminal, Keybindings, Agents).
 pub fn hit_settings_cat(layout: moss.EditorLayout, x: f32, y: f32) -> Option<u64> {
     let area = settings_area_rect(layout)
     let nav = settings_nav_rect(area)
     if !nav.contains(x, y) { return .None }
-    let top_y = nav.y + 42.0
+    let top_y = nav.y + 18.0
     if y < top_y { return .None }
     let idx = ((y - top_y) / 32.0).to_u64()
-    if idx < 5u64 { .Some(idx) } else { .None }
+    if idx < 6u64 { .Some(idx) } else { .None }
 }
 
 pub fn hit_settings_open_config(layout: moss.EditorLayout, x: f32, y: f32) -> bool {
@@ -5890,7 +5924,7 @@ priv fn draw_setting_row_bool(mut dl: moss.DrawList, col: moss.Rect, y: f32, lab
     dl.text_run(moss.Rect.new(col.x, y, col.w * 0.48, SETTINGS_ROW_H), clip, label, 12.5, moss.FACE_UI_MEDIUM, theme.fg)
     if sub.len() > 0u64 {
         let sx = col.x + label.len().to_f32() * 7.0 + 16.0
-        dl.text_run(moss.Rect.new(sx, y, max_f32(col.right() - 60.0 - sx, 0.0), SETTINGS_ROW_H), clip, sub, 11.0, code_face, theme.fg_gutter)
+        dl.text_run(moss.Rect.new(sx, y, max_f32(col.right() - 60.0 - sx, 0.0), SETTINGS_ROW_H), clip, sub, 11.0, moss.FACE_UI_REGULAR, theme.fg_gutter)
     }
     draw_toggle(mut dl, col.right() - 34.0, y + SETTINGS_ROW_H * 0.5, on, theme, px, clip)
     if has_border {
@@ -5938,7 +5972,7 @@ priv fn draw_setting_row_action(
     let text_w = max_f32(btn_r.x - col.x - 16.0, 0.0)
     if sub.len() > 0u64 {
         dl.text_run(moss.Rect.new(col.x, y + 4.0, text_w, 19.0), clip, label, 12.5, moss.FACE_UI_MEDIUM, theme.fg)
-        dl.text_run(moss.Rect.new(col.x, y + 22.0, text_w, 16.0), clip, sub, 10.5, code_face, theme.fg_gutter)
+        dl.text_run(moss.Rect.new(col.x, y + 22.0, text_w, 16.0), clip, sub, 11.0, moss.FACE_UI_REGULAR, theme.fg_gutter)
     } else {
         dl.text_run(moss.Rect.new(col.x, y, text_w, SETTINGS_ROW_H), clip, label, 12.5, moss.FACE_UI_MEDIUM, theme.fg)
     }
@@ -6025,11 +6059,10 @@ priv fn draw_settings(
     dl.rect(moss.Rect.new(nav.right() - 1.0, nav.y, 1.0, nav.h), theme.border, area)
 
     // Left category rail
-    dl.text_run(moss.Rect.new(nav.x + 16.0, nav.y + 16.0, nav.w - 32.0, 18.0), nav, "SETTINGS", 10.0, moss.FACE_UI_BOLD, theme.fg_gutter)
-    let cats: [str; 5] = ["Appearance", "Editor", "Languages & Plugins", "Terminal", "Keybindings"]
-    let cicons: [str; 5] = ["paintpalette", "slider.horizontal.3", "chevron.left.forwardslash.chevron.right", "terminal", "keyboard"]
-    for i in 0..5u64 {
-        let ry = nav.y + 42.0 + i.to_f32() * 32.0
+    let cats: [str; 6] = ["Appearance", "Editor", "Languages & Plugins", "Terminal", "Keybindings", "Agents"]
+    let cicons: [str; 6] = ["paintpalette", "slider.horizontal.3", "chevron.left.forwardslash.chevron.right", "terminal", "keyboard", "sparkles"]
+    for i in 0..6u64 {
+        let ry = nav.y + 18.0 + i.to_f32() * 32.0
         let rr = moss.Rect.new(nav.x + 8.0, ry, max_f32(nav.w - 16.0, 0.0), 30.0)
         let active = sv.category == i
         if active {
@@ -6041,14 +6074,13 @@ priv fn draw_settings(
 
     // Nav footer: Open config.json
     dl.rect(moss.Rect.new(nav.x, nav.bottom() - 56.0, nav.w, 1.0), theme.border, nav)
-    dl.text_run(moss.Rect.new(nav.x + 14.0, nav.bottom() - 44.0, nav.w - 28.0, 18.0), nav, "Open config.json  ↗", 11.5, moss.FACE_UI_MEDIUM, theme.accent)
+    dl.text_run(moss.Rect.new(nav.x + 14.0, nav.bottom() - 44.0, nav.w - 28.0, 18.0), nav, "Open config.json", 11.5, moss.FACE_UI_MEDIUM, theme.accent)
     let p_lbl = if sv.config_path.len() > 0u64 { sv.config_path } else { "~/.config/moss/config.json" }
-    dl.text_run(moss.Rect.new(nav.x + 14.0, nav.bottom() - 25.0, nav.w - 28.0, 16.0), nav, p_lbl, 9.5, code_face, theme.fg_gutter)
+    dl.text_run(moss.Rect.new(nav.x + 14.0, nav.bottom() - 25.0, nav.w - 28.0, 16.0), nav, p_lbl, 10.0, code_face, theme.fg_gutter)
 
     // Header + flush underline Global / Project scope switcher
-    let htitle = if sv.category < 5u64 { cats[sv.category] } else { "Settings" }
-    dl.text_run(moss.Rect.new(col.x, col.y, col.w * 0.65, 28.0), area, htitle, 20.0, moss.FACE_UI_BOLD, theme.fg)
-    dl.text_run(moss.Rect.new(col.x, col.y + 30.0, col.w * 0.72, 20.0), area, "Changes apply immediately and save to your selected scope.", 12.5, moss.FACE_UI_REGULAR, theme.fg_muted)
+    let htitle = if sv.category < 8u64 { cats[sv.category] } else { "Settings" }
+    dl.text_run(moss.Rect.new(col.x, col.y + 14.0, col.w * 0.65, 28.0), area, htitle, 20.0, moss.FACE_UI_BOLD, theme.fg)
     let (glob_r, glob_tw, proj_r, proj_tw) = settings_scope_rects(col, sv.scope_widths)
     dl.text_run(moss.Rect.new(glob_r.x + SCOPE_TAB_PAD_X, glob_r.y, glob_tw + 4.0, glob_r.h), area, "Global", SCOPE_TAB_FS, if !sv.project_scope { moss.FACE_UI_MEDIUM } else { moss.FACE_UI_REGULAR }, if !sv.project_scope { theme.fg } else { theme.fg_gutter })
     dl.text_run(moss.Rect.new(proj_r.x + SCOPE_TAB_PAD_X, proj_r.y, proj_tw + 4.0, proj_r.h), area, "Project", SCOPE_TAB_FS, if sv.project_scope { moss.FACE_UI_MEDIUM } else { moss.FACE_UI_REGULAR }, if sv.project_scope { theme.fg } else { theme.fg_gutter })
@@ -6058,7 +6090,7 @@ priv fn draw_settings(
 
     if sv.category == 0u64 {
         // Appearance: borderless 3×2 theme swatches + Typography hairline list
-        dl.text_run(moss.Rect.new(col.x, col.y + 82.0, col.w, 18.0), area, "THEME", 10.0, moss.FACE_UI_BOLD, theme.fg_gutter)
+        dl.text_run(moss.Rect.new(col.x, col.y + 80.0, col.w, 20.0), area, "Theme", 12.0, moss.FACE_UI_SEMIBOLD, theme.fg_muted)
         for i in 0..6u64 {
             let (tid, tlabel, sbg, sbd, skw, sstr) = settings_swatch_meta(i)
             let sr = settings_swatch_rect(col, i)
@@ -6074,17 +6106,17 @@ priv fn draw_settings(
         }
 
         let ty_y = col.y + 340.0
-        dl.text_run(moss.Rect.new(col.x, ty_y - 24.0, col.w, 18.0), area, "TYPOGRAPHY", 10.0, moss.FACE_UI_BOLD, theme.fg_gutter)
+        dl.text_run(moss.Rect.new(col.x, ty_y - 26.0, col.w, 20.0), area, "Typography", 12.0, moss.FACE_UI_SEMIBOLD, theme.fg_muted)
         draw_setting_row_val(mut dl, col, ty_y, "Font family", "${sv.cfg.font_family}  ⌄", true, theme, code_face, area)
         draw_setting_row_stepper(mut dl, col, ty_y + SETTINGS_ROW_H, "Editor font size", "${sv.cfg.font_size.to_u64()}", true, theme, code_face, area)
         draw_setting_row_stepper(mut dl, col, ty_y + SETTINGS_ROW_H * 2.0, "Line height", format_f32_1dp(sv.cfg.line_height), true, theme, code_face, area)
         draw_setting_row_bool(mut dl, col, ty_y + SETTINGS_ROW_H * 3.0, "Font ligatures", "->  =>  !=  <=", sv.cfg.ligatures, true, theme, px, code_face, area)
-        let tp_lbl = if sv.cfg.theme_path.len() > 0u64 { sv.cfg.theme_path } else { "None  (.json / .jsonc)" }
+        let tp_lbl = if sv.cfg.theme_path.len() > 0u64 { sv.cfg.theme_path } else { "None (.json/.jsonc)" }
         draw_setting_row_val(mut dl, col, ty_y + SETTINGS_ROW_H * 4.0, "Custom VS Code theme", tp_lbl, true, theme, code_face, area)
         draw_setting_row_stepper_sub(mut dl, col, ty_y + SETTINGS_ROW_H * 5.0, "UI Scale", "⌘+ / ⌘− / ⌘0", format_scale_pct(sv.cfg.ui_scale), false, theme, code_face, area)
     } else if sv.category == 1u64 {
         let y0 = col.y + 92.0
-        draw_setting_row_bool(mut dl, col, y0, "Vim keybindings", "default on", sv.cfg.vim_mode, true, theme, px, code_face, area)
+        draw_setting_row_bool(mut dl, col, y0, "Vim keybindings", "", sv.cfg.vim_mode, true, theme, px, code_face, area)
         draw_setting_row_bool(mut dl, col, y0 + SETTINGS_ROW_H, "Line numbers", "", sv.cfg.line_numbers, true, theme, px, code_face, area)
         draw_setting_row_bool(mut dl, col, y0 + SETTINGS_ROW_H * 2.0, "Relative line numbers", "", sv.cfg.relative_numbers, true, theme, px, code_face, area)
         draw_setting_row_bool(mut dl, col, y0 + SETTINGS_ROW_H * 3.0, "Highlight cursor line", "", sv.cfg.cursor_line, true, theme, px, code_face, area)
@@ -6093,16 +6125,16 @@ priv fn draw_settings(
         draw_setting_row_stepper(mut dl, col, y0 + SETTINGS_ROW_H * 6.0, "Tab width", "${sv.cfg.tab_width}", true, theme, code_face, area)
         draw_setting_row_stepper(mut dl, col, y0 + SETTINGS_ROW_H * 7.0, "Blood tab width", "${sv.cfg.blood_tab_width}", true, theme, code_face, area)
         draw_setting_row_stepper(mut dl, col, y0 + SETTINGS_ROW_H * 8.0, "Scrolloff lines", "${sv.cfg.scrolloff}", true, theme, code_face, area)
-        draw_setting_row_bool(mut dl, col, y0 + SETTINGS_ROW_H * 9.0, "Auto save", "on switch / idle", sv.cfg.auto_save, true, theme, px, code_face, area)
-        draw_setting_row_bool(mut dl, col, y0 + SETTINGS_ROW_H * 10.0, "Format on save", "phase 2 formatters", sv.cfg.format_on_save, false, theme, px, code_face, area)
+        draw_setting_row_bool(mut dl, col, y0 + SETTINGS_ROW_H * 9.0, "Auto save", "On switch or idle", sv.cfg.auto_save, true, theme, px, code_face, area)
+        draw_setting_row_bool(mut dl, col, y0 + SETTINGS_ROW_H * 10.0, "Format on save", "", sv.cfg.format_on_save, false, theme, px, code_face, area)
     } else if sv.category == 2u64 {
         let list_clip = moss.Rect.new(col.x, col.y + 66.0, col.w, max_f32(area.bottom() - (col.y + 72.0), 0.0))
         let y0 = list_clip.y + SETTINGS_CAT2_TOP_PAD - max_f32(sv.scroll_y, 0.0)
         let lsp_note = if sv.lsp_status.len() > 0u64 { sv.lsp_status } else { "idle" }
-        let php_sub = if sv.cfg.php_server == "phpactor" { "phpactor  (click to switch)" } else { "intelephense  (click to switch)" }
+        let php_sub = if sv.cfg.php_server == "phpactor" { "phpactor" } else { "intelephense" }
         let wp_sub = if sv.cfg.php_stubs_path.len() > 0u64 { sv.cfg.php_stubs_path } else { "~/.config/moss/stubs/wordpress" }
-        let swift_sub = if sv.cfg.swift_lsp_path.len() > 0u64 { sv.cfg.swift_lsp_path } else { "sourcekit-lsp  (PATH / xcrun)" }
-        let prec_sub = if sv.cfg.formatter_prefer_lsp { "LSP > CLI" } else { "CLI > LSP  (recommended)" }
+        let swift_sub = if sv.cfg.swift_lsp_path.len() > 0u64 { sv.cfg.swift_lsp_path } else { "sourcekit-lsp (PATH / xcrun)" }
+        let prec_sub = if sv.cfg.formatter_prefer_lsp { "Prefer LSP" } else { "Prefer CLI" }
         let js_tools = if sv.formatter_summary.len() > 0u64 && sv.linters_summary.len() > 0u64 {
             "${sv.formatter_summary} · ${sv.linters_summary}"
         } else if sv.formatter_summary.len() > 0u64 {
@@ -6118,12 +6150,12 @@ priv fn draw_settings(
             if ry + SETTINGS_ROW_H < list_clip.y || ry > list_clip.bottom() { continue }
             match ri {
                 0u64 => draw_setting_row_bool(mut dl, col, ry, "Enable LSP", lsp_note, sv.cfg.lsp_enabled, true, theme, px, code_face, list_clip)
-                1u64 => draw_setting_row_bool(mut dl, col, ry, "Inlay hints", "parameter & type pills", sv.cfg.inlay_hints, true, theme, px, code_face, list_clip)
+                1u64 => draw_setting_row_bool(mut dl, col, ry, "Inlay hints", "Parameter and type hints", sv.cfg.inlay_hints, true, theme, px, code_face, list_clip)
                 2u64 => draw_setting_row_bool(mut dl, col, ry, "PHP: use phpactor", php_sub, sv.cfg.php_server == "phpactor", true, theme, px, code_face, list_clip)
-                3u64 => draw_setting_row_bool(mut dl, col, ry, "WordPress stubs", "auto-detect + fallback", sv.cfg.php_wordpress_stubs, true, theme, px, code_face, list_clip)
+                3u64 => draw_setting_row_bool(mut dl, col, ry, "WordPress stubs", "Auto-detect with fallback", sv.cfg.php_wordpress_stubs, true, theme, px, code_face, list_clip)
                 4u64 => draw_setting_row_val(mut dl, col, ry, "WordPress stubs path", wp_sub, true, theme, code_face, list_clip)
                 5u64 => draw_setting_row_val(mut dl, col, ry, "Swift LSP", swift_sub, true, theme, code_face, list_clip)
-                6u64 => draw_setting_row_bool(mut dl, col, ry, "Format on save", "2s timeout · warn on error", sv.cfg.format_on_save, true, theme, px, code_face, list_clip)
+                6u64 => draw_setting_row_bool(mut dl, col, ry, "Format on save", "2s timeout", sv.cfg.format_on_save, true, theme, px, code_face, list_clip)
                 7u64 => draw_setting_row_bool(mut dl, col, ry, "Prefer LSP formatter", prec_sub, sv.cfg.formatter_prefer_lsp, true, theme, px, code_face, list_clip)
                 8u64 => draw_setting_row_bool(mut dl, col, ry, "Lint on save", "oxlint / eslint / ruff", sv.cfg.lint_on_save, true, theme, px, code_face, list_clip)
                 9u64 => draw_setting_row_val(mut dl, col, ry, "Detected JS/TS tools", js_tools, true, theme, code_face, list_clip)
@@ -6162,6 +6194,8 @@ priv fn draw_settings(
         let cli_accent = sv.cli_state == 0u64 || sv.cli_state == 3u64
         let cli_warn = sv.cli_state == 4u64
         draw_setting_row_action(mut dl, col, y0 + SETTINGS_ROW_H * 4.0, "Command line (moss)", cli_sub, cli_btn, cli_accent, cli_warn, false, theme, px, code_face, area)
+    } else if sv.category == 5u64 {
+        draw_settings_agents(mut dl, col, area, theme, px, sv, code_face)
     } else {
         let list_clip = moss.Rect.new(col.x, col.y + 66.0, col.w, max_f32(area.bottom() - (col.y + 72.0), 0.0))
         let row_h: f32 = 34.0
@@ -6170,49 +6204,49 @@ priv fn draw_settings(
         let leader_lbl = if sv.cfg.leader == " " { "Space" } else { sv.cfg.leader }
 
         let keys: Vec<str> = [
-            "GENERAL",
+            "General",
             "Command palette / files", "⌘K  /  ⌘P",
             "Command list", "⌘⇧P",
             "Settings", "⌘,",
             "Toggle sidebar", "⌘B  /  <leader>e",
             "Switch project", "workspace ▾  /  :project",
             "Theme picker", "<leader>uC  /  :theme",
-            "FILES & BUFFERS",
+            "Files & buffers",
             "Save / Save all", "⌘S  /  :w  /  :wa",
             "Close tab", "⌘W  /  :bd",
             "Open file", ":e <path>",
             "Next / Previous buffer", ":bn  /  :bp",
             "Buffer picker", "<leader>,  /  <leader>fb",
             "Add project / folder", "folder+  /  :folder add",
-            "NAVIGATION & SEARCH",
+            "Navigation & search",
             "Find in file", "⌘F  /  /  /  ?",
             "Next / Previous match", "n  /  N  /  :noh",
             "Grep project", "<leader>/  /  <leader>sg",
             "Document / Workspace symbols", "<leader>ss  /  <leader>sS",
             "Jump to line", ":<number>",
-            "EDITING",
+            "Editing",
             "Undo / Redo", "⌘Z  /  ⌘⇧Z  /  u  /  Ctrl+R",
             "Cut / Copy / Paste", "⌘X  /  ⌘C  /  ⌘V",
             "Select all", "⌘A",
             "Indent / Dedent", "Tab  /  ⇧Tab",
             "Toggle line comment", "gcc",
             "Language / Indent / EOL", "status bar  /  :setf  :retab  :eol",
-            "LSP & TERMINAL",
+            "LSP & terminal",
             "Trigger completion", "Ctrl+Space",
             "Go to definition / Hover", "gd  /  K",
             "Next / Prev / Line diag", "]d  /  [d  /  <leader>cd",
             "Toggle / Focus terminal", "⌘J  /  Ctrl+/  /  <leader>ft",
-            "Vim keybindings mode", if sv.cfg.vim_mode { "ON  (Leader: ${leader_lbl})" } else { "OFF  (Standard mode)" },
+            "Vim keybindings mode", if sv.cfg.vim_mode { "On (leader: ${leader_lbl})" } else { "Off" },
         ]
-        // Walk pairs with uppercase section headers.
+        // Walk pairs with sentence-case section headers.
         let i: u64 = 0u64
         while i < keys.len() {
             let lbl = keys[i]
-            if lbl == "GENERAL" || lbl == "FILES & BUFFERS" || lbl == "NAVIGATION & SEARCH"
-                || lbl == "EDITING" || lbl == "LSP & TERMINAL" {
+            if lbl == "General" || lbl == "Files & buffers" || lbl == "Navigation & search"
+                || lbl == "Editing" || lbl == "LSP & terminal" {
                 cur_y += 10.0
                 if cur_y + sec_h >= list_clip.y && cur_y <= list_clip.bottom() {
-                    dl.text_run(moss.Rect.new(col.x, cur_y, col.w, sec_h), list_clip, lbl, 10.0, moss.FACE_UI_BOLD, theme.fg_gutter)
+                    dl.text_run(moss.Rect.new(col.x, cur_y, col.w, sec_h), list_clip, lbl, 12.0, moss.FACE_UI_SEMIBOLD, theme.fg_muted)
                 }
                 cur_y += sec_h
                 i += 1u64
@@ -6250,13 +6284,20 @@ pub fn build_frame(
         draw_settings(mut dl, layout, theme, px, sv, code_face)
     } else {
         draw_sidebar(mut dl, layout, m, theme, px, scene, code_face)
-        if scene.editor_panes.len() > 1u64 {
+        if acp_popout_thread(scene) is .Some(pt) {
+            draw_acp_popout_tab(mut dl, layout.editor_pane, theme, px, scene, pt, code_face)
+        } else if scene.editor_panes.len() > 1u64 {
             draw_editor_panes(mut dl, m, theme, px, scene, code_face)
         } else {
             draw_editor(mut dl, layout, m, theme, scene, code_face)
             draw_breadcrumb(mut dl, layout, m, theme, px, scene)
         }
         draw_terminal(mut dl, layout, m, theme, px, scene, code_face)
+        if scene.acp is .Some(av) {
+            if av.open && layout.acp_pane.w > 0.0 {
+                draw_acp_drawer(mut dl, layout, m, theme, px, av, code_face)
+            }
+        }
     }
     draw_status_bar(mut dl, layout, m, theme, px, scene, code_face)
     if scene.status.format_status.len() > 0u64 {
@@ -6266,7 +6307,7 @@ pub fn build_frame(
         let tr = moss.Rect.new(max_f32(layout.status_bar.right() - tw - 14.0, 12.0), max_f32(layout.status_bar.y - 38.0, 12.0), tw, 30.0)
         let bc = if scene.status.format_is_err { theme.diag_error } else { theme.accent }
         let fc = if scene.status.format_is_err { theme.diag_error } else { theme.fg }
-        dl.quad_overlay(tr, theme.bg_sidebar, color_with_alpha(bc, 120u8), 1.0, 15.0, 12.0, 4.0, 0.45, full)
+        dl.quad_overlay(tr, theme.bg_sidebar, px.border_strong, 1.0, 7.0, 12.0, 4.0, 0.45, full)
         dl.quad_overlay(moss.Rect.new(tr.x + 12.0, tr.y + 12.0, 6.0, 6.0), bc, 0u32, 0.0, 3.0, 0.0, 0.0, 0.0, tr)
         dl.text_run_overlay(moss.Rect.new(tr.x + 24.0, tr.y, max_f32(tr.w - 30.0, 0.0), tr.h), tr, msg, 11.5, moss.FACE_UI_MEDIUM, fc)
     }
@@ -6278,6 +6319,9 @@ pub fn build_frame(
     }
     if scene.hover is .Some(hv) {
         draw_hover(mut dl, m, theme, px, hv, code_face)
+    }
+    if scene.sig_help is .Some(sh) {
+        draw_signature_help(mut dl, layout, m, theme, px, scene, sh, code_face)
     }
     if scene.hunk_peek is .Some(hp) {
         draw_hunk_peek(mut dl, m, theme, px, hp, code_face)
@@ -6330,4 +6374,1941 @@ pub fn build_frame(
         draw_tab_drag_overlay(mut dl, m, theme, px, td)
     }
     move dl
+}
+
+// ============================================================================
+// Phase 6: ACP Agent Drawer, Pop-out Tab, Settings (Agents/Skills/MCP) & MOSS-50
+// ============================================================================
+
+priv const ACP_HDR_H: f32 = 36.0
+priv const ACP_TABS_H: f32 = 29.0
+priv const ACP_COMPOSER_MIN_H: f32 = 82.0
+priv const ACP_PENDING_H: f32 = 30.0
+priv const ACP_QUEUED_H: f32 = 28.0
+priv const ACP_MCP_FOOT_H: f32 = 36.0
+
+/// Geometry helper for the status-bar ACP attention pill (e.g. `2 running`, `1 approval`).
+pub fn hit_status_acp_pill(
+    layout: moss.EditorLayout,
+    st: moss.StatusView,
+    show_welcome: bool,
+    acp_attention: Option<(moss.AcpThreadStatus, str)>,
+    x: f32,
+    y: f32,
+) -> bool {
+    let sb = layout.status_bar
+    if y < sb.y || y >= sb.bottom() { return false }
+    let .Some((_, albl)) = acp_attention else { return false }
+    let rx = sb.right() - 10.0
+    if !show_welcome {
+        let min_x = sb.x + 120.0
+        let (lr, ir, er) = meta_segment_rects(sb.right() - 10.0, sb.y, sb.h, min_x, st)
+        if er.w > 0.0 { rx = er.x - 14.0 }
+        if ir.w > 0.0 { rx = ir.x - 14.0 }
+        if lr.w > 0.0 { rx = lr.x - 14.0 }
+    }
+    if st.lsp_status.len() > 0u64 || st.errors > 0u64 || st.warnings > 0u64 {
+        let lsp_name = if st.lsp_status.len() > 0u64 { st.lsp_status } else { "blood lsp" }
+        let nw = lsp_name.len().to_f32() * 6.8 + 14.0
+        let diag_w = (if st.errors > 0u64 { 26.0 } else { 0.0 }) + (if st.warnings > 0u64 { 26.0 } else { 0.0 })
+        rx -= nw + diag_w
+    }
+    let pw = clamp_f32(albl.len().to_f32() * 6.5 + 24.0, 68.0, 160.0)
+    rx -= pw + 8.0
+    let pr = moss.Rect.new(rx, sb.y + (sb.h - 17.0) * 0.5, pw, 17.0)
+    pr.contains(x, y)
+}
+
+priv fn acp_status_color(theme: moss.Theme, st: moss.AcpThreadStatus) -> u32 {
+    match st {
+        .Streaming => theme.accent
+        .WaitingApproval => theme.diag_warning
+        .Error => theme.diag_error
+        .DoneUnread => theme.accent
+        .Idle => theme.fg_gutter
+    }
+}
+
+priv fn acp_task_status_color(theme: moss.Theme, st: moss.AcpTaskStatus) -> u32 {
+    match st {
+        .Pending => theme.fg_gutter
+        .Running => theme.accent
+        .Done => theme.accent
+        .Failed => theme.diag_error
+        .Canceled => theme.fg_gutter
+    }
+}
+
+priv fn acp_risk_color(theme: moss.Theme, r: moss.AcpRisk) -> u32 {
+    match r {
+        .Low => theme.accent
+        .Medium => theme.diag_warning
+        .High => theme.diag_error
+    }
+}
+
+/// Interactive hit target inside `draw_acp_transcript` (shared geometry helpers guarantee exact alignment).
+pub enum AcpTranscriptHit {
+    None
+    Thinking(u64)
+    Tool(u64, u64)
+    CopyTool(u64, u64)
+    Subagent(u64, u64)
+    SubagentStop(u64, u64)
+    SubagentTool(u64, u64, u64)
+    DiffAccept(u64, u64)
+    DiffReject(u64, u64)
+    Approval(u64, u64)
+    RevertOpen(u64)
+    RevertConfirm(u64)
+    RevertCancel(u64)
+}
+
+priv fn acp_active_thread(av: moss.AcpDrawerView) -> Option<moss.AcpThread> {
+    if av.tabs.len() == 0u64 { return .None }
+    let idx = if av.active_tab < av.tabs.len() { av.active_tab } else { 0u64 }
+    .Some(av.tabs[idx].clone())
+}
+
+priv fn acp_popout_thread(scene: moss.RenderScene) -> Option<moss.AcpThread> {
+    let .Some(av) = scene.acp else { return .None }
+    if av.tabs.len() == 0u64 { return .None }
+    let idx = if av.active_tab < av.tabs.len() { av.active_tab } else { 0u64 }
+    if av.tabs[idx].popped_out { .Some(av.tabs[idx].clone()) } else { .None }
+}
+
+/// Geometry helper for the ACP drawer resize divider (`8px` hit zone straddling left edge).
+pub fn hit_acp_divider(layout: moss.EditorLayout, x: f32, y: f32) -> bool {
+    let p = layout.acp_pane
+    if p.w <= 0.0 || p.h <= 0.0 { return false }
+    x >= p.x - 4.0 && x <= p.x + 4.0 && y >= p.y && y < p.bottom()
+}
+
+/// Returns which header icon button in the ACP drawer was clicked:
+/// `"tasks"`, `"mcp"`, `"history"`, `"popout"`, `"new"`, `"close"`.
+pub fn hit_acp_header_btn(layout: moss.EditorLayout, x: f32, y: f32) -> Option<str> {
+    let p = layout.acp_pane
+    if p.w <= 0.0 || y < p.y || y >= p.y + ACP_HDR_H { return .None }
+    let ids: [str; 6] = ["tasks", "mcp", "history", "popout", "new", "close"]
+    let right = p.right() - 8.0
+    for i in 0u64..6u64 {
+        let bx = right - (6u64 - i).to_f32() * 24.0 + 2.0
+        let br = moss.Rect.new(bx, p.y + 7.0, 22.0, 22.0)
+        if br.contains(x, y) {
+            return .Some(ids[i].clone())
+        }
+    }
+    .None
+}
+
+/// Hit-tests the quiet running-count badge rendered left of the ACP drawer header icons.
+pub fn hit_acp_header_running_badge(layout: moss.EditorLayout, x: f32, y: f32, running_count: u64) -> bool {
+    if running_count == 0u64 { return false }
+    let p = layout.acp_pane
+    if p.w <= 0.0 || y < p.y || y >= p.y + ACP_HDR_H { return false }
+    let icons_left = p.right() - 8.0 - 6.0 * 24.0
+    let lbl = if p.w >= 340.0 { "${running_count} running" } else { "${running_count}" }
+    let bw = clamp_f32(lbl.len().to_f32() * 6.4 + 20.0, 26.0, 90.0)
+    let br = moss.Rect.new(icons_left - bw - 4.0, p.y + 9.0, bw, 18.0)
+    br.contains(x, y)
+}
+
+/// Hit-tests the flush underline thread tab strip inside the ACP drawer.
+pub fn hit_acp_thread_tab(layout: moss.EditorLayout, x: f32, y: f32, tabs: [moss.AcpThread]) -> Option<u64> {
+    let p = layout.acp_pane
+    let ty = p.y + ACP_HDR_H
+    if p.w <= 0.0 || y < ty || y >= ty + ACP_TABS_H { return .None }
+    let tx = p.x + 4.0
+    for i in 0u64..tabs.len() {
+        let dot_w = if tabs[i].status != moss.AcpThreadStatus.Idle { 10.0 } else { 0.0 }
+        let tw = clamp_f32(tabs[i].title.len().to_f32() * 6.4 + 20.0 + dot_w, 56.0, 140.0)
+        if x >= tx && x < tx + tw { return .Some(i) }
+        tx += tw
+    }
+    .None
+}
+
+/// Computes the ACP composer rect pinned at the bottom of `layout.acp_pane`.
+pub fn acp_composer_rect(pane: moss.Rect) -> moss.Rect {
+    let h = min_f32(ACP_COMPOSER_MIN_H, max_f32(pane.h - ACP_HDR_H - ACP_TABS_H, 0.0))
+    moss.Rect.new(pane.x, pane.bottom() - h, pane.w, h)
+}
+
+/// Computes the ACP transcript body rect (excluding header, tabs, pending diff bar, queue bar, and composer).
+pub fn acp_transcript_body_rect(pane: moss.Rect, active_opt: Option<moss.AcpThread>) -> moss.Rect {
+    let comp = acp_composer_rect(pane)
+    let bot_top = comp.y
+    if active_opt is .Some(th) {
+        if th.queued.len() > 0u64 { bot_top -= ACP_QUEUED_H }
+        let (pf, _, _) = moss.acp_pending_diff_totals(th)
+        if pf > 0u64 { bot_top -= ACP_PENDING_H }
+    }
+    let top_y = pane.y + ACP_HDR_H + ACP_TABS_H
+    moss.Rect.new(pane.x, top_y, pane.w, max_f32(bot_top - top_y, 0.0))
+}
+
+/// Shared geometry for composer bottom toolbar buttons (exact match between draw and hit-test).
+priv fn acp_composer_btn_rects(comp: moss.Rect, mode: str, model_label: str) -> (moss.Rect, moss.Rect, moss.Rect, moss.Rect) {
+    let by = comp.bottom() - 32.0
+    let send_r = moss.Rect.new(comp.right() - 36.0, by, 24.0, 24.0)
+    let att_r = moss.Rect.new(comp.x + 10.0, by, 22.0, 24.0)
+    let mode_w = clamp_f32(mode.len().to_f32() * 6.8 + 18.0, 46.0, 88.0)
+    let mode_r = moss.Rect.new(comp.x + 36.0, by, mode_w, 24.0)
+    let max_mod_w = max_f32(send_r.x - (mode_r.right() + 8.0) - 8.0, 56.0)
+    let mod_w = min_f32(clamp_f32(model_label.len().to_f32() * 6.5 + 22.0, 60.0, 210.0), max_mod_w)
+    let mod_r = moss.Rect.new(mode_r.right() + 8.0, by, mod_w, 24.0)
+    (att_r, mode_r, mod_r, send_r)
+}
+
+/// Hit-tests the composer bottom toolbar buttons: `"attach"`, `"mode"`, `"model"`, `"send"`.
+pub fn hit_acp_composer_btn(layout: moss.EditorLayout, x: f32, y: f32, mode: str, model_label: str) -> Option<str> {
+    let comp = acp_composer_rect(layout.acp_pane)
+    if !comp.contains(x, y) { return .None }
+    let (att_r, mode_r, mod_r, send_r) = acp_composer_btn_rects(comp, mode, model_label)
+    if send_r.contains(x, y) { return .Some("send") }
+    if att_r.contains(x, y) { return .Some("attach") }
+    if mode_r.contains(x, y) { return .Some("mode") }
+    if mod_r.contains(x, y) { return .Some("model") }
+    .None
+}
+
+/// True if `(x, y)` is inside the ACP composer text input region.
+pub fn hit_acp_composer_input(layout: moss.EditorLayout, x: f32, y: f32) -> bool {
+    let comp = acp_composer_rect(layout.acp_pane)
+    comp.contains(x, y) && y < comp.bottom() - 32.0
+}
+
+/// Draws a tiny quiet toggle switch matching `components.elyx`.
+priv fn draw_mini_toggle(mut dl: moss.DrawList, x: f32, y: f32, on: bool, theme: moss.Theme, px: moss.PaletteExt, clip: moss.Rect) {
+    let r = moss.Rect.new(x, y, 32.0, 18.0)
+    if on {
+        dl.quad(r, theme.accent, 0u32, 0.0, 9.0, clip)
+        dl.quad(moss.Rect.new(r.right() - 16.0, r.y + 2.0, 14.0, 14.0), px.ink_on_accent, 0u32, 0.0, 7.0, clip)
+    } else {
+        dl.quad(r, theme.bg_cursor_line, px.border_strong, 1.0, 9.0, clip)
+        dl.quad(moss.Rect.new(r.x + 2.0, r.y + 2.0, 14.0, 14.0), theme.fg_gutter, 0u32, 0.0, 7.0, clip)
+    }
+}
+
+priv fn draw_acp_drawer(
+    mut dl: moss.DrawList,
+    layout: moss.EditorLayout,
+    m: moss.LayoutMetrics,
+    theme: moss.Theme,
+    px: moss.PaletteExt,
+    av: moss.AcpDrawerView,
+    code_face: u32,
+) {
+    let p = layout.acp_pane
+    if p.w <= 0.0 || p.h <= 0.0 { return }
+    dl.rect(p, theme.bg_sidebar, p)
+    dl.rect(moss.Rect.new(p.x, p.y, 1.0, p.h), theme.border, p)
+
+    let active_opt = acp_active_thread(av)
+    let running_count = moss.acp_running_count(av.tabs.view_of())
+    let hdr_title = match av.sub_view {
+        .Tasks => "Activity"
+        .Mcp => if active_opt is .Some(th) { th.title } else { "MCP" }
+        .History => "History"
+        .Chat => if active_opt is .Some(th) { th.title } else { "New thread" }
+    }
+
+    let hdr = moss.Rect.new(p.x, p.y, p.w, ACP_HDR_H)
+    dl.rect(moss.Rect.new(hdr.x, hdr.bottom() - 1.0, hdr.w, 1.0), theme.border, hdr)
+    dl.icon(moss.Rect.new(hdr.x + 12.0, hdr.y + 11.5, 13.0, 13.0), hdr, "bubble.left", 11.0, 1u8, theme.accent, false)
+
+    let right = hdr.right() - 8.0
+    let icons_left = right - 6.0 * 24.0
+    let badge_w: f32 = 0.0
+    if running_count > 0u64 {
+        let blbl = if p.w >= 340.0 { "${running_count} running" } else { "${running_count}" }
+        badge_w = clamp_f32(blbl.len().to_f32() * 6.4 + 20.0, 26.0, 90.0)
+        let br = moss.Rect.new(icons_left - badge_w - 4.0, hdr.y + 9.0, badge_w, 18.0)
+        dl.quad(br, px.accent_dim, 0u32, 0.0, 4.0, hdr)
+        dl.quad(moss.Rect.new(br.x + 6.0, br.y + 6.5, 5.0, 5.0), theme.accent, 0u32, 0.0, 2.5, br)
+        dl.text_run(moss.Rect.new(br.x + 14.0, br.y, max_f32(br.w - 17.0, 0.0), br.h), br, blbl, 10.5, moss.FACE_UI_MEDIUM, theme.accent)
+        badge_w += 8.0
+    }
+    let right_w = 6.0 * 24.0 + 14.0 + badge_w
+    dl.text_run(moss.Rect.new(hdr.x + 31.0, hdr.y, max_f32(hdr.w - 31.0 - right_w, 0.0), hdr.h), hdr, hdr_title, 12.0, moss.FACE_UI_MEDIUM, theme.fg)
+
+    let icons: [str; 6] = ["list.bullet", "cable.connector", "clock.arrow.circlepath", "arrow.up.left.and.arrow.down.right", "plus", "xmark"]
+    let active_flags: [bool; 6] = [av.sub_view == moss.AcpSubView.Tasks, av.sub_view == moss.AcpSubView.Mcp, av.sub_view == moss.AcpSubView.History, false, false, false]
+    for i in 0u64..6u64 {
+        let bx = right - (6u64 - i).to_f32() * 24.0 + 2.0
+        let br = moss.Rect.new(bx, hdr.y + 7.0, 22.0, 22.0)
+        if active_flags[i] {
+            dl.quad(br, px.accent_dim, 0u32, 0.0, 4.0, hdr)
+        }
+        dl.icon(moss.Rect.new(br.x + 4.5, br.y + 4.5, 13.0, 13.0), br, icons[i], 10.5, 1u8, if active_flags[i] { theme.accent } else { theme.fg_gutter }, false)
+    }
+
+    if av.sub_view == moss.AcpSubView.Tasks {
+        draw_acp_tasks_view(mut dl, moss.Rect.new(p.x, hdr.bottom(), p.w, p.bottom() - hdr.bottom()), theme, px, av, code_face)
+        return
+    }
+    if av.sub_view == moss.AcpSubView.Mcp {
+        draw_acp_mcp_view(mut dl, moss.Rect.new(p.x, hdr.bottom(), p.w, p.bottom() - hdr.bottom()), theme, px, av, code_face)
+        return
+    }
+    if av.sub_view == moss.AcpSubView.History {
+        draw_acp_history_view(mut dl, moss.Rect.new(p.x, hdr.bottom(), p.w, p.bottom() - hdr.bottom()), theme, px, av, code_face)
+        return
+    }
+
+    let tabs_r = moss.Rect.new(p.x, hdr.bottom(), p.w, ACP_TABS_H)
+    dl.rect(moss.Rect.new(tabs_r.x, tabs_r.bottom() - 1.0, tabs_r.w, 1.0), theme.border, tabs_r)
+    let tx = tabs_r.x + 4.0
+    for i in 0u64..av.tabs.len() {
+        let th = av.tabs[i].clone()
+        let is_act = i == av.active_tab
+        let has_dot = th.status != moss.AcpThreadStatus.Idle
+        let dot_w = if has_dot { 10.0 } else { 0.0 }
+        let tw = clamp_f32(th.title.len().to_f32() * 6.4 + 20.0 + dot_w, 56.0, 140.0)
+        if tx + tw > tabs_r.right() - 2.0 { break }
+        let tr = moss.Rect.new(tx, tabs_r.y, tw, tabs_r.h)
+        let lx = tr.x + 10.0
+        if has_dot {
+            dl.quad(moss.Rect.new(lx, tr.y + (tr.h - 5.5) * 0.5, 5.5, 5.5), acp_status_color(theme, th.status), 0u32, 0.0, 2.75, tr)
+            lx += 10.0
+        }
+        dl.text_run(moss.Rect.new(lx, tr.y, max_f32(tr.right() - lx - 6.0, 0.0), tr.h), tr, th.title, 11.0, if is_act { moss.FACE_UI_MEDIUM } else { moss.FACE_UI_REGULAR }, if is_act { theme.fg } else { theme.fg_muted })
+        if is_act {
+            dl.rect(moss.Rect.new(tr.x, tr.bottom() - 1.5, tr.w, 1.5), theme.accent, tabs_r)
+        }
+        tx += tw
+    }
+
+    let comp = acp_composer_rect(p)
+    let bot_top = comp.y
+    if active_opt is .Some(th) {
+        if th.queued.len() > 0u64 {
+            bot_top -= ACP_QUEUED_H
+            let qr = moss.Rect.new(p.x, bot_top, p.w, ACP_QUEUED_H)
+            dl.rect(qr, theme.bg_status, qr)
+            dl.rect(moss.Rect.new(qr.x, qr.y, qr.w, 1.0), theme.border, qr)
+            dl.text_run(moss.Rect.new(qr.x + 12.0, qr.y, 32.0, qr.h), qr, "Next", 10.0, moss.FACE_UI_MEDIUM, theme.fg_gutter)
+            dl.text_run(moss.Rect.new(qr.x + 46.0, qr.y, max_f32(qr.w - 92.0, 0.0), qr.h), qr, th.queued[0], 10.5, moss.FACE_UI_REGULAR, theme.fg_muted)
+            dl.icon(moss.Rect.new(qr.right() - 36.0, qr.y + 8.0, 11.0, 11.0), qr, "arrow.up", 9.5, 1u8, theme.fg_muted, false)
+            dl.icon(moss.Rect.new(qr.right() - 20.0, qr.y + 8.0, 11.0, 11.0), qr, "xmark", 9.5, 1u8, theme.fg_gutter, false)
+        }
+        let (pf, pa, pr_cnt) = moss.acp_pending_diff_totals(th)
+        if pf > 0u64 {
+            bot_top -= ACP_PENDING_H
+            let pb = moss.Rect.new(p.x, bot_top, p.w, ACP_PENDING_H)
+            dl.rect(pb, px.bg_surface, pb)
+            dl.rect(moss.Rect.new(pb.x, pb.y, pb.w, 1.0), theme.border, pb)
+            let flbl = if pf == 1u64 { "1 file" } else { "${pf} files" }
+            dl.text_run(moss.Rect.new(pb.x + 12.0, pb.y, 56.0, pb.h), pb, flbl, 10.5, moss.FACE_UI_MEDIUM, theme.fg)
+            dl.text_run(moss.Rect.new(pb.x + 68.0, pb.y, 34.0, pb.h), pb, "+${pa}", 10.0, code_face, theme.git_add)
+            dl.text_run(moss.Rect.new(pb.x + 102.0, pb.y, 34.0, pb.h), pb, "-${pr_cnt}", 10.0, code_face, theme.git_delete)
+            dl.text_run(moss.Rect.new(pb.right() - 148.0, pb.y, 44.0, pb.h), pb, "Review", 10.5, moss.FACE_UI_REGULAR, theme.fg_muted)
+            dl.text_run(moss.Rect.new(pb.right() - 102.0, pb.y, 58.0, pb.h), pb, "Accept all", 10.5, moss.FACE_UI_MEDIUM, theme.accent)
+            dl.text_run(moss.Rect.new(pb.right() - 42.0, pb.y, 36.0, pb.h), pb, "Reject", 10.5, moss.FACE_UI_REGULAR, theme.fg_muted)
+        }
+    }
+
+    let body = moss.Rect.new(p.x, tabs_r.bottom(), p.w, max_f32(bot_top - tabs_r.bottom(), 0.0))
+    if av.missing_provider_name.len() > 0u64 {
+        draw_acp_missing_card(mut dl, body, theme, px, av.missing_provider_name, av.missing_install_cmd, code_face)
+    } else if av.needs_auth_provider.len() > 0u64 {
+        draw_acp_auth_card(mut dl, body, theme, px, av.needs_auth_provider, av.needs_auth_cmd, code_face)
+    } else if active_opt is .Some(th) {
+        if th.turns.len() == 0u64 {
+            draw_acp_empty_state(mut dl, body, theme, px)
+        } else {
+            draw_acp_transcript(mut dl, body, theme, px, th, av.scroll_y, code_face)
+        }
+    } else {
+        draw_acp_empty_state(mut dl, body, theme, px)
+    }
+
+    draw_acp_composer(mut dl, comp, theme, px, av, active_opt, code_face)
+
+    match av.popover {
+        .ModelPicker => draw_acp_model_picker(mut dl, comp, m, theme, px, av, active_opt)
+        .ModePicker => draw_acp_mode_picker(mut dl, comp, m, theme, px, av, active_opt)
+        .AtContext => {
+            let (at_txt, at_cur) = if av.composer_parts.len() > 0u64 {
+                moss.acp_comp_active_text(av.composer_parts.view_of(), av.composer_cursor_seg, av.composer_cursor)
+            } else {
+                (av.composer_text.clone(), av.composer_cursor)
+            }
+            let aq = if moss.acp_active_trigger(at_txt, at_cur, '@') is .Some((_, q)) { q } else { "" }
+            draw_acp_at_popover(mut dl, comp, m, theme, px, aq, av.pop_selected_idx, code_face)
+        }
+        .SkillPicker => {
+            let (sk_txt, sk_cur) = if av.composer_parts.len() > 0u64 {
+                moss.acp_comp_active_text(av.composer_parts.view_of(), av.composer_cursor_seg, av.composer_cursor)
+            } else {
+                (av.composer_text.clone(), av.composer_cursor)
+            }
+            let sq = if moss.acp_active_trigger(sk_txt, sk_cur, '$') is .Some((_, q)) { q } else { "" }
+            let filtered = moss.acp_filter_commands(av.skills.view_of(), sq)
+            draw_acp_skill_popover(mut dl, comp, m, theme, px, filtered.view_of(), av.pop_selected_idx, false, code_face)
+        }
+        .SlashCmd => {
+            let (cl_txt, cl_cur) = if av.composer_parts.len() > 0u64 {
+                moss.acp_comp_active_text(av.composer_parts.view_of(), av.composer_cursor_seg, av.composer_cursor)
+            } else {
+                (av.composer_text.clone(), av.composer_cursor)
+            }
+            let cq = if moss.acp_active_trigger(cl_txt, cl_cur, '/') is .Some((_, q)) { q } else { "" }
+            let filtered = moss.acp_filter_commands(av.slash_cmds.view_of(), cq)
+            draw_acp_skill_popover(mut dl, comp, m, theme, px, filtered.view_of(), av.pop_selected_idx, true, code_face)
+        }
+        .None => {}
+    }
+}
+
+priv fn draw_acp_empty_state(mut dl: moss.DrawList, body: moss.Rect, theme: moss.Theme, px: moss.PaletteExt) {
+    let _ = px
+    let x = body.x + 16.0
+    let y = body.y + 24.0
+    dl.text_run(moss.Rect.new(x, y, body.w - 32.0, 22.0), body, "New thread", 14.0, moss.FACE_UI_SEMIBOLD, theme.fg)
+    dl.text_run(moss.Rect.new(x, y + 24.0, body.w - 32.0, 34.0), body, "Use @ for context, $$ for skills, or / for commands.", 11.5, moss.FACE_UI_REGULAR, theme.fg_muted)
+}
+
+priv fn draw_acp_missing_card(mut dl: moss.DrawList, body: moss.Rect, theme: moss.Theme, px: moss.PaletteExt, name: str, cmd: str, code_face: u32) {
+    let card = moss.Rect.new(body.x + 14.0, body.y + 18.0, max_f32(body.w - 28.0, 40.0), 146.0)
+    dl.quad(card, px.bg_surface, px.border_strong, 1.0, 9.0, body)
+    dl.icon(moss.Rect.new(card.x + 14.0, card.y + 16.0, 14.0, 14.0), card, "exclamationmark.triangle", 12.0, 1u8, theme.diag_warning, false)
+    dl.text_run(moss.Rect.new(card.x + 34.0, card.y + 13.0, card.w - 48.0, 20.0), card, "${name} not installed", 13.0, moss.FACE_UI_SEMIBOLD, theme.fg)
+    dl.text_run(moss.Rect.new(card.x + 14.0, card.y + 39.0, card.w - 28.0, 32.0), card, "Run this in the terminal to install:", 11.0, moss.FACE_UI_REGULAR, theme.fg_muted)
+    let cr = moss.Rect.new(card.x + 14.0, card.y + 74.0, card.w - 28.0, 28.0)
+    dl.quad(cr, theme.bg_status, theme.border, 1.0, 5.0, card)
+    dl.text_run(moss.Rect.new(cr.x + 10.0, cr.y, cr.w - 20.0, cr.h), cr, cmd, 10.5, code_face, theme.fg)
+    let btn1 = moss.Rect.new(card.x + 14.0, card.y + 111.0, 114.0, 24.0)
+    dl.quad(btn1, theme.accent, 0u32, 0.0, 5.0, card)
+    dl.text_run(moss.Rect.new(btn1.x + 10.0, btn1.y, btn1.w - 14.0, btn1.h), btn1, "Run in terminal", 10.5, moss.FACE_UI_SEMIBOLD, px.ink_on_accent)
+    let btn2 = moss.Rect.new(btn1.right() + 8.0, card.y + 111.0, 96.0, 24.0)
+    dl.quad(btn2, px.bg_pill, theme.border, 1.0, 5.0, card)
+    dl.text_run(moss.Rect.new(btn2.x + 10.0, btn2.y, btn2.w - 14.0, btn2.h), btn2, "Custom path", 10.5, moss.FACE_UI_REGULAR, theme.fg_muted)
+}
+
+priv fn draw_acp_auth_card(mut dl: moss.DrawList, body: moss.Rect, theme: moss.Theme, px: moss.PaletteExt, name: str, cmd: str, code_face: u32) {
+    let card = moss.Rect.new(body.x + 14.0, body.y + 18.0, max_f32(body.w - 28.0, 40.0), 84.0)
+    dl.rect(card, color_with_alpha(theme.diag_info, 16u8), body)
+    dl.rect(moss.Rect.new(card.x, card.y, 2.0, card.h), theme.diag_info, body)
+    dl.text_run(moss.Rect.new(card.x + 12.0, card.y + 10.0, card.w - 24.0, 18.0), card, "Sign in to ${name}", 11.5, moss.FACE_UI_MEDIUM, theme.fg)
+    dl.text_run(moss.Rect.new(card.x + 12.0, card.y + 30.0, card.w - 24.0, 18.0), card, "Run `${cmd}` in the terminal, then reconnect.", 10.5, moss.FACE_UI_REGULAR, theme.fg_muted)
+    dl.text_run(moss.Rect.new(card.x + 12.0, card.y + 54.0, 86.0, 18.0), card, "Open terminal", 10.5, moss.FACE_UI_MEDIUM, theme.accent)
+    dl.text_run(moss.Rect.new(card.x + 106.0, card.y + 54.0, 72.0, 18.0), card, "Reconnect", 10.5, moss.FACE_UI_REGULAR, theme.fg_muted)
+}
+
+priv fn acp_tool_expanded_height(tc: moss.AcpToolCall) -> f32 {
+    if !tc.expanded { return 0.0 }
+    let has_args = !tc.args.is_empty()
+    let has_out = !tc.output.is_empty()
+    if !has_args && !has_out { return 0.0 }
+    let out_lines = if has_out { min_f32(tc.output.lines().len().to_f32(), 5.0) } else { 0.0 }
+    let h: f32 = 12.0
+    if has_args { h += 16.0 }
+    if has_out { h += max_f32(out_lines * 13.5, 16.0) }
+    h + 18.0
+}
+
+priv fn draw_acp_tool_row(
+    mut dl: moss.DrawList,
+    clip: moss.Rect,
+    x: f32,
+    w: f32,
+    y: f32,
+    theme: moss.Theme,
+    px: moss.PaletteExt,
+    tc: moss.AcpToolCall,
+    code_face: u32,
+) -> f32 {
+    let st_col = acp_task_status_color(theme, tc.status)
+    match tc.status {
+        .Running => {
+            dl.quad(moss.Rect.new(x + 2.0, y + 6.5, 5.5, 5.5), theme.accent, 0u32, 0.0, 2.75, clip)
+        }
+        .Pending => {
+            dl.quad(moss.Rect.new(x + 2.0, y + 6.5, 5.5, 5.5), theme.fg_gutter, 0u32, 0.0, 2.75, clip)
+        }
+        .Done => {
+            let icon = if tc.ok { "checkmark" } else { "exclamationmark.triangle" }
+            dl.icon(moss.Rect.new(x, y + 4.5, 10.0, 10.0), clip, icon, 8.5, 1u8, if tc.ok { theme.accent } else { theme.diag_warning }, false)
+        }
+        .Failed => {
+            dl.icon(moss.Rect.new(x, y + 4.5, 10.0, 10.0), clip, "exclamationmark.triangle", 8.5, 1u8, theme.diag_error, false)
+        }
+        .Canceled => {
+            dl.icon(moss.Rect.new(x, y + 4.5, 10.0, 10.0), clip, "minus.circle", 8.5, 1u8, theme.fg_gutter, false)
+        }
+    }
+
+    let tx = x + 14.0
+    let elbl = moss.acp_tool_elapsed_label(tc.elapsed_ms)
+    let ew = if !elbl.is_empty() { clamp_f32(elbl.len().to_f32() * 6.0 + 6.0, 26.0, 56.0) } else { 0.0 }
+    if !tc.kind.is_empty() {
+        let kw = clamp_f32(tc.kind.len().to_f32() * 6.0 + 8.0, 28.0, 58.0)
+        if kw + ew + 60.0 < w {
+            dl.text_run(moss.Rect.new(tx, y + 0.5, kw, 18.0), clip, tc.kind, 9.5, code_face, theme.fg_gutter)
+            tx += kw
+        }
+    }
+    let title_w = max_f32(x + w - tx - ew - 16.0, 20.0)
+    let t_col = if tc.status == moss.AcpTaskStatus.Running || tc.expanded { theme.fg } else if tc.status == moss.AcpTaskStatus.Failed { theme.diag_error } else { theme.fg_muted }
+    dl.text_run(moss.Rect.new(tx, y, title_w, 18.0), clip, tc.title, 10.5, if tc.expanded || tc.status == moss.AcpTaskStatus.Running { moss.FACE_UI_MEDIUM } else { moss.FACE_UI_REGULAR }, t_col)
+    if !elbl.is_empty() {
+        dl.text_run(moss.Rect.new(x + w - ew - 14.0, y + 0.5, ew, 18.0), clip, elbl, 9.5, code_face, theme.fg_gutter)
+    }
+    dl.icon(moss.Rect.new(x + w - 10.0, y + 4.5, 9.5, 9.5), clip, if tc.expanded { "chevron.down" } else { "chevron.right" }, 8.0, 1u8, theme.fg_gutter, false)
+    let next_y = y + 20.0
+
+    let eh = acp_tool_expanded_height(tc)
+    if eh > 0.0 {
+        let out_r = moss.Rect.new(x, next_y + 2.0, max_f32(w, 20.0), eh)
+        dl.quad(out_r, theme.bg_status, theme.border, 1.0, 5.0, clip)
+        let iy = out_r.y + 6.0
+        if !tc.args.is_empty() {
+            dl.text_run(moss.Rect.new(out_r.x + 8.0, iy, max_f32(out_r.w - 16.0, 0.0), 15.0), out_r, tc.args, 9.5, code_face, theme.fg)
+            iy += 16.0
+        }
+        if !tc.output.is_empty() {
+            let lines = tc.output.lines()
+            let max_l: u64 = if lines.len() < 5u64 { lines.len() } else { 5u64 }
+            for li in 0u64..max_l {
+                dl.text_run(moss.Rect.new(out_r.x + 8.0, iy, max_f32(out_r.w - 16.0, 0.0), 13.5), out_r, lines[li], 9.5, code_face, theme.fg_muted)
+                iy += 13.5
+            }
+        }
+        let act_lbl = if tc.status == moss.AcpTaskStatus.Running { "running…" } else { moss.acp_task_status_label(tc.status) }
+        dl.text_run(moss.Rect.new(out_r.x + 8.0, out_r.bottom() - 16.0, 80.0, 14.0), out_r, act_lbl, 9.0, code_face, st_col)
+        dl.text_run(moss.Rect.new(out_r.right() - 40.0, out_r.bottom() - 16.0, 32.0, 14.0), out_r, "Copy", 9.5, moss.FACE_UI_MEDIUM, theme.fg_muted)
+        next_y = out_r.bottom() + 6.0
+    }
+    next_y
+}
+
+priv fn acp_subagent_box_height(sa: moss.AcpSubagent) -> f32 {
+    let h: f32 = 24.0
+    if !sa.summary.is_empty() { h += 16.0 }
+    if sa.expanded {
+        for i in 0u64..sa.tools.len() {
+            h += 20.0
+            let eh = acp_tool_expanded_height(sa.tools[i].clone())
+            if eh > 0.0 { h += eh + 8.0 }
+        }
+        if moss.acp_task_is_active(sa.status) {
+            h += 20.0
+        }
+        h += 6.0
+    } else {
+        h += 4.0
+    }
+    h
+}
+
+priv fn draw_acp_subagent_card(
+    mut dl: moss.DrawList,
+    clip: moss.Rect,
+    x: f32,
+    w: f32,
+    y: f32,
+    theme: moss.Theme,
+    px: moss.PaletteExt,
+    sa: moss.AcpSubagent,
+    code_face: u32,
+) -> f32 {
+    let ch = acp_subagent_box_height(sa)
+    let acol = acp_task_status_color(theme, sa.status)
+    let bg = if moss.acp_task_is_active(sa.status) { color_with_alpha(acol, 14u8) } else { px.bg_surface }
+    let card = moss.Rect.new(x, y, max_f32(w, 40.0), ch)
+    dl.rect(card, bg, clip)
+    dl.rect(moss.Rect.new(card.x, card.y, 2.0, card.h), acol, clip)
+
+    // Header line: status dot + subagent name + role + tool count/elapsed + chevron
+    dl.quad(moss.Rect.new(card.x + 10.0, card.y + 9.0, 5.5, 5.5), acol, 0u32, 0.0, 2.75, card)
+    let nw = clamp_f32(sa.name.len().to_f32() * 6.5 + 8.0, 40.0, 140.0)
+    dl.text_run(moss.Rect.new(card.x + 21.0, card.y + 3.0, nw, 18.0), card, sa.name, 11.0, moss.FACE_UI_MEDIUM, theme.fg)
+    let tc = sa.tools.len()
+    let elbl = if sa.elapsed_secs > 0u64 { moss.acp_secs_label(sa.elapsed_secs) } else { "" }
+    let meta = if tc > 0u64 && !elbl.is_empty() {
+        "${tc} tools · ${elbl}"
+    } else if tc > 0u64 {
+        if tc == 1u64 { "1 tool" } else { "${tc} tools" }
+    } else if !elbl.is_empty() {
+        elbl
+    } else {
+        moss.acp_task_status_label(sa.status)
+    }
+    let mw = clamp_f32(meta.len().to_f32() * 5.8 + 8.0, 36.0, 96.0)
+    if !sa.role.is_empty() && card.w > nw + mw + 60.0 {
+        let rx = card.x + 21.0 + nw
+        dl.text_run(moss.Rect.new(rx, card.y + 3.5, max_f32(card.right() - rx - mw - 20.0, 0.0), 17.0), card, sa.role, 10.0, moss.FACE_UI_REGULAR, theme.fg_muted)
+    }
+    dl.text_run(moss.Rect.new(card.right() - mw - 18.0, card.y + 4.0, mw, 16.0), card, meta, 9.5, code_face, theme.fg_gutter)
+    dl.icon(moss.Rect.new(card.right() - 16.0, card.y + 7.5, 9.0, 9.0), card, if sa.expanded { "chevron.down" } else { "chevron.right" }, 8.0, 1u8, theme.fg_gutter, false)
+
+    let sy = card.y + 22.0
+    if !sa.summary.is_empty() {
+        dl.text_run(moss.Rect.new(card.x + 21.0, sy, max_f32(card.w - 30.0, 0.0), 15.0), card, sa.summary, 10.0, moss.FACE_UI_REGULAR, theme.fg_muted)
+        sy += 16.0
+    }
+    if sa.expanded {
+        for i in 0u64..sa.tools.len() {
+            sy = draw_acp_tool_row(mut dl, card, card.x + 12.0, max_f32(card.w - 22.0, 20.0), sy, theme, px, sa.tools[i].clone(), code_face)
+        }
+        if moss.acp_task_is_active(sa.status) {
+            dl.text_run(moss.Rect.new(card.right() - 40.0, sy + 1.0, 32.0, 16.0), card, "Stop", 10.0, moss.FACE_UI_MEDIUM, theme.diag_error)
+        }
+    }
+    card.bottom() + 6.0
+}
+
+priv fn acp_turn_parts_end_y(body: moss.Rect, turn: moss.AcpTurn, y_start: f32) -> f32 {
+    let uy = y_start + 10.0
+    if turn.refs.len() > 0u64 { uy += 22.0 }
+    let px_cur = body.x + 14.0
+    let py_cur = uy
+    for pi in 0u64..turn.parts.len() {
+        let part = turn.parts[pi].clone()
+        match part.kind {
+            .Text => {
+                let tw = min_f32(part.text.len().to_f32() * 6.6 + 6.0, max_f32(body.right() - 14.0 - px_cur, 40.0))
+                if px_cur + tw > body.right() - 14.0 && px_cur > body.x + 14.0 {
+                    px_cur = body.x + 14.0
+                    py_cur += 22.0
+                }
+                px_cur += tw
+            }
+            .Image => {
+                let nm = if part.path.len() > 0u64 { part.path } else { "image.png" }
+                let cw = clamp_f32(nm.len().to_f32() * 6.0 + 26.0, 56.0, 140.0)
+                if px_cur + cw > body.right() - 14.0 && px_cur > body.x + 14.0 {
+                    px_cur = body.x + 14.0
+                    py_cur += 22.0
+                }
+                px_cur += cw + 5.0
+            }
+            .Skill => {
+                let nm = if part.text.starts_with("$") { part.text.clone() } else { let s = "$"; s.push(part.text); s }
+                let cw = clamp_f32(nm.len().to_f32() * 6.0 + 22.0, 56.0, 140.0)
+                if px_cur + cw > body.right() - 14.0 && px_cur > body.x + 14.0 {
+                    px_cur = body.x + 14.0
+                    py_cur += 22.0
+                }
+                px_cur += cw + 5.0
+            }
+            .Context => {}
+        }
+    }
+    py_cur + 38.0
+}
+
+/// Pure hit-testing mirror of `draw_acp_transcript` for exact click targeting on tools, subagents, diffs, approvals, and revert cards.
+pub fn hit_acp_transcript(body: moss.Rect, th: moss.AcpThread, scroll_y: f32, x: f32, y: f32) -> moss.AcpTranscriptHit {
+    if !body.contains(x, y) { return moss.AcpTranscriptHit.None }
+    let cur_y = body.y - scroll_y
+    for ti in 0u64..th.turns.len() {
+        let turn = th.turns[ti].clone()
+        if th.revert_turn_idx is .Some(ri) {
+            if ri == ti {
+                let rc = moss.Rect.new(body.x + 12.0, cur_y + 8.0, max_f32(body.w - 24.0, 40.0), 82.0)
+                let rb = moss.Rect.new(rc.x + 12.0, rc.y + 52.0, 92.0, 20.0)
+                if rb.contains(x, y) { return moss.AcpTranscriptHit.RevertConfirm(ti) }
+                let cb = moss.Rect.new(rb.right() + 10.0, rb.y, 50.0, rb.h)
+                if cb.contains(x, y) { return moss.AcpTranscriptHit.RevertCancel(ti) }
+                cur_y = rc.bottom() + 8.0
+            }
+        }
+        if turn.refs.len() > 0u64 {
+            let rv = moss.Rect.new(body.right() - 56.0, cur_y + 10.0, 42.0, 16.0)
+            if rv.contains(x, y) { return moss.AcpTranscriptHit.RevertOpen(ti) }
+        }
+        cur_y = acp_turn_parts_end_y(body, turn, cur_y)
+        if turn.thinking.len() > 0u64 || turn.thinking_secs > 0u64 {
+            if y >= cur_y && y < cur_y + 20.0 { return moss.AcpTranscriptHit.Thinking(ti) }
+            cur_y += 20.0
+            if turn.thinking_expanded && turn.thinking.len() > 0u64 { cur_y += 36.0 }
+        }
+        for si in 0u64..turn.subagents.len() {
+            let sa = turn.subagents[si].clone()
+            let ch = acp_subagent_box_height(sa)
+            let card = moss.Rect.new(body.x + 14.0, cur_y, max_f32(body.w - 28.0, 40.0), ch)
+            if card.contains(x, y) {
+                if y < card.y + 24.0 { return moss.AcpTranscriptHit.Subagent(ti, si) }
+                if sa.expanded {
+                    let sy = card.y + 22.0
+                    if !sa.summary.is_empty() { sy += 16.0 }
+                    for stci in 0u64..sa.tools.len() {
+                        let tc = sa.tools[stci].clone()
+                        if y >= sy && y < sy + 20.0 { return moss.AcpTranscriptHit.SubagentTool(ti, si, stci) }
+                        sy += 20.0
+                        let eh = acp_tool_expanded_height(tc)
+                        if eh > 0.0 { sy += eh + 8.0 }
+                    }
+                    if moss.acp_task_is_active(sa.status) && y >= sy && x >= card.right() - 48.0 {
+                        return moss.AcpTranscriptHit.SubagentStop(ti, si)
+                    }
+                }
+                return moss.AcpTranscriptHit.Subagent(ti, si)
+            }
+            cur_y = card.bottom() + 6.0
+        }
+        for tci in 0u64..turn.tools.len() {
+            let tc = turn.tools[tci].clone()
+            if y >= cur_y && y < cur_y + 20.0 { return moss.AcpTranscriptHit.Tool(ti, tci) }
+            cur_y += 20.0
+            let eh = acp_tool_expanded_height(tc)
+            if eh > 0.0 {
+                let out_r = moss.Rect.new(body.x + 14.0, cur_y + 2.0, max_f32(body.w - 28.0, 20.0), eh)
+                if out_r.contains(x, y) && y >= out_r.bottom() - 18.0 && x >= out_r.right() - 48.0 {
+                    return moss.AcpTranscriptHit.CopyTool(ti, tci)
+                }
+                cur_y = out_r.bottom() + 6.0
+            }
+        }
+        if turn.response.len() > 0u64 {
+            let rlines = turn.response.lines()
+            let rh = min_f32(max_f32(rlines.len().to_f32() * 17.0, 20.0), 220.0)
+            cur_y += rh + 8.0
+        }
+        for di in 0u64..turn.diffs.len() {
+            let d = turn.diffs[di].clone()
+            let dc = moss.Rect.new(body.x + 14.0, cur_y, max_f32(body.w - 28.0, 40.0), 30.0)
+            if dc.contains(x, y) && !d.accepted && !d.rejected {
+                if x >= dc.right() - 44.0 { return moss.AcpTranscriptHit.DiffReject(ti, di) }
+                if x >= dc.right() - 92.0 { return moss.AcpTranscriptHit.DiffAccept(ti, di) }
+            }
+            cur_y = dc.bottom() + 8.0
+        }
+        if turn.approval is .Some(_) {
+            let ac = moss.Rect.new(body.x + 14.0, cur_y, max_f32(body.w - 28.0, 40.0), 76.0)
+            if ac.contains(x, y) && y >= ac.y + 46.0 {
+                let labels: [str; 4] = ["Allow y", "Session s", "Always a", "Deny n"]
+                let ox = ac.x + 11.0
+                for oi in 0u64..4u64 {
+                    let ow = labels[oi].len().to_f32() * 6.4 + 12.0
+                    if x >= ox && x < ox + ow { return moss.AcpTranscriptHit.Approval(ti, oi) }
+                    ox += ow + 6.0
+                }
+            }
+            cur_y = ac.bottom() + 8.0
+        }
+        if turn.error_title.len() > 0u64 {
+            cur_y += 74.0
+        }
+    }
+    moss.AcpTranscriptHit.None
+}
+
+priv fn draw_acp_transcript(
+    mut dl: moss.DrawList,
+    body: moss.Rect,
+    theme: moss.Theme,
+    px: moss.PaletteExt,
+    th: moss.AcpThread,
+    scroll_y: f32,
+    code_face: u32,
+) {
+    let y = body.y - scroll_y
+    for ti in 0u64..th.turns.len() {
+        let turn = th.turns[ti].clone()
+        if th.revert_turn_idx is .Some(ri) {
+            if ri == ti {
+                let rc = moss.Rect.new(body.x + 12.0, y + 8.0, max_f32(body.w - 24.0, 40.0), 82.0)
+                dl.quad(rc, px.bg_surface, px.border_strong, 1.0, 7.0, body)
+                dl.text_run(moss.Rect.new(rc.x + 12.0, rc.y + 10.0, rc.w - 24.0, 18.0), rc, "Revert to this turn?", 11.5, moss.FACE_UI_SEMIBOLD, theme.fg)
+                dl.text_run(moss.Rect.new(rc.x + 12.0, rc.y + 30.0, rc.w - 24.0, 18.0), rc, "Restores ${turn.checkpoints.len()} file(s) and keeps git commits intact.", 10.0, moss.FACE_UI_REGULAR, theme.fg_muted)
+                let rb = moss.Rect.new(rc.x + 12.0, rc.y + 52.0, 92.0, 20.0)
+                dl.quad(rb, theme.diag_error, 0u32, 0.0, 4.0, rc)
+                dl.text_run(moss.Rect.new(rb.x + 8.0, rb.y, rb.w - 12.0, rb.h), rb, "Revert files", 10.0, moss.FACE_UI_SEMIBOLD, px.ink_on_accent)
+                dl.text_run(moss.Rect.new(rb.right() + 10.0, rb.y, 50.0, rb.h), rc, "Cancel", 10.5, moss.FACE_UI_REGULAR, theme.fg_muted)
+                y = rc.bottom() + 8.0
+            }
+        }
+
+        let uy = y + 10.0
+        if turn.refs.len() > 0u64 {
+            let rx = body.x + 14.0
+            for ri in 0u64..turn.refs.len() {
+                let rtxt = turn.refs[ri]
+                let rw = clamp_f32(rtxt.len().to_f32() * 6.0 + 10.0, 40.0, 140.0)
+                let rr = moss.Rect.new(rx, uy, rw, 16.0)
+                dl.quad(rr, px.bg_pill, 0u32, 0.0, 3.0, body)
+                dl.text_run(moss.Rect.new(rr.x + 5.0, rr.y, rw - 8.0, rr.h), rr, rtxt, 10.0, code_face, theme.fg_muted)
+                rx += rw + 5.0
+            }
+            dl.text_run(moss.Rect.new(body.right() - 56.0, uy, 42.0, 16.0), body, "Revert", 9.5, moss.FACE_UI_REGULAR, theme.fg_gutter)
+            uy += 22.0
+        }
+
+        let px_cur = body.x + 14.0
+        let py_cur = uy
+        for pi in 0u64..turn.parts.len() {
+            let part = turn.parts[pi].clone()
+            match part.kind {
+                .Text => {
+                    let tw = min_f32(part.text.len().to_f32() * 6.6 + 6.0, max_f32(body.right() - 14.0 - px_cur, 40.0))
+                    if px_cur + tw > body.right() - 14.0 && px_cur > body.x + 14.0 {
+                        px_cur = body.x + 14.0
+                        py_cur += 22.0
+                    }
+                    dl.text_run(moss.Rect.new(px_cur, py_cur, max_f32(body.right() - 14.0 - px_cur, 20.0), 19.0), body, part.text, 12.0, moss.FACE_UI_MEDIUM, theme.fg)
+                    px_cur += tw
+                }
+                .Image => {
+                    let nm = if part.path.len() > 0u64 { part.path } else { "image.png" }
+                    let cw = clamp_f32(nm.len().to_f32() * 6.0 + 26.0, 56.0, 140.0)
+                    if px_cur + cw > body.right() - 14.0 && px_cur > body.x + 14.0 {
+                        px_cur = body.x + 14.0
+                        py_cur += 22.0
+                    }
+                    let cr = moss.Rect.new(px_cur, py_cur, cw, 19.0)
+                    dl.quad(cr, color_with_alpha(theme.diag_info, 24u8), 0u32, 0.0, 4.0, body)
+                    dl.quad(moss.Rect.new(cr.x + 4.0, cr.y + 4.0, 11.0, 11.0), color_with_alpha(theme.diag_info, 80u8), 0u32, 0.0, 2.0, cr)
+                    dl.text_run(moss.Rect.new(cr.x + 19.0, cr.y, max_f32(cw - 24.0, 0.0), cr.h), cr, nm, 10.0, code_face, theme.diag_info)
+                    px_cur += cw + 5.0
+                }
+                .Skill => {
+                    let nm = if part.text.starts_with("$") { part.text.clone() } else { let s = "$"; s.push(part.text); s }
+                    let cw = clamp_f32(nm.len().to_f32() * 6.0 + 22.0, 56.0, 140.0)
+                    if px_cur + cw > body.right() - 14.0 && px_cur > body.x + 14.0 {
+                        px_cur = body.x + 14.0
+                        py_cur += 22.0
+                    }
+                    let cr = moss.Rect.new(px_cur, py_cur, cw, 19.0)
+                    dl.quad(cr, color_with_alpha(theme.accent, 28u8), 0u32, 0.0, 4.0, body)
+                    dl.text_run(moss.Rect.new(cr.x + 7.0, cr.y, max_f32(cw - 12.0, 0.0), cr.h), cr, nm, 10.0, code_face, theme.accent)
+                    px_cur += cw + 5.0
+                }
+                .Context => {}
+            }
+        }
+        y = py_cur + 28.0
+        dl.rect(moss.Rect.new(body.x, y, body.w, 1.0), theme.border, body)
+        y += 10.0
+
+        if turn.thinking.len() > 0u64 || turn.thinking_secs > 0u64 {
+            let tlbl = if turn.thinking_secs > 0u64 { "Thinking · ${turn.thinking_secs}s" } else { "Thinking" }
+            dl.icon(moss.Rect.new(body.x + 14.0, y + 4.0, 10.0, 10.0), body, if turn.thinking_expanded { "chevron.down" } else { "chevron.right" }, 8.5, 1u8, theme.fg_gutter, false)
+            dl.text_run(moss.Rect.new(body.x + 28.0, y, body.w - 42.0, 18.0), body, tlbl, 10.5, moss.FACE_UI_REGULAR, theme.fg_gutter)
+            y += 20.0
+            if turn.thinking_expanded && turn.thinking.len() > 0u64 {
+                dl.text_run(moss.Rect.new(body.x + 28.0, y, body.w - 42.0, 32.0), body, turn.thinking, 10.5, moss.FACE_UI_REGULAR, theme.fg_muted)
+                y += 36.0
+            }
+        }
+
+        for si in 0u64..turn.subagents.len() {
+            y = draw_acp_subagent_card(mut dl, body, body.x + 14.0, max_f32(body.w - 28.0, 40.0), y, theme, px, turn.subagents[si].clone(), code_face)
+        }
+
+        for tci in 0u64..turn.tools.len() {
+            y = draw_acp_tool_row(mut dl, body, body.x + 14.0, max_f32(body.w - 28.0, 20.0), y, theme, px, turn.tools[tci].clone(), code_face)
+        }
+
+        if turn.response.len() > 0u64 {
+            let rlines = turn.response.lines()
+            let rh = min_f32(max_f32(rlines.len().to_f32() * 17.0, 20.0), 220.0)
+            dl.text_run(moss.Rect.new(body.x + 14.0, y + 2.0, max_f32(body.w - 28.0, 20.0), rh), body, turn.response, 11.5, moss.FACE_UI_REGULAR, theme.fg_muted)
+            y += rh + 8.0
+        }
+
+        for di in 0u64..turn.diffs.len() {
+            let d = turn.diffs[di].clone()
+            let dc = moss.Rect.new(body.x + 14.0, y, max_f32(body.w - 28.0, 40.0), 30.0)
+            dl.rect(dc, px.bg_surface, body)
+            dl.rect(moss.Rect.new(dc.x, dc.y, 2.0, dc.h), theme.accent, body)
+            dl.text_run(moss.Rect.new(dc.x + 10.0, dc.y, max_f32(dc.w - 160.0, 20.0), dc.h), dc, d.path, 11.0, code_face, theme.fg)
+            dl.text_run(moss.Rect.new(dc.right() - 148.0, dc.y, 28.0, dc.h), dc, "+${d.added}", 10.0, code_face, theme.git_add)
+            dl.text_run(moss.Rect.new(dc.right() - 120.0, dc.y, 28.0, dc.h), dc, "-${d.removed}", 10.0, code_face, theme.git_delete)
+            if d.accepted {
+                dl.text_run(moss.Rect.new(dc.right() - 62.0, dc.y, 54.0, dc.h), dc, "Accepted", 10.0, moss.FACE_UI_MEDIUM, theme.accent)
+            } else if d.rejected {
+                dl.text_run(moss.Rect.new(dc.right() - 62.0, dc.y, 54.0, dc.h), dc, "Rejected", 10.0, moss.FACE_UI_REGULAR, theme.fg_gutter)
+            } else {
+                dl.text_run(moss.Rect.new(dc.right() - 88.0, dc.y, 44.0, dc.h), dc, "Accept", 10.5, moss.FACE_UI_MEDIUM, theme.accent)
+                dl.text_run(moss.Rect.new(dc.right() - 42.0, dc.y, 38.0, dc.h), dc, "Reject", 10.5, moss.FACE_UI_REGULAR, theme.fg_muted)
+            }
+            y = dc.bottom() + 8.0
+        }
+
+        if turn.approval is .Some(ap) {
+            let acol = acp_risk_color(theme, ap.risk)
+            let ac = moss.Rect.new(body.x + 14.0, y, max_f32(body.w - 28.0, 40.0), 76.0)
+            dl.rect(ac, color_with_alpha(acol, 16u8), body)
+            dl.rect(moss.Rect.new(ac.x, ac.y, 2.0, ac.h), acol, body)
+            dl.text_run(moss.Rect.new(ac.x + 11.0, ac.y + 8.0, ac.w - 22.0, 16.0), ac, ap.kind, 10.5, moss.FACE_UI_REGULAR, theme.fg_muted)
+            dl.text_run(moss.Rect.new(ac.x + 11.0, ac.y + 26.0, ac.w - 22.0, 18.0), ac, ap.command, 11.0, code_face, theme.fg)
+            let labels: [str; 4] = ["Allow y", "Session s", "Always a", "Deny n"]
+            let ox = ac.x + 11.0
+            for oi in 0u64..4u64 {
+                let ow = labels[oi].len().to_f32() * 6.4 + 12.0
+                let ob = moss.Rect.new(ox, ac.y + 48.0, ow, 20.0)
+                if oi == 0u64 {
+                    dl.quad(ob, acol, 0u32, 0.0, 4.0, ac)
+                    dl.text_run(moss.Rect.new(ob.x + 6.0, ob.y, ow - 10.0, ob.h), ob, labels[oi], 10.0, moss.FACE_UI_SEMIBOLD, px.ink_on_accent)
+                } else {
+                    dl.text_run(moss.Rect.new(ob.x + 6.0, ob.y, ow - 10.0, ob.h), ob, labels[oi], 10.0, moss.FACE_UI_MEDIUM, theme.fg_muted)
+                }
+                ox += ow + 6.0
+            }
+            y = ac.bottom() + 8.0
+        }
+
+        if turn.error_title.len() > 0u64 {
+            let ec = moss.Rect.new(body.x + 14.0, y, max_f32(body.w - 28.0, 40.0), 66.0)
+            dl.rect(ec, color_with_alpha(theme.diag_error, 20u8), body)
+            dl.rect(moss.Rect.new(ec.x, ec.y, 2.0, ec.h), theme.diag_error, body)
+            dl.text_run(moss.Rect.new(ec.x + 11.0, ec.y + 8.0, ec.w - 22.0, 16.0), ec, turn.error_title, 11.0, moss.FACE_UI_MEDIUM, theme.fg)
+            dl.text_run(moss.Rect.new(ec.x + 11.0, ec.y + 25.0, ec.w - 22.0, 16.0), ec, turn.error_detail, 10.0, moss.FACE_UI_REGULAR, theme.fg_muted)
+            dl.text_run(moss.Rect.new(ec.x + 11.0, ec.y + 44.0, 40.0, 16.0), ec, "Retry", 10.5, moss.FACE_UI_MEDIUM, theme.accent)
+            dl.text_run(moss.Rect.new(ec.x + 56.0, ec.y + 44.0, 70.0, 16.0), ec, "Copy error", 10.5, moss.FACE_UI_REGULAR, theme.fg_muted)
+            y = ec.bottom() + 8.0
+        }
+    }
+}
+
+/// Formats an inline composer chip label (zero duplicate prefix).
+priv fn acp_comp_chip_label(pt: moss.AcpPromptPart) -> str {
+    match pt.kind {
+        .Skill => if pt.text.starts_with("$") { pt.text.clone() } else { let s = "$"; s.push(pt.text); s }
+        .Context => if pt.text.starts_with("@") { pt.text.clone() } else { let s = "@"; s.push(pt.text); s }
+        .Image => if !pt.path.is_empty() { pt.path.clone() } else { "image.png" }
+        .Text => pt.text.clone()
+    }
+}
+
+/// Computes the exact inline chip pill width (includes swatch space for images and `×` close button).
+priv fn acp_comp_chip_width(pt: moss.AcpPromptPart) -> f32 {
+    let lbl = acp_comp_chip_label(pt.clone())
+    let lead: f32 = if pt.kind == moss.AcpPromptPartKind.Image { 20.0 } else { 7.0 }
+    let tail: f32 = 19.0 // space for `×` remove button
+    clamp_f32(lead + est_ui_text_w(lbl, 9.5) + tail, 46.0, 176.0)
+}
+
+/// Computed flow layout entry for an inline composer part (used identically for drawing and hit-testing).
+priv struct AcpInlineItem {
+    part_idx: u64
+    is_chip: bool
+    rect: moss.Rect
+    close_rect: moss.Rect
+}
+
+/// Computes exact flowing inline rects for all composer parts plus caret `(x, y)`.
+priv fn acp_comp_flow(comp: moss.Rect, av: moss.AcpDrawerView) -> (Vec<moss.AcpInlineItem>, f32, f32) {
+    let items: Vec<moss.AcpInlineItem> = []
+    let start_x = comp.x + 12.0
+    let max_x = comp.right() - 12.0
+    let line_h: f32 = 22.0
+    let cx = start_x
+    let cy = comp.y + 10.0
+    let caret_x = start_x
+    let caret_y = cy
+
+    let use_parts = av.composer_parts.len() > 0u64
+    if !use_parts {
+        // Legacy fallback when only `composer_text` / `composer_chips` are populated in older tests.
+        let txt = av.composer_text
+        if !txt.is_empty() {
+            let tw = min_f32(est_ui_text_w(txt, 11.5), max_f32(max_x - start_x, 20.0))
+            items.push(moss.AcpInlineItem { part_idx: 0u64, is_chip: false, rect: moss.Rect.new(cx, cy, tw, 19.0), close_rect: moss.Rect.new(0.0, 0.0, 0.0, 0.0) })
+            let cur = if av.composer_cursor <= txt.len() { av.composer_cursor } else { txt.len() }
+            let before = txt[0..txt.floor_char_boundary(cur)]
+            caret_x = min_f32(cx + est_ui_text_w(before, 11.5), max_x - 2.0)
+            caret_y = cy
+        }
+        return (move items, caret_x, caret_y)
+    }
+
+    for i in 0u64..av.composer_parts.len() {
+        let pt = av.composer_parts[i].clone()
+        let has_m = i < av.composer_part_ws.len() && av.composer_part_ws[i] >= 0.0
+        if pt.kind == moss.AcpPromptPartKind.Text {
+            let txt = pt.text
+            let tw = if txt.is_empty() { 0.0 } else if has_m && av.composer_part_ws[i] > 0.0 { av.composer_part_ws[i] } else { est_ui_text_w(txt, 11.5) }
+            if tw > 0.0 && cx + tw > max_x && cx > start_x {
+                cx = start_x
+                cy += line_h
+            }
+            let draw_w = min_f32(tw, max_f32(max_x - cx, 4.0))
+            if i == av.composer_cursor_seg {
+                let cur = if av.composer_cursor <= txt.len() { av.composer_cursor } else { txt.len() }
+                let before = txt[0..txt.floor_char_boundary(cur)]
+                let bw = if before.is_empty() {
+                    0.0
+                } else if av.composer_caret_w > 0.0 {
+                    av.composer_caret_w
+                } else {
+                    est_ui_text_w(before, 11.5)
+                }
+                caret_x = min_f32(cx + (if before.is_empty() { 0.0 } else { bw + 0.5 }), max_x - 2.0)
+                caret_y = cy
+            }
+            items.push(moss.AcpInlineItem { part_idx: i, is_chip: false, rect: moss.Rect.new(cx, cy, draw_w, 19.0), close_rect: moss.Rect.new(0.0, 0.0, 0.0, 0.0) })
+            if tw > 0.0 {
+                cx += draw_w + 2.0
+            }
+        } else {
+            let lbl_w = if has_m && av.composer_part_ws[i] > 0.0 { av.composer_part_ws[i] } else { est_ui_text_w(acp_comp_chip_label(pt.clone()), 9.5) }
+            let lead: f32 = if pt.kind == moss.AcpPromptPartKind.Image { 20.0 } else { 7.0 }
+            let cw = clamp_f32(lead + lbl_w + 19.0, 46.0, 176.0)
+            if cx + cw > max_x && cx > start_x {
+                cx = start_x
+                cy += line_h
+            }
+            let cr = moss.Rect.new(cx, cy, cw, 19.0)
+            let xr = moss.Rect.new(cr.right() - 18.0, cr.y, 18.0, cr.h)
+            items.push(moss.AcpInlineItem { part_idx: i, is_chip: true, rect: cr, close_rect: xr })
+            cx += cw + 4.0
+        }
+    }
+    (move items, caret_x, caret_y)
+}
+
+/// Returns the `composer_parts` index of an inline chip whose `×` remove button was clicked.
+pub fn hit_acp_composer_chip_remove(comp: moss.Rect, av: moss.AcpDrawerView, x: f32, y: f32) -> Option<u64> {
+    if !comp.contains(x, y) { return .None }
+    let (items, _, _) = acp_comp_flow(comp, av)
+    for i in 0u64..items.len() {
+        if items[i].is_chip && items[i].close_rect.contains(x, y) {
+            return .Some(items[i].part_idx)
+        }
+    }
+    .None
+}
+
+/// Returns `(part_idx, byte_off)` when clicking inside the inline composer text flow.
+pub fn hit_acp_composer_cursor(comp: moss.Rect, av: moss.AcpDrawerView, x: f32, y: f32) -> Option<(u64, u64)> {
+    if !comp.contains(x, y) || y >= comp.bottom() - 32.0 { return .None }
+    if av.composer_parts.len() == 0u64 { return .None }
+    let (items, _, _) = acp_comp_flow(comp, av.clone())
+    // Exact hit on a text segment
+    for i in 0u64..items.len() {
+        let it = items[i]
+        if !it.is_chip && it.rect.contains(x, y) && it.part_idx < av.composer_parts.len() {
+            let txt = av.composer_parts[it.part_idx].text
+            let rel_x = max_f32(x - it.rect.x, 0.0)
+            let est = (rel_x / 6.3).to_u64()
+            let off = if est < txt.len() { txt.floor_char_boundary(est) } else { txt.len() }
+            return .Some((it.part_idx, off))
+        }
+    }
+    // Otherwise land at end of last text segment.
+    let last_i = av.composer_parts.len() - 1u64
+    let safe_i = if av.composer_parts[last_i].kind == moss.AcpPromptPartKind.Text { last_i } else if last_i > 0u64 { last_i - 1u64 } else { 0u64 }
+    .Some((safe_i, av.composer_parts[safe_i].text.len()))
+}
+
+priv fn draw_acp_composer(
+    mut dl: moss.DrawList,
+    comp: moss.Rect,
+    theme: moss.Theme,
+    px: moss.PaletteExt,
+    av: moss.AcpDrawerView,
+    active_opt: Option<moss.AcpThread>,
+    code_face: u32,
+) {
+    dl.rect(comp, theme.bg_status, comp)
+    dl.rect(moss.Rect.new(comp.x, comp.y, comp.w, 1.0), theme.border, comp)
+
+    let flow_clip = moss.Rect.new(comp.x, comp.y + 1.0, comp.w, max_f32(comp.h - 33.0, 0.0))
+    let is_empty = if av.composer_parts.len() > 0u64 {
+        moss.acp_comp_is_empty(av.composer_parts.view_of())
+    } else {
+        av.composer_text.is_empty() && av.composer_chips.len() == 0u64
+    }
+    let (items, caret_x, caret_y) = acp_comp_flow(comp, av.clone())
+
+    if is_empty {
+        dl.text_run(moss.Rect.new(comp.x + 12.0, comp.y + 10.0, max_f32(comp.w - 24.0, 20.0), 19.0), flow_clip, "Message…  @ context, $$ skill, ⌘V image", 11.5, moss.FACE_UI_REGULAR, theme.fg_gutter)
+    } else {
+        for i in 0u64..items.len() {
+            let it = items[i]
+            if !it.is_chip {
+                let txt = if av.composer_parts.len() > 0u64 { av.composer_parts[it.part_idx].text } else { av.composer_text }
+                if !txt.is_empty() {
+                    dl.text_run(it.rect, flow_clip, txt, 11.5, moss.FACE_UI_REGULAR, theme.fg)
+                }
+            } else {
+                let pt = av.composer_parts[it.part_idx].clone()
+                let lbl = acp_comp_chip_label(pt.clone())
+                let cr = it.rect
+                match pt.kind {
+                    .Image => {
+                        dl.quad(cr, color_with_alpha(theme.diag_info, 28u8), color_with_alpha(theme.diag_info, 90u8), 1.0, 4.0, flow_clip)
+                        dl.quad(moss.Rect.new(cr.x + 4.0, cr.y + 4.0, 11.0, 11.0), color_with_alpha(theme.diag_info, 95u8), theme.diag_info, 1.0, 2.0, cr)
+                        dl.text_run(moss.Rect.new(cr.x + 19.0, cr.y, max_f32(cr.w - 37.0, 0.0), cr.h), cr, lbl, 9.5, code_face, theme.diag_info)
+                        dl.text_run(moss.Rect.new(cr.right() - 14.0, cr.y, 12.0, cr.h), cr, "×", 10.5, moss.FACE_UI_MEDIUM, theme.diag_info)
+                    }
+                    .Skill => {
+                        dl.quad(cr, px.accent_dim, color_with_alpha(theme.accent, 90u8), 1.0, 4.0, flow_clip)
+                        dl.text_run(moss.Rect.new(cr.x + 7.0, cr.y, max_f32(cr.w - 25.0, 0.0), cr.h), cr, lbl, 9.5, code_face, theme.accent)
+                        dl.text_run(moss.Rect.new(cr.right() - 14.0, cr.y, 12.0, cr.h), cr, "×", 10.5, moss.FACE_UI_MEDIUM, theme.accent)
+                    }
+                    .Context => {
+                        dl.quad(cr, px.bg_pill, px.border_strong, 1.0, 4.0, flow_clip)
+                        dl.text_run(moss.Rect.new(cr.x + 7.0, cr.y, max_f32(cr.w - 25.0, 0.0), cr.h), cr, lbl, 9.5, code_face, theme.fg_muted)
+                        dl.text_run(moss.Rect.new(cr.right() - 14.0, cr.y, 12.0, cr.h), cr, "×", 10.5, moss.FACE_UI_MEDIUM, theme.fg_gutter)
+                    }
+                    .Text => {}
+                }
+            }
+        }
+    }
+
+    // Crisp 1.5px text cursor (caret) right at the exact inline flow position.
+    if av.composer_focused && av.popover != moss.AcpPopover.ModelPicker && av.sub_view == moss.AcpSubView.Chat {
+        dl.rect(moss.Rect.new(caret_x, caret_y + 2.0, 1.5, 16.0), theme.accent, flow_clip)
+    }
+
+    let mode_lbl = if active_opt is .Some(th) { if !th.mode.is_empty() { th.mode } else { "Default" } } else { "Default" }
+    let model_lbl = if active_opt is .Some(th) {
+        if !th.model_label.is_empty() { th.model_label } else { "Default" }
+    } else {
+        "Default"
+    }
+    let (att_r, mode_r, mod_r, sr) = acp_composer_btn_rects(comp, mode_lbl, model_lbl)
+    let by = sr.y
+    dl.icon(moss.Rect.new(att_r.x + 4.0, by + 6.0, 12.0, 12.0), comp, "paperclip", 10.5, 1u8, theme.fg_gutter, false)
+    dl.text_run(moss.Rect.new(mode_r.x, by, max_f32(mode_r.w - 10.0, 10.0), 24.0), mode_r, mode_lbl, 10.5, moss.FACE_UI_MEDIUM, theme.fg_muted)
+    dl.icon(moss.Rect.new(mode_r.right() - 10.0, by + 8.0, 8.0, 8.0), mode_r, "chevron.down", 7.0, 1u8, theme.fg_gutter, false)
+
+    dl.text_run(moss.Rect.new(mod_r.x + 4.0, by, max_f32(mod_r.w - 14.0, 10.0), 24.0), mod_r, model_lbl, 10.5, moss.FACE_UI_MEDIUM, theme.fg_muted)
+    dl.icon(moss.Rect.new(mod_r.right() - 10.0, by + 8.0, 8.0, 8.0), mod_r, "chevron.down", 7.0, 1u8, theme.fg_gutter, false)
+
+    let is_streaming = if active_opt is .Some(th) { th.status == moss.AcpThreadStatus.Streaming } else { false }
+    if is_streaming {
+        let elapsed = if active_opt is .Some(th) { "0:${th.elapsed_secs}" } else { "0:00" }
+        dl.text_run(moss.Rect.new(sr.x - 42.0, by, 36.0, 24.0), comp, elapsed, 10.0, code_face, theme.fg_muted)
+        dl.quad(sr, color_with_alpha(theme.diag_error, 44u8), color_with_alpha(theme.diag_error, 110u8), 1.0, 6.0, comp)
+        dl.quad(moss.Rect.new(sr.x + 8.0, sr.y + 8.0, 8.0, 8.0), theme.diag_error, 0u32, 0.0, 1.5, sr)
+    } else {
+        dl.quad(sr, theme.accent, 0u32, 0.0, 6.0, comp)
+        dl.icon(moss.Rect.new(sr.x + 6.0, sr.y + 6.0, 12.0, 12.0), sr, "arrow.up", 10.0, 2u8, px.ink_on_accent, false)
+    }
+}
+
+/// Exact hit target for `ModelPicker` (shared geometry with `draw_acp_model_picker`).
+pub enum AcpModelPickerHit {
+    Outside
+    Inside
+    Provider(u64)
+    Model(u64)
+    Thought(u64)
+}
+
+/// Exact computed geometry for the unified 2-pane Provider → Model picker.
+pub struct AcpModelPickerLayout {
+    rect: moss.Rect
+    single: bool
+    rail_w: f32
+    right_x: f32
+    right_w: f32
+    search_h: f32
+    footer_h: f32
+    has_thought: bool
+    visible_models: u64
+    scroll_offset: u64
+    sel_pidx: u64
+}
+
+pub fn acp_model_picker_layout(
+    comp: moss.Rect,
+    win_w: f32,
+    win_h: f32,
+    av: moss.AcpDrawerView,
+    active_opt: Option<moss.AcpThread>,
+) -> moss.AcpModelPickerLayout {
+    let vis = moss.acp_visible_providers(av.providers.view_of(), true)
+    let single = moss.acp_single_provider_mode(av.providers.view_of(), true)
+    let sel_pidx = if vis.len() > 0u64 && av.picker_provider_idx < vis.len() { av.picker_provider_idx } else { 0u64 }
+    let models = if vis.len() > 0u64 { moss.acp_filter_models(vis[sel_pidx].models.view_of(), av.model_search) } else { [] }
+    let thought_levels: Vec<moss.AcpOptionChoice> = if vis.len() > 0u64 {
+        let p_mid = if active_opt is .Some(th) {
+            if th.provider_id == vis[sel_pidx].id { th.model_id } else { vis[sel_pidx].current_model_id }
+        } else {
+            vis[sel_pidx].current_model_id
+        }
+        moss.acp_effective_thought_levels(vis[sel_pidx].clone(), p_mid)
+    } else {
+        []
+    }
+    let has_thought = thought_levels.len() > 0u64
+    let footer_h: f32 = if has_thought { 32.0 } else { 0.0 }
+    let search_h: f32 = 30.0
+    let max_pop_h = max_f32(min_f32(win_h - 48.0, max_f32(comp.y - 24.0, 140.0)), 140.0)
+    let min_rows: u64 = if vis.len() > 0u64 && vis[sel_pidx].acp_loaded { if models.len() > 0u64 { models.len() } else { 1u64 } } else { 2u64 }
+    let prov_rows_h = if !single { vis.len().to_f32() * 29.0 + 12.0 } else { 0.0 }
+    let model_rows_h = min_rows.to_f32() * 29.0 + 10.0
+    let desired_h = max_f32(search_h + model_rows_h + footer_h, prov_rows_h)
+    let pop_h = clamp_f32(desired_h, 112.0, max_pop_h)
+    let rail_w: f32 = if single { 0.0 } else { 138.0 }
+    let pop_w = if single {
+        clamp_f32(comp.w - 24.0, 236.0, 320.0)
+    } else {
+        clamp_f32(max_f32(comp.w - 16.0, 368.0), 340.0, min_f32(430.0, max_f32(win_w - 24.0, 340.0)))
+    }
+    let px0 = clamp_f32(comp.right() - pop_w - 8.0, 12.0, max_f32(win_w - pop_w - 12.0, 12.0))
+    let py0 = max_f32(comp.y - pop_h - 8.0, 12.0)
+    let rect = moss.Rect.new(px0, py0, pop_w, pop_h)
+    let avail_model_h = max_f32(pop_h - search_h - footer_h - 10.0, 29.0)
+    let vis_models_u = max_u64_render((avail_model_h / 29.0).to_u64(), 1u64)
+    let max_scroll = if models.len() > vis_models_u { models.len() - vis_models_u } else { 0u64 }
+    let scroll_offset = if av.model_scroll < max_scroll { av.model_scroll } else { max_scroll }
+    moss.AcpModelPickerLayout {
+        rect
+        single
+        rail_w
+        right_x: rect.x + rail_w
+        right_w: rect.w - rail_w
+        search_h
+        footer_h
+        has_thought
+        visible_models: vis_models_u
+        scroll_offset
+        sel_pidx
+    }
+}
+
+priv fn max_u64_render(a: u64, b: u64) -> u64 {
+    if a > b { a } else { b }
+}
+
+/// Computes exact horizontal button rects for `thought_levels` inside the footer strip.
+priv fn acp_thought_btn_rects(footer: moss.Rect, levels: [moss.AcpOptionChoice]) -> Vec<moss.Rect> {
+    let out: Vec<moss.Rect> = []
+    if levels.len() == 0u64 { return move out }
+    let total_w: f32 = 0.0
+    let widths: Vec<f32> = []
+    for i in 0u64..levels.len() {
+        let w = clamp_f32(levels[i].label.len().to_f32() * 6.0 + 10.0, 24.0, 56.0)
+        widths.push(w)
+        total_w += w + 2.0
+    }
+    let start_x = max_f32(footer.right() - total_w - 6.0, footer.x + 56.0)
+    let x = start_x
+    for i in 0u64..levels.len() {
+        out.push(moss.Rect.new(x, footer.y + 4.0, widths[i], footer.h - 8.0))
+        x += widths[i] + 2.0
+    }
+    move out
+}
+
+/// Zero-drift click hit-tester for `draw_acp_model_picker`.
+pub fn hit_acp_model_picker(
+    comp: moss.Rect,
+    win_w: f32,
+    win_h: f32,
+    av: moss.AcpDrawerView,
+    active_opt: Option<moss.AcpThread>,
+    x: f32,
+    y: f32,
+) -> moss.AcpModelPickerHit {
+    let pl = moss.acp_model_picker_layout(comp, win_w, win_h, av, active_opt.clone())
+    if !pl.rect.contains(x, y) { return moss.AcpModelPickerHit.Outside }
+    let vis = moss.acp_visible_providers(av.providers.view_of(), true)
+    if !pl.single && x < pl.right_x {
+        if y >= pl.rect.y + 6.0 {
+            let pi = ((y - pl.rect.y - 6.0) / 29.0).to_u64()
+            if pi < vis.len() { return moss.AcpModelPickerHit.Provider(pi) }
+        }
+        return moss.AcpModelPickerHit.Inside
+    }
+    if pl.has_thought && y >= pl.rect.bottom() - pl.footer_h {
+        if vis.len() > 0u64 {
+            let p_mid = if active_opt is .Some(th) {
+                if th.provider_id == vis[pl.sel_pidx].id { th.model_id } else { vis[pl.sel_pidx].current_model_id }
+            } else {
+                vis[pl.sel_pidx].current_model_id
+            }
+            let levels = moss.acp_effective_thought_levels(vis[pl.sel_pidx].clone(), p_mid)
+            let footer = moss.Rect.new(pl.right_x, pl.rect.bottom() - pl.footer_h, pl.right_w, pl.footer_h)
+            let rects = acp_thought_btn_rects(footer, levels.view_of())
+            for i in 0u64..rects.len() {
+                if rects[i].contains(x, y) { return moss.AcpModelPickerHit.Thought(i) }
+            }
+        }
+        return moss.AcpModelPickerHit.Inside
+    }
+    let list_top = pl.rect.y + pl.search_h + 5.0
+    if y >= list_top && vis.len() > 0u64 {
+        let models = moss.acp_filter_models(vis[pl.sel_pidx].models.view_of(), av.model_search)
+        let row = ((y - list_top) / 29.0).to_u64()
+        let mi = pl.scroll_offset + row
+        if row < pl.visible_models && mi < models.len() {
+            return moss.AcpModelPickerHit.Model(mi)
+        }
+    }
+    moss.AcpModelPickerHit.Inside
+}
+
+/// Unified 2-pane Provider → Model flyout (only enabled/installed providers shown;
+/// automatically hides the left rail when only 1 provider is enabled;
+/// lists live ACP models and real per-provider/per-model thinking ranges only).
+priv fn draw_acp_model_picker(
+    mut dl: moss.DrawList,
+    comp: moss.Rect,
+    m: moss.LayoutMetrics,
+    theme: moss.Theme,
+    px: moss.PaletteExt,
+    av: moss.AcpDrawerView,
+    active_opt: Option<moss.AcpThread>,
+) {
+    let full = moss.Rect.new(0.0, 0.0, m.win_w, m.win_h)
+    let vis = moss.acp_visible_providers(av.providers.view_of(), true)
+    let pl = moss.acp_model_picker_layout(comp, m.win_w, m.win_h, av, active_opt.clone())
+    let pr = pl.rect
+    dl.quad_overlay(pr, px.bg_surface, px.border_strong, 1.0, 9.0, 22.0, 8.0, 0.65, full)
+
+    if !pl.single {
+        // Fill the left rail flush inside the 1px outer rounded border:
+        // round outer-left corners at radius 8, then fill right half square so the divider seam has zero notches.
+        let inner_clip = moss.Rect.new(pr.x + 1.0, pr.y + 1.0, pl.rail_w - 1.0, pr.h - 2.0)
+        dl.quad_overlay(moss.Rect.new(pr.x + 1.0, pr.y + 1.0, pl.rail_w - 1.0, pr.h - 2.0), theme.bg_status, 0u32, 0.0, 8.0, 0.0, 0.0, 0.0, inner_clip)
+        dl.quad_overlay(moss.Rect.new(pr.x + 10.0, pr.y + 1.0, max_f32(pl.rail_w - 10.0, 0.0), pr.h - 2.0), theme.bg_status, 0u32, 0.0, 0.0, 0.0, 0.0, 0.0, inner_clip)
+        dl.quad_overlay(moss.Rect.new(pl.right_x - 1.0, pr.y + 1.0, 1.0, pr.h - 2.0), theme.border, 0u32, 0.0, 0.0, 0.0, 0.0, 0.0, pr)
+        for i in 0u64..vis.len() {
+            let p = vis[i].clone()
+            let rr = moss.Rect.new(pr.x + 6.0, pr.y + 6.0 + i.to_f32() * 29.0, pl.rail_w - 13.0, 27.0)
+            let is_sel = i == pl.sel_pidx
+            if is_sel {
+                dl.quad_overlay(rr, theme.bg_cursor_line, 0u32, 0.0, 5.0, 0.0, 0.0, 0.0, pr)
+            }
+            let dcol = if !p.acp_error.is_empty() { theme.diag_error } else if p.acp_loaded { theme.accent } else { theme.fg_gutter }
+            dl.quad_overlay(moss.Rect.new(rr.x + 8.0, rr.y + 11.0, 5.0, 5.0), dcol, 0u32, 0.0, 2.5, 0.0, 0.0, 0.0, rr)
+            dl.text_run_overlay(moss.Rect.new(rr.x + 19.0, rr.y, max_f32(rr.w - 34.0, 0.0), rr.h), rr, p.name, 11.0, if is_sel { moss.FACE_UI_MEDIUM } else { moss.FACE_UI_REGULAR }, if is_sel { theme.fg } else { theme.fg_muted })
+            if is_sel {
+                dl.icon(moss.Rect.new(rr.right() - 14.0, rr.y + 9.0, 9.0, 9.0), rr, "chevron.right", 8.0, 1u8, theme.fg_muted, true)
+            }
+        }
+    }
+
+    let sr = moss.Rect.new(pl.right_x, pr.y, pl.right_w, pl.search_h)
+    dl.quad_overlay(moss.Rect.new(sr.x, sr.bottom() - 1.0, max_f32(sr.w - 1.0, 0.0), 1.0), theme.border, 0u32, 0.0, 0.0, 0.0, 0.0, 0.0, pr)
+    dl.icon(moss.Rect.new(sr.x + 10.0, sr.y + 9.5, 11.0, 11.0), sr, "magnifyingglass", 9.5, 1u8, theme.fg_muted, true)
+    let sq = if av.model_search.len() > 0u64 { av.model_search } else { "Search models..." }
+    dl.text_run_overlay(moss.Rect.new(sr.x + 26.0, sr.y, max_f32(sr.w - 36.0, 0.0), sr.h), sr, sq, 11.0, moss.FACE_UI_REGULAR, if av.model_search.len() > 0u64 { theme.fg } else { theme.fg_muted })
+    let s_cw = if av.model_search.is_empty() { 0.0 } else if av.model_search_caret_w > 0.0 { av.model_search_caret_w } else { est_ui_text_w(av.model_search, 11.0) }
+    let s_caret_x = min_f32(sr.x + 26.0 + (if av.model_search.len() > 0u64 { s_cw + 1.0 } else { 0.0 }), sr.right() - 10.0)
+    rect_ov(mut dl, moss.Rect.new(s_caret_x, sr.y + 8.0, 1.5, 14.0), theme.accent, sr)
+
+    let models = if vis.len() > 0u64 { moss.acp_filter_models(vis[pl.sel_pidx].models.view_of(), av.model_search) } else { [] }
+    let list_top = sr.bottom() + 5.0
+    if vis.len() == 0u64 {
+        dl.text_run_overlay(moss.Rect.new(pl.right_x + 12.0, list_top + 6.0, max_f32(pl.right_w - 24.0, 0.0), 24.0), pr, "No ACP agents installed", 11.0, moss.FACE_UI_REGULAR, theme.fg_muted)
+    } else if !vis[pl.sel_pidx].acp_loaded {
+        let msg = if !vis[pl.sel_pidx].acp_error.is_empty() { vis[pl.sel_pidx].acp_error } else { "Loading models from ACP…" }
+        let mcol = if !vis[pl.sel_pidx].acp_error.is_empty() { theme.diag_error } else { theme.fg_muted }
+        dl.text_run_overlay(moss.Rect.new(pl.right_x + 12.0, list_top + 6.0, max_f32(pl.right_w - 24.0, 0.0), 32.0), pr, msg, 10.5, moss.FACE_UI_REGULAR, mcol)
+    } else if models.len() == 0u64 {
+        dl.text_run_overlay(moss.Rect.new(pl.right_x + 12.0, list_top + 6.0, max_f32(pl.right_w - 24.0, 0.0), 24.0), pr, "No matching models", 11.0, moss.FACE_UI_REGULAR, theme.fg_muted)
+    } else {
+        let active_model_id = if active_opt is .Some(th) {
+            if th.provider_id == vis[pl.sel_pidx].id { th.model_id } else { vis[pl.sel_pidx].current_model_id }
+        } else {
+            vis[pl.sel_pidx].current_model_id
+        }
+        let end_i = if pl.scroll_offset + pl.visible_models < models.len() { pl.scroll_offset + pl.visible_models } else { models.len() }
+        for mi in pl.scroll_offset..end_i {
+            let row_i = mi - pl.scroll_offset
+            let md = models[mi].clone()
+            let mr = moss.Rect.new(pl.right_x + 6.0, list_top + row_i.to_f32() * 29.0, max_f32(pl.right_w - 13.0, 20.0), 27.0)
+            let is_cur = md.id == active_model_id
+            if is_cur {
+                dl.quad_overlay(mr, px.accent_dim, 0u32, 0.0, 5.0, 0.0, 0.0, 0.0, pr)
+            }
+            dl.text_run_overlay(moss.Rect.new(mr.x + 9.0, mr.y, max_f32(mr.w - 28.0, 0.0), mr.h), mr, md.label, 11.0, if is_cur { moss.FACE_UI_MEDIUM } else { moss.FACE_UI_REGULAR }, if is_cur { theme.fg } else { theme.fg_muted })
+            if is_cur {
+                dl.icon(moss.Rect.new(mr.right() - 16.0, mr.y + 8.5, 10.0, 10.0), mr, "checkmark", 9.0, 2u8, theme.accent, true)
+            }
+        }
+    }
+
+    if pl.has_thought && vis.len() > 0u64 {
+        let p_mid = if active_opt is .Some(th) {
+            if th.provider_id == vis[pl.sel_pidx].id { th.model_id } else { vis[pl.sel_pidx].current_model_id }
+        } else {
+            vis[pl.sel_pidx].current_model_id
+        }
+        let cur_eff = if active_opt is .Some(th) {
+            if th.provider_id == vis[pl.sel_pidx].id && !th.reasoning_id.is_empty() { th.reasoning_id } else { vis[pl.sel_pidx].current_thought_id }
+        } else {
+            vis[pl.sel_pidx].current_thought_id
+        }
+        let levels = moss.acp_effective_thought_levels(vis[pl.sel_pidx].clone(), p_mid)
+        let er = moss.Rect.new(pl.right_x, pr.bottom() - pl.footer_h, pl.right_w, pl.footer_h)
+        dl.quad_overlay(moss.Rect.new(er.x, er.y, max_f32(er.w - 1.0, 0.0), 1.0), theme.border, 0u32, 0.0, 0.0, 0.0, 0.0, 0.0, pr)
+        dl.text_run_overlay(moss.Rect.new(er.x + 10.0, er.y, 56.0, er.h), er, "Thinking", 10.0, moss.FACE_UI_REGULAR, theme.fg_muted)
+        let rects = acp_thought_btn_rects(er, levels.view_of())
+        for ei in 0u64..levels.len() {
+            let act = levels[ei].value == cur_eff || levels[ei].label == cur_eff
+            let br = rects[ei]
+            if act {
+                dl.quad_overlay(br, px.accent_dim, 0u32, 0.0, 4.0, 0.0, 0.0, 0.0, er)
+            }
+            dl.text_run_overlay(moss.Rect.new(br.x + 4.0, br.y, max_f32(br.w - 6.0, 0.0), br.h), br, levels[ei].label, 9.5, if act { moss.FACE_UI_MEDIUM } else { moss.FACE_UI_REGULAR }, if act { theme.accent } else { theme.fg_muted })
+        }
+    }
+}
+
+/// Computes exact rect & real ACP modes for `ModePicker`.
+pub fn acp_mode_picker_rect(comp: moss.Rect, modes: [moss.AcpOptionChoice]) -> moss.Rect {
+    let count = if modes.len() > 0u64 { modes.len() } else { 1u64 }
+    let h = count.to_f32() * 37.0 + 12.0
+    moss.Rect.new(comp.x + 28.0, max_f32(comp.y - h - 8.0, 12.0), 216.0, h)
+}
+
+/// Returns active provider's real ACP modes (`[]` if not yet loaded).
+priv fn acp_active_provider_modes(av: moss.AcpDrawerView, active_opt: Option<moss.AcpThread>) -> (Vec<moss.AcpOptionChoice>, str, bool) {
+    let vis = moss.acp_visible_providers(av.providers.view_of(), true)
+    if active_opt is .Some(th) {
+        if moss.acp_find_provider(vis.view_of(), th.provider_id) is .Some(p) {
+            return (p.modes, th.mode_id.clone(), p.acp_loaded)
+        }
+    }
+    if vis.len() > 0u64 {
+        return (vis[0].modes.clone(), vis[0].current_mode_id.clone(), vis[0].acp_loaded)
+    }
+    ([], "", false)
+}
+
+/// Zero-drift hit-test for `ModePicker` (`-2` = outside, `-1` = inside, `>=0` = mode index).
+pub fn hit_acp_mode_picker(comp: moss.Rect, modes: [moss.AcpOptionChoice], x: f32, y: f32) -> i64 {
+    let pr = moss.acp_mode_picker_rect(comp, modes)
+    if !pr.contains(x, y) { return -2i64 }
+    if modes.len() == 0u64 { return -1i64 }
+    if y >= pr.y + 6.0 {
+        let mi = ((y - pr.y - 6.0) / 37.0).to_u64()
+        if mi < modes.len() { return mi.to_i64() }
+    }
+    -1i64
+}
+
+priv fn draw_acp_mode_picker(
+    mut dl: moss.DrawList,
+    comp: moss.Rect,
+    m: moss.LayoutMetrics,
+    theme: moss.Theme,
+    px: moss.PaletteExt,
+    av: moss.AcpDrawerView,
+    active_opt: Option<moss.AcpThread>,
+) {
+    let full = moss.Rect.new(0.0, 0.0, m.win_w, m.win_h)
+    let (modes, cur_id, loaded) = acp_active_provider_modes(av, active_opt)
+    let pr = moss.acp_mode_picker_rect(comp, modes.view_of())
+    dl.quad_overlay(pr, px.bg_surface, px.border_strong, 1.0, 9.0, 20.0, 8.0, 0.6, full)
+    if modes.len() == 0u64 {
+        let msg = if loaded { "No modes exposed by agent" } else { "Loading modes from ACP…" }
+        dl.text_run_overlay(moss.Rect.new(pr.x + 12.0, pr.y, pr.w - 24.0, pr.h), pr, msg, 10.5, moss.FACE_UI_REGULAR, theme.fg_muted)
+        return
+    }
+    for i in 0u64..modes.len() {
+        let md = modes[i].clone()
+        let rr = moss.Rect.new(pr.x + 5.0, pr.y + 6.0 + i.to_f32() * 37.0, pr.w - 10.0, 35.0)
+        let is_cur = md.value == cur_id
+        if is_cur {
+            dl.quad_overlay(rr, px.accent_dim, 0u32, 0.0, 5.0, 0.0, 0.0, 0.0, pr)
+        }
+        dl.text_run_overlay(moss.Rect.new(rr.x + 9.0, rr.y + 3.0, rr.w - 18.0, 16.0), rr, md.label, 11.0, moss.FACE_UI_MEDIUM, if is_cur { theme.fg } else { theme.fg_muted })
+        dl.text_run_overlay(moss.Rect.new(rr.x + 9.0, rr.y + 18.0, rr.w - 18.0, 14.0), rr, md.description, 10.0, moss.FACE_UI_REGULAR, theme.fg_gutter)
+    }
+}
+
+/// Shared rect & hit-test for `@` context autocomplete popover (`-2`=outside, `-1`=inside, `>=0`=item index).
+pub fn acp_at_popover_rect(comp: moss.Rect, count: u64) -> moss.Rect {
+    let rows = if count > 0u64 { count } else { 1u64 }
+    let pop_h = rows.to_f32() * 28.0 + 12.0
+    moss.Rect.new(comp.x + 12.0, max_f32(comp.y - pop_h - 8.0, 12.0), max_f32(comp.w - 24.0, 160.0), pop_h)
+}
+
+pub fn hit_acp_at_popover(comp: moss.Rect, count: u64, x: f32, y: f32) -> i64 {
+    let pr = moss.acp_at_popover_rect(comp, count)
+    if !pr.contains(x, y) { return -2i64 }
+    if count == 0u64 { return -1i64 }
+    if y >= pr.y + 6.0 {
+        let idx = ((y - pr.y - 6.0) / 28.0).to_u64()
+        if idx < count { return idx.to_i64() }
+    }
+    -1i64
+}
+
+priv fn draw_acp_at_popover(
+    mut dl: moss.DrawList,
+    comp: moss.Rect,
+    m: moss.LayoutMetrics,
+    theme: moss.Theme,
+    px: moss.PaletteExt,
+    query: str,
+    sel_idx: u64,
+    code_face: u32,
+) {
+    let full = moss.Rect.new(0.0, 0.0, m.win_w, m.win_h)
+    let items = moss.acp_filter_at_items(query)
+    let pr = moss.acp_at_popover_rect(comp, items.len())
+    dl.quad_overlay(pr, px.bg_surface, px.border_strong, 1.0, 9.0, 20.0, 8.0, 0.6, full)
+    if items.len() == 0u64 {
+        dl.text_run_overlay(moss.Rect.new(pr.x + 12.0, pr.y, pr.w - 24.0, pr.h), pr, "No matching context", 11.0, moss.FACE_UI_REGULAR, theme.fg_muted)
+        return
+    }
+    let clamped_sel = if sel_idx < items.len() { sel_idx } else { 0u64 }
+    for i in 0u64..items.len() {
+        let (nm, hint) = items[i]
+        let rr = moss.Rect.new(pr.x + 5.0, pr.y + 6.0 + i.to_f32() * 28.0, pr.w - 10.0, 27.0)
+        if i == clamped_sel {
+            dl.quad_overlay(rr, px.accent_dim, 0u32, 0.0, 5.0, 0.0, 0.0, 0.0, pr)
+        }
+        dl.text_run_overlay(moss.Rect.new(rr.x + 10.0, rr.y, 120.0, rr.h), rr, nm, 11.5, if i == clamped_sel { moss.FACE_UI_MEDIUM } else { moss.FACE_UI_REGULAR }, if i == clamped_sel { theme.fg } else { theme.fg_muted })
+        dl.text_run_overlay(moss.Rect.new(rr.right() - 120.0, rr.y, 110.0, rr.h), rr, hint, 10.0, code_face, theme.fg_gutter)
+    }
+}
+
+/// Shared rect & hit-test for `$` skills and `/` commands autocomplete popover (`-2`=outside, `-1`=inside, `>=0`=item index).
+pub fn acp_skill_popover_rect(comp: moss.Rect, count: u64) -> moss.Rect {
+    let shown = if count < 6u64 { count } else { 6u64 }
+    let pop_h = if shown == 0u64 { 44.0 } else { shown.to_f32() * 38.0 + 12.0 }
+    moss.Rect.new(comp.x + 12.0, max_f32(comp.y - pop_h - 8.0, 12.0), max_f32(comp.w - 24.0, 160.0), pop_h)
+}
+
+pub fn hit_acp_skill_popover(comp: moss.Rect, count: u64, x: f32, y: f32) -> i64 {
+    let shown = if count < 6u64 { count } else { 6u64 }
+    let pr = moss.acp_skill_popover_rect(comp, count)
+    if !pr.contains(x, y) { return -2i64 }
+    if shown == 0u64 { return -1i64 }
+    if y >= pr.y + 6.0 {
+        let idx = ((y - pr.y - 6.0) / 38.0).to_u64()
+        if idx < shown { return idx.to_i64() }
+    }
+    -1i64
+}
+
+priv fn draw_acp_skill_popover(
+    mut dl: moss.DrawList,
+    comp: moss.Rect,
+    m: moss.LayoutMetrics,
+    theme: moss.Theme,
+    px: moss.PaletteExt,
+    items: [moss.AcpSkillInfo],
+    sel_idx: u64,
+    is_slash: bool,
+    code_face: u32,
+) {
+    let full = moss.Rect.new(0.0, 0.0, m.win_w, m.win_h)
+    let count = if items.len() < 6u64 { items.len() } else { 6u64 }
+    let pr = moss.acp_skill_popover_rect(comp, items.len())
+    dl.quad_overlay(pr, px.bg_surface, px.border_strong, 1.0, 9.0, 20.0, 8.0, 0.6, full)
+    if count == 0u64 {
+        let msg = if is_slash { "No matching commands" } else { "No matching skills" }
+        dl.text_run_overlay(moss.Rect.new(pr.x + 12.0, pr.y, pr.w - 24.0, pr.h), pr, msg, 11.0, moss.FACE_UI_REGULAR, theme.fg_muted)
+        return
+    }
+    let clamped_sel = if sel_idx < count { sel_idx } else { 0u64 }
+    for i in 0u64..count {
+        let it = items[i].clone()
+        let rr = moss.Rect.new(pr.x + 5.0, pr.y + 6.0 + i.to_f32() * 38.0, pr.w - 10.0, 36.0)
+        if i == clamped_sel {
+            dl.quad_overlay(rr, px.accent_dim, 0u32, 0.0, 5.0, 0.0, 0.0, 0.0, pr)
+        }
+        let prefix = if is_slash || it.is_command { "/" } else { "$" }
+        let nm = if it.name.starts_with(prefix) { it.name } else { "${prefix}${it.name}" }
+        dl.text_run_overlay(moss.Rect.new(rr.x + 9.0, rr.y + 3.0, max_f32(rr.w - 76.0, 20.0), 16.0), rr, nm, 11.0, code_face, if i == clamped_sel { theme.fg } else { theme.fg_muted })
+        dl.text_run_overlay(moss.Rect.new(rr.x + 9.0, rr.y + 18.0, max_f32(rr.w - 76.0, 20.0), 15.0), rr, it.description, 10.0, moss.FACE_UI_REGULAR, theme.fg_muted)
+        dl.text_run_overlay(moss.Rect.new(rr.right() - 68.0, rr.y, 60.0, rr.h), rr, it.source, 10.0, moss.FACE_UI_REGULAR, theme.fg_muted)
+    }
+}
+
+/// Quiet Activity / Tasks sub-view showing running threads, subagents, shell/MCP tools,
+/// and recent tool call activity from the active thread.
+priv fn draw_acp_tasks_view(
+    mut dl: moss.DrawList,
+    area: moss.Rect,
+    theme: moss.Theme,
+    px: moss.PaletteExt,
+    av: moss.AcpDrawerView,
+    code_face: u32,
+) {
+    let tasks = moss.acp_running_tasks(av.tabs.view_of())
+    let sum_bar = moss.Rect.new(area.x, area.y, area.w, 34.0)
+    dl.rect(sum_bar, theme.bg_status, sum_bar)
+    dl.rect(moss.Rect.new(sum_bar.x, sum_bar.bottom() - 1.0, sum_bar.w, 1.0), theme.border, sum_bar)
+    let sum_lbl = if tasks.len() == 0u64 {
+        "No running tasks"
+    } else if tasks.len() == 1u64 {
+        "1 running task"
+    } else {
+        "${tasks.len()} running tasks"
+    }
+    let scol = if tasks.len() > 0u64 { theme.accent } else { theme.fg_gutter }
+    dl.quad(moss.Rect.new(sum_bar.x + 14.0, sum_bar.y + 14.0, 6.0, 6.0), scol, 0u32, 0.0, 3.0, sum_bar)
+    dl.text_run(moss.Rect.new(sum_bar.x + 26.0, sum_bar.y, sum_bar.w - 40.0, sum_bar.h), sum_bar, sum_lbl, 11.0, moss.FACE_UI_MEDIUM, if tasks.len() > 0u64 { theme.fg } else { theme.fg_muted })
+
+    let y = sum_bar.bottom()
+    for i in 0u64..tasks.len() {
+        if y + 50.0 > area.bottom() { break }
+        let tk = tasks[i].clone()
+        let rr = moss.Rect.new(area.x, y, area.w, 50.0)
+        dl.rect(moss.Rect.new(rr.x, rr.bottom() - 1.0, rr.w, 1.0), theme.border, rr)
+        let dcol = acp_task_status_color(theme, tk.status)
+        dl.quad(moss.Rect.new(rr.x + 14.0, rr.y + 15.0, 6.0, 6.0), dcol, 0u32, 0.0, 3.0, rr)
+        let act_w: f32 = if tk.can_stop { 76.0 } else { 42.0 }
+        dl.text_run(moss.Rect.new(rr.x + 28.0, rr.y + 7.0, max_f32(rr.w - 28.0 - act_w - 8.0, 20.0), 17.0), rr, tk.title, 11.5, moss.FACE_UI_MEDIUM, theme.fg)
+        let elbl = if tk.elapsed_secs > 0u64 { " · ${moss.acp_secs_label(tk.elapsed_secs)}" } else { "" }
+        let sub = if !tk.output_tail.is_empty() {
+            "${tk.kind}${elbl} · ${tk.output_tail}"
+        } else {
+            "${tk.kind} · ${moss.acp_task_status_label(tk.status)}${elbl}"
+        }
+        dl.text_run(moss.Rect.new(rr.x + 28.0, rr.y + 26.0, max_f32(rr.w - 28.0 - act_w - 8.0, 20.0), 16.0), rr, sub, 10.0, moss.FACE_UI_REGULAR, theme.fg_muted)
+        if tk.can_stop {
+            dl.text_run(moss.Rect.new(rr.right() - 78.0, rr.y, 34.0, rr.h), rr, "View", 10.5, moss.FACE_UI_REGULAR, theme.fg_muted)
+            dl.text_run(moss.Rect.new(rr.right() - 40.0, rr.y, 32.0, rr.h), rr, "Stop", 10.5, moss.FACE_UI_MEDIUM, theme.diag_error)
+        } else {
+            dl.text_run(moss.Rect.new(rr.right() - 42.0, rr.y, 34.0, rr.h), rr, "View", 10.5, moss.FACE_UI_REGULAR, theme.accent)
+        }
+        y += 50.0
+    }
+
+    // Recent tool calls & subagents from the active thread so users can review activity anytime.
+    if acp_active_thread(av) is .Some(th) {
+        let shown: u64 = 0u64
+        if th.turns.len() > 0u64 && y + 36.0 < area.bottom() {
+            let hdr = moss.Rect.new(area.x, y, area.w, 28.0)
+            dl.rect(moss.Rect.new(hdr.x, hdr.bottom() - 1.0, hdr.w, 1.0), theme.border, hdr)
+            dl.text_run(moss.Rect.new(hdr.x + 14.0, hdr.y, hdr.w - 28.0, hdr.h), hdr, "Recent in thread", 10.5, moss.FACE_UI_MEDIUM, theme.fg_gutter)
+            y = hdr.bottom()
+            for ti_rev in 0u64..th.turns.len() {
+                let ti = th.turns.len() - 1u64 - ti_rev
+                let turn = th.turns[ti].clone()
+                for si in 0u64..turn.subagents.len() {
+                    if y + 34.0 > area.bottom() || shown >= 8u64 { break }
+                    let sa = turn.subagents[si].clone()
+                    let rr = moss.Rect.new(area.x, y, area.w, 34.0)
+                    dl.rect(moss.Rect.new(rr.x, rr.bottom() - 1.0, rr.w, 1.0), theme.border, rr)
+                    dl.quad(moss.Rect.new(rr.x + 14.0, rr.y + 14.0, 5.5, 5.5), acp_task_status_color(theme, sa.status), 0u32, 0.0, 2.75, rr)
+                    dl.text_run(moss.Rect.new(rr.x + 26.0, rr.y, max_f32(rr.w - 110.0, 20.0), rr.h), rr, sa.name, 11.0, moss.FACE_UI_REGULAR, theme.fg_muted)
+                    let cnt = if sa.tools.len() == 1u64 { "1 tool" } else { "${sa.tools.len()} tools" }
+                    dl.text_run(moss.Rect.new(rr.right() - 78.0, rr.y, 68.0, rr.h), rr, cnt, 10.0, moss.FACE_UI_REGULAR, theme.fg_gutter)
+                    y += 34.0
+                    shown += 1u64
+                }
+                for tci in 0u64..turn.tools.len() {
+                    if y + 30.0 > area.bottom() || shown >= 8u64 { break }
+                    let tc = turn.tools[tci].clone()
+                    let rr = moss.Rect.new(area.x, y, area.w, 30.0)
+                    dl.rect(moss.Rect.new(rr.x, rr.bottom() - 1.0, rr.w, 1.0), theme.border, rr)
+                    let k = if tc.kind.is_empty() { "Tool" } else { tc.kind }
+                    dl.text_run(moss.Rect.new(rr.x + 14.0, rr.y, 48.0, rr.h), rr, k, 9.5, code_face, theme.fg_gutter)
+                    dl.text_run(moss.Rect.new(rr.x + 62.0, rr.y, max_f32(rr.w - 122.0, 20.0), rr.h), rr, tc.title, 10.5, moss.FACE_UI_REGULAR, theme.fg_muted)
+                    let el = moss.acp_tool_elapsed_label(tc.elapsed_ms)
+                    let right_lbl = if !el.is_empty() { el } else { moss.acp_task_status_label(tc.status) }
+                    dl.text_run(moss.Rect.new(rr.right() - 56.0, rr.y, 46.0, rr.h), rr, right_lbl, 9.5, code_face, acp_task_status_color(theme, tc.status))
+                    y += 30.0
+                    shown += 1u64
+                }
+            }
+            if shown == 0u64 {
+                dl.text_run(moss.Rect.new(area.x + 14.0, y + 12.0, area.w - 28.0, 20.0), area, "No tool calls or subagents yet.", 10.5, moss.FACE_UI_REGULAR, theme.fg_gutter)
+            }
+        }
+    }
+}
+
+/// Quiet MCP drawer view (`McpOptA_QuietDrawer`).
+priv fn draw_acp_mcp_view(
+    mut dl: moss.DrawList,
+    area: moss.Rect,
+    theme: moss.Theme,
+    px: moss.PaletteExt,
+    av: moss.AcpDrawerView,
+    code_face: u32,
+) {
+    let body_h = max_f32(area.h - ACP_MCP_FOOT_H, 0.0)
+    if av.mcps.len() == 0u64 {
+        dl.text_run(moss.Rect.new(area.x + 14.0, area.y + 20.0, area.w - 28.0, 40.0), area, "No MCP servers configured in .moss/mcp.json.", 11.0, moss.FACE_UI_REGULAR, theme.fg_muted)
+    } else {
+        let y = area.y
+        for i in 0u64..av.mcps.len() {
+            if y + 46.0 > area.y + body_h { break }
+            let s = av.mcps[i].clone()
+            let rr = moss.Rect.new(area.x, y, area.w, 46.0)
+            dl.rect(moss.Rect.new(rr.x, rr.bottom() - 1.0, rr.w, 1.0), theme.border, rr)
+            let dcol = match s.status {
+                .Connected => theme.accent
+                .Connecting => theme.diag_warning
+                .Error => theme.diag_error
+                .Disabled => theme.fg_gutter
+            }
+            dl.quad(moss.Rect.new(rr.x + 14.0, rr.y + 20.0, 6.0, 6.0), dcol, 0u32, 0.0, 3.0, rr)
+            dl.text_run(moss.Rect.new(rr.x + 28.0, rr.y + 7.0, rr.w - 86.0, 17.0), rr, s.name, 12.0, code_face, theme.fg)
+            let sub = if s.status == moss.AcpMcpStatus.Error {
+                if s.error_msg.len() > 0u64 { s.error_msg } else { "handshake timed out" }
+            } else if !s.enabled {
+                "disabled"
+            } else {
+                "${s.tool_count} tools · ${s.scope}"
+            }
+            dl.text_run(moss.Rect.new(rr.x + 28.0, rr.y + 25.0, rr.w - 86.0, 15.0), rr, sub, 10.0, moss.FACE_UI_REGULAR, if s.status == moss.AcpMcpStatus.Error { theme.diag_error } else { theme.fg_muted })
+            if s.status == moss.AcpMcpStatus.Error {
+                dl.text_run(moss.Rect.new(rr.right() - 48.0, rr.y, 38.0, rr.h), rr, "Retry", 10.5, moss.FACE_UI_MEDIUM, theme.accent)
+            } else {
+                draw_mini_toggle(mut dl, rr.right() - 46.0, rr.y + 14.0, s.enabled, theme, px, rr)
+            }
+            y += 46.0
+        }
+    }
+    let ft = moss.Rect.new(area.x, area.bottom() - ACP_MCP_FOOT_H, area.w, ACP_MCP_FOOT_H)
+    dl.rect(ft, theme.bg_status, ft)
+    dl.rect(moss.Rect.new(ft.x, ft.y, ft.w, 1.0), theme.border, ft)
+    dl.text_run(moss.Rect.new(ft.x + 14.0, ft.y, 80.0, ft.h), ft, "Reload all", 11.0, moss.FACE_UI_REGULAR, theme.fg_muted)
+    dl.text_run(moss.Rect.new(ft.right() - 128.0, ft.y, 116.0, ft.h), ft, "Manage in Settings", 11.0, moss.FACE_UI_MEDIUM, theme.accent)
+}
+
+priv fn draw_acp_history_view(
+    mut dl: moss.DrawList,
+    area: moss.Rect,
+    theme: moss.Theme,
+    px: moss.PaletteExt,
+    av: moss.AcpDrawerView,
+    code_face: u32,
+) {
+    let sbar = moss.Rect.new(area.x, area.y, area.w, 44.0)
+    dl.rect(moss.Rect.new(sbar.x, sbar.bottom() - 1.0, sbar.w, 1.0), theme.border, sbar)
+    let box = moss.Rect.new(sbar.x + 12.0, sbar.y + 8.0, max_f32(sbar.w - 24.0, 40.0), 28.0)
+    dl.quad(box, theme.bg_status, theme.border, 1.0, 6.0, sbar)
+    dl.icon(moss.Rect.new(box.x + 9.0, box.y + 8.5, 11.0, 11.0), box, "magnifyingglass", 9.5, 1u8, theme.fg_gutter, false)
+    let stxt = if av.history_search.len() > 0u64 { av.history_search } else { "Search workspace threads..." }
+    dl.text_run(moss.Rect.new(box.x + 25.0, box.y, max_f32(box.w - 32.0, 0.0), box.h), box, stxt, 11.0, moss.FACE_UI_REGULAR, if av.history_search.len() > 0u64 { theme.fg } else { theme.fg_gutter })
+
+    let y = sbar.bottom()
+    if av.history.len() == 0u64 {
+        dl.text_run(moss.Rect.new(area.x + 14.0, y + 18.0, area.w - 28.0, 22.0), area, "No saved threads yet.", 11.0, moss.FACE_UI_REGULAR, theme.fg_muted)
+        return
+    }
+    for i in 0u64..av.history.len() {
+        if y + 48.0 > area.bottom() { break }
+        let h = av.history[i].clone()
+        let rr = moss.Rect.new(area.x, y, area.w, 48.0)
+        dl.rect(moss.Rect.new(rr.x, rr.bottom() - 1.0, rr.w, 1.0), theme.border, rr)
+        dl.text_run(moss.Rect.new(rr.x + 14.0, rr.y + 7.0, rr.w - 60.0, 17.0), rr, h.title, 11.5, moss.FACE_UI_MEDIUM, theme.fg)
+        dl.text_run(moss.Rect.new(rr.right() - 46.0, rr.y + 8.0, 34.0, 15.0), rr, h.updated_label, 10.0, moss.FACE_UI_REGULAR, theme.fg_gutter)
+        let meta = if h.files_changed > 0u64 { "${h.provider_name} · ${h.files_changed} files +${h.added} -${h.removed}" } else { h.provider_name }
+        dl.text_run(moss.Rect.new(rr.x + 14.0, rr.y + 26.0, rr.w - 44.0, 15.0), rr, meta, 10.0, code_face, theme.fg_muted)
+        dl.icon(moss.Rect.new(rr.right() - 26.0, rr.y + 26.0, 11.0, 11.0), rr, "trash", 9.5, 1u8, theme.fg_gutter, false)
+        y += 48.0
+    }
+}
+
+/// Popped-out full editor tab rendering a centered `700px` editorial conversation (`MossAcpPopoutTab`).
+priv fn draw_acp_popout_tab(
+    mut dl: moss.DrawList,
+    pane: moss.Rect,
+    theme: moss.Theme,
+    px: moss.PaletteExt,
+    scene: moss.RenderScene,
+    th: moss.AcpThread,
+    code_face: u32,
+) {
+    if pane.w <= 0.0 || pane.h <= 0.0 { return }
+    dl.rect(pane, theme.bg, pane)
+    let hdr = moss.Rect.new(pane.x, pane.y, pane.w, 36.0)
+    dl.rect(moss.Rect.new(hdr.x, hdr.bottom() - 1.0, hdr.w, 1.0), theme.border, hdr)
+    dl.icon(moss.Rect.new(hdr.x + 20.0, hdr.y + 11.5, 13.0, 13.0), hdr, "bubble.left", 11.0, 1u8, theme.accent, false)
+    dl.text_run(moss.Rect.new(hdr.x + 39.0, hdr.y, 260.0, hdr.h), hdr, th.title, 12.5, moss.FACE_UI_SEMIBOLD, theme.fg)
+    let dock = moss.Rect.new(hdr.right() - 104.0, hdr.y + 6.0, 86.0, 24.0)
+    dl.quad(dock, px.bg_pill, theme.border, 1.0, 5.0, hdr)
+    dl.text_run(moss.Rect.new(dock.x + 12.0, dock.y, dock.w - 18.0, dock.h), dock, "Dock right", 11.0, moss.FACE_UI_MEDIUM, theme.fg_muted)
+
+    let col_w = min_f32(700.0, max_f32(pane.w - 48.0, 180.0))
+    let col_x = pane.x + (pane.w - col_w) * 0.5
+    let body = moss.Rect.new(col_x, hdr.bottom() + 8.0, col_w, max_f32(pane.h - hdr.h - 104.0, 0.0))
+    let scroll = if scene.acp is .Some(av) { av.scroll_y } else { 0.0 }
+    draw_acp_transcript(mut dl, body, theme, px, th, scroll, code_face)
+    if scene.acp is .Some(av) {
+        let comp = moss.Rect.new(col_x, pane.bottom() - 96.0, col_w, 82.0)
+        dl.quad(comp, theme.bg_status, px.border_strong, 1.0, 10.0, pane)
+        draw_acp_composer(mut dl, comp, theme, px, av, .Some(th.clone()), code_face)
+    }
+}
+
+/// Interactive hit target on the unified Settings → Agents page (`sv.category == 5`).
+pub enum SettingsAgentsHit {
+    None
+    ProviderToggle(u64)
+    AutoOpenToggle
+    McpToggle(u64)
+}
+
+/// Returns the list of providers shown on Settings → Agents (prefers live discovered state).
+priv fn settings_agents_providers(sv: moss.SettingsView) -> Vec<moss.AcpProviderDef> {
+    if sv.acp_providers.len() > 0u64 { sv.acp_providers.clone() } else { moss.builtin_acp_providers(sv.cfg) }
+}
+
+/// Computes max scroll distance for the unified Settings → Agents page.
+pub fn settings_agents_max_scroll(layout: moss.EditorLayout, sv: moss.SettingsView) -> f32 {
+    let area = settings_area_rect(layout)
+    let prov_n = settings_agents_providers(sv).len()
+    let mcp_rows = if sv.acp_mcps.len() > 0u64 { sv.acp_mcps.len() } else { 1u64 }
+    let total_h = 30.0 + prov_n.to_f32() * 48.0 + 14.0 + 40.0 + 24.0 + 52.0 + 5.0 * 32.0 + 24.0 + 44.0 + mcp_rows.to_f32() * 44.0 + 40.0
+    let view_h = max_f32(area.bottom() - (settings_col_rect(area).y + 72.0), 0.0)
+    max_f32(total_h - view_h, 0.0)
+}
+
+/// Shared zero-drift hit-tester for the unified Settings → Agents page (Agents + Skills + MCP).
+pub fn hit_settings_agents_item(layout: moss.EditorLayout, sv: moss.SettingsView, x: f32, y: f32) -> moss.SettingsAgentsHit {
+    let area = settings_area_rect(layout)
+    let col = settings_col_rect(area)
+    let clip = moss.Rect.new(col.x, col.y + 66.0, col.w, max_f32(area.bottom() - (col.y + 72.0), 0.0))
+    if !clip.contains(x, y) { return moss.SettingsAgentsHit.None }
+
+    let cy = clip.y + 12.0 - max_f32(sv.scroll_y, 0.0)
+    cy += 30.0
+    let provs = settings_agents_providers(sv)
+    for i in 0u64..provs.len() {
+        let rr = moss.Rect.new(col.x, cy, col.w, 48.0)
+        if rr.contains(x, y) {
+            return moss.SettingsAgentsHit.ProviderToggle(i)
+        }
+        cy += 48.0
+    }
+    cy += 14.0
+    let auto_r = moss.Rect.new(col.x, cy, col.w, 40.0)
+    if auto_r.contains(x, y) {
+        return moss.SettingsAgentsHit.AutoOpenToggle
+    }
+    cy += 40.0 + 24.0
+    // Skills section (heading + subtitle + 5 dirs)
+    cy += 52.0 + 5.0 * 32.0 + 24.0
+    // MCP section
+    cy += 44.0
+    for mi in 0u64..sv.acp_mcps.len() {
+        let mr = moss.Rect.new(col.x, cy, col.w, 44.0)
+        if mr.contains(x, y) {
+            return moss.SettingsAgentsHit.McpToggle(mi)
+        }
+        cy += 44.0
+    }
+    moss.SettingsAgentsHit.None
+}
+
+/// Unified Settings → Agents page (`sv.category == 5`): ACP Agents + Skills + MCP on one clean page.
+priv fn draw_settings_agents(mut dl: moss.DrawList, col: moss.Rect, area: moss.Rect, theme: moss.Theme, px: moss.PaletteExt, sv: moss.SettingsView, code_face: u32) {
+    let clip = moss.Rect.new(col.x, col.y + 66.0, col.w, max_f32(area.bottom() - (col.y + 72.0), 0.0))
+    let y = clip.y + 12.0 - max_f32(sv.scroll_y, 0.0)
+
+    // --- Section 1: ACP Agents ---
+    dl.text_run(moss.Rect.new(col.x, y, col.w, 20.0), clip, "ACP Agents", 14.0, moss.FACE_UI_SEMIBOLD, theme.fg)
+    y += 30.0
+    let providers = settings_agents_providers(sv)
+    for i in 0u64..providers.len() {
+        let p = providers[i].clone()
+        let rr = moss.Rect.new(col.x, y, col.w, 48.0)
+        dl.rect(moss.Rect.new(rr.x, rr.bottom() - 1.0, rr.w, 1.0), theme.border, clip)
+        dl.text_run(moss.Rect.new(rr.x, rr.y + 6.0, max_f32(rr.w - 130.0, 40.0), 18.0), clip, p.name, 12.0, moss.FACE_UI_MEDIUM, theme.fg)
+        let st_lbl = if p.installed { "${p.binary}  ·  installed" } else { "${p.binary}  ·  ${p.install_cmd}" }
+        let st_col = if p.installed { theme.fg_muted } else { theme.fg_gutter }
+        dl.text_run(moss.Rect.new(rr.x, rr.y + 25.0, max_f32(rr.w - 60.0, 40.0), 16.0), clip, st_lbl, 10.5, code_face, st_col)
+        draw_mini_toggle(mut dl, rr.right() - 36.0, rr.y + 15.0, p.enabled, theme, px, clip)
+        y += 48.0
+    }
+    y += 14.0
+    let auto_r = moss.Rect.new(col.x, y, col.w, 40.0)
+    dl.rect(moss.Rect.new(auto_r.x, auto_r.bottom() - 1.0, auto_r.w, 1.0), theme.border, clip)
+    dl.text_run(moss.Rect.new(auto_r.x, auto_r.y + 10.0, auto_r.w - 60.0, 20.0), clip, "Auto-open drawer on error", 12.0, moss.FACE_UI_MEDIUM, theme.fg)
+    draw_mini_toggle(mut dl, auto_r.right() - 36.0, auto_r.y + 11.0, sv.cfg.acp_auto_open_on_error, theme, px, clip)
+    y += 40.0 + 24.0
+
+    // --- Section 2: Skills ---
+    dl.text_run(moss.Rect.new(col.x, y, col.w, 20.0), clip, "Skills", 14.0, moss.FACE_UI_SEMIBOLD, theme.fg)
+    let sk_sub = if sv.acp_skills_count > 0u64 {
+        "Invoke in chat with $$. ${sv.acp_skills_count} skill(s) discovered across shared and per-CLI folders."
+    } else {
+        "Invoke in chat with $$. Merges shared Moss folders with each CLI's own skill folders."
+    }
+    dl.text_run(moss.Rect.new(col.x, y + 23.0, col.w, 18.0), clip, sk_sub, 11.0, moss.FACE_UI_REGULAR, theme.fg_muted)
+    y += 52.0
+    let dirs: [str; 5] = [".moss/skills  (project)", "~/.config/moss/skills  (user)", ".claude/skills  (claude)", ".codex/skills  (codex)", ".vibe/skills  (vibe)"]
+    for i in 0u64..5u64 {
+        let rr = moss.Rect.new(col.x, y, col.w, 32.0)
+        dl.rect(moss.Rect.new(rr.x, rr.bottom() - 1.0, rr.w, 1.0), theme.border, clip)
+        dl.text_run(moss.Rect.new(rr.x, rr.y, rr.w, rr.h), clip, dirs[i], 11.0, code_face, theme.fg_muted)
+        y += 32.0
+    }
+    y += 24.0
+
+    // --- Section 3: MCP servers ---
+    dl.text_run(moss.Rect.new(col.x, y, col.w, 20.0), clip, "MCP servers", 14.0, moss.FACE_UI_SEMIBOLD, theme.fg)
+    dl.text_run(moss.Rect.new(col.x, y + 23.0, col.w, 18.0), clip, "Configured in .moss/mcp.json. Toggle servers here or live from the ACP drawer.", 11.0, moss.FACE_UI_REGULAR, theme.fg_muted)
+    y += 44.0
+    if sv.acp_mcps.len() == 0u64 {
+        dl.text_run(moss.Rect.new(col.x, y, col.w, 32.0), clip, "No MCP servers configured yet.", 11.0, moss.FACE_UI_REGULAR, theme.fg_gutter)
+    } else {
+        for mi in 0u64..sv.acp_mcps.len() {
+            let s = sv.acp_mcps[mi].clone()
+            let mr = moss.Rect.new(col.x, y, col.w, 44.0)
+            dl.rect(moss.Rect.new(mr.x, mr.bottom() - 1.0, mr.w, 1.0), theme.border, clip)
+            let dcol = match s.status {
+                .Connected => theme.accent
+                .Connecting => theme.diag_warning
+                .Error => theme.diag_error
+                .Disabled => theme.fg_gutter
+            }
+            dl.quad(moss.Rect.new(mr.x, mr.y + 19.0, 6.0, 6.0), dcol, 0u32, 0.0, 3.0, clip)
+            dl.text_run(moss.Rect.new(mr.x + 14.0, mr.y + 5.0, max_f32(mr.w - 70.0, 40.0), 17.0), clip, s.name, 12.0, code_face, theme.fg)
+            let msub = if s.enabled { "${s.tool_count} tools · ${s.scope}" } else { "disabled" }
+            dl.text_run(moss.Rect.new(mr.x + 14.0, mr.y + 23.0, max_f32(mr.w - 70.0, 40.0), 15.0), clip, msub, 10.0, moss.FACE_UI_REGULAR, theme.fg_muted)
+            draw_mini_toggle(mut dl, mr.right() - 36.0, mr.y + 13.0, s.enabled, theme, px, clip)
+            y += 44.0
+        }
+    }
+}
+
+/// MOSS-50: Floating LSP Signature Help popover above cursor highlighting the active parameter.
+priv fn draw_signature_help(
+    mut dl: moss.DrawList,
+    layout: moss.EditorLayout,
+    m: moss.LayoutMetrics,
+    theme: moss.Theme,
+    px: moss.PaletteExt,
+    scene: moss.RenderScene,
+    sh: moss.SignatureHelpView,
+    code_face: u32,
+) {
+    let full = moss.Rect.new(0.0, 0.0, m.win_w, m.win_h)
+    let line_rel = if sh.line >= scene.scroll_line { sh.line - scene.scroll_line } else { 0u64 }
+    let ax = layout.code_area.x + sh.col.to_f32() * m.cell_w
+    let ay = layout.code_area.y + line_rel.to_f32() * m.line_h
+    let pop_w = clamp_f32(sh.label.len().to_f32() * 7.1 + 58.0, 260.0, min_f32(620.0, max_f32(m.win_w - 40.0, 260.0)))
+    let pop_h = if sh.doc.len() > 0u64 { 74.0 } else { 52.0 }
+    let gx = clamp_f32(ax - 12.0, layout.code_area.x, max_f32(m.win_w - pop_w - 12.0, 12.0))
+    let gy = if ay - pop_h - 6.0 >= layout.tab_bar.bottom() { ay - pop_h - 6.0 } else { ay + m.line_h + 6.0 }
+    let r = moss.Rect.new(gx, gy, pop_w, pop_h)
+    dl.quad_overlay(r, px.bg_surface, px.border_strong, 1.0, 8.0, 24.0, 10.0, 0.65, full)
+
+    let sx = r.x + 12.0
+    if sh.sig_total > 1u64 {
+        let idx_s = "${sh.sig_idx + 1u64}/${sh.sig_total} "
+        dl.text_run_overlay(moss.Rect.new(sx, r.y + 8.0, 34.0, 18.0), r, idx_s, 10.0, code_face, theme.fg_gutter)
+        sx += 32.0
+    }
+    let has_span = sh.active_param < sh.param_starts.len() && sh.active_param < sh.param_ends.len() && sh.param_ends[sh.active_param] > sh.param_starts[sh.active_param] && sh.param_ends[sh.active_param] <= sh.label.len()
+    if has_span {
+        let ps = sh.param_starts[sh.active_param]
+        let pe = sh.param_ends[sh.active_param]
+        let before = sh.label[0..ps]
+        let active = sh.label[ps..pe]
+        let after = sh.label[pe..sh.label.len()]
+        let bw = before.len().to_f32() * 6.9
+        let aw = active.len().to_f32() * 6.9 + 6.0
+        dl.text_run_overlay(moss.Rect.new(sx, r.y + 8.0, bw + 4.0, 18.0), r, before, 11.5, code_face, theme.fg_muted)
+        let ar = moss.Rect.new(sx + bw, r.y + 7.0, aw, 20.0)
+        dl.quad_overlay(ar, px.accent_dim, 0u32, 0.0, 3.0, 0.0, 0.0, 0.0, r)
+        dl.quad_overlay(moss.Rect.new(ar.x, ar.bottom() - 1.5, ar.w, 1.5), theme.accent, 0u32, 0.0, 0.0, 0.0, 0.0, 0.0, r)
+        dl.text_run_overlay(moss.Rect.new(ar.x + 3.0, ar.y + 1.0, aw, 18.0), r, active, 11.5, code_face, theme.accent)
+        dl.text_run_overlay(moss.Rect.new(ar.right() + 1.0, r.y + 8.0, max_f32(r.right() - ar.right() - 12.0, 0.0), 18.0), r, after, 11.5, code_face, theme.fg_muted)
+    } else {
+        dl.text_run_overlay(moss.Rect.new(sx, r.y + 8.0, max_f32(r.right() - sx - 12.0, 0.0), 18.0), r, sh.label, 11.5, code_face, theme.fg)
+    }
+
+    let fy = r.y + 30.0
+    if sh.doc.len() > 0u64 {
+        dl.text_run_overlay(moss.Rect.new(r.x + 12.0, fy, r.w - 24.0, 18.0), r, sh.doc, 10.5, moss.FACE_UI_REGULAR, theme.fg_muted)
+        fy += 22.0
+    }
+    dl.text_run_overlay(moss.Rect.new(r.x + 12.0, fy, 160.0, 16.0), r, sh.source, 10.0, moss.FACE_UI_REGULAR, theme.fg_gutter)
+    dl.text_run_overlay(moss.Rect.new(r.right() - 128.0, fy, 116.0, 16.0), r, "↑↓ overload · gK pin", 10.0, moss.FACE_UI_REGULAR, theme.fg_gutter)
 }
