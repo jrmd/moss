@@ -1,0 +1,965 @@
+/// LSP JSON-RPC 2.0 client: `Content-Length` framing, UTF-16 <-> UTF-8 conversion,
+/// request builders, response/notification parsers, and `std.sys.spawn_io` transport.
+namespace moss
+
+// ============================================================================
+// File URI Helpers & Root Discovery
+// ============================================================================
+
+fn lsp_hex_digit_upper(n: u8) -> u8 {
+    if n < 10u8 { '0' + n } else { 'A' + (n - 10u8) }
+}
+
+fn lsp_hex_val(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' { return .Some(b - '0') }
+    if b >= 'a' && b <= 'f' { return .Some(b - 'a' + 10u8) }
+    if b >= 'A' && b <= 'F' { return .Some(b - 'A' + 10u8) }
+    .None
+}
+
+fn lsp_is_uri_unreserved(b: u8) -> bool {
+    (b >= 'A' && b <= 'Z') ||
+    (b >= 'a' && b <= 'z') ||
+    (b >= '0' && b <= '9') ||
+    b == '-' || b == '_' || b == '.' || b == '~' || b == '/' || b == ':'
+}
+
+pub fn path_to_uri(path: str) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("file://")
+    if !path.starts_with("/") {
+        b.push_byte('/')
+    }
+    for i in 0..path.len() {
+        let ch = path.byte(i)
+        if lsp_is_uri_unreserved(ch) {
+            b.push_byte(ch)
+        } else {
+            b.push_byte('%')
+            b.push_byte(lsp_hex_digit_upper((ch >> 4u8) & 0xFu8))
+            b.push_byte(lsp_hex_digit_upper(ch & 0xFu8))
+        }
+    }
+    b.into_str_lossy()
+}
+
+pub fn uri_to_path(uri: str) -> str {
+    let raw = uri.clone()
+    if raw.starts_with("file://") {
+        raw = raw[7u64..raw.len()].clone()
+    }
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    let n = raw.len()
+    loop {
+        if i >= n { break }
+        let ch = raw.byte(i)
+        if ch == '%' && i + 2u64 < n {
+            if lsp_hex_val(raw.byte(i + 1u64)) is .Some(hi) {
+                if lsp_hex_val(raw.byte(i + 2u64)) is .Some(lo) {
+                    out.push_byte((hi << 4u8) | lo)
+                    i += 3u64
+                    continue
+                }
+            }
+        }
+        out.push_byte(ch)
+        i += 1u64
+    }
+    out.into_str_lossy()
+}
+
+/// Walks upward from `path` looking for `workspace.blood` or `package.blood`.
+/// Resolves relative paths against `cwd` when `cwd` is non-empty.
+pub fn find_blood_root_in(path: str, cwd: str) -> Option<str> needs { std.sys.Fs } {
+    if path.is_empty() && cwd.is_empty() { return .None }
+    let abs_path = if path.is_empty() {
+        std.path.normalize(cwd)
+    } else if path.starts_with("/") || cwd.is_empty() {
+        std.path.normalize(path)
+    } else {
+        std.path.normalize(std.path.join(cwd, path))
+    }
+    if manifest_in_dir(abs_path) { return .Some(abs_path) }
+    let cur = abs_path.clone()
+    loop {
+        let parent = try { std.path.parent(cur)? } catch { _ => { break } }
+        if parent.is_empty() || parent == cur { break }
+        if manifest_in_dir(parent) { return .Some(parent) }
+        cur = parent
+    }
+    // If `abs_path` is still relative (no `cwd` was provided), also check `.`
+    if !abs_path.starts_with("/") && abs_path != "." && manifest_in_dir(".") {
+        return .Some(".")
+    }
+    .None
+}
+
+/// Walks upward from `path` looking for `workspace.blood` or `package.blood`.
+/// Keeps `needs { std.sys.Fs }` for callers without `std.sys.Env`; callers with a
+/// known working directory should prefer `find_blood_root_in(path, cwd)`.
+pub fn find_blood_root(path: str) -> Option<str> needs { std.sys.Fs } {
+    find_blood_root_in(path, "")
+}
+
+fn manifest_in_dir(dir: str) -> bool needs { std.sys.Fs } {
+    let ws = std.path.join(dir, "workspace.blood")
+    if try { std.sys.Fs.exists(ws)? } catch { _ => false } { return true }
+    let pkg = std.path.join(dir, "package.blood")
+    try { std.sys.Fs.exists(pkg)? } catch { _ => false }
+}
+
+// ============================================================================
+// UTF-16 <-> UTF-8 Byte Column Conversion (CRITICAL for `blood lsp`)
+// ============================================================================
+
+/// Converts a 0-based UTF-8 byte column within `line` to a UTF-16 code unit offset.
+pub fn utf8_col_to_utf16(line: str, col: u64) -> u64 {
+    let target = if col < line.len() { line.floor_char_boundary(col) } else { line.len() }
+    let i: u64 = 0u64
+    let u16_col: u64 = 0u64
+    loop {
+        if i >= target { break }
+        let dec = std.text.decode_char(line, i)
+        if dec.c > 0xFFFFu32 {
+            u16_col += 2u64
+        } else {
+            u16_col += 1u64
+        }
+        i += dec.len
+    }
+    u16_col
+}
+
+/// Converts a 0-based UTF-16 code unit offset within `line` to a UTF-8 byte column.
+pub fn utf16_col_to_utf8(line: str, utf16: u64) -> u64 {
+    let i: u64 = 0u64
+    let u16_acc: u64 = 0u64
+    let n = line.len()
+    loop {
+        if i >= n || u16_acc >= utf16 { break }
+        let dec = std.text.decode_char(line, i)
+        let units = if dec.c > 0xFFFFu32 { 2u64 } else { 1u64 }
+        if u16_acc + units > utf16 { break }
+        u16_acc += units
+        i += dec.len
+    }
+    i
+}
+
+pub fn lsp_pos_to_utf8(line_text: str, utf16_col: u64) -> u64 {
+    utf16_col_to_utf8(line_text, utf16_col)
+}
+
+pub fn utf8_pos_to_lsp(line_text: str, utf8_col: u64) -> u64 {
+    utf8_col_to_utf16(line_text, utf8_col)
+}
+
+// ============================================================================
+// JSON-RPC 2.0 `Content-Length` Framing Encoder / Streaming Decoder
+// ============================================================================
+
+pub fn encode_lsp_frame(body: str) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(body.len() + 32u64)
+    b.push_str("Content-Length: ")
+    b.push_u64(body.len())
+    b.push_str("\r\n\r\n")
+    b.push_str(body)
+    b.into_vec()
+}
+
+pub fn encode_lsp_frame_str(body: str) -> str {
+    let s = "Content-Length: "
+    std.text.push_u64(mut s, body.len())
+    s.push("\r\n\r\n")
+    s.push(body)
+    s
+}
+
+pub struct LspDecoder {
+    buf: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+pub fn LspDecoder.new() -> moss.LspDecoder {
+    moss.LspDecoder { buf: std.bytes.Bytes.new() }
+}
+
+pub fn LspDecoder.pending_len(d: moss.LspDecoder) -> u64 {
+    d.buf.len()
+}
+
+pub fn LspDecoder.push_bytes(mut d: moss.LspDecoder, chunk: [u8]) {
+    d.buf.push_bytes(chunk)
+}
+
+pub fn LspDecoder.push_str(mut d: moss.LspDecoder, chunk: str) {
+    d.buf.push_str(chunk)
+}
+
+/// Attempts to decode one complete `Content-Length`-framed JSON-RPC payload.
+/// Returns `.None` if more bytes are needed.
+pub fn LspDecoder.try_next(mut d: moss.LspDecoder) -> Option<str> fails { std.Malformed } {
+    let total = d.buf.len()
+    if total == 0u64 { return .None }
+
+    // Find header terminator: `\r\n\r\n` or `\n\n`
+    let header_end: Option<(u64, u64)> = .None // (header_len, sep_len)
+    let i: u64 = 0u64
+    loop {
+        if i >= total { break }
+        if i + 3u64 < total &&
+           d.buf.byte(i) == '\r' && d.buf.byte(i + 1u64) == '\n' &&
+           d.buf.byte(i + 2u64) == '\r' && d.buf.byte(i + 3u64) == '\n' {
+            header_end = .Some((i, 4u64))
+            break
+        }
+        if i + 1u64 < total &&
+           d.buf.byte(i) == '\n' && d.buf.byte(i + 1u64) == '\n' {
+            header_end = .Some((i, 2u64))
+            break
+        }
+        i += 1u64
+    }
+
+    let .Some((hdr_len, sep_len)) = header_end else { return .None }
+    let header_str = d.buf.to_str_range(0u64, hdr_len)?
+    let content_len = parse_content_length(header_str)?
+    let body_start = hdr_len + sep_len
+    if total < body_start + content_len {
+        return .None
+    }
+    let body = d.buf.to_str_range(body_start, body_start + content_len)?
+    d.buf.consume(body_start + content_len)
+    .Some(body)
+}
+
+fn parse_content_length(headers: str) -> u64 fails { std.Malformed } {
+    let lines = headers.lines()
+    for i in 0..lines.len() {
+        let line = lines[i].trim()
+        if (try { line.find(":")? }) is .Ok(colon) {
+            let key = line[0u64..colon].clone().trim()
+            if std.text.eq_fold(key, "content-length") {
+                let lsp_val_str = line[colon + 1u64..line.len()].clone().trim()
+                return try { std.num.parse_u64(lsp_val_str)? } catch { _ => { fail std.Malformed { at: colon + 1u64 } } }
+            }
+        }
+    }
+    fail std.Malformed { at: 0u64 }
+}
+
+// ============================================================================
+// LSP Request & Notification Builders
+// ============================================================================
+
+fn write_rpc_header(mut w: std.json.Writer, id: Option<u64>, method: str) {
+    w.field_str("jsonrpc", "2.0")
+    if id is .Some(rid) {
+        w.field_u64("id", rid)
+    }
+    w.field_str("method", method)
+}
+
+fn write_position(mut w: std.json.Writer, pos: moss.Pos) {
+    w.begin_object()
+    w.field_u64("line", pos.line)
+    w.field_u64("character", pos.col)
+    w.end_object()
+}
+
+fn write_text_doc_id(mut w: std.json.Writer, path: str) {
+    w.begin_object()
+    w.field_str("uri", path_to_uri(path))
+    w.end_object()
+}
+
+pub fn build_initialize_req(id: u64, root_path: str) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    write_rpc_header(mut w, .Some(id), "initialize")
+    w.key("params")
+    w.begin_object()
+    w.field_null("processId")
+    if root_path.is_empty() {
+        w.field_null("rootUri")
+    } else {
+        w.field_str("rootUri", path_to_uri(root_path))
+    }
+    w.key("capabilities")
+    w.begin_object()
+    w.key("general")
+    w.begin_object()
+    w.key("positionEncodings")
+    w.begin_array()
+    w.str("utf-16")
+    w.end_array()
+    w.end_object()
+    w.key("textDocument")
+    w.begin_object()
+    w.key("completion")
+    w.begin_object()
+    w.key("completionItem")
+    w.begin_object()
+    w.key("documentationFormat")
+    w.begin_array()
+    w.str("markdown")
+    w.str("plaintext")
+    w.end_array()
+    w.end_object()
+    w.end_object()
+    w.key("hover")
+    w.begin_object()
+    w.key("contentFormat")
+    w.begin_array()
+    w.str("markdown")
+    w.str("plaintext")
+    w.end_array()
+    w.end_object()
+    w.key("publishDiagnostics")
+    w.begin_object()
+    w.field_bool("relatedInformation", true)
+    w.end_object()
+    w.end_object()
+    w.end_object()
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+pub fn build_initialized_notif() -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    write_rpc_header(mut w, .None, "initialized")
+    w.key("params")
+    w.begin_object()
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+pub fn build_did_open_notif(path: str, language_id: str, version: u64, text: str) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    write_rpc_header(mut w, .None, "textDocument/didOpen")
+    w.key("params")
+    w.begin_object()
+    w.key("textDocument")
+    w.begin_object()
+    w.field_str("uri", path_to_uri(path))
+    w.field_str("languageId", language_id)
+    w.field_u64("version", version)
+    w.field_str("text", text)
+    w.end_object()
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+/// Full-text sync (`textDocumentSync.change: 1`), required by `blood lsp`.
+pub fn build_did_change_full_notif(path: str, version: u64, text: str) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    write_rpc_header(mut w, .None, "textDocument/didChange")
+    w.key("params")
+    w.begin_object()
+    w.key("textDocument")
+    w.begin_object()
+    w.field_str("uri", path_to_uri(path))
+    w.field_u64("version", version)
+    w.end_object()
+    w.key("contentChanges")
+    w.begin_array()
+    w.begin_object()
+    w.field_str("text", text)
+    w.end_object()
+    w.end_array()
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+pub fn build_did_save_notif(path: str, text: Option<str>) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    write_rpc_header(mut w, .None, "textDocument/didSave")
+    w.key("params")
+    w.begin_object()
+    w.key("textDocument")
+    write_text_doc_id(mut w, path)
+    if text is .Some(t) {
+        w.field_str("text", t)
+    }
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+pub fn build_did_close_notif(path: str) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    write_rpc_header(mut w, .None, "textDocument/didClose")
+    w.key("params")
+    w.begin_object()
+    w.key("textDocument")
+    write_text_doc_id(mut w, path)
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+fn build_text_doc_pos_req(id: u64, method: str, path: str, pos_utf16: moss.Pos) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    write_rpc_header(mut w, .Some(id), method)
+    w.key("params")
+    w.begin_object()
+    w.key("textDocument")
+    write_text_doc_id(mut w, path)
+    w.key("position")
+    write_position(mut w, pos_utf16)
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+pub fn build_definition_req(id: u64, path: str, pos_utf16: moss.Pos) -> str {
+    build_text_doc_pos_req(id, "textDocument/definition", path, pos_utf16)
+}
+
+pub fn build_hover_req(id: u64, path: str, pos_utf16: moss.Pos) -> str {
+    build_text_doc_pos_req(id, "textDocument/hover", path, pos_utf16)
+}
+
+pub fn build_completion_req(id: u64, path: str, pos_utf16: moss.Pos, trigger: str) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    write_rpc_header(mut w, .Some(id), "textDocument/completion")
+    w.key("params")
+    w.begin_object()
+    w.key("textDocument")
+    write_text_doc_id(mut w, path)
+    w.key("position")
+    write_position(mut w, pos_utf16)
+    if !trigger.is_empty() {
+        w.key("context")
+        w.begin_object()
+        w.field_u64("triggerKind", 2u64)
+        w.field_str("triggerCharacter", trigger)
+        w.end_object()
+    }
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+pub fn build_doc_symbols_req(id: u64, path: str) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    write_rpc_header(mut w, .Some(id), "textDocument/documentSymbol")
+    w.key("params")
+    w.begin_object()
+    w.key("textDocument")
+    write_text_doc_id(mut w, path)
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+pub fn build_workspace_symbol_req(id: u64, query: str) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    write_rpc_header(mut w, .Some(id), "workspace/symbol")
+    w.key("params")
+    w.begin_object()
+    w.field_str("query", query)
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+pub fn build_folding_range_req(id: u64, path: str) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    write_rpc_header(mut w, .Some(id), "textDocument/foldingRange")
+    w.key("params")
+    w.begin_object()
+    w.key("textDocument")
+    write_text_doc_id(mut w, path)
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+pub fn build_shutdown_req(id: u64) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    write_rpc_header(mut w, .Some(id), "shutdown")
+    w.field_null("params")
+    w.end_object()
+    w.finish()
+}
+
+pub fn build_exit_notif() -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    write_rpc_header(mut w, .None, "exit")
+    w.end_object()
+    w.finish()
+}
+
+// ============================================================================
+// LSP Response & Notification Parsers
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub struct LspCapabilities {
+    completion: bool = false
+    hover: bool = false
+    definition: bool = false
+    doc_symbol: bool = false
+    workspace_symbol: bool = false
+    folding_range: bool = false
+    utf16: bool = true
+    full_sync: bool = true
+}
+
+@derive(Eq, Show)
+pub struct LspEnvelope {
+    id: Option<u64> = .None
+    method: str = ""
+    is_error: bool = false
+    error_msg: str = ""
+    raw: str = ""
+}
+
+fn lsp_val_u64(v: view std.json.Value, key: str) -> Option<u64> {
+    let .Some(f) = v.get_view(key) else { return .None }
+    f.as_u64()
+}
+
+fn lsp_val_str(v: view std.json.Value, key: str) -> Option<str> {
+    let .Some(f) = v.get_view(key) else { return .None }
+    f.as_str()
+}
+
+fn lsp_val_bool(v: view std.json.Value, key: str) -> Option<bool> {
+    let .Some(f) = v.get_view(key) else { return .None }
+    f.as_bool()
+}
+
+fn lsp_val_present(v: view std.json.Value, key: str) -> bool {
+    let .Some(f) = v.get_view(key) else { return false }
+    if f.is_null() { return false }
+    if f.as_bool() is .Some(b) { return b }
+    true
+}
+
+fn parse_lsp_pos(v: view std.json.Value) -> moss.Pos {
+    let line = lsp_val_u64(v, "line") ?? 0u64
+    let ch = lsp_val_u64(v, "character") ?? 0u64
+    moss.Pos.new(line, ch)
+}
+
+fn parse_lsp_range(v: view std.json.Value) -> moss.Range {
+    let s = if v.get_view("start") is .Some(sv) { parse_lsp_pos(sv) } else { moss.Pos.zero() }
+    let e = if v.get_view("end") is .Some(ev) { parse_lsp_pos(ev) } else { s }
+    moss.Range.new(s, e)
+}
+
+fn lsp_range_to_utf8(r: moss.Range, lines: [str]) -> moss.Range {
+    let s_col = if r.start.line < lines.len() { utf16_col_to_utf8(lines[r.start.line], r.start.col) } else { r.start.col }
+    let e_col = if r.end.line < lines.len() { utf16_col_to_utf8(lines[r.end.line], r.end.col) } else { r.end.col }
+    moss.Range.new(moss.Pos.new(r.start.line, s_col), moss.Pos.new(r.end.line, e_col))
+}
+
+pub fn parse_lsp_envelope(json_text: str) -> moss.LspEnvelope fails { std.json.Bad } {
+    let root = std.json.Value.parse(json_text)?
+    let id = lsp_val_u64(root, "id")
+    let method = lsp_val_str(root, "method") ?? ""
+    let is_error = false
+    let error_msg = ""
+    if root.get_view("error") is .Some(ev) {
+        is_error = true
+        error_msg = lsp_val_str(ev, "message") ?? "LSP error"
+    }
+    moss.LspEnvelope { id, method, is_error, error_msg, raw: json_text.clone() }
+}
+
+pub fn parse_initialize_caps(json_text: str) -> moss.LspCapabilities fails { std.json.Bad } {
+    let root = std.json.Value.parse(json_text)?
+    let caps = moss.LspCapabilities {}
+    let .Some(res) = root.get_view("result") else { return caps }
+    let .Some(cv) = res.get_view("capabilities") else { return caps }
+    caps.completion = lsp_val_present(cv, "completionProvider")
+    caps.hover = lsp_val_present(cv, "hoverProvider")
+    caps.definition = lsp_val_present(cv, "definitionProvider")
+    caps.doc_symbol = lsp_val_present(cv, "documentSymbolProvider")
+    caps.workspace_symbol = lsp_val_present(cv, "workspaceSymbolProvider")
+    caps.folding_range = lsp_val_present(cv, "foldingRangeProvider")
+    if lsp_val_str(cv, "positionEncoding") is .Some(enc) {
+        caps.utf16 = (enc == "utf-16")
+    }
+    if cv.get_view("textDocumentSync") is .Some(sync) {
+        if sync.as_u64() is .Some(n) {
+            caps.full_sync = (n == 1u64)
+        } else if lsp_val_u64(sync, "change") is .Some(ch) {
+            caps.full_sync = (ch == 1u64)
+        }
+    }
+    caps
+}
+
+pub fn parse_publish_diagnostics(json_text: str, doc_text: str) -> (str, Vec<moss.Diagnostic>) fails { std.json.Bad } {
+    let root = std.json.Value.parse(json_text)?
+    let diags: Vec<moss.Diagnostic> = []
+    let .Some(params) = root.get_view("params") else { return ("", diags) }
+    let uri = lsp_val_str(params, "uri") ?? ""
+    let path = uri_to_path(uri)
+    let lines = doc_text.lines()
+    let .Some(arr) = params.get_view("diagnostics") else { return (path, diags) }
+    for i in 0..arr.len() {
+        let .Some(dv) = arr.at_view(i) else { continue }
+        let raw_range = if dv.get_view("range") is .Some(rv) { parse_lsp_range(rv) } else { moss.Range.empty(moss.Pos.zero()) }
+        let range = if !doc_text.is_empty() { lsp_range_to_utf8(raw_range, lines.view_of()) } else { raw_range }
+        let sev_n = lsp_val_u64(dv, "severity") ?? 1u64
+        let severity = match sev_n {
+            1u64 => moss.DiagSeverity.Error
+            2u64 => moss.DiagSeverity.Warning
+            3u64 => moss.DiagSeverity.Info
+            _ => moss.DiagSeverity.Hint
+        }
+        let code = ""
+        if dv.get_view("code") is .Some(cv) {
+            if cv.as_str() is .Some(cs) { code = cs }
+            else if cv.as_u64() is .Some(cn) { std.text.push_u64(mut code, cn) }
+        }
+        let message = lsp_val_str(dv, "message") ?? ""
+        let source = lsp_val_str(dv, "source") ?? ""
+        diags.push(moss.Diagnostic { range, severity, code, message, source })
+    }
+    (path, diags)
+}
+
+pub fn parse_definition_response(json_text: str) -> Vec<moss.Location> fails { std.json.Bad } {
+    let root = std.json.Value.parse(json_text)?
+    let out: Vec<moss.Location> = []
+    let .Some(res) = root.get_view("result") else { return out }
+    if res.is_null() { return out }
+    if res.is_object() {
+        push_location(mut out, res)
+        return out
+    }
+    if res.is_array() {
+        for i in 0..res.len() {
+            if res.at_view(i) is .Some(item) {
+                push_location(mut out, item)
+            }
+        }
+    }
+    out
+}
+
+fn push_location(mut out: Vec<moss.Location>, v: view std.json.Value) {
+    // Handles both Location `{ uri, range }` and LocationLink `{ targetUri, targetSelectionRange/targetRange }`
+    let uri = lsp_val_str(v, "uri") ?? (lsp_val_str(v, "targetUri") ?? "")
+    if uri.is_empty() { return }
+    let range = if v.get_view("range") is .Some(rv) {
+        parse_lsp_range(rv)
+    } else if v.get_view("targetSelectionRange") is .Some(rv) {
+        parse_lsp_range(rv)
+    } else if v.get_view("targetRange") is .Some(rv) {
+        parse_lsp_range(rv)
+    } else {
+        moss.Range.empty(moss.Pos.zero())
+    }
+    out.push(moss.Location { path: uri_to_path(uri), range })
+}
+
+pub fn parse_hover_response(json_text: str) -> Option<str> fails { std.json.Bad } {
+    let root = std.json.Value.parse(json_text)?
+    let .Some(res) = root.get_view("result") else { return .None }
+    if res.is_null() { return .None }
+    let .Some(contents) = res.get_view("contents") else { return .None }
+    if contents.as_str() is .Some(s) {
+        return .Some(s)
+    }
+    if lsp_val_str(contents, "value") is .Some(v) {
+        return .Some(v)
+    }
+    if contents.is_array() {
+        let parts: Vec<str> = []
+        for i in 0..contents.len() {
+            let .Some(it) = contents.at_view(i) else { continue }
+            if it.as_str() is .Some(s) { parts.push(s) }
+            else if lsp_val_str(it, "value") is .Some(v) { parts.push(v) }
+        }
+        if !parts.is_empty() {
+            return .Some(std.text.join(parts, "\n\n"))
+        }
+    }
+    .None
+}
+
+pub fn lsp_kind_to_completion_kind(k: u64) -> moss.CompletionKind {
+    match k {
+        2u64 => moss.CompletionKind.Method
+        3u64 => moss.CompletionKind.Function
+        4u64 => moss.CompletionKind.Function
+        5u64 => moss.CompletionKind.Field
+        6u64 => moss.CompletionKind.Variable
+        7u64 => moss.CompletionKind.Type
+        8u64 => moss.CompletionKind.Trait
+        9u64 => moss.CompletionKind.Module
+        10u64 => moss.CompletionKind.Field
+        13u64 => moss.CompletionKind.Enum
+        14u64 => moss.CompletionKind.Keyword
+        15u64 => moss.CompletionKind.Snippet
+        20u64 => moss.CompletionKind.Variant
+        21u64 => moss.CompletionKind.Constant
+        22u64 => moss.CompletionKind.Type
+        _ => moss.CompletionKind.Text
+    }
+}
+
+pub fn completion_kind_to_lsp(k: moss.CompletionKind) -> u64 {
+    match k {
+        .Text => 1u64
+        .Method => 2u64
+        .Function => 3u64
+        .Parameter => 6u64
+        .Variable => 6u64
+        .Field => 5u64
+        .Type => 22u64
+        .Trait => 8u64
+        .Enum => 13u64
+        .Variant => 20u64
+        .Module => 9u64
+        .Keyword => 14u64
+        .Snippet => 15u64
+        .Constant => 21u64
+        .Attribute => 14u64
+    }
+}
+
+pub fn parse_completion_response(json_text: str) -> Vec<moss.CompletionItem> fails { std.json.Bad } {
+    let root = std.json.Value.parse(json_text)?
+    let out: Vec<moss.CompletionItem> = []
+    let .Some(res) = root.get_view("result") else { return out }
+    if res.is_null() { return out }
+    let items = if res.is_array() {
+        res
+    } else if res.get_view("items") is .Some(iv) {
+        iv
+    } else {
+        return out
+    }
+    for i in 0..items.len() {
+        let .Some(iv) = items.at_view(i) else { continue }
+        let label = lsp_val_str(iv, "label") ?? ""
+        if label.is_empty() { continue }
+        let detail = lsp_val_str(iv, "detail") ?? ""
+        let insert_text = lsp_val_str(iv, "insertText") ?? label.clone()
+        let kind = lsp_kind_to_completion_kind(lsp_val_u64(iv, "kind") ?? 1u64)
+        let doc = ""
+        if iv.get_view("documentation") is .Some(dv) {
+            if dv.as_str() is .Some(ds) { doc = ds }
+            else if lsp_val_str(dv, "value") is .Some(ms) { doc = ms }
+        }
+        let sort_text = lsp_val_str(iv, "sortText") ?? ""
+        out.push(moss.CompletionItem { label, detail, insert_text, kind, doc, sort_text })
+    }
+    out
+}
+
+pub fn parse_doc_symbols_response(json_text: str) -> Vec<moss.SymbolInfo> fails { std.json.Bad } {
+    let root = std.json.Value.parse(json_text)?
+    let out: Vec<moss.SymbolInfo> = []
+    let .Some(res) = root.get_view("result") else { return out }
+    if !res.is_array() { return out }
+    for i in 0..res.len() {
+        if res.at_view(i) is .Some(sv) {
+            collect_doc_symbol(mut out, sv, "")
+        }
+    }
+    out
+}
+
+fn collect_doc_symbol(mut out: Vec<moss.SymbolInfo>, v: view std.json.Value, parent: str) {
+    let name = lsp_val_str(v, "name") ?? ""
+    if name.is_empty() { return }
+    let container = lsp_val_str(v, "containerName") ?? parent.clone()
+    let detail = lsp_val_str(v, "detail") ?? ""
+    let kind = lsp_val_u64(v, "kind") ?? 0u64
+    let range = if v.get_view("range") is .Some(rv) {
+        parse_lsp_range(rv)
+    } else if v.get_view("location") is .Some(lv) {
+        if lv.get_view("range") is .Some(rv) { parse_lsp_range(rv) } else { moss.Range.empty(moss.Pos.zero()) }
+    } else {
+        moss.Range.empty(moss.Pos.zero())
+    }
+    let selection = if v.get_view("selectionRange") is .Some(sv) {
+        parse_lsp_range(sv)
+    } else {
+        range
+    }
+    out.push(moss.SymbolInfo { name: name.clone(), container, detail, kind, range, selection })
+    if v.get_view("children") is .Some(children) {
+        for i in 0..children.len() {
+            if children.at_view(i) is .Some(ch) {
+                collect_doc_symbol(mut out, ch, name)
+            }
+        }
+    }
+}
+
+pub fn parse_workspace_symbols_response(json_text: str) -> Vec<(moss.SymbolInfo, str)> fails { std.json.Bad } {
+    let root = std.json.Value.parse(json_text)?
+    let out: Vec<(moss.SymbolInfo, str)> = []
+    let .Some(res) = root.get_view("result") else { return out }
+    if !res.is_array() { return out }
+    for i in 0..res.len() {
+        let .Some(sv) = res.at_view(i) else { continue }
+        let name = lsp_val_str(sv, "name") ?? ""
+        if name.is_empty() { continue }
+        let container = lsp_val_str(sv, "containerName") ?? ""
+        let kind = lsp_val_u64(sv, "kind") ?? 0u64
+        let path = ""
+        let range = moss.Range.empty(moss.Pos.zero())
+        if sv.get_view("location") is .Some(lv) {
+            if lsp_val_str(lv, "uri") is .Some(uri) { path = uri_to_path(uri) }
+            if lv.get_view("range") is .Some(rv) { range = parse_lsp_range(rv) }
+        }
+        out.push((moss.SymbolInfo { name, container, detail: "", kind, range, selection: range }, path))
+    }
+    out
+}
+
+pub fn parse_folding_ranges_response(json_text: str) -> Vec<(u64, u64)> fails { std.json.Bad } {
+    let root = std.json.Value.parse(json_text)?
+    let out: Vec<(u64, u64)> = []
+    let .Some(res) = root.get_view("result") else { return out }
+    if !res.is_array() { return out }
+    for i in 0..res.len() {
+        let .Some(fv) = res.at_view(i) else { continue }
+        let start = lsp_val_u64(fv, "startLine") ?? 0u64
+        let end = lsp_val_u64(fv, "endLine") ?? start
+        out.push((start, end))
+    }
+    out
+}
+
+// ============================================================================
+// Transport Abstraction & `std.sys.spawn_io` Process Adapter
+// ============================================================================
+
+/// Plug-in transport interface so Phase 4 (`gui-app`) can use either `BloodLspProcess`
+/// (polling non-blocking `IoChild.read_stdout_within(..., 0u64)` on `EV_TICK`) or a custom
+/// raw POSIX pipe fd registered with `sh.watch_fd(fd)`.
+pub trait LspTransport {
+    fn send_frame(mut t: Self, json_body: str) fails { std.sys.IoError }
+    fn poll_frames(mut t: Self) -> Vec<str> fails { std.sys.IoError, std.Malformed }
+}
+
+/// Live LSP child process adapter backed by Blood 0.0.25's `std.sys.spawn_io`.
+/// Note: `IoChild` pipes are already created `FD_CLOEXEC` and non-blocking on POSIX,
+/// and `read_stdout_within(mut tmp, 0u64)` performs a non-blocking single poll without
+/// stalling the GUI event loop. Because `IoChild`'s raw fd fields are `priv`, Phase 4
+/// may either poll on `EV_TICK` (zero C code needed) or add a tiny C pipe helper if
+/// `ui.Window.watch_fd(fd)` wakeup is desired.
+pub linear struct BloodLspProcess {
+    child: std.sys.IoChild
+    decoder: moss.LspDecoder
+    stderr_buf: std.bytes.Bytes
+    next_id: u64
+}
+
+pub fn BloodLspProcess.start(
+    program: str,
+    args: Vec<str>,
+    cwd: str,
+) -> moss.BloodLspProcess needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command(program)
+    cmd.args = args.clone()
+    cmd.cwd = cwd.clone()
+    cmd.stdout = std.sys.Stream.Capture
+    cmd.stderr = std.sys.Stream.Capture
+    let opts = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Pipe
+        stdout: std.sys.Stream.Capture
+        stderr: std.sys.Stream.Capture
+        own_group: false
+        reset_sigpipe: false
+        detached: false
+    }
+    let child = std.sys.spawn_io(cmd, opts)?
+    moss.BloodLspProcess {
+        child: move child
+        decoder: moss.LspDecoder.new()
+        stderr_buf: std.bytes.Bytes.new()
+        next_id: 1u64
+    }
+}
+
+pub fn BloodLspProcess.alloc_id(mut p: moss.BloodLspProcess) -> u64 {
+    let id = p.next_id
+    p.next_id += 1u64
+    id
+}
+
+pub fn BloodLspProcess.send_json(mut p: moss.BloodLspProcess, json_body: str) fails { std.sys.IoError } {
+    let frame = encode_lsp_frame(json_body)
+    p.child.write_all(frame.view_of())?
+}
+
+/// Non-blocking poll of stdout (and stderr drain to avoid pipe deadlock).
+/// Returns all complete JSON-RPC messages available right now.
+pub fn BloodLspProcess.poll_messages(mut p: moss.BloodLspProcess) -> Vec<str> fails { std.sys.IoError, std.Malformed } {
+    let chunk = std.bytes.Bytes.with_capacity(4096u64)
+    let saw_eof = false
+    loop {
+        let res = try { p.child.read_stdout_within(mut chunk, 0u64)? }
+        match res {
+            .Ok(0u64) => {
+                saw_eof = true
+                break
+            }
+            .Ok(_) => {
+                p.decoder.push_bytes(chunk.view_of())
+                chunk.clear()
+            }
+            .Err(std.sys.IoError { kind: .TimedOut, .. }) => { break }
+            .Err(std.sys.IoError { kind: .WouldBlock, .. }) => { break }
+            .Err(e) => { fail e }
+        }
+    }
+    // Drain stderr without blocking so child never fills its stderr pipe
+    let _ = try { p.child.read_stderr_within(mut p.stderr_buf, 0u64)? } catch { _ => 0u64 }
+    if p.stderr_buf.len() > 65536u64 { p.stderr_buf.clear() }
+
+    let msgs: Vec<str> = []
+    loop {
+        let .Some(m) = p.decoder.try_next()? else { break }
+        msgs.push(move m)
+    }
+    if msgs.is_empty() && (saw_eof || !p.is_running()) {
+        fail std.sys.IoError { kind: .UnexpectedEof, path: "lsp" }
+    }
+    msgs
+}
+
+pub fn BloodLspProcess.is_running(mut p: moss.BloodLspProcess) -> bool {
+    let status = try { p.child.try_wait()? } catch { _ => { return false } }
+    status.is_none()
+}
+
+pub fn BloodLspProcess.stop(move p: moss.BloodLspProcess) needs { std.sys.Process } {
+    let moss.BloodLspProcess { child, decoder: _, stderr_buf: _, next_id: _ } = move p
+    let _ = try {
+        let frame = encode_lsp_frame(build_shutdown_req(999999u64))
+        child.write_all(frame.view_of())?
+        let exit_frame = encode_lsp_frame(build_exit_notif())
+        child.write_all(exit_frame.view_of())?
+    }
+    child.close_stdin()
+    child.abort()
+}

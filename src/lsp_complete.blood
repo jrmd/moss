@@ -1,0 +1,2140 @@
+/// Blood 0.0.25 autocomplete engine, workspace symbol index, and fallback `gd`/hover.
+namespace moss
+
+// ============================================================================
+// Public Types
+// ============================================================================
+
+@derive(Eq, Show)
+pub enum CompletionCtx {
+    DotAccess { receiver: str, prefix: str }
+    VariantDot { prefix: str }
+    Attribute { prefix: str }
+    QualifiedPath { mod_prefix: str, prefix: str }
+    TypePos { prefix: str }
+    EffectPos { prefix: str, is_fails: bool }
+    Ident { prefix: str }
+}
+
+@derive(Eq, Show)
+pub struct CatalogEntry {
+    owner: str
+    name: str
+    insert_text: str
+    detail: str
+    doc: str
+    kind: moss.CompletionKind
+    is_method: bool = false
+}
+
+@derive(Eq, Show)
+pub struct IndexedSym {
+    name: str
+    container: str = ""
+    detail: str = ""
+    doc: str = ""
+    kind: moss.CompletionKind = moss.CompletionKind.Function
+    path: str = ""
+    line: u64 = 0u64
+    col: u64 = 0u64
+    end_line: u64 = 0u64
+    end_col: u64 = 0u64
+    is_pub: bool = false
+    ret_type: str = ""
+    sym_kind_lsp: u64 = 12u64
+}
+
+@derive(Eq, Show)
+pub struct LocalBinding {
+    name: str
+    ty: str
+    line: u64
+    col: u64
+    is_param: bool = false
+}
+
+pub struct WorkspaceIndex {
+    files: Map<str, Vec<moss.IndexedSym>> = Map.new()
+    file_texts: Map<str, str> = Map.new()
+}
+
+pub fn WorkspaceIndex.new() -> moss.WorkspaceIndex {
+    moss.WorkspaceIndex {
+        files: Map.new()
+        file_texts: Map.new()
+    }
+}
+
+pub fn WorkspaceIndex.file_count(idx: moss.WorkspaceIndex) -> u64 {
+    idx.files.len()
+}
+
+pub fn WorkspaceIndex.symbol_count(idx: moss.WorkspaceIndex) -> u64 {
+    let total: u64 = 0u64
+    let keys = idx.files.keys_view()
+    for i in 0..keys.len() {
+        let .Some(syms) = idx.files.get_view(keys[i]) else { continue }
+        total += syms.len()
+    }
+    total
+}
+
+pub fn WorkspaceIndex.remove_file(mut idx: moss.WorkspaceIndex, path: str) {
+    let _ = idx.files.remove(path)
+    let _ = idx.file_texts.remove(path)
+}
+
+pub fn WorkspaceIndex.file_symbols(idx: moss.WorkspaceIndex, path: str) -> Vec<moss.IndexedSym> {
+    let out: Vec<moss.IndexedSym> = []
+    let .Some(syms) = idx.files.get_view(path) else { return out }
+    for i in 0..syms.len() {
+        out.push(syms[i].clone())
+    }
+    out
+}
+
+pub fn WorkspaceIndex.find_symbols(idx: moss.WorkspaceIndex, query: str, max_items: u64) -> Vec<moss.IndexedSym> {
+    let out: Vec<moss.IndexedSym> = []
+    if max_items == 0u64 { return out }
+    let matcher = fuzzy.Matcher.new(fuzzy.CaseMode.Smart)
+    let q_bytes = std.bytes.of_str(query)
+    let scored: Vec<(i64, moss.IndexedSym)> = []
+    let keys = idx.files.keys_view()
+    for fi in 0..keys.len() {
+        let .Some(syms) = idx.files.get_view(keys[fi]) else { continue }
+        for si in 0..syms.len() {
+            let sym = syms[si]
+            if query.is_empty() {
+                scored.push((0i64, sym.clone()))
+            } else {
+                let s_bytes = std.bytes.of_str(sym.name)
+                if matcher.score_only(q_bytes.view_of(), s_bytes.view_of()) is .Some(sc) {
+                    let bonus = if sym.name.starts_with(query) { 1000i64 } else { 0i64 }
+                    scored.push((sc + bonus, sym.clone()))
+                }
+            }
+        }
+    }
+    scored.sort_by { a, b =>
+        if a.0 > b.0 { return Ordering.Less }
+        if a.0 < b.0 { return Ordering.Greater }
+        lsp_compare_str(a.1.name, b.1.name)
+    }
+    let lim = if scored.len() < max_items { scored.len() } else { max_items }
+    for i in 0..lim {
+        out.push(scored[i].1.clone())
+    }
+    out
+}
+
+pub fn WorkspaceIndex.index_file(mut idx: moss.WorkspaceIndex, path: str, text: str) {
+    let syms = extract_symbols(path, text)
+    idx.files.insert(path.clone(), move syms)
+    idx.file_texts.insert(path.clone(), text.clone())
+}
+
+pub fn WorkspaceIndex.index_dir(mut idx: moss.WorkspaceIndex, root: str) needs { std.sys.Fs } {
+    let raw = root.trim()
+    if raw.is_empty() { return }
+    let clean = std.path.normalize(raw)
+    if clean.is_empty() || clean == "/" { return }
+    index_dir_walk(mut idx, clean, 0u64)
+}
+
+fn index_dir_walk(mut idx: moss.WorkspaceIndex, dir: str, depth: u64) needs { std.sys.Fs } {
+    if depth > 12u64 { return }
+    let entries = std.sys.Fs.list(dir) catch { _ => { return } }
+    for i in 0..entries.len() {
+        let e = entries[i]
+        if e.name.starts_with(".") || e.name == "target" || e.name == "build" || e.name == "node_modules" || e.name == "vendor" {
+            continue
+        }
+        let full = std.path.join(dir, e.name)
+        match e.kind {
+            .Dir => index_dir_walk(mut idx, full, depth + 1u64)
+            .File => {
+                if e.name.ends_with(".blood") {
+                    let opt_text: Option<str> = try { std.sys.Fs.read_text(full)? }
+                    if opt_text is .Some(text) {
+                        idx.index_file(full, text)
+                    }
+                }
+            }
+            _ => ()
+        }
+    }
+}
+
+// ============================================================================
+// Small String & ASCII Helpers
+// ============================================================================
+
+fn lsp_compare_str(a: str, b: str) -> Ordering {
+    let la = a.len()
+    let lb = b.len()
+    let n = if la < lb { la } else { lb }
+    for i in 0..n {
+        let ba = a.byte(i)
+        let bb = b.byte(i)
+        if ba < bb { return Ordering.Less }
+        if ba > bb { return Ordering.Greater }
+    }
+    if la < lb { return Ordering.Less }
+    if la > lb { return Ordering.Greater }
+    Ordering.Equal
+}
+
+fn lsp_is_ascii_alpha(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+fn lsp_is_ascii_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+fn lsp_is_ident_start(b: u8) -> bool {
+    lsp_is_ascii_alpha(b) || b == '_'
+}
+
+fn lsp_is_ident_byte(b: u8) -> bool {
+    lsp_is_ascii_alpha(b) || lsp_is_ascii_digit(b) || b == '_' || b == '#'
+}
+
+fn lsp_is_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r' || b == '\n'
+}
+
+fn lsp_sub_str(s: str, from: u64, to: u64) -> str {
+    let a = if from > s.len() { s.len() } else { from }
+    let b = if to > s.len() { s.len() } else { to }
+    if a >= b { return "" }
+    let fa = s.floor_char_boundary(a)
+    let fb = s.floor_char_boundary(b)
+    if fa >= fb { return "" }
+    s[fa..fb].clone()
+}
+
+fn strip_generic_and_modes(raw: str) -> str {
+    let s = raw.trim()
+    loop {
+        if s.starts_with("mut ") { s = lsp_sub_str(s, 4u64, s.len()).trim(); continue }
+        if s.starts_with("move ") { s = lsp_sub_str(s, 5u64, s.len()).trim(); continue }
+        if s.starts_with("view ") { s = lsp_sub_str(s, 5u64, s.len()).trim(); continue }
+        break
+    }
+    // Cut generic arguments '<...>'
+    if (try { s.find("<")? }) is .Ok(lt) {
+        s = lsp_sub_str(s, 0u64, lt).trim()
+    }
+    // Cut trailing '?' or ',' or ')'
+    let end = s.len()
+    loop {
+        if end == 0u64 { break }
+        let c = s.byte(end - 1u64)
+        if c == ' ' || c == '\t' || c == '?' || c == ',' || c == ')' || c == '{' {
+            end -= 1u64
+            continue
+        }
+        break
+    }
+    lsp_sub_str(s, 0u64, end)
+}
+
+fn short_type_name(ty: str) -> str {
+    let s = strip_generic_and_modes(ty)
+    let last_dot: Option<u64> = .None
+    for i in 0..s.len() {
+        if s.byte(i) == '.' { last_dot = .Some(i) }
+    }
+    if last_dot is .Some(d) {
+        return lsp_sub_str(s, d + 1u64, s.len())
+    }
+    s
+}
+
+fn line_at_pos(text: str, target_line: u64) -> str {
+    let lines = text.lines()
+    if target_line >= lines.len() { return "" }
+    lines[target_line].clone()
+}
+
+fn lsp_pad4(n: u64) -> str {
+    let s = ""
+    if n < 10u64 { s.push("000") }
+    else if n < 100u64 { s.push("00") }
+    else if n < 1000u64 { s.push("0") }
+    std.text.push_u64(mut s, n)
+    s
+}
+
+fn format_sort_key(bucket: u64, score_inv: u64, label: str) -> str {
+    let s = lsp_pad4(bucket)
+    s.push("_")
+    s.push(lsp_pad4(score_inv))
+    s.push("_")
+    s.push(label)
+    s
+}
+
+fn lsp_starts_with_ci(hay: str, needle: str) -> bool {
+    if needle.len() > hay.len() { return false }
+    for i in 0..needle.len() {
+        let a = hay.byte(i)
+        let b = needle.byte(i)
+        let la = if a >= 'A' && a <= 'Z' { a + 32u8 } else { a }
+        let lb = if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+        if la != lb { return false }
+    }
+    true
+}
+
+fn split_code_and_comment(line: str) -> (str, str) {
+    let in_str = false
+    let in_char = false
+    let esc = false
+    let i: u64 = 0u64
+    let n = line.len()
+    loop {
+        if i >= n { break }
+        let c = line.byte(i)
+        if esc { esc = false; i += 1u64; continue }
+        if in_str {
+            if c == '\\' { esc = true }
+            else if c == '"' { in_str = false }
+            i += 1u64
+            continue
+        }
+        if in_char {
+            if c == '\\' { esc = true }
+            else if c == '\'' { in_char = false }
+            i += 1u64
+            continue
+        }
+        if c == '"' { in_str = true; i += 1u64; continue }
+        if c == '\'' { in_char = true; i += 1u64; continue }
+        if c == '/' && i + 1u64 < n && line.byte(i + 1u64) == '/' {
+            return (lsp_sub_str(line, 0u64, i), lsp_sub_str(line, i, n))
+        }
+        i += 1u64
+    }
+    (line.clone(), "")
+}
+
+fn read_ident_at(line: str, start: u64) -> (str, u64) {
+    let i = start
+    while i < line.len() && lsp_is_ident_byte(line.byte(i)) {
+        i += 1u64
+    }
+    (lsp_sub_str(line, start, i), i)
+}
+
+fn read_type_path_at(line: str, start: u64) -> (str, u64) {
+    let i = start
+    while i < line.len() {
+        let c = line.byte(i)
+        if lsp_is_ident_byte(c) || c == '.' {
+            i += 1u64
+        } else {
+            break
+        }
+    }
+    (lsp_sub_str(line, start, i), i)
+}
+
+fn skip_ws_at(line: str, start: u64) -> u64 {
+    let i = start
+    while i < line.len() && lsp_is_ws(line.byte(i)) {
+        i += 1u64
+    }
+    i
+}
+
+// ============================================================================
+// Symbol Extraction (`WorkspaceIndex`)
+// ============================================================================
+
+fn extract_symbols(path: str, text: str) -> Vec<moss.IndexedSym> {
+    let out: Vec<moss.IndexedSym> = []
+    let lines = text.lines()
+    let pending_doc = ""
+    let brace_depth: u64 = 0u64
+    let current_container = ""
+    let current_container_kind = "" // "struct", "enum", "trait"
+    let container_depth: u64 = 0u64
+
+    for li in 0..lines.len() {
+        let raw_line = lines[li]
+        let trimmed = raw_line.trim()
+
+        if trimmed.starts_with("///") {
+            let doc_part = lsp_sub_str(trimmed, 3u64, trimmed.len()).trim()
+            if !pending_doc.is_empty() { pending_doc.push("\n") }
+            pending_doc.push(doc_part)
+            continue
+        }
+        if trimmed.is_empty() || trimmed.starts_with("//") || trimmed.starts_with("@") {
+            if trimmed.is_empty() { pending_doc = "" }
+            continue
+        }
+
+        let (code, _) = split_code_and_comment(raw_line)
+        let indent = 0u64
+        while indent < code.len() && (code.byte(indent) == ' ' || code.byte(indent) == '\t') {
+            indent += 1u64
+        }
+        let tcode = lsp_sub_str(code, indent, code.len()).trim()
+
+        // Track top-level declarations (brace_depth == 0)
+        if brace_depth == 0u64 {
+            let is_pub = false
+            let rest = tcode.clone()
+            let col = indent
+            if rest.starts_with("pub ") {
+                is_pub = true
+                col += 4u64
+                rest = lsp_sub_str(rest, 4u64, rest.len()).trim()
+            } else if rest.starts_with("priv ") {
+                col += 5u64
+                rest = lsp_sub_str(rest, 5u64, rest.len()).trim()
+            } else if rest.starts_with("linear ") {
+                col += 7u64
+                rest = lsp_sub_str(rest, 7u64, rest.len()).trim()
+            }
+            if rest.starts_with("linear ") {
+                col += 7u64
+                rest = lsp_sub_str(rest, 7u64, rest.len()).trim()
+            }
+
+            if rest.starts_with("fn ") {
+                let name_start = col + 3u64
+                let after_fn = lsp_sub_str(rest, 3u64, rest.len())
+                let (full_name, _) = read_type_path_at(after_fn, 0u64)
+                if !full_name.is_empty() {
+                    let container = ""
+                    let name = full_name.clone()
+                    let kind = moss.CompletionKind.Function
+                    let lsp_kind = 12u64
+                    let last_dot: Option<u64> = .None
+                    for di in 0..full_name.len() {
+                        if full_name.byte(di) == '.' { last_dot = .Some(di) }
+                    }
+                    if last_dot is .Some(d) {
+                        container = lsp_sub_str(full_name, 0u64, d)
+                        name = lsp_sub_str(full_name, d + 1u64, full_name.len())
+                        kind = moss.CompletionKind.Method
+                        lsp_kind = 6u64
+                    }
+                    let sig = extract_fn_sig(tcode)
+                    let ret_ty = extract_fn_return_type(sig)
+                    out.push(moss.IndexedSym {
+                        name
+                        container
+                        detail: sig
+                        doc: pending_doc.clone()
+                        kind
+                        path: path.clone()
+                        line: li
+                        col: name_start
+                        end_line: li
+                        end_col: name_start + full_name.len()
+                        is_pub
+                        ret_type: ret_ty
+                        sym_kind_lsp: lsp_kind
+                    })
+                }
+                pending_doc = ""
+            } else if rest.starts_with("struct ") {
+                let after = lsp_sub_str(rest, 7u64, rest.len())
+                let (name, _) = read_ident_at(after, 0u64)
+                if !name.is_empty() {
+                    out.push(moss.IndexedSym {
+                        name: name.clone()
+                        container: ""
+                        detail: "struct $name"
+                        doc: pending_doc.clone()
+                        kind: moss.CompletionKind.Type
+                        path: path.clone()
+                        line: li
+                        col: col + 7u64
+                        end_line: li
+                        end_col: col + 7u64 + name.len()
+                        is_pub
+                        ret_type: name.clone()
+                        sym_kind_lsp: 23u64
+                    })
+                    if code.contains("{") && !code.contains("}") {
+                        current_container = name
+                        current_container_kind = "struct"
+                        container_depth = brace_depth + 1u64
+                    }
+                }
+                pending_doc = ""
+            } else if rest.starts_with("enum ") {
+                let after = lsp_sub_str(rest, 5u64, rest.len())
+                let (name, _) = read_ident_at(after, 0u64)
+                if !name.is_empty() {
+                    out.push(moss.IndexedSym {
+                        name: name.clone()
+                        container: ""
+                        detail: "enum $name"
+                        doc: pending_doc.clone()
+                        kind: moss.CompletionKind.Enum
+                        path: path.clone()
+                        line: li
+                        col: col + 5u64
+                        end_line: li
+                        end_col: col + 5u64 + name.len()
+                        is_pub
+                        ret_type: name.clone()
+                        sym_kind_lsp: 10u64
+                    })
+                    if code.contains("{") && !code.contains("}") {
+                        current_container = name
+                        current_container_kind = "enum"
+                        container_depth = brace_depth + 1u64
+                    }
+                }
+                pending_doc = ""
+            } else if rest.starts_with("trait ") {
+                let after = lsp_sub_str(rest, 6u64, rest.len())
+                let (name, _) = read_ident_at(after, 0u64)
+                if !name.is_empty() {
+                    out.push(moss.IndexedSym {
+                        name: name.clone()
+                        container: ""
+                        detail: "trait $name"
+                        doc: pending_doc.clone()
+                        kind: moss.CompletionKind.Trait
+                        path: path.clone()
+                        line: li
+                        col: col + 6u64
+                        end_line: li
+                        end_col: col + 6u64 + name.len()
+                        is_pub
+                        ret_type: ""
+                        sym_kind_lsp: 11u64
+                    })
+                    if code.contains("{") && !code.contains("}") {
+                        current_container = name
+                        current_container_kind = "trait"
+                        container_depth = brace_depth + 1u64
+                    }
+                }
+                pending_doc = ""
+            } else if rest.starts_with("const ") {
+                let after = lsp_sub_str(rest, 6u64, rest.len())
+                let (name, next_i) = read_ident_at(after, 0u64)
+                if !name.is_empty() {
+                    let detail = tcode.clone()
+                    if (try { after.find("=")? }) is .Ok(eq_i) {
+                        detail = "const ${lsp_sub_str(after, 0u64, eq_i).trim()}"
+                    }
+                    let ty = ""
+                    let p = skip_ws_at(after, next_i)
+                    if p < after.len() && after.byte(p) == ':' {
+                        let rest_ty = lsp_sub_str(after, p + 1u64, after.len())
+                        if (try { rest_ty.find("=")? }) is .Ok(eq_i) {
+                            ty = lsp_sub_str(rest_ty, 0u64, eq_i).trim()
+                        } else {
+                            ty = rest_ty.trim()
+                        }
+                    }
+                    out.push(moss.IndexedSym {
+                        name: name.clone()
+                        container: ""
+                        detail
+                        doc: pending_doc.clone()
+                        kind: moss.CompletionKind.Constant
+                        path: path.clone()
+                        line: li
+                        col: col + 6u64
+                        end_line: li
+                        end_col: col + 6u64 + name.len()
+                        is_pub
+                        ret_type: ty
+                        sym_kind_lsp: 14u64
+                    })
+                }
+                pending_doc = ""
+            } else if rest.starts_with("type ") {
+                let after = lsp_sub_str(rest, 5u64, rest.len())
+                let (name, _) = read_ident_at(after, 0u64)
+                if !name.is_empty() {
+                    out.push(moss.IndexedSym {
+                        name: name.clone()
+                        container: ""
+                        detail: tcode.clone()
+                        doc: pending_doc.clone()
+                        kind: moss.CompletionKind.Type
+                        path: path.clone()
+                        line: li
+                        col: col + 5u64
+                        end_line: li
+                        end_col: col + 5u64 + name.len()
+                        is_pub
+                        ret_type: name.clone()
+                        sym_kind_lsp: 5u64
+                    })
+                }
+                pending_doc = ""
+            } else if rest.starts_with("let ") {
+                let after = lsp_sub_str(rest, 4u64, rest.len())
+                let (name, _) = read_ident_at(after, 0u64)
+                if !name.is_empty() {
+                    out.push(moss.IndexedSym {
+                        name: name.clone()
+                        container: ""
+                        detail: tcode.clone()
+                        doc: pending_doc.clone()
+                        kind: moss.CompletionKind.Variable
+                        path: path.clone()
+                        line: li
+                        col: col + 4u64
+                        end_line: li
+                        end_col: col + 4u64 + name.len()
+                        is_pub
+                        ret_type: ""
+                        sym_kind_lsp: 13u64
+                    })
+                }
+                pending_doc = ""
+            } else {
+                pending_doc = ""
+            }
+        } else if !current_container.is_empty() && brace_depth == container_depth {
+            // Inside struct/enum/trait body
+            if current_container_kind == "struct" {
+                let r = tcode.clone()
+                let fcol = indent
+                if r.starts_with("pub ") { r = lsp_sub_str(r, 4u64, r.len()).trim(); fcol += 4u64 }
+                else if r.starts_with("priv ") { r = lsp_sub_str(r, 5u64, r.len()).trim(); fcol += 5u64 }
+                let (fname, fnext) = read_ident_at(r, 0u64)
+                let p = skip_ws_at(r, fnext)
+                if !fname.is_empty() && p < r.len() && r.byte(p) == ':' {
+                    let fty = lsp_sub_str(r, p + 1u64, r.len()).trim()
+                    if (try { fty.find("=")? }) is .Ok(eq_i) {
+                        fty = lsp_sub_str(fty, 0u64, eq_i).trim()
+                    }
+                    out.push(moss.IndexedSym {
+                        name: fname.clone()
+                        container: current_container.clone()
+                        detail: fty.clone()
+                        doc: pending_doc.clone()
+                        kind: moss.CompletionKind.Field
+                        path: path.clone()
+                        line: li
+                        col: fcol
+                        end_line: li
+                        end_col: fcol + fname.len()
+                        is_pub: true
+                        ret_type: fty
+                        sym_kind_lsp: 8u64
+                    })
+                }
+                pending_doc = ""
+            } else if current_container_kind == "enum" {
+                let (vname, vnext) = read_ident_at(tcode, 0u64)
+                if !vname.is_empty() && vname.byte(0u64) >= 'A' && vname.byte(0u64) <= 'Z' {
+                    let detail = if vnext < tcode.len() { tcode.clone() } else { "$current_container.$vname" }
+                    out.push(moss.IndexedSym {
+                        name: vname.clone()
+                        container: current_container.clone()
+                        detail
+                        doc: pending_doc.clone()
+                        kind: moss.CompletionKind.Variant
+                        path: path.clone()
+                        line: li
+                        col: indent
+                        end_line: li
+                        end_col: indent + vname.len()
+                        is_pub: true
+                        ret_type: current_container.clone()
+                        sym_kind_lsp: 22u64
+                    })
+                }
+                pending_doc = ""
+            } else if current_container_kind == "trait" && tcode.starts_with("fn ") {
+                let after = lsp_sub_str(tcode, 3u64, tcode.len())
+                let (mname, _) = read_ident_at(after, 0u64)
+                if !mname.is_empty() {
+                    let sig = extract_fn_sig(tcode)
+                    out.push(moss.IndexedSym {
+                        name: mname.clone()
+                        container: current_container.clone()
+                        detail: sig.clone()
+                        doc: pending_doc.clone()
+                        kind: moss.CompletionKind.Method
+                        path: path.clone()
+                        line: li
+                        col: indent + 3u64
+                        end_line: li
+                        end_col: indent + 3u64 + mname.len()
+                        is_pub: true
+                        ret_type: extract_fn_return_type(sig)
+                        sym_kind_lsp: 6u64
+                    })
+                }
+                pending_doc = ""
+            } else {
+                pending_doc = ""
+            }
+        } else {
+            pending_doc = ""
+        }
+
+        // Update brace depth outside strings/chars
+        let in_str = false
+        let in_char = false
+        let esc = false
+        for bi in 0..code.len() {
+            let c = code.byte(bi)
+            if esc { esc = false; continue }
+            if in_str {
+                if c == '\\' { esc = true }
+                else if c == '"' { in_str = false }
+                continue
+            }
+            if in_char {
+                if c == '\\' { esc = true }
+                else if c == '\'' { in_char = false }
+                continue
+            }
+            if c == '"' { in_str = true; continue }
+            if c == '\'' { in_char = true; continue }
+            if c == '{' { brace_depth += 1u64 }
+            else if c == '}' && brace_depth > 0u64 {
+                brace_depth -= 1u64
+                if brace_depth < container_depth {
+                    current_container = ""
+                    current_container_kind = ""
+                    container_depth = 0u64
+                }
+            }
+        }
+    }
+    out
+}
+
+fn extract_fn_sig(tcode: str) -> str {
+    if (try { tcode.find("{")? }) is .Ok(bi) {
+        return lsp_sub_str(tcode, 0u64, bi).trim()
+    }
+    tcode.trim()
+}
+
+fn extract_fn_return_type(sig: str) -> str {
+    let .Ok(arrow) = try { sig.find("->")? } else { return "" }
+    let after = lsp_sub_str(sig, arrow + 2u64, sig.len()).trim()
+    // Stop at needs / fails / requires / ensures / where / {
+    let stops = [" needs ", " fails ", " requires ", " ensures ", " where ", "{"]
+    let best = after.len()
+    for i in 0..stops.len() {
+        if (try { after.find(stops[i])? }) is .Ok(si) {
+            if si < best { best = si }
+        }
+    }
+    lsp_sub_str(after, 0u64, best).trim()
+}
+
+// ============================================================================
+// Local Variable & Parameter Binding Scanner
+// ============================================================================
+
+fn extract_local_bindings(text: str, target_line: u64, idx: moss.WorkspaceIndex) -> Vec<moss.LocalBinding> {
+    let out: Vec<moss.LocalBinding> = []
+    let lines = text.lines()
+    let max_line = if target_line < lines.len() { target_line } else { if lines.len() > 0u64 { lines.len() - 1u64 } else { 0u64 } }
+
+    // Find enclosing fn start (last top-level fn before or at target_line)
+    let fn_start: u64 = 0u64
+    let found_fn = false
+    for li in 0..=max_line {
+        let tr = lines[li].trim()
+        if tr.starts_with("fn ") || tr.starts_with("pub fn ") || tr.starts_with("priv fn ") {
+            fn_start = li
+            found_fn = true
+        }
+    }
+
+    if found_fn {
+        let header = lines[fn_start]
+        if (try { header.find("(")? }) is .Ok(lp) {
+            let rp = header.len()
+            if (try { header.find_from(")", lp + 1u64)? }) is .Ok(r) {
+                rp = r
+            }
+            let params_str = lsp_sub_str(header, lp + 1u64, rp)
+            let parts = split_top_level_commas(params_str)
+            for pi in 0..parts.len() {
+                let p = parts[pi].trim()
+                if p.starts_with("mut ") { p = lsp_sub_str(p, 4u64, p.len()).trim() }
+                if p.starts_with("move ") { p = lsp_sub_str(p, 5u64, p.len()).trim() }
+                if (try { p.find(":")? }) is .Ok(ci) {
+                    let pname = lsp_sub_str(p, 0u64, ci).trim()
+                    let pty = lsp_sub_str(p, ci + 1u64, p.len()).trim()
+                    if !pname.is_empty() && !pty.is_empty() {
+                        out.push(moss.LocalBinding {
+                            name: pname
+                            ty: pty
+                            line: fn_start
+                            col: lp + 1u64
+                            is_param: true
+                        })
+                    }
+                }
+            }
+        }
+    }
+
+    let scan_from = if found_fn { fn_start } else { 0u64 }
+    for li in scan_from..=max_line {
+        let (code, _) = split_code_and_comment(lines[li])
+        let tr = code.trim()
+        if !tr.starts_with("let ") { continue }
+        let after = lsp_sub_str(tr, 4u64, tr.len()).trim()
+        let (vname, next_i) = read_ident_at(after, 0u64)
+        if vname.is_empty() { continue }
+        let col = 0u64
+        if (try { code.find(vname)? }) is .Ok(found_c) { col = found_c }
+        let p = skip_ws_at(after, next_i)
+        let inferred = ""
+        if p < after.len() && after.byte(p) == ':' {
+            let ty_part = lsp_sub_str(after, p + 1u64, after.len())
+            if (try { ty_part.find("=")? }) is .Ok(eq_i) {
+                inferred = lsp_sub_str(ty_part, 0u64, eq_i).trim()
+            } else {
+                inferred = ty_part.trim()
+            }
+        } else if p < after.len() && after.byte(p) == '=' {
+            let rhs = lsp_sub_str(after, p + 1u64, after.len()).trim()
+            inferred = infer_expr_type(rhs, out, idx)
+        }
+        if !inferred.is_empty() {
+            out.push(moss.LocalBinding {
+                name: vname
+                ty: inferred
+                line: li
+                col
+                is_param: false
+            })
+        }
+    }
+    out
+}
+
+fn split_top_level_commas(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let start: u64 = 0u64
+    let angle: u64 = 0u64
+    let paren: u64 = 0u64
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c == '<' { angle += 1u64 }
+        else if c == '>' && angle > 0u64 { angle -= 1u64 }
+        else if c == '(' { paren += 1u64 }
+        else if c == ')' && paren > 0u64 { paren -= 1u64 }
+        else if c == ',' && angle == 0u64 && paren == 0u64 {
+            out.push(lsp_sub_str(s, start, i))
+            start = i + 1u64
+        }
+    }
+    if start < s.len() {
+        out.push(lsp_sub_str(s, start, s.len()))
+    }
+    out
+}
+
+fn infer_expr_type(expr: str, locals: [moss.LocalBinding], idx: moss.WorkspaceIndex) -> str {
+    let e = expr.trim()
+    if e.is_empty() { return "" }
+    if e.starts_with("\"") || e.starts_with("r\"") || e.starts_with("r#\"") { return "str" }
+    if e.starts_with("[") { return "Vec" }
+    if e == "true" || e == "false" { return "bool" }
+    if e.starts_with("Vec.new") || e.starts_with("Vec.with_capacity") || e.starts_with("Vec.filled") { return "Vec" }
+    if e.starts_with("Map.new") { return "Map" }
+    if e.starts_with("Set.new") { return "Set" }
+    if e.starts_with("OrderedMap.new") { return "OrderedMap" }
+    if e.starts_with("Bytes.new") || e.starts_with("std.bytes.Bytes.new") || e.starts_with("Bytes.with_capacity") || e.starts_with("std.bytes.Bytes.with_capacity") { return "std.bytes.Bytes" }
+    if e.starts_with("Cursor.new") || e.starts_with("std.json.Cursor.new") { return "std.json.Cursor" }
+    if e.starts_with("Writer.new") || e.starts_with("std.json.Writer.new") { return "std.json.Writer" }
+    if e.starts_with("Value.parse") || e.starts_with("std.json.Value.parse") { return "std.json.Value" }
+    if e.starts_with("std.sys.Fs.read_text") { return "str" }
+    if e.starts_with("std.sys.Fs.read(") { return "Vec" }
+    if e.starts_with("std.sys.Fs.list") { return "Vec" }
+    if e.starts_with("std.sys.Fs.exists") { return "bool" }
+    if e.starts_with("std.sys.Env.var") || e.starts_with("std.sys.Env.arg") { return "Option" }
+    if e.starts_with("std.sys.spawn_io") { return "std.sys.IoChild" }
+    if e.starts_with("std.sys.command") { return "std.sys.Command" }
+    if e.starts_with("std.os.args") { return "Vec" }
+    if e.starts_with("std.text.join") || e.starts_with("std.text.show") || e.starts_with("std.path.join") || e.starts_with("std.path.parent") || e.starts_with("std.path.normalize") || e.starts_with("std.json.encode") { return "str" }
+    if e.starts_with("std.text.split") || e.starts_with("std.text.lines") { return "Vec" }
+    if e.starts_with(".Some") || e.starts_with(".None") { return "Option" }
+    if e.starts_with(".Ok") || e.starts_with(".Err") { return "Result" }
+    if e.starts_with("try {") { return "" }
+
+    // Struct literal: `Foo { ... }` or `moss.Foo { ... }`
+    let (head, next_i) = read_type_path_at(e, 0u64)
+    let p = skip_ws_at(e, next_i)
+    if !head.is_empty() && p < e.len() && e.byte(p) == '{' {
+        let sname = short_type_name(head)
+        if !sname.is_empty() && sname.byte(0u64) >= 'A' && sname.byte(0u64) <= 'Z' {
+            return sname
+        }
+    }
+
+    // Call expression `Foo.bar(...)` or `foo(...)`
+    if !head.is_empty() && p < e.len() && e.byte(p) == '(' {
+        let last_dot: Option<u64> = .None
+        for di in 0..head.len() {
+            if head.byte(di) == '.' { last_dot = .Some(di) }
+        }
+        if last_dot is .Some(d) {
+            let recv = lsp_sub_str(head, 0u64, d)
+            let method = lsp_sub_str(head, d + 1u64, head.len())
+            if method == "trim" || method == "replace" || method == "to_str" || method == "into_str" || method == "into_str_lossy" || method == "clone" {
+                // Only assume str for string methods; keep check for clone
+                if method == "clone" {
+                    return lookup_binding_type(locals, recv)
+                }
+                return "str"
+            }
+            if method == "split" || method == "lines" || method == "slice" { return "Vec" }
+            if method == "len" || method == "to_u64" { return "u64" }
+            if method == "is_empty" || method == "contains" || method == "starts_with" || method == "ends_with" || method == "is_some" || method == "is_none" || method == "is_ok" || method == "is_err" { return "bool" }
+            if method == "new" && head.byte(0u64) >= 'A' && head.byte(0u64) <= 'Z' {
+                return short_type_name(recv)
+            }
+            // Workspace method lookup
+            let recv_ty = lookup_binding_type(locals, recv)
+            let lookup_c = if !recv_ty.is_empty() { short_type_name(recv_ty) } else { short_type_name(recv) }
+            let ret = find_sym_ret_type(idx, lookup_c, method)
+            if !ret.is_empty() { return ret }
+        } else {
+            let ret = find_sym_ret_type(idx, "", head)
+            if !ret.is_empty() { return ret }
+        }
+    }
+
+    // Bare local binding alias
+    if !head.is_empty() && p >= e.len() {
+        return lookup_binding_type(locals, head)
+    }
+
+    ""
+}
+
+fn lookup_binding_type(locals: [moss.LocalBinding], name: str) -> str {
+    let i = locals.len()
+    loop {
+        if i == 0u64 { break }
+        i -= 1u64
+        if locals[i].name == name { return locals[i].ty.clone() }
+    }
+    ""
+}
+
+fn find_sym_ret_type(idx: moss.WorkspaceIndex, container: str, name: str) -> str {
+    let keys = idx.files.keys_view()
+    for fi in 0..keys.len() {
+        let .Some(syms) = idx.files.get_view(keys[fi]) else { continue }
+        for si in 0..syms.len() {
+            let sym = syms[si]
+            if sym.name == name {
+                if container.is_empty() && sym.container.is_empty() { return sym.ret_type.clone() }
+                if !container.is_empty() && short_type_name(sym.container) == container { return sym.ret_type.clone() }
+            }
+        }
+    }
+    ""
+}
+
+// ============================================================================
+// Context Analyzer
+// ============================================================================
+
+fn is_known_module_or_type(name: str, idx: moss.WorkspaceIndex) -> bool {
+    if name == "std" || name == "std.sys" || name == "std.sys.Fs" || name == "std.sys.Stdio" ||
+       name == "std.sys.Env" || name == "std.sys.Process" || name == "std.sys.Host" ||
+       name == "std.sys.IoChild" || name == "std.sys.IoKind" || name == "std.sys.StdinMode" ||
+       name == "std.sys.Stream" || name == "std.text" || name == "std.path" || name == "std.num" ||
+       name == "std.bytes" || name == "std.bytes.Bytes" || name == "std.json" ||
+       name == "std.json.Cursor" || name == "std.json.Writer" || name == "std.json.Value" ||
+       name == "std.mem" || name == "std.mem.Arena" || name == "std.os" ||
+       name == "std.u64" || name == "std.u32" || name == "std.i64" || name == "std.i32" ||
+       name == "Vec" || name == "Map" || name == "Set" || name == "OrderedMap" ||
+       name == "Option" || name == "Result" || name == "Ordering" ||
+       name == "Bytes" || name == "Cursor" || name == "Writer" || name == "Value" ||
+       name == "Fs" || name == "Stdio" || name == "Env" || name == "Process" ||
+       name == "IoChild" || name == "moss" || name == "ui" || name == "fuzzy" {
+        return true
+    }
+    let keys = idx.files.keys_view()
+    for fi in 0..keys.len() {
+        let .Some(syms) = idx.files.get_view(keys[fi]) else { continue }
+        for si in 0..syms.len() {
+            let s = syms[si]
+            if (s.kind == moss.CompletionKind.Type || s.kind == moss.CompletionKind.Enum || s.kind == moss.CompletionKind.Trait) && s.name == name {
+                return true
+            }
+        }
+    }
+    false
+}
+
+fn is_variant_dot_before(before_dot: str) -> bool {
+    let t = before_dot.trim()
+    if t.is_empty() { return true }
+    let last = t.byte(t.len() - 1u64)
+    if last == '=' || last == '(' || last == ',' || last == '{' || last == '[' || last == ';' || last == ':' || last == '?' || last == '|' || last == '&' || last == '!' || last == '>' {
+        return true
+    }
+    // Preceding keyword
+    let kw_start = t.len()
+    while kw_start > 0u64 && lsp_is_ident_byte(t.byte(kw_start - 1u64)) {
+        kw_start -= 1u64
+    }
+    let kw = lsp_sub_str(t, kw_start, t.len())
+    if kw == "is" || kw == "match" || kw == "return" || kw == "fail" || kw == "if" || kw == "else" || kw == "in" {
+        return true
+    }
+    false
+}
+
+pub fn analyze_completion_context(text: str, pos: moss.Pos) -> moss.CompletionCtx {
+    let empty_idx = moss.WorkspaceIndex.new()
+    analyze_completion_context_with_index(text, pos, empty_idx)
+}
+
+pub fn analyze_completion_context_with_index(text: str, pos: moss.Pos, idx: moss.WorkspaceIndex) -> moss.CompletionCtx {
+    let line = line_at_pos(text, pos.line)
+    let col = if pos.col < line.len() { line.floor_char_boundary(pos.col) } else { line.len() }
+    let before = lsp_sub_str(line, 0u64, col)
+
+    // Walk back over identifier prefix
+    let p_start = before.len()
+    while p_start > 0u64 && lsp_is_ident_byte(before.byte(p_start - 1u64)) {
+        p_start -= 1u64
+    }
+    let prefix = lsp_sub_str(before, p_start, before.len())
+    let head = lsp_sub_str(before, 0u64, p_start)
+
+    // Attribute `@...`
+    if head.len() > 0u64 && head.byte(head.len() - 1u64) == '@' {
+        return moss.CompletionCtx.Attribute { prefix }
+    }
+
+    // Check `needs { ... }` / `fails { ... }` context
+    if detect_effect_context(before) is .Some(is_fails) {
+        return moss.CompletionCtx.EffectPos { prefix, is_fails }
+    }
+
+    // Dot access / variant dot / qualified path
+    if head.len() > 0u64 && head.byte(head.len() - 1u64) == '.' {
+        let before_dot = lsp_sub_str(head, 0u64, head.len() - 1u64)
+        // Check if string literal immediately precedes `.`
+        if before_dot.trim().ends_with("\"") {
+            return moss.CompletionCtx.DotAccess { receiver: "\"\"", prefix }
+        }
+        if is_variant_dot_before(before_dot) {
+            return moss.CompletionCtx.VariantDot { prefix }
+        }
+        // Extract dotted receiver chain
+        let r_start = before_dot.len()
+        while r_start > 0u64 {
+            let c = before_dot.byte(r_start - 1u64)
+            if lsp_is_ident_byte(c) || c == '.' {
+                r_start -= 1u64
+            } else {
+                break
+            }
+        }
+        let receiver = lsp_sub_str(before_dot, r_start, before_dot.len())
+        if receiver.is_empty() {
+            return moss.CompletionCtx.VariantDot { prefix }
+        }
+        if is_known_module_or_type(receiver, idx) {
+            return moss.CompletionCtx.QualifiedPath { mod_prefix: receiver, prefix }
+        }
+        return moss.CompletionCtx.DotAccess { receiver, prefix }
+    }
+
+    // Effect position can also have dotted prefix like `needs { std.sys.`
+    // Already handled above by `detect_effect_context`!
+
+    // Type position after `:` or `->`
+    let htrim = head.trim()
+    if htrim.ends_with("->") || (htrim.ends_with(":") && !htrim.ends_with("::")) {
+        return moss.CompletionCtx.TypePos { prefix }
+    }
+
+    moss.CompletionCtx.Ident { prefix }
+}
+
+fn detect_effect_context(before: str) -> Option<bool> {
+    // Find last unmatched `{`
+    let depth: i64 = 0i64
+    let open_pos: Option<u64> = .None
+    let i = before.len()
+    loop {
+        if i == 0u64 { break }
+        i -= 1u64
+        let c = before.byte(i)
+        if c == '}' { depth += 1i64 }
+        else if c == '{' {
+            if depth == 0i64 { open_pos = .Some(i); break }
+            depth -= 1i64
+        }
+    }
+    let .Some(op) = open_pos else { return .None }
+    let before_brace = lsp_sub_str(before, 0u64, op).trim()
+    if before_brace.ends_with("fails") {
+        // Ensure keyword boundary
+        let bl = before_brace.len()
+        if bl == 5u64 || !lsp_is_ident_byte(before_brace.byte(bl - 6u64)) {
+            return .Some(true)
+        }
+    }
+    if before_brace.ends_with("needs") {
+        let bl = before_brace.len()
+        if bl == 5u64 || !lsp_is_ident_byte(before_brace.byte(bl - 6u64)) {
+            return .Some(false)
+        }
+    }
+    .None
+}
+
+// ============================================================================
+// Curated Blood 0.0.25 Standard Library & Prelude Catalog
+// ============================================================================
+
+fn cat(owner: str, name: str, insert_text: str, detail: str, doc: str, kind: moss.CompletionKind, is_method: bool) -> moss.CatalogEntry {
+    moss.CatalogEntry {
+        owner: owner.clone()
+        name: name.clone()
+        insert_text: insert_text.clone()
+        detail: detail.clone()
+        doc: doc.clone()
+        kind
+        is_method
+    }
+}
+
+fn build_blood_catalog() -> Vec<moss.CatalogEntry> {
+    let c: Vec<moss.CatalogEntry> = []
+
+    // Keywords
+    let kws = [
+        ("pub", "Exported item or field"),
+        ("priv", "Module-private item or field"),
+        ("fn", "Function or method declaration"),
+        ("struct", "Record type declaration"),
+        ("enum", "Tagged union declaration"),
+        ("trait", "Trait (interface) declaration"),
+        ("impl", "Trait implementation block"),
+        ("let", "Local binding (mutable via reassignment)"),
+        ("const", "Compile-time constant"),
+        ("type", "Type alias declaration"),
+        ("namespace", "Namespace declaration"),
+        ("linear", "Linear (must-consume) struct"),
+        ("mut", "Exclusive mutable borrow"),
+        ("move", "Ownership transfer parameter or argument"),
+        ("view", "Read-only borrowed view"),
+        ("if", "Conditional branch or expression"),
+        ("else", "Fallback branch"),
+        ("match", "Exhaustive pattern match"),
+        ("for", "Range or iterator loop"),
+        ("in", "Loop source separator"),
+        ("while", "Conditional loop"),
+        ("loop", "Infinite or parameterized loop: loop (i: u64 = 0) { ... continue(i + 1) }"),
+        ("break", "Exit loop"),
+        ("continue", "Next iteration (with next state in parameterized loop)"),
+        ("return", "Return from function"),
+        ("is", "Pattern test: if x is .Some(v)"),
+        ("needs", "Effect requirement clause: fn f() -> U needs { S }"),
+        ("fails", "Error clause: fn f() -> U fails { E }"),
+        ("fail", "Raise a typed error: fail .BadInput"),
+        ("try", "Error-propagating block or expression"),
+        ("catch", "Handle failures: f() catch { E { .. } => v }"),
+        ("provide", "Provide effect layer: provide { std.sys.Host } { ... }"),
+        ("layer", "Effect handler layer"),
+        ("defer", "Run on structured exit"),
+        ("errdefer", "Run on error exit"),
+        ("requires", "Precondition contract"),
+        ("ensures", "Postcondition contract: ensures { r => r > 0 }"),
+        ("assert", "Runtime assertion"),
+        ("true", "Boolean true"),
+        ("false", "Boolean false"),
+        ("fork", "Spawn concurrent task inside scope"),
+        ("join", "Await concurrent tasks"),
+        ("select", "Wait on first ready channel/event"),
+        ("extern", "Foreign C ABI declaration"),
+    ]
+    for i in 0..kws.len() {
+        c.push(cat("kw", kws[i].0, kws[i].0, "keyword", kws[i].1, moss.CompletionKind.Keyword, false))
+    }
+    c.push(cat("", "dbg", "dbg(", "dbg(expr)", "Print expression value to stderr (dev only; banned in external deps).", moss.CompletionKind.Function, false))
+
+    // Built-in & Prelude Types
+    let types = [
+        ("u8", "8-bit unsigned integer"),
+        ("u16", "16-bit unsigned integer"),
+        ("u32", "32-bit unsigned integer"),
+        ("u64", "64-bit unsigned integer"),
+        ("u128", "128-bit unsigned integer"),
+        ("i8", "8-bit signed integer"),
+        ("i16", "16-bit signed integer"),
+        ("i32", "32-bit signed integer"),
+        ("i64", "64-bit signed integer"),
+        ("i128", "128-bit signed integer"),
+        ("f32", "32-bit IEEE 754 float"),
+        ("f64", "64-bit IEEE 754 float"),
+        ("bool", "Boolean (true | false)"),
+        ("str", "Owned UTF-8 string (24B buffer, <=23B inline)"),
+        ("Vec", "Growable array std.Vec<T> (prelude)"),
+        ("Option", "Optional value: .Some(v) | .None"),
+        ("Map", "Insertion-ordered hash map std.Map<K, V> (prelude)"),
+        ("Set", "Hash set std.Set<T> (prelude)"),
+        ("OrderedMap", "Order-preserving map on remove (std.OrderedMap<K, V>)"),
+        ("Result", "Result<T, E>: .Ok(v) | .Err(e)"),
+        ("Ordering", "Comparison result: .Less | .Equal | .Greater"),
+        ("Box", "Heap-allocated unique pointer Box<T>"),
+        ("Shared", "Atomically ref-counted linear handle Shared<T>"),
+        ("Channel", "Bounded concurrent channel Channel<T>"),
+        ("Sink", "Write end of a concurrent channel Sink<T>"),
+        ("NotFound", "Prelude error struct NotFound"),
+        ("Malformed", "Prelude error struct Malformed"),
+    ]
+    for i in 0..types.len() {
+        c.push(cat("type", types[i].0, types[i].0, "type", types[i].1, moss.CompletionKind.Type, false))
+    }
+
+    // Attributes (`@`)
+    c.push(cat("@", "derive", "derive(", "@derive(Copy, Eq, Hash, Show, std.Json)", "Derive standard traits on struct/enum.", moss.CompletionKind.Attribute, false))
+    c.push(cat("@", "derive(Copy)", "derive(Copy)", "@derive(Copy)", "Make struct/enum implicitly copyable.", moss.CompletionKind.Attribute, false))
+    c.push(cat("@", "derive(Eq, Show)", "derive(Eq, Show)", "@derive(Eq, Show)", "Derive equality and debug formatting.", moss.CompletionKind.Attribute, false))
+    c.push(cat("@", "derive(Copy, Eq, Hash, Show)", "derive(Copy, Eq, Hash, Show)", "@derive(Copy, Eq, Hash, Show)", "Derive value-type traits.", moss.CompletionKind.Attribute, false))
+    c.push(cat("@", "derive(std.Json)", "derive(std.Json)", "@derive(std.Json)", "Derive JSON encode/decode.", moss.CompletionKind.Attribute, false))
+    c.push(cat("@", "std.Json(omit_empty)", "std.Json(omit_empty)", "@std.Json(omit_empty)", "Omit empty field during JSON encoding.", moss.CompletionKind.Attribute, false))
+    c.push(cat("@", "repr(C)", "repr(C)", "@repr(C)", "C-compatible struct layout.", moss.CompletionKind.Attribute, false))
+    c.push(cat("@", "repr(C, nopad)", "repr(C, nopad)", "@repr(C, nopad)", "C layout with no implicit padding.", moss.CompletionKind.Attribute, false))
+    c.push(cat("@", "overflow(wrap)", "overflow(wrap)", "@overflow(wrap)", "Use wrapping arithmetic for this item.", moss.CompletionKind.Attribute, false))
+    c.push(cat("@", "overflow(trap)", "overflow(trap)", "@overflow(trap)", "Trap on integer overflow.", moss.CompletionKind.Attribute, false))
+    c.push(cat("@", "budget", "budget(max_heap_allocs: 0)", "@budget(max_heap_allocs: N)", "Assert heap allocation budget.", moss.CompletionKind.Attribute, false))
+    c.push(cat("@", "prelude", "prelude", "@prelude", "Mark item as available in the prelude.", moss.CompletionKind.Attribute, false))
+    c.push(cat("@", "ptr", "ptr", "@ptr", "Raw FFI pointer slice annotation.", moss.CompletionKind.Attribute, false))
+
+    // Effects (`needs {`)
+    c.push(cat("effect", "std.sys.Fs", "std.sys.Fs", "effect", "Filesystem read/write effect (included in Host).", moss.CompletionKind.Trait, false))
+    c.push(cat("effect", "std.sys.Stdio", "std.sys.Stdio", "effect", "Standard input/output/error effect (included in Host).", moss.CompletionKind.Trait, false))
+    c.push(cat("effect", "std.sys.Env", "std.sys.Env", "effect", "Environment variables and CLI args effect (included in Host).", moss.CompletionKind.Trait, false))
+    c.push(cat("effect", "std.sys.Process", "std.sys.Process", "effect", "Subprocess spawning effect (included in Host).", moss.CompletionKind.Trait, false))
+    c.push(cat("effect", "std.sys.Host", "std.sys.Host", "effect bundle", "Standard host bundle (Fs, Stdio, Env, Process, Clock, Random, Net).", moss.CompletionKind.Trait, false))
+    c.push(cat("effect", "std.sys.MemFs", "std.sys.MemFs", "effect layer", "In-memory filesystem layer for tests.", moss.CompletionKind.Trait, false))
+    c.push(cat("effect", "std.sys.Random", "std.sys.Random", "effect", "OS entropy / CSPRNG effect.", moss.CompletionKind.Trait, false))
+    c.push(cat("effect", "std.sys.Clock", "std.sys.Clock", "effect", "System clock & monotonic timer effect.", moss.CompletionKind.Trait, false))
+    c.push(cat("effect", "std.sys.Net", "std.sys.Net", "effect", "Network socket effect.", moss.CompletionKind.Trait, false))
+    c.push(cat("effect", "std.mem.Arena", "std.mem.Arena", "effect", "Region arena allocator effect.", moss.CompletionKind.Trait, false))
+    c.push(cat("effect", "std.os.Libc", "std.os.Libc", "effect", "Low-level libc effect (NOT in std.sys.Host).", moss.CompletionKind.Trait, false))
+    c.push(cat("effect", "ui.WindowHost", "ui.WindowHost", "effect", "Native GUI window host effect (`pkg/ui`).", moss.CompletionKind.Trait, false))
+
+    // Error types (`fails {`)
+    c.push(cat("error", "NotFound", "NotFound", "error struct", "Item or entry was not found.", moss.CompletionKind.Type, false))
+    c.push(cat("error", "Malformed", "Malformed", "error struct", "Input syntax or UTF-8 was malformed.", moss.CompletionKind.Type, false))
+    c.push(cat("error", "std.Malformed", "std.Malformed", "error struct", "Malformed UTF-8 or parsed value.", moss.CompletionKind.Type, false))
+    c.push(cat("error", "std.Overflow", "std.Overflow", "error struct", "Numeric overflow during parse or conversion.", moss.CompletionKind.Type, false))
+    c.push(cat("error", "std.sys.IoError", "std.sys.IoError", "struct { kind: IoKind, path: str }", "Filesystem, stdio, or process I/O error.", moss.CompletionKind.Type, false))
+    c.push(cat("error", "std.sys.Nonzero", "std.sys.Nonzero", "error struct", "Subprocess exited with nonzero status.", moss.CompletionKind.Type, false))
+    c.push(cat("error", "std.json.Bad", "std.json.Bad", "struct { at: u64, field: Option<str>, expected: str, found: Token }", "JSON parse or schema decode error.", moss.CompletionKind.Type, false))
+    c.push(cat("error", "std.os.Errno", "std.os.Errno", "error struct", "POSIX errno failure from std.os libc call.", moss.CompletionKind.Type, false))
+
+    // Top-level `std` module members
+    let std_mods = [
+        ("bytes", "Byte buffers and UTF-8 helpers"),
+        ("json", "JSON encoding, decoding, Cursor, Writer, Value"),
+        ("text", "UTF-8 strings, splitting, formatting, Unicode"),
+        ("path", "POSIX and OS path manipulation"),
+        ("num", "Numeric parsing, min/max/clamp"),
+        ("sys", "Fs, Stdio, Env, Process, Host, IoError, spawn_io"),
+        ("mem", "Arena, take, replace"),
+        ("os", "args, print, eprint, env, Fd, Errno, Libc"),
+        ("u64", "u64 constants (MAX, MIN)"),
+        ("u32", "u32 constants (MAX, MIN)"),
+        ("i64", "i64 constants (MAX, MIN)"),
+        ("i32", "i32 constants (MAX, MIN)"),
+        ("OrderedMap", "Order-preserving map on remove"),
+        ("SecureMap", "SipHash-keyed map safe for untrusted keys"),
+        ("Vec", "Growable array"),
+        ("Map", "Hash map"),
+        ("Set", "Hash set"),
+        ("Option", "Optional value"),
+        ("Result", "Result<T, E>"),
+        ("Ordering", "Comparison ordering"),
+        ("Malformed", "Malformed input error"),
+        ("Overflow", "Numeric overflow error"),
+    ]
+    for i in 0..std_mods.len() {
+        c.push(cat("std", std_mods[i].0, std_mods[i].0, "module", std_mods[i].1, moss.CompletionKind.Module, false))
+    }
+    c.push(cat("std.u64", "MAX", "MAX", "const u64", "Maximum u64 value.", moss.CompletionKind.Constant, false))
+    c.push(cat("std.u64", "MIN", "MIN", "const u64", "Minimum u64 value (0).", moss.CompletionKind.Constant, false))
+    c.push(cat("std.u32", "MAX", "MAX", "const u32", "Maximum u32 value.", moss.CompletionKind.Constant, false))
+    c.push(cat("std.i64", "MAX", "MAX", "const i64", "Maximum i64 value.", moss.CompletionKind.Constant, false))
+    c.push(cat("std.i64", "MIN", "MIN", "const i64", "Minimum i64 value.", moss.CompletionKind.Constant, false))
+    c.push(cat("std.i32", "MAX", "MAX", "const i32", "Maximum i32 value.", moss.CompletionKind.Constant, false))
+
+    // `str` methods
+    c.push(cat("str", "len", "len()", "() -> u64", "Byte length of the string.", moss.CompletionKind.Method, true))
+    c.push(cat("str", "byte", "byte(", "(i: u64) -> u8", "Raw UTF-8 byte at index `i`.", moss.CompletionKind.Method, true))
+    c.push(cat("str", "is_empty", "is_empty()", "() -> bool", "Whether the string has zero bytes.", moss.CompletionKind.Method, true))
+    c.push(cat("str", "starts_with", "starts_with(", "(prefix: str) -> bool", "Whether string starts with `prefix`.", moss.CompletionKind.Method, true))
+    c.push(cat("str", "ends_with", "ends_with(", "(suffix: str) -> bool", "Whether string ends with `suffix`.", moss.CompletionKind.Method, true))
+    c.push(cat("str", "contains", "contains(", "(needle: str) -> bool", "Whether string contains `needle`.", moss.CompletionKind.Method, true))
+    c.push(cat("str", "find", "find(", "(needle: str) -> u64 fails { NotFound }", "First byte offset of `needle`.", moss.CompletionKind.Method, true))
+    c.push(cat("str", "find_from", "find_from(", "(needle: str, from: u64) -> u64 fails { NotFound }", "First byte offset of `needle` at or after `from`.", moss.CompletionKind.Method, true))
+    c.push(cat("str", "push", "push(", "(mut s: str, other: str)", "Appends `other` onto `s` in place.", moss.CompletionKind.Method, true))
+    c.push(cat("str", "trim", "trim()", "() -> str", "Returns owned string with leading/trailing whitespace removed.", moss.CompletionKind.Method, true))
+    c.push(cat("str", "split", "split(", "(sep: str) -> Vec<str>", "Splits string on `sep` into owned strings.", moss.CompletionKind.Method, true))
+    c.push(cat("str", "lines", "lines()", "() -> Vec<str>", "Splits string into lines.", moss.CompletionKind.Method, true))
+    c.push(cat("str", "replace", "replace(", "(from: str, to: str) -> str", "Replaces all occurrences of `from` with `to`.", moss.CompletionKind.Method, true))
+    c.push(cat("str", "clone", "clone()", "() -> str", "Returns an owned copy of this string.", moss.CompletionKind.Method, true))
+    c.push(cat("str", "chars", "chars()", "() -> std.text.Chars", "Iterates Unicode scalar values (`u32`).", moss.CompletionKind.Method, true))
+    c.push(cat("str", "is_char_boundary", "is_char_boundary(", "(at: u64) -> bool", "Whether byte offset `at` lies on a UTF-8 scalar boundary.", moss.CompletionKind.Method, true))
+    c.push(cat("str", "floor_char_boundary", "floor_char_boundary(", "(at: u64) -> u64", "Largest UTF-8 char boundary <= `at`.", moss.CompletionKind.Method, true))
+
+    // `Vec`
+    c.push(cat("Vec", "new", "new()", "() -> Vec<T>", "Create empty Vec (or just write `[]`).", moss.CompletionKind.Function, false))
+    c.push(cat("Vec", "with_capacity", "with_capacity(", "(cap: u64) -> Vec<T>", "Pre-allocate capacity for `cap` elements.", moss.CompletionKind.Function, false))
+    c.push(cat("Vec", "filled", "filled(", "(n: u64, move x: T) -> Vec<T>", "Create Vec with `n` copies of `x`.", moss.CompletionKind.Function, false))
+    c.push(cat("Vec", "new_linear", "new_linear()", "() -> Vec<T>", "Create Vec for linear elements.", moss.CompletionKind.Function, false))
+    c.push(cat("Vec", "len", "len()", "() -> u64", "Number of elements.", moss.CompletionKind.Method, true))
+    c.push(cat("Vec", "is_empty", "is_empty()", "() -> bool", "Whether length is 0.", moss.CompletionKind.Method, true))
+    c.push(cat("Vec", "contains", "contains(", "(x: T) -> bool", "Whether Vec contains `x`.", moss.CompletionKind.Method, true))
+    c.push(cat("Vec", "push", "push(", "(move x: T)", "Append element to end.", moss.CompletionKind.Method, true))
+    c.push(cat("Vec", "pop", "pop()", "() -> T fails { NotFound }", "Remove and return last element.", moss.CompletionKind.Method, true))
+    c.push(cat("Vec", "clear", "clear()", "()", "Remove all elements while keeping capacity.", moss.CompletionKind.Method, true))
+    c.push(cat("Vec", "sort", "sort()", "()", "Sort elements in ascending order.", moss.CompletionKind.Method, true))
+    c.push(cat("Vec", "sort_by", "sort_by(", "(cmp: (T, T) -> Ordering fails E) fails E", "Sort with custom comparator closure.", moss.CompletionKind.Method, true))
+    c.push(cat("Vec", "get", "get(", "(i: u64) -> T fails { NotFound }", "Get element at `i` or fail `NotFound`.", moss.CompletionKind.Method, true))
+    c.push(cat("Vec", "get_view", "get_view(", "(i: u64) -> Option<view T>", "Borrow element at `i` without cloning.", moss.CompletionKind.Method, true))
+    c.push(cat("Vec", "get_cloned", "get_cloned(", "(i: u64) -> Option<T>", "Clone element at `i` if in bounds.", moss.CompletionKind.Method, true))
+    c.push(cat("Vec", "slice", "slice(", "(from: u64, to: u64) -> Vec<T>", "Copy sub-range into a new Vec.", moss.CompletionKind.Method, true))
+    c.push(cat("Vec", "view_of", "view_of()", "() -> [T]", "Borrow elements as slice `[T]`.", moss.CompletionKind.Method, true))
+    c.push(cat("Vec", "push_linear", "push_linear(", "(move x: T)", "Push linear value.", moss.CompletionKind.Method, true))
+    c.push(cat("Vec", "pop_linear", "pop_linear()", "() -> Option<T>", "Pop linear value.", moss.CompletionKind.Method, true))
+    c.push(cat("Vec", "items", "items", "buf<T>", "Backing buffer (`v.items.slice_mut(a, b)`).", moss.CompletionKind.Field, true))
+
+    // `Map` & `OrderedMap`
+    c.push(cat("Map", "new", "new()", "() -> Map<K, V>", "Create empty insertion-ordered Map.", moss.CompletionKind.Function, false))
+    c.push(cat("Map", "insert", "insert(", "(move k: K, move v: V)", "Insert or replace key-value entry.", moss.CompletionKind.Method, true))
+    c.push(cat("Map", "remove", "remove(", "(k: K) -> Option<V>", "Remove entry (may swap-remove order).", moss.CompletionKind.Method, true))
+    c.push(cat("Map", "shift_remove", "shift_remove(", "(k: K) -> Option<V>", "Remove entry while preserving insertion order.", moss.CompletionKind.Method, true))
+    c.push(cat("Map", "len", "len()", "() -> u64", "Number of entries.", moss.CompletionKind.Method, true))
+    c.push(cat("Map", "contains", "contains(", "(k: K) -> bool", "Whether key exists.", moss.CompletionKind.Method, true))
+    c.push(cat("Map", "get", "get(", "(k: K) -> V fails { NotFound }", "Return cloned value or fail `NotFound`.", moss.CompletionKind.Method, true))
+    c.push(cat("Map", "lookup", "lookup(", "(k: K) -> Option<V>", "Return cloned value as Option.", moss.CompletionKind.Method, true))
+    c.push(cat("Map", "get_view", "get_view(", "(k: K) -> Option<view V>", "Borrow value without cloning.", moss.CompletionKind.Method, true))
+    c.push(cat("Map", "keys_view", "keys_view()", "() -> [K]", "Borrowed slice of all keys.", moss.CompletionKind.Method, true))
+    c.push(cat("Map", "for_each", "for_each(", "(f: (K, V) -> () fails E) fails E", "Visit every `(k, v)` pair.", moss.CompletionKind.Method, true))
+
+    c.push(cat("OrderedMap", "new", "new()", "() -> OrderedMap<K, V>", "Create empty order-preserving map.", moss.CompletionKind.Function, false))
+    c.push(cat("OrderedMap", "insert", "insert(", "(move k: K, move v: V)", "Insert or replace entry.", moss.CompletionKind.Method, true))
+    c.push(cat("OrderedMap", "remove", "remove(", "(k: K) -> Option<V>", "Remove while preserving insertion order.", moss.CompletionKind.Method, true))
+    c.push(cat("OrderedMap", "get", "get(", "(k: K) -> V fails { NotFound }", "Lookup or fail `NotFound`.", moss.CompletionKind.Method, true))
+    c.push(cat("OrderedMap", "get_cloned", "get_cloned(", "(k: K) -> Option<V>", "Clone value if present.", moss.CompletionKind.Method, true))
+    c.push(cat("OrderedMap", "get_view", "get_view(", "(k: K) -> Option<view V>", "Borrow value if present.", moss.CompletionKind.Method, true))
+    c.push(cat("OrderedMap", "for_each", "for_each(", "(f: (K, V) -> () fails E) fails E", "Visit entries in order.", moss.CompletionKind.Method, true))
+
+    // `Set`
+    c.push(cat("Set", "new", "new()", "() -> Set<T>", "Create empty hash set.", moss.CompletionKind.Function, false))
+    c.push(cat("Set", "insert", "insert(", "(move x: T) -> bool", "Insert item; returns true if newly added.", moss.CompletionKind.Method, true))
+    c.push(cat("Set", "remove", "remove(", "(x: T) -> bool", "Remove item; returns true if present.", moss.CompletionKind.Method, true))
+    c.push(cat("Set", "contains", "contains(", "(x: T) -> bool", "Whether item is in the set.", moss.CompletionKind.Method, true))
+    c.push(cat("Set", "len", "len()", "() -> u64", "Number of items.", moss.CompletionKind.Method, true))
+    c.push(cat("Set", "items_view", "items_view()", "() -> [T]", "Borrowed slice of items.", moss.CompletionKind.Method, true))
+
+    // `Option`, `Result`, `Ordering`
+    c.push(cat("Option", "Some", "Some(", ".Some(v)", "Present optional value.", moss.CompletionKind.Variant, false))
+    c.push(cat("Option", "None", "None", ".None", "Absent optional value.", moss.CompletionKind.Variant, false))
+    c.push(cat("Option", "is_some", "is_some()", "() -> bool", "Whether Option is `.Some`.", moss.CompletionKind.Method, true))
+    c.push(cat("Option", "is_none", "is_none()", "() -> bool", "Whether Option is `.None`.", moss.CompletionKind.Method, true))
+    c.push(cat("Option", "unwrap_or", "unwrap_or(", "(move fb: T) -> T", "Value if `.Some`, else `fb`.", moss.CompletionKind.Method, true))
+    c.push(cat("Option", "map", "map(", "(f: (move T) -> U fails E) -> Option<U> fails E", "Transform inner value if `.Some`.", moss.CompletionKind.Method, true))
+
+    c.push(cat("Result", "Ok", "Ok(", ".Ok(v)", "Success result variant.", moss.CompletionKind.Variant, false))
+    c.push(cat("Result", "Err", "Err(", ".Err(e)", "Error result variant.", moss.CompletionKind.Variant, false))
+    c.push(cat("Result", "is_ok", "is_ok()", "() -> bool", "Whether Result is `.Ok`.", moss.CompletionKind.Method, true))
+    c.push(cat("Result", "is_err", "is_err()", "() -> bool", "Whether Result is `.Err`.", moss.CompletionKind.Method, true))
+    c.push(cat("Result", "ok", "ok()", "() -> Option<T>", "Convert `.Ok(v)` to `.Some(v)`.", moss.CompletionKind.Method, true))
+    c.push(cat("Result", "err", "err()", "() -> Option<E>", "Convert `.Err(e)` to `.Some(e)`.", moss.CompletionKind.Method, true))
+
+    c.push(cat("Ordering", "Less", "Less", ".Less", "Left < right.", moss.CompletionKind.Variant, false))
+    c.push(cat("Ordering", "Equal", "Equal", ".Equal", "Left == right.", moss.CompletionKind.Variant, false))
+    c.push(cat("Ordering", "Greater", "Greater", ".Greater", "Left > right.", moss.CompletionKind.Variant, false))
+
+    // `std.bytes` & `std.bytes.Bytes`
+    c.push(cat("std.bytes", "Bytes", "Bytes", "struct", "Growable byte buffer.", moss.CompletionKind.Type, false))
+    c.push(cat("std.bytes", "of_str", "of_str(", "(s: str) -> Vec<u8>", "Copy UTF-8 bytes of `s` into a Vec<u8>.", moss.CompletionKind.Function, false))
+    c.push(cat("std.bytes", "validate_utf8", "validate_utf8(", "(bs: [u8]) fails { Malformed }", "Validate UTF-8 byte slice.", moss.CompletionKind.Function, false))
+    let b_owners = ["std.bytes.Bytes", "Bytes"]
+    for oi in 0..b_owners.len() {
+        let o = b_owners[oi]
+        c.push(cat(o, "new", "new()", "() -> Bytes", "Create empty byte buffer.", moss.CompletionKind.Function, false))
+        c.push(cat(o, "with_capacity", "with_capacity(", "(cap: u64) -> Bytes", "Pre-allocate byte buffer.", moss.CompletionKind.Function, false))
+        c.push(cat(o, "into_vec", "into_vec(", "(move b: Bytes) -> Vec<u8>", "Consume buffer into Vec<u8>.", moss.CompletionKind.Method, true))
+        c.push(cat(o, "len", "len()", "() -> u64", "Number of bytes.", moss.CompletionKind.Method, true))
+        c.push(cat(o, "is_empty", "is_empty()", "() -> bool", "Whether buffer is empty.", moss.CompletionKind.Method, true))
+        c.push(cat(o, "view_of", "view_of()", "() -> [u8]", "Borrowed byte slice.", moss.CompletionKind.Method, true))
+        c.push(cat(o, "view_range", "view_range(", "(from: u64, to: u64) -> [u8]", "Borrowed sub-slice.", moss.CompletionKind.Method, true))
+        c.push(cat(o, "push_byte", "push_byte(", "(b: u8)", "Append single byte.", moss.CompletionKind.Method, true))
+        c.push(cat(o, "push_str", "push_str(", "(s: str)", "Append UTF-8 string bytes.", moss.CompletionKind.Method, true))
+        c.push(cat(o, "push_bytes", "push_bytes(", "(bs: [u8])", "Append byte slice.", moss.CompletionKind.Method, true))
+        c.push(cat(o, "push_u64", "push_u64(", "(x: u64)", "Append decimal text of `x`.", moss.CompletionKind.Method, true))
+        c.push(cat(o, "push_i64", "push_i64(", "(x: i64)", "Append decimal text of `x`.", moss.CompletionKind.Method, true))
+        c.push(cat(o, "push_u16_le", "push_u16_le(", "(v: u16)", "Append raw little-endian u16.", moss.CompletionKind.Method, true))
+        c.push(cat(o, "push_u16_be", "push_u16_be(", "(v: u16)", "Append raw big-endian u16.", moss.CompletionKind.Method, true))
+        c.push(cat(o, "push_u32_le", "push_u32_le(", "(v: u32)", "Append raw little-endian u32.", moss.CompletionKind.Method, true))
+        c.push(cat(o, "push_u32_be", "push_u32_be(", "(v: u32)", "Append raw big-endian u32.", moss.CompletionKind.Method, true))
+        c.push(cat(o, "push_u64_le", "push_u64_le(", "(v: u64)", "Append raw little-endian u64.", moss.CompletionKind.Method, true))
+        c.push(cat(o, "push_u64_be", "push_u64_be(", "(v: u64)", "Append raw big-endian u64.", moss.CompletionKind.Method, true))
+        c.push(cat(o, "clear", "clear()", "()", "Clear buffer contents.", moss.CompletionKind.Method, true))
+        c.push(cat(o, "consume", "consume(", "(count: u64)", "Drop first `count` bytes in place.", moss.CompletionKind.Method, true))
+        c.push(cat(o, "slice_mut", "slice_mut(", "(from: u64, to: u64) -> [u8]", "Mutable byte sub-slice.", moss.CompletionKind.Method, true))
+        c.push(cat(o, "to_str", "to_str()", "() -> str fails { Malformed }", "Copy validated UTF-8 bytes into owned str.", moss.CompletionKind.Method, true))
+        c.push(cat(o, "to_str_range", "to_str_range(", "(from: u64, to: u64) -> str fails { Malformed }", "Copy validated UTF-8 range into owned str.", moss.CompletionKind.Method, true))
+        c.push(cat(o, "into_str", "into_str()", "() -> str fails { Malformed }", "Consume buffer into owned UTF-8 str.", moss.CompletionKind.Method, true))
+        c.push(cat(o, "into_str_lossy", "into_str_lossy()", "() -> str", "Consume buffer replacing invalid UTF-8 with U+FFFD.", moss.CompletionKind.Method, true))
+    }
+
+    // `std.json`, `std.json.Cursor`, `std.json.Writer`, `std.json.Value`
+    c.push(cat("std.json", "encode", "encode(", "<T: std.Json>(v: T) -> str", "Serialize value to compact JSON.", moss.CompletionKind.Function, false))
+    c.push(cat("std.json", "decode", "decode(", "<T: std.Json>(s: str) -> T fails { std.json.Bad }", "Deserialize JSON string into `T`.", moss.CompletionKind.Function, false))
+    c.push(cat("std.json", "format_pretty", "format_pretty(", "(s: str) -> str fails { std.json.Bad }", "Pretty-print JSON with 2-space indent.", moss.CompletionKind.Function, false))
+    c.push(cat("std.json", "format_pretty_with", "format_pretty_with(", "(s: str, opts: PrettyOptions) -> str fails { std.json.Bad }", "Pretty-print JSON with options.", moss.CompletionKind.Function, false))
+    c.push(cat("std.json", "encode_pretty_into", "encode_pretty_into(", "<T: std.Json>(v: T, opts: PrettyOptions, mut out: Bytes)", "Write pretty JSON into Bytes.", moss.CompletionKind.Function, false))
+    c.push(cat("std.json", "push_str_with", "push_str_with(", "(mut out: Bytes, s: str, opts: PutStrOptions)", "Write escaped JSON string literal.", moss.CompletionKind.Function, false))
+    c.push(cat("std.json", "Cursor", "Cursor", "struct", "Zero-allocation streaming JSON scanner.", moss.CompletionKind.Type, false))
+    c.push(cat("std.json", "Writer", "Writer", "struct", "Streaming JSON writer.", moss.CompletionKind.Type, false))
+    c.push(cat("std.json", "Value", "Value", "enum", "Dynamic parsed JSON value tree.", moss.CompletionKind.Type, false))
+    c.push(cat("std.json", "Bad", "Bad", "error struct", "JSON parse/decode error.", moss.CompletionKind.Type, false))
+    c.push(cat("std.json", "PrettyOptions", "PrettyOptions", "struct { indent: u64 = 2, max_output: u64 = 0 }", "Options for `format_pretty_with`.", moss.CompletionKind.Type, false))
+    c.push(cat("std.json", "PutStrOptions", "PutStrOptions", "struct { escape_del: bool = false, escape_non_ascii: bool = false }", "Options for `push_str_with`.", moss.CompletionKind.Type, false))
+
+    let j_cur = ["std.json.Cursor", "Cursor"]
+    for oi in 0..j_cur.len() {
+        let o = j_cur[oi]
+        c.push(cat(o, "new", "new(", "(src: [u8]) -> Cursor", "Create zero-copy JSON cursor over bytes.", moss.CompletionKind.Function, false))
+        c.push(cat(o, "field", "field(", "(key: str) -> Cursor fails { std.json.Bad }", "Select required object field.", moss.CompletionKind.Method, true))
+        c.push(cat(o, "get_field", "get_field(", "(key: str) -> Option<Cursor> fails { std.json.Bad }", "Select optional object field (first match).", moss.CompletionKind.Method, true))
+        c.push(cat(o, "opt_str", "opt_str(", "(key: str) -> Option<str> fails { std.json.Bad }", "Optional string field.", moss.CompletionKind.Method, true))
+        c.push(cat(o, "opt_u64", "opt_u64(", "(key: str) -> Option<u64> fails { std.json.Bad }", "Optional u64 field.", moss.CompletionKind.Method, true))
+        c.push(cat(o, "opt_i64", "opt_i64(", "(key: str) -> Option<i64> fails { std.json.Bad }", "Optional i64 field.", moss.CompletionKind.Method, true))
+        c.push(cat(o, "opt_bool", "opt_bool(", "(key: str) -> Option<bool> fails { std.json.Bad }", "Optional bool field.", moss.CompletionKind.Method, true))
+        c.push(cat(o, "as_str", "as_str()", "() -> str fails { std.json.Bad }", "Decode scalar string.", moss.CompletionKind.Method, true))
+        c.push(cat(o, "as_u64", "as_u64()", "() -> u64 fails { std.json.Bad }", "Decode u64 number.", moss.CompletionKind.Method, true))
+        c.push(cat(o, "as_i64", "as_i64()", "() -> i64 fails { std.json.Bad }", "Decode i64 number.", moss.CompletionKind.Method, true))
+        c.push(cat(o, "as_f64", "as_f64()", "() -> f64 fails { std.json.Bad }", "Decode f64 number.", moss.CompletionKind.Method, true))
+        c.push(cat(o, "as_bool", "as_bool()", "() -> bool fails { std.json.Bad }", "Decode boolean.", moss.CompletionKind.Method, true))
+        c.push(cat(o, "kind", "kind()", "() -> std.json.Kind fails { std.json.Bad }", "Inspect JSON value kind.", moss.CompletionKind.Method, true))
+        c.push(cat(o, "index", "index(", "(i: u64) -> Cursor fails { std.json.Bad }", "Select array element `i`.", moss.CompletionKind.Method, true))
+        c.push(cat(o, "next_elem", "next_elem()", "() -> Option<Cursor> fails { std.json.Bad }", "Advance to next array element.", moss.CompletionKind.Method, true))
+        c.push(cat(o, "decode", "decode(", "<T: std.Json>() -> T fails { std.json.Bad }", "Decode value directly into `T`.", moss.CompletionKind.Method, true))
+    }
+
+    let j_wr = ["std.json.Writer", "Writer"]
+    for oi in 0..j_wr.len() {
+        let o = j_wr[oi]
+        c.push(cat(o, "new", "new()", "() -> Writer", "Create JSON writer.", moss.CompletionKind.Function, false))
+        c.push(cat(o, "begin_object", "begin_object()", "()", "Open `{` object.", moss.CompletionKind.Method, true))
+        c.push(cat(o, "end_object", "end_object()", "()", "Close `}` object.", moss.CompletionKind.Method, true))
+        c.push(cat(o, "begin_array", "begin_array()", "()", "Open `[` array.", moss.CompletionKind.Method, true))
+        c.push(cat(o, "end_array", "end_array()", "()", "Close `]` array.", moss.CompletionKind.Method, true))
+        c.push(cat(o, "key", "key(", "(name: str)", "Write object key.", moss.CompletionKind.Method, true))
+        c.push(cat(o, "field_str", "field_str(", "(name: str, v: str)", "Write string field.", moss.CompletionKind.Method, true))
+        c.push(cat(o, "field_u64", "field_u64(", "(name: str, v: u64)", "Write u64 field.", moss.CompletionKind.Method, true))
+        c.push(cat(o, "field_i64", "field_i64(", "(name: str, v: i64)", "Write i64 field.", moss.CompletionKind.Method, true))
+        c.push(cat(o, "field_bool", "field_bool(", "(name: str, v: bool)", "Write bool field.", moss.CompletionKind.Method, true))
+        c.push(cat(o, "field_null", "field_null(", "(name: str)", "Write null field.", moss.CompletionKind.Method, true))
+        c.push(cat(o, "str", "str(", "(v: str)", "Write JSON string value.", moss.CompletionKind.Method, true))
+        c.push(cat(o, "u64", "u64(", "(v: u64)", "Write u64 value.", moss.CompletionKind.Method, true))
+        c.push(cat(o, "finish", "finish()", "() -> str", "Consume writer and return JSON string.", moss.CompletionKind.Method, true))
+    }
+
+    let j_val = ["std.json.Value", "Value"]
+    for oi in 0..j_val.len() {
+        let o = j_val[oi]
+        c.push(cat(o, "parse", "parse(", "(text: str) -> Value fails { std.json.Bad }", "Parse JSON text into Value.", moss.CompletionKind.Function, false))
+        c.push(cat(o, "get_view", "get_view(", "(key: str) -> Option<view Value>", "Borrow object field by key.", moss.CompletionKind.Method, true))
+        c.push(cat(o, "at_view", "at_view(", "(i: u64) -> Option<view Value>", "Borrow array element at `i`.", moss.CompletionKind.Method, true))
+        c.push(cat(o, "as_str", "as_str()", "() -> Option<str>", "Return owned string if `Value.Str`.", moss.CompletionKind.Method, true))
+        c.push(cat(o, "as_u64", "as_u64()", "() -> Option<u64>", "Return u64 if numeric.", moss.CompletionKind.Method, true))
+        c.push(cat(o, "as_i64", "as_i64()", "() -> Option<i64>", "Return i64 if numeric.", moss.CompletionKind.Method, true))
+        c.push(cat(o, "as_bool", "as_bool()", "() -> Option<bool>", "Return bool if `Value.Bool`.", moss.CompletionKind.Method, true))
+        c.push(cat(o, "len", "len()", "() -> u64", "Length of string/array/object.", moss.CompletionKind.Method, true))
+    }
+
+    // `std.text`
+    c.push(cat("std.text", "join", "join(", "(parts: Vec<str>, sep: str) -> str", "Join strings with `sep`.", moss.CompletionKind.Function, false))
+    c.push(cat("std.text", "show", "show(", "<T: Show>(x: T) -> str", "Format any `Show` value.", moss.CompletionKind.Function, false))
+    c.push(cat("std.text", "push_u64", "push_u64(", "(mut s: str, x: u64)", "Append decimal u64 to `s`.", moss.CompletionKind.Function, false))
+    c.push(cat("std.text", "push_i64", "push_i64(", "(mut s: str, x: i64)", "Append decimal i64 to `s`.", moss.CompletionKind.Function, false))
+    c.push(cat("std.text", "from_utf8", "from_utf8(", "(bs: Vec<u8>) -> str fails { Malformed }", "Validate UTF-8 Vec<u8> into str.", moss.CompletionKind.Function, false))
+    c.push(cat("std.text", "from_utf8_slice", "from_utf8_slice(", "(bs: [u8]) -> str fails { Malformed }", "Validate UTF-8 slice into str.", moss.CompletionKind.Function, false))
+    c.push(cat("std.text", "decode_char", "decode_char(", "(s: str, at: u64) -> std.text.Decoded", "Decode UTF-8 scalar and byte length at `at`.", moss.CompletionKind.Function, false))
+    c.push(cat("std.text", "chars", "chars(", "(s: view str) -> std.text.Chars", "Iterate Unicode scalars.", moss.CompletionKind.Function, false))
+    c.push(cat("std.text", "char_count", "char_count(", "(s: str) -> u64", "Count Unicode scalar values.", moss.CompletionKind.Function, false))
+    c.push(cat("std.text", "split", "split(", "(s: str, sep: str) -> Vec<str>", "Split string by `sep`.", moss.CompletionKind.Function, false))
+    c.push(cat("std.text", "split_once", "split_once(", "(s: str, sep: str) -> Pair fails { NotFound }", "Split at first `sep`.", moss.CompletionKind.Function, false))
+    c.push(cat("std.text", "rsplit_once", "rsplit_once(", "(s: str, sep: str) -> Pair fails { NotFound }", "Split at last `sep`.", moss.CompletionKind.Function, false))
+    c.push(cat("std.text", "lines", "lines(", "(s: str) -> Vec<str>", "Split string into lines.", moss.CompletionKind.Function, false))
+    c.push(cat("std.text", "eq_fold", "eq_fold(", "(a: str, b: str) -> bool", "Case-insensitive Unicode comparison.", moss.CompletionKind.Function, false))
+    c.push(cat("std.text", "str_width", "str_width(", "(s: str) -> u64", "Terminal display width.", moss.CompletionKind.Function, false))
+
+    // `std.path`
+    c.push(cat("std.path", "join", "join(", "(base: str, child: str) -> str", "Join POSIX path components with `/`.", moss.CompletionKind.Function, false))
+    c.push(cat("std.path", "parent", "parent(", "(p: str) -> str fails { NotFound }", "Parent directory of `p`.", moss.CompletionKind.Function, false))
+    c.push(cat("std.path", "normalize", "normalize(", "(p: str) -> str", "Lexically normalize `.`, `..`, and duplicate slashes.", moss.CompletionKind.Function, false))
+    c.push(cat("std.path", "relative", "relative(", "(base: str, p: str) -> str", "Relative path from `base` to `p`.", moss.CompletionKind.Function, false))
+    c.push(cat("std.path", "OsPath", "OsPath", "struct", "Platform-native path (`OsPath.from_str`).", moss.CompletionKind.Type, false))
+
+    // `std.num`
+    c.push(cat("std.num", "parse_u64", "parse_u64(", "(s: str) -> u64 fails { Malformed, std.Overflow }", "Parse unsigned 64-bit integer.", moss.CompletionKind.Function, false))
+    c.push(cat("std.num", "parse_i64", "parse_i64(", "(s: str) -> i64 fails { Malformed, std.Overflow }", "Parse signed 64-bit integer.", moss.CompletionKind.Function, false))
+    c.push(cat("std.num", "parse_f64", "parse_f64(", "(s: str) -> f64 fails { Malformed }", "Parse 64-bit float.", moss.CompletionKind.Function, false))
+    c.push(cat("std.num", "min", "min(", "(move a: T, move b: T) -> T", "Smaller of two values.", moss.CompletionKind.Function, false))
+    c.push(cat("std.num", "max", "max(", "(move a: T, move b: T) -> T", "Larger of two values.", moss.CompletionKind.Function, false))
+    c.push(cat("std.num", "clamp", "clamp(", "(move x: T, move lo: T, move hi: T) -> T", "Clamp `x` to `[lo, hi]`.", moss.CompletionKind.Function, false))
+
+    // Numeric conversion methods
+    let nums = ["u8", "u16", "u32", "u64", "i32", "i64", "f32", "f64"]
+    for ni in 0..nums.len() {
+        let nt = nums[ni]
+        c.push(cat(nt, "to_u64", "to_u64()", "() -> u64", "Convert to u64.", moss.CompletionKind.Method, true))
+        c.push(cat(nt, "to_i64", "to_i64()", "() -> i64", "Convert to i64.", moss.CompletionKind.Method, true))
+        c.push(cat(nt, "to_f64", "to_f64()", "() -> f64", "Convert to f64.", moss.CompletionKind.Method, true))
+        c.push(cat(nt, "to_u32", "to_u32()", "() -> u32", "Convert to u32.", moss.CompletionKind.Method, true))
+        c.push(cat(nt, "to_u8", "to_u8()", "() -> u8", "Convert to u8.", moss.CompletionKind.Method, true))
+    }
+
+    // `std.sys`
+    c.push(cat("std.sys", "Fs", "Fs", "effect / module", "Filesystem operations (`read_text`, `write`, `list`, `exists`, `make_dir_all`).", moss.CompletionKind.Trait, false))
+    c.push(cat("std.sys", "Stdio", "Stdio", "effect / module", "Standard I/O (`read_in`, `write_out`, `eprintln`).", moss.CompletionKind.Trait, false))
+    c.push(cat("std.sys", "Env", "Env", "effect / module", "Environment variables and args (`var`, `arg`).", moss.CompletionKind.Trait, false))
+    c.push(cat("std.sys", "Process", "Process", "effect / module", "Subprocess execution (`run`, `spawn_io`).", moss.CompletionKind.Trait, false))
+    c.push(cat("std.sys", "Host", "Host", "effect bundle", "Default host effect bundle (Fs, Stdio, Env, Process, Clock, Random, Net).", moss.CompletionKind.Trait, false))
+    c.push(cat("std.sys", "MemFs", "MemFs", "effect layer", "In-memory filesystem layer for testing.", moss.CompletionKind.Trait, false))
+    c.push(cat("std.sys", "write_text", "write_text(", "(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError }", "Write UTF-8 text file.", moss.CompletionKind.Function, false))
+    c.push(cat("std.sys", "command", "command(", "(program: str) -> std.sys.Command", "Build a `Command` for `program`.", moss.CompletionKind.Function, false))
+    c.push(cat("std.sys", "spawn_io", "spawn_io(", "(cmd: Command, opts: SpawnOptions) -> IoChild needs { Process } fails { IoError }", "Spawn full-duplex streaming child with non-blocking POSIX pipes.", moss.CompletionKind.Function, false))
+    c.push(cat("std.sys", "IoError", "IoError", "struct { kind: IoKind, path: str }", "I/O error details.", moss.CompletionKind.Type, false))
+    c.push(cat("std.sys", "IoKind", "IoKind", "enum", "I/O failure kind (NotFound, Denied, TimedOut, WouldBlock, BrokenPipe, ...).", moss.CompletionKind.Enum, false))
+    c.push(cat("std.sys", "IoChild", "IoChild", "linear struct", "Full-duplex streaming child process handle.", moss.CompletionKind.Type, false))
+    c.push(cat("std.sys", "DirEntry", "DirEntry", "struct { name: str, kind: FileKind, hidden: bool }", "Directory listing entry.", moss.CompletionKind.Type, false))
+    c.push(cat("std.sys", "Output", "Output", "struct { status: Exit, stdout: str, stderr: str, timed_out: bool, elapsed_ms: u64 }", "Finished process output.", moss.CompletionKind.Type, false))
+    c.push(cat("std.sys", "SpawnOptions", "SpawnOptions", "struct", "Options for `spawn_io`.", moss.CompletionKind.Type, false))
+    c.push(cat("std.sys", "StdinMode", "StdinMode", "enum { Inherit, Null, Pipe }", "Child stdin mode.", moss.CompletionKind.Enum, false))
+    c.push(cat("std.sys", "Stream", "Stream", "enum { Capture, Null, File, Inherit, MergeStdout }", "Child stdout/stderr mode.", moss.CompletionKind.Enum, false))
+
+    c.push(cat("std.sys.Fs", "read_text", "read_text(", "(path: str) -> str fails { std.sys.IoError, Malformed }", "Read UTF-8 file contents.", moss.CompletionKind.Function, false))
+    c.push(cat("std.sys.Fs", "read", "read(", "(path: str) -> Vec<u8> fails { std.sys.IoError }", "Read raw bytes of file.", moss.CompletionKind.Function, false))
+    c.push(cat("std.sys.Fs", "write", "write(", "(path: str, data: Vec<u8>) fails { std.sys.IoError }", "Write raw bytes to file.", moss.CompletionKind.Function, false))
+    c.push(cat("std.sys.Fs", "list", "list(", "(dir: str) -> Vec<std.sys.DirEntry> fails { std.sys.IoError }", "List directory entries (sorted on SystemFs).", moss.CompletionKind.Function, false))
+    c.push(cat("std.sys.Fs", "exists", "exists(", "(path: str) -> bool fails { std.sys.IoError }", "Whether path exists (`lstat`).", moss.CompletionKind.Function, false))
+    c.push(cat("std.sys.Fs", "make_dir_all", "make_dir_all(", "(path: str) fails { std.sys.IoError }", "Create directory and parents.", moss.CompletionKind.Function, false))
+    c.push(cat("std.sys.Fs", "open", "open(", "(path: str, how: OpenHow) -> std.os.Fd fails { std.sys.IoError }", "Open file descriptor.", moss.CompletionKind.Function, false))
+    c.push(cat("std.sys.Fs", "close", "close(", "(move fd: std.os.Fd) fails { std.sys.IoError }", "Close file descriptor.", moss.CompletionKind.Function, false))
+
+    c.push(cat("std.sys.Stdio", "read_in", "read_in(", "(mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError }", "Read once from stdin onto `into` (0 = EOF).", moss.CompletionKind.Function, false))
+    c.push(cat("std.sys.Stdio", "write_out", "write_out(", "(bytes: [u8]) fails { std.sys.IoError }", "Write all bytes to stdout.", moss.CompletionKind.Function, false))
+    c.push(cat("std.sys.Stdio", "eprintln", "eprintln(", "(msg: str)", "Write line to stderr.", moss.CompletionKind.Function, false))
+
+    c.push(cat("std.sys.Env", "var", "var(", "(name: str) -> Option<str>", "Read environment variable if set.", moss.CompletionKind.Function, false))
+    c.push(cat("std.sys.Env", "arg", "arg(", "(i: u64) -> Option<str>", "Read CLI arg `i` (0 = first user arg).", moss.CompletionKind.Function, false))
+
+    c.push(cat("std.sys.Process", "run", "run(", "(cmd: std.sys.Command) -> std.sys.Output fails { IoError, Nonzero }", "Run command to completion.", moss.CompletionKind.Function, false))
+
+    let io_owners = ["std.sys.IoChild", "IoChild"]
+    for oi in 0..io_owners.len() {
+        let o = io_owners[oi]
+        c.push(cat(o, "read_stdout_some", "read_stdout_some(", "(mut into: Bytes) -> u64 fails { IoError }", "Read once from child stdout.", moss.CompletionKind.Method, true))
+        c.push(cat(o, "read_stdout_within", "read_stdout_within(", "(mut into: Bytes, timeout_ns: u64) -> u64 fails { IoError }", "Poll/wait stdout (0 = non-blocking poll).", moss.CompletionKind.Method, true))
+        c.push(cat(o, "read_stderr_some", "read_stderr_some(", "(mut into: Bytes) -> u64 fails { IoError }", "Read once from child stderr.", moss.CompletionKind.Method, true))
+        c.push(cat(o, "read_stderr_within", "read_stderr_within(", "(mut into: Bytes, timeout_ns: u64) -> u64 fails { IoError }", "Poll/wait stderr.", moss.CompletionKind.Method, true))
+        c.push(cat(o, "write_all", "write_all(", "(bytes: [u8]) fails { IoError }", "Write all bytes to child stdin (interleaves reads).", moss.CompletionKind.Method, true))
+        c.push(cat(o, "write_some", "write_some(", "(bytes: [u8]) -> u64 fails { IoError }", "Single non-blocking write to child stdin.", moss.CompletionKind.Method, true))
+        c.push(cat(o, "close_stdin", "close_stdin()", "()", "Close child stdin pipe.", moss.CompletionKind.Method, true))
+        c.push(cat(o, "try_wait", "try_wait()", "() -> Option<Exit> fails { IoError }", "Non-blocking exit status poll.", moss.CompletionKind.Method, true))
+        c.push(cat(o, "wait", "wait()", "() -> Exit needs { Process } fails { IoError }", "Wait for child to exit.", moss.CompletionKind.Method, true))
+        c.push(cat(o, "abort", "abort()", "()", "Kill and reap child.", moss.CompletionKind.Method, true))
+        c.push(cat(o, "close", "close()", "() -> Output needs { Process } fails { IoError }", "Close stdin and collect remaining output.", moss.CompletionKind.Method, true))
+        c.push(cat(o, "detach", "detach()", "() -> Result<u32, IoDetachError>", "Disown running child process.", moss.CompletionKind.Method, true))
+    }
+
+    // `std.mem` & `std.mem.Arena`
+    c.push(cat("std.mem", "Arena", "Arena", "effect", "Region arena allocator effect.", moss.CompletionKind.Trait, false))
+    c.push(cat("std.mem", "take", "take(", "(mut slot: T) -> T", "Replace `slot` with default and return previous value.", moss.CompletionKind.Function, false))
+    c.push(cat("std.mem", "replace", "replace(", "(mut slot: T, move val: T) -> T", "Swap `val` into `slot` and return previous value.", moss.CompletionKind.Function, false))
+
+    // `std.os`
+    c.push(cat("std.os", "args", "args()", "() -> Vec<str> needs { std.sys.Env }", "CLI arguments (`args()[0]` is first user arg, not program name).", moss.CompletionKind.Function, false))
+    c.push(cat("std.os", "print", "print(", "(s: str) needs { std.os.Libc } fails { std.os.Errno }", "Write to stdout via libc.", moss.CompletionKind.Function, false))
+    c.push(cat("std.os", "eprint", "eprint(", "(s: str) needs { std.os.Libc } fails { std.os.Errno }", "Write to stderr via libc.", moss.CompletionKind.Function, false))
+    c.push(cat("std.os", "env", "env(", "(name: str) -> str needs { std.sys.Env } fails { NotFound }", "Read environment variable or fail `NotFound`.", moss.CompletionKind.Function, false))
+    c.push(cat("std.os", "Fd", "Fd", "linear struct", "Owned OS file descriptor.", moss.CompletionKind.Type, false))
+    c.push(cat("std.os", "Errno", "Errno", "error struct", "POSIX errno failure.", moss.CompletionKind.Type, false))
+    c.push(cat("std.os", "Libc", "Libc", "effect", "Direct libc effect (not in Host).", moss.CompletionKind.Trait, false))
+
+    c
+}
+
+// ============================================================================
+// Ranking, Deduplication & Completion Entrypoint
+// ============================================================================
+
+struct ScoredItem {
+    bucket: u64
+    score: i64
+    item: moss.CompletionItem
+}
+
+fn push_candidate(
+    mut out: Vec<moss.ScoredItem>,
+    mut seen: Set<str>,
+    mut matcher: fuzzy.Matcher,
+    prefix: str,
+    bucket: u64,
+    label: str,
+    detail: str,
+    insert_text: str,
+    kind: moss.CompletionKind,
+    doc: str,
+) {
+    if label.is_empty() || seen.contains(label) { return }
+    let score: i64 = 0i64
+    let final_bucket = bucket
+    if !prefix.is_empty() {
+        if label.starts_with(prefix) {
+            score = 2000i64 - label.len().to_i64()
+        } else if lsp_starts_with_ci(label, prefix) {
+            score = 1500i64 - label.len().to_i64()
+            final_bucket = bucket + 1u64
+        } else {
+            let p_bytes = std.bytes.of_str(prefix)
+            let l_bytes = std.bytes.of_str(label)
+            let .Some(sc) = matcher.score_only(p_bytes.view_of(), l_bytes.view_of()) else { return }
+            score = sc
+            final_bucket = bucket + 2u64
+        }
+    } else {
+        score = 500i64 - label.len().to_i64()
+    }
+    let _ = seen.insert(label.clone())
+    out.push(moss.ScoredItem {
+        bucket: final_bucket
+        score
+        item: moss.CompletionItem {
+            label: label.clone()
+            detail: detail.clone()
+            insert_text: if insert_text.is_empty() { label.clone() } else { insert_text.clone() }
+            kind
+            doc: doc.clone()
+            sort_text: ""
+        }
+    })
+}
+
+pub fn complete(
+    idx: moss.WorkspaceIndex,
+    path: str,
+    text: str,
+    pos: moss.Pos,
+    max_items: u64,
+) -> Vec<moss.CompletionItem> {
+    let result: Vec<moss.CompletionItem> = []
+    if max_items == 0u64 { return result }
+
+    let ctx = analyze_completion_context_with_index(text, pos, idx)
+    let catalog = build_blood_catalog()
+    let locals = extract_local_bindings(text, pos.line, idx)
+    let matcher = fuzzy.Matcher.new(fuzzy.CaseMode.Smart)
+    let cands: Vec<moss.ScoredItem> = []
+    let seen: Set<str> = Set.new()
+
+    match ctx {
+        .Attribute { prefix } => {
+            for i in 0..catalog.len() {
+                let e = catalog[i]
+                if e.owner == "@" {
+                    push_candidate(mut cands, mut seen, mut matcher, prefix, 0u64, e.name, e.detail, e.insert_text, e.kind, e.doc)
+                }
+            }
+        }
+        .VariantDot { prefix } => {
+            // Built-in prelude variants first
+            let builtins = [
+                ("Some", "Some(", "Option.Some(v)", "Present optional value."),
+                ("None", "None", "Option.None", "Absent optional value."),
+                ("Ok", "Ok(", "Result.Ok(v)", "Success result variant."),
+                ("Err", "Err(", "Result.Err(e)", "Error result variant."),
+                ("Less", "Less", "Ordering.Less", "Ordering less-than."),
+                ("Equal", "Equal", "Ordering.Equal", "Ordering equal."),
+                ("Greater", "Greater", "Ordering.Greater", "Ordering greater-than."),
+            ]
+            for i in 0..builtins.len() {
+                push_candidate(mut cands, mut seen, mut matcher, prefix, 0u64, builtins[i].0, builtins[i].2, builtins[i].1, moss.CompletionKind.Variant, builtins[i].3)
+            }
+            // Workspace enum variants
+            let keys = idx.files.keys_view()
+            for fi in 0..keys.len() {
+                let .Some(syms) = idx.files.get_view(keys[fi]) else { continue }
+                for si in 0..syms.len() {
+                    let s = syms[si]
+                    if s.kind == moss.CompletionKind.Variant {
+                        let b = if keys[fi] == path { 1u64 } else { 2u64 }
+                        push_candidate(mut cands, mut seen, mut matcher, prefix, b, s.name, s.detail, s.name, s.kind, s.doc)
+                    }
+                }
+            }
+        }
+        .EffectPos { prefix, is_fails } => {
+            let want_owner = if is_fails { "error" } else { "effect" }
+            for i in 0..catalog.len() {
+                let e = catalog[i]
+                if e.owner == want_owner {
+                    push_candidate(mut cands, mut seen, mut matcher, prefix, 0u64, e.name, e.detail, e.insert_text, e.kind, e.doc)
+                }
+            }
+            // Workspace error structs/enums or traits
+            let keys = idx.files.keys_view()
+            for fi in 0..keys.len() {
+                let .Some(syms) = idx.files.get_view(keys[fi]) else { continue }
+                for si in 0..syms.len() {
+                    let s = syms[si]
+                    if is_fails && (s.name.ends_with("Error") || s.name.ends_with("Err") || s.name == "Bad" || s.name == "Malformed" || s.name == "NotFound") {
+                        push_candidate(mut cands, mut seen, mut matcher, prefix, 2u64, s.name, s.detail, s.name, s.kind, s.doc)
+                    } else if !is_fails && s.kind == moss.CompletionKind.Trait {
+                        push_candidate(mut cands, mut seen, mut matcher, prefix, 2u64, s.name, s.detail, s.name, s.kind, s.doc)
+                    }
+                }
+            }
+        }
+        .QualifiedPath { mod_prefix, prefix } => {
+            // Match curated catalog entries for this module/type
+            for i in 0..catalog.len() {
+                let e = catalog[i]
+                if e.owner == mod_prefix || short_type_name(e.owner) == short_type_name(mod_prefix) {
+                    if e.owner == mod_prefix {
+                        push_candidate(mut cands, mut seen, mut matcher, prefix, 0u64, e.name, e.detail, e.insert_text, e.kind, e.doc)
+                    }
+                }
+            }
+            // Match workspace symbols belonging to `mod_prefix`
+            let short_m = short_type_name(mod_prefix)
+            let keys = idx.files.keys_view()
+            for fi in 0..keys.len() {
+                let .Some(syms) = idx.files.get_view(keys[fi]) else { continue }
+                for si in 0..syms.len() {
+                    let s = syms[si]
+                    if s.container == mod_prefix || (!short_m.is_empty() && short_type_name(s.container) == short_m) {
+                        let ins = if s.kind == moss.CompletionKind.Method || s.kind == moss.CompletionKind.Function {
+                            if s.detail.contains("()") { "${s.name}()" } else { "${s.name}(" }
+                        } else {
+                            s.name.clone()
+                        }
+                        push_candidate(mut cands, mut seen, mut matcher, prefix, 1u64, s.name, s.detail, ins, s.kind, s.doc)
+                    }
+                }
+            }
+        }
+        .DotAccess { receiver, prefix } => {
+            let resolved_ty = if receiver == "\"\"" {
+                "str"
+            } else {
+                lookup_binding_type(locals, receiver)
+            }
+            let base_ty = short_type_name(resolved_ty)
+            if !resolved_ty.is_empty() {
+                // Curated methods on resolved type
+                let full_ty = strip_generic_and_modes(resolved_ty)
+                for i in 0..catalog.len() {
+                    let e = catalog[i]
+                    if e.is_method && (e.owner == full_ty || e.owner == base_ty || short_type_name(e.owner) == base_ty) {
+                        push_candidate(mut cands, mut seen, mut matcher, prefix, 0u64, e.name, e.detail, e.insert_text, e.kind, e.doc)
+                    }
+                }
+                // Workspace fields & methods on resolved type
+                let keys = idx.files.keys_view()
+                for fi in 0..keys.len() {
+                    let .Some(syms) = idx.files.get_view(keys[fi]) else { continue }
+                    for si in 0..syms.len() {
+                        let s = syms[si]
+                        if short_type_name(s.container) == base_ty && (s.kind == moss.CompletionKind.Field || s.kind == moss.CompletionKind.Method) {
+                            let b = if s.kind == moss.CompletionKind.Field { 0u64 } else { 1u64 }
+                            let ins = if s.kind == moss.CompletionKind.Method {
+                                if s.detail.contains("()") { "${s.name}()" } else { "${s.name}(" }
+                            } else {
+                                s.name.clone()
+                            }
+                            push_candidate(mut cands, mut seen, mut matcher, prefix, b, s.name, s.detail, ins, s.kind, s.doc)
+                        }
+                    }
+                }
+            }
+            // Also check fields on the current file if receiver type wasn't resolved
+            if cands.is_empty() {
+                for i in 0..catalog.len() {
+                    let e = catalog[i]
+                    if e.is_method {
+                        push_candidate(mut cands, mut seen, mut matcher, prefix, 3u64, e.name, e.detail, e.insert_text, e.kind, e.doc)
+                    }
+                }
+                let keys = idx.files.keys_view()
+                for fi in 0..keys.len() {
+                    let .Some(syms) = idx.files.get_view(keys[fi]) else { continue }
+                    for si in 0..syms.len() {
+                        let s = syms[si]
+                        if s.kind == moss.CompletionKind.Field || s.kind == moss.CompletionKind.Method {
+                            push_candidate(mut cands, mut seen, mut matcher, prefix, 4u64, s.name, s.detail, s.name, s.kind, s.doc)
+                        }
+                    }
+                }
+            }
+        }
+        .TypePos { prefix } => {
+            for i in 0..catalog.len() {
+                let e = catalog[i]
+                if e.owner == "type" {
+                    push_candidate(mut cands, mut seen, mut matcher, prefix, 0u64, e.name, e.detail, e.insert_text, e.kind, e.doc)
+                }
+            }
+            let keys = idx.files.keys_view()
+            for fi in 0..keys.len() {
+                let .Some(syms) = idx.files.get_view(keys[fi]) else { continue }
+                for si in 0..syms.len() {
+                    let s = syms[si]
+                    if s.kind == moss.CompletionKind.Type || s.kind == moss.CompletionKind.Enum || s.kind == moss.CompletionKind.Trait {
+                        let b = if keys[fi] == path { 1u64 } else { 2u64 }
+                        push_candidate(mut cands, mut seen, mut matcher, prefix, b, s.name, s.detail, s.name, s.kind, s.doc)
+                    }
+                }
+            }
+        }
+        .Ident { prefix } => {
+            // 1. Local bindings/params in scope
+            for i in 0..locals.len() {
+                let lb = locals[i]
+                let lk = if lb.is_param { moss.CompletionKind.Parameter } else { moss.CompletionKind.Variable }
+                push_candidate(mut cands, mut seen, mut matcher, prefix, 0u64, lb.name, lb.ty, lb.name, lk, "")
+            }
+            // 2. Current file symbols
+            let file_syms = idx.file_symbols(path)
+            for i in 0..file_syms.len() {
+                let s = file_syms[i]
+                if s.container.is_empty() {
+                    push_candidate(mut cands, mut seen, mut matcher, prefix, 1u64, s.name, s.detail, s.name, s.kind, s.doc)
+                }
+            }
+            // 3. Curated prelude/keywords/types/std root
+            for i in 0..catalog.len() {
+                let e = catalog[i]
+                if e.owner == "" || e.owner == "type" || e.owner == "kw" {
+                    push_candidate(mut cands, mut seen, mut matcher, prefix, 2u64, e.name, e.detail, e.insert_text, e.kind, e.doc)
+                }
+            }
+            push_candidate(mut cands, mut seen, mut matcher, prefix, 2u64, "std", "namespace", "std", moss.CompletionKind.Module, "Blood standard library root.")
+            // 4. Other workspace symbols
+            let keys = idx.files.keys_view()
+            for fi in 0..keys.len() {
+                if keys[fi] == path { continue }
+                let .Some(syms) = idx.files.get_view(keys[fi]) else { continue }
+                for si in 0..syms.len() {
+                    let s = syms[si]
+                    if s.container.is_empty() && s.is_pub {
+                        push_candidate(mut cands, mut seen, mut matcher, prefix, 3u64, s.name, s.detail, s.name, s.kind, s.doc)
+                    }
+                }
+            }
+        }
+    }
+
+    cands.sort_by { a, b =>
+        if a.bucket < b.bucket { return Ordering.Less }
+        if a.bucket > b.bucket { return Ordering.Greater }
+        if a.score > b.score { return Ordering.Less }
+        if a.score < b.score { return Ordering.Greater }
+        lsp_compare_str(a.item.label, b.item.label)
+    }
+
+    let lim = if cands.len() < max_items { cands.len() } else { max_items }
+    for i in 0..lim {
+        let item = cands[i].item.clone()
+        item.sort_text = format_sort_key(cands[i].bucket, i, item.label)
+        result.push(move item)
+    }
+    result
+}
+
+// ============================================================================
+// Word Under Cursor, Fallback `gd`, Fallback Hover, & Folding Ranges
+// ============================================================================
+
+fn word_and_qualified_at(text: str, pos: moss.Pos) -> (str, str) {
+    let line = line_at_pos(text, pos.line)
+    if line.is_empty() { return ("", "") }
+    let col = if pos.col < line.len() { line.floor_char_boundary(pos.col) } else { line.len() }
+    // If on a non-ident char just after an ident, step back 1 byte
+    let probe = col
+    if probe >= line.len() || !lsp_is_ident_byte(line.byte(probe)) {
+        if probe > 0u64 && lsp_is_ident_byte(line.byte(probe - 1u64)) {
+            probe -= 1u64
+        } else {
+            return ("", "")
+        }
+    }
+    let ws = probe
+    while ws > 0u64 && lsp_is_ident_byte(line.byte(ws - 1u64)) { ws -= 1u64 }
+    let we = probe
+    while we < line.len() && lsp_is_ident_byte(line.byte(we)) { we += 1u64 }
+    let word = lsp_sub_str(line, ws, we)
+
+    let qs = ws
+    while qs > 0u64 && (lsp_is_ident_byte(line.byte(qs - 1u64)) || line.byte(qs - 1u64) == '.') {
+        qs -= 1u64
+    }
+    let qe = we
+    while qe < line.len() && (lsp_is_ident_byte(line.byte(qe)) || line.byte(qe) == '.') {
+        qe += 1u64
+    }
+    let qual = lsp_sub_str(line, qs, qe)
+    (word, qual)
+}
+
+pub fn fallback_goto_definition(
+    idx: moss.WorkspaceIndex,
+    path: str,
+    text: str,
+    pos: moss.Pos,
+) -> Option<moss.Location> {
+    let (word, qual) = word_and_qualified_at(text, pos)
+    if word.is_empty() { return .None }
+
+    // 1. Check qualified `Type.method` lookup
+    let qual_container = ""
+    if qual.contains(".") {
+        let last_dot: Option<u64> = .None
+        for i in 0..qual.len() {
+            if qual.byte(i) == '.' { last_dot = .Some(i) }
+        }
+        if last_dot is .Some(d) {
+            let before = lsp_sub_str(qual, 0u64, d)
+            let after = lsp_sub_str(qual, d + 1u64, qual.len())
+            if after == word {
+                qual_container = before
+            }
+        }
+    }
+
+    // 2. Check current file locals/params first for unqualified names
+    if qual_container.is_empty() {
+        let locals = extract_local_bindings(text, pos.line, idx)
+        for i in 0..locals.len() {
+            let lb = locals[i]
+            if lb.name == word && (lb.line != pos.line || lb.col != pos.col) {
+                return .Some(moss.Location {
+                    path: path.clone()
+                    range: moss.Range.new(
+                        moss.Pos.new(lb.line, lb.col),
+                        moss.Pos.new(lb.line, lb.col + lb.name.len()),
+                    )
+                })
+            }
+        }
+    }
+
+    // 3. Search workspace symbols (same file first, exact container match preferred)
+    let best: Option<moss.IndexedSym> = .None
+    let best_rank: u64 = 99u64
+    let keys = idx.files.keys_view()
+    for fi in 0..keys.len() {
+        let .Some(syms) = idx.files.get_view(keys[fi]) else { continue }
+        for si in 0..syms.len() {
+            let s = syms[si]
+            if s.name != word { continue }
+            let rank = 10u64
+            if !qual_container.is_empty() {
+                if s.container == qual_container || short_type_name(s.container) == short_type_name(qual_container) {
+                    rank = if keys[fi] == path { 0u64 } else { 1u64 }
+                } else {
+                    rank = 8u64
+                }
+            } else if keys[fi] == path {
+                rank = if s.container.is_empty() { 0u64 } else { 2u64 }
+            } else if s.is_pub {
+                rank = if s.container.is_empty() { 3u64 } else { 5u64 }
+            } else {
+                rank = 6u64
+            }
+            if rank < best_rank {
+                best_rank = rank
+                best = .Some(s.clone())
+            }
+        }
+    }
+
+    if best is .Some(sym) {
+        return .Some(moss.Location {
+            path: sym.path
+            range: moss.Range.new(
+                moss.Pos.new(sym.line, sym.col),
+                moss.Pos.new(sym.end_line, sym.end_col),
+            )
+        })
+    }
+    .None
+}
+
+pub fn fallback_hover(
+    idx: moss.WorkspaceIndex,
+    path: str,
+    text: str,
+    pos: moss.Pos,
+) -> Option<str> {
+    let (word, qual) = word_and_qualified_at(text, pos)
+    if word.is_empty() { return .None }
+
+    // 1. Workspace symbol hover (prefer same file & exact container)
+    let qual_container = ""
+    if qual.contains(".") {
+        let last_dot: Option<u64> = .None
+        for i in 0..qual.len() {
+            if qual.byte(i) == '.' { last_dot = .Some(i) }
+        }
+        if last_dot is .Some(d) {
+            let after = lsp_sub_str(qual, d + 1u64, qual.len())
+            if after == word { qual_container = lsp_sub_str(qual, 0u64, d) }
+        }
+    }
+
+    let best: Option<moss.IndexedSym> = .None
+    let best_rank: u64 = 99u64
+    let keys = idx.files.keys_view()
+    for fi in 0..keys.len() {
+        let .Some(syms) = idx.files.get_view(keys[fi]) else { continue }
+        for si in 0..syms.len() {
+            let s = syms[si]
+            if s.name != word { continue }
+            let rank = if !qual_container.is_empty() && short_type_name(s.container) == short_type_name(qual_container) {
+                0u64
+            } else if keys[fi] == path && s.container.is_empty() {
+                1u64
+            } else if keys[fi] == path {
+                2u64
+            } else if s.is_pub {
+                3u64
+            } else {
+                4u64
+            }
+            if rank < best_rank {
+                best_rank = rank
+                best = .Some(s.clone())
+            }
+        }
+    }
+    if best is .Some(sym) {
+        let md = "```blood\n${sym.detail}\n```"
+        if !sym.doc.is_empty() {
+            md.push("\n\n")
+            md.push(sym.doc)
+        }
+        return .Some(md)
+    }
+
+    // 2. Curated Blood 0.0.25 stdlib catalog hover
+    let catalog = build_blood_catalog()
+    for i in 0..catalog.len() {
+        let e = catalog[i]
+        if !qual_container.is_empty() && (e.owner == qual_container || short_type_name(e.owner) == short_type_name(qual_container)) && e.name == word {
+            let md = "```blood\n${e.owner}.${e.name}${e.detail}\n```"
+            if !e.doc.is_empty() { md.push("\n\n"); md.push(e.doc) }
+            return .Some(md)
+        }
+    }
+    for i in 0..catalog.len() {
+        let e = catalog[i]
+        if e.name == word && !e.detail.is_empty() {
+            let prefix = if e.owner.is_empty() || e.owner == "kw" || e.owner == "type" || e.owner == "effect" || e.owner == "error" || e.owner == "@" {
+                e.name.clone()
+            } else {
+                "${e.owner}.${e.name}"
+            }
+            let md = "```blood\n$prefix ${e.detail}\n```"
+            if !e.doc.is_empty() { md.push("\n\n"); md.push(e.doc) }
+            return .Some(md)
+        }
+    }
+
+    // 3. Local binding hover
+    let locals = extract_local_bindings(text, pos.line, idx)
+    for i in 0..locals.len() {
+        if locals[i].name == word {
+            return .Some("```blood\n${locals[i].name}: ${locals[i].ty}\n```")
+        }
+    }
+    .None
+}
+
+/// Computes brace & consecutive-comment folding ranges `(start_line, end_line)`.
+pub fn compute_folding_ranges(text: str) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let lines = text.lines()
+    let brace_stack: Vec<u64> = []
+    let comment_start: Option<u64> = .None
+
+    for li in 0..lines.len() {
+        let tr = lines[li].trim()
+        if tr.starts_with("//") {
+            if comment_start.is_none() { comment_start = .Some(li) }
+            continue
+        } else if comment_start is .Some(cs) {
+            if li > cs + 1u64 {
+                out.push((cs, li - 1u64))
+            }
+            comment_start = .None
+        }
+
+        let (code, _) = split_code_and_comment(lines[li])
+        let in_str = false
+        let in_char = false
+        let esc = false
+        for bi in 0..code.len() {
+            let c = code.byte(bi)
+            if esc { esc = false; continue }
+            if in_str {
+                if c == '\\' { esc = true }
+                else if c == '"' { in_str = false }
+                continue
+            }
+            if in_char {
+                if c == '\\' { esc = true }
+                else if c == '\'' { in_char = false }
+                continue
+            }
+            if c == '"' { in_str = true; continue }
+            if c == '\'' { in_char = true; continue }
+            if c == '{' {
+                brace_stack.push(li)
+            } else if c == '}' && !brace_stack.is_empty() {
+                if (try { brace_stack.pop()? }) is .Ok(open_line) {
+                    if li > open_line {
+                        out.push((open_line, li))
+                    }
+                }
+            }
+        }
+    }
+    if comment_start is .Some(cs) {
+        if lines.len() > cs + 1u64 {
+            out.push((cs, lines.len() - 1u64))
+        }
+    }
+    out
+}

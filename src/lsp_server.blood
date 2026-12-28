@@ -1,0 +1,726 @@
+/// Standalone stdio Blood LSP server (`moss --lsp`) providing full Blood 0.0.25
+/// autocomplete, definition (`gd`), hover (`K`), document/workspace symbols,
+/// folding ranges, and basic syntax diagnostics.
+namespace moss
+
+pub struct LspServerState {
+    idx: moss.WorkspaceIndex = moss.WorkspaceIndex.new()
+    open_docs: Map<str, str> = Map.new()
+    doc_versions: Map<str, u64> = Map.new()
+    initialized: bool = false
+    shutdown_requested: bool = false
+    exit_code: Option<u8> = .None
+    root_path: str = ""
+}
+
+pub fn LspServerState.new() -> moss.LspServerState {
+    moss.LspServerState {
+        idx: moss.WorkspaceIndex.new()
+        open_docs: Map.new()
+        doc_versions: Map.new()
+        initialized: false
+        shutdown_requested: false
+        exit_code: .None
+        root_path: ""
+    }
+}
+
+/// Scans basic Blood 0.0.25 syntax/pitfall diagnostics for an open document.
+pub fn compute_basic_diagnostics(text: str) -> Vec<moss.Diagnostic> {
+    let diags: Vec<moss.Diagnostic> = []
+    let lines = text.lines()
+    let brace_stack: Vec<moss.Pos> = []
+    let paren_stack: Vec<moss.Pos> = []
+    let bracket_stack: Vec<moss.Pos> = []
+
+    for li in 0..lines.len() {
+        let line = lines[li]
+        let in_str = false
+        let in_char = false
+        let esc = false
+        let i: u64 = 0u64
+        let n = line.len()
+        loop {
+            if i >= n { break }
+            let c = line.byte(i)
+            if esc { esc = false; i += 1u64; continue }
+            if in_str {
+                if c == '\\' { esc = true }
+                else if c == '"' { in_str = false }
+                i += 1u64
+                continue
+            }
+            if in_char {
+                if c == '\\' { esc = true }
+                else if c == '\'' { in_char = false }
+                i += 1u64
+                continue
+            }
+            if c == '"' { in_str = true; i += 1u64; continue }
+            if c == '\'' { in_char = true; i += 1u64; continue }
+            if c == '/' && i + 1u64 < n && line.byte(i + 1u64) == '/' {
+                break
+            }
+            if c == '/' && i + 1u64 < n && line.byte(i + 1u64) == '*' {
+                diags.push(moss.Diagnostic {
+                    range: moss.Range.new(moss.Pos.new(li, i), moss.Pos.new(li, i + 2u64))
+                    severity: moss.DiagSeverity.Error
+                    code: "no-block-comment"
+                    message: "Blood only allows `//` and `///` comments (`/* */` is rejected)."
+                    source: "moss-lsp"
+                })
+                i += 2u64
+                continue
+            }
+            // Legacy keywords: `region {` / `recur(`
+            if is_ident_start_srv(c) && (i == 0u64 || !is_ident_byte_srv(line.byte(i - 1u64))) {
+                let end = i
+                while end < n && is_ident_byte_srv(line.byte(end)) { end += 1u64 }
+                let w = line[i..end].clone()
+                if w == "region" {
+                    diags.push(moss.Diagnostic {
+                        range: moss.Range.new(moss.Pos.new(li, i), moss.Pos.new(li, end))
+                        severity: moss.DiagSeverity.Warning
+                        code: "legacy-region"
+                        message: "Use `provide { std.mem.Arena } { ... }` instead of legacy `region`."
+                        source: "moss-lsp"
+                    })
+                } else if w == "recur" {
+                    diags.push(moss.Diagnostic {
+                        range: moss.Range.new(moss.Pos.new(li, i), moss.Pos.new(li, end))
+                        severity: moss.DiagSeverity.Warning
+                        code: "legacy-recur"
+                        message: "Use `loop (...) { ... continue(...) }` instead of legacy `recur(...)`."
+                        source: "moss-lsp"
+                    })
+                }
+                i = end
+                continue
+            }
+            if c == '{' { brace_stack.push(moss.Pos.new(li, i)) }
+            else if c == '}' {
+                if brace_stack.is_empty() {
+                    diags.push(moss.Diagnostic {
+                        range: moss.Range.new(moss.Pos.new(li, i), moss.Pos.new(li, i + 1u64))
+                        severity: moss.DiagSeverity.Error
+                        code: "unmatched-brace"
+                        message: "Unmatched closing `}`."
+                        source: "moss-lsp"
+                    })
+                } else {
+                    let _ = try { brace_stack.pop()? }
+                }
+            } else if c == '(' { paren_stack.push(moss.Pos.new(li, i)) }
+            else if c == ')' {
+                if paren_stack.is_empty() {
+                    diags.push(moss.Diagnostic {
+                        range: moss.Range.new(moss.Pos.new(li, i), moss.Pos.new(li, i + 1u64))
+                        severity: moss.DiagSeverity.Error
+                        code: "unmatched-paren"
+                        message: "Unmatched closing `)`."
+                        source: "moss-lsp"
+                    })
+                } else {
+                    let _ = try { paren_stack.pop()? }
+                }
+            } else if c == '[' { bracket_stack.push(moss.Pos.new(li, i)) }
+            else if c == ']' {
+                if bracket_stack.is_empty() {
+                    diags.push(moss.Diagnostic {
+                        range: moss.Range.new(moss.Pos.new(li, i), moss.Pos.new(li, i + 1u64))
+                        severity: moss.DiagSeverity.Error
+                        code: "unmatched-bracket"
+                        message: "Unmatched closing `]`."
+                        source: "moss-lsp"
+                    })
+                } else {
+                    let _ = try { bracket_stack.pop()? }
+                }
+            }
+            i += 1u64
+        }
+    }
+
+    if !brace_stack.is_empty() {
+        if brace_stack.get_cloned(brace_stack.len() - 1u64) is .Some(p) {
+            diags.push(moss.Diagnostic {
+                range: moss.Range.new(p, moss.Pos.new(p.line, p.col + 1u64))
+                severity: moss.DiagSeverity.Error
+                code: "unclosed-brace"
+                message: "Unclosed `{`."
+                source: "moss-lsp"
+            })
+        }
+    }
+    if !paren_stack.is_empty() {
+        if paren_stack.get_cloned(paren_stack.len() - 1u64) is .Some(p) {
+            diags.push(moss.Diagnostic {
+                range: moss.Range.new(p, moss.Pos.new(p.line, p.col + 1u64))
+                severity: moss.DiagSeverity.Error
+                code: "unclosed-paren"
+                message: "Unclosed `(`."
+                source: "moss-lsp"
+            })
+        }
+    }
+    if !bracket_stack.is_empty() {
+        if bracket_stack.get_cloned(bracket_stack.len() - 1u64) is .Some(p) {
+            diags.push(moss.Diagnostic {
+                range: moss.Range.new(p, moss.Pos.new(p.line, p.col + 1u64))
+                severity: moss.DiagSeverity.Error
+                code: "unclosed-bracket"
+                message: "Unclosed `[`."
+                source: "moss-lsp"
+            })
+        }
+    }
+    diags
+}
+
+fn is_ident_start_srv(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_'
+}
+
+fn is_ident_byte_srv(b: u8) -> bool {
+    is_ident_start_srv(b) || (b >= '0' && b <= '9')
+}
+
+// ============================================================================
+// JSON-RPC Response Builders
+// ============================================================================
+
+fn write_id_field(mut w: std.json.Writer, id: Option<u64>) {
+    if id is .Some(rid) {
+        w.field_u64("id", rid)
+    } else {
+        w.field_null("id")
+    }
+}
+
+fn build_error_response(id: Option<u64>, code: i64, msg: str) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("jsonrpc", "2.0")
+    write_id_field(mut w, id)
+    w.key("error")
+    w.begin_object()
+    w.field_i64("code", code)
+    w.field_str("message", msg)
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+fn build_null_response(id: u64) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("jsonrpc", "2.0")
+    w.field_u64("id", id)
+    w.field_null("result")
+    w.end_object()
+    w.finish()
+}
+
+fn write_utf16_range(mut w: std.json.Writer, r: moss.Range, lines: [str]) {
+    let s_col = if r.start.line < lines.len() { utf8_col_to_utf16(lines[r.start.line], r.start.col) } else { r.start.col }
+    let e_col = if r.end.line < lines.len() { utf8_col_to_utf16(lines[r.end.line], r.end.col) } else { r.end.col }
+    w.begin_object()
+    w.key("start")
+    w.begin_object()
+    w.field_u64("line", r.start.line)
+    w.field_u64("character", s_col)
+    w.end_object()
+    w.key("end")
+    w.begin_object()
+    w.field_u64("line", r.end.line)
+    w.field_u64("character", e_col)
+    w.end_object()
+    w.end_object()
+}
+
+fn build_publish_diags_notif(path: str, text: str, diags: [moss.Diagnostic]) -> str {
+    let lines = text.lines()
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("jsonrpc", "2.0")
+    w.field_str("method", "textDocument/publishDiagnostics")
+    w.key("params")
+    w.begin_object()
+    w.field_str("uri", path_to_uri(path))
+    w.key("diagnostics")
+    w.begin_array()
+    for i in 0..diags.len() {
+        let d = diags[i]
+        w.begin_object()
+        w.key("range")
+        write_utf16_range(mut w, d.range, lines.view_of())
+        let sev = match d.severity {
+            .Error => 1u64
+            .Warning => 2u64
+            .Info => 3u64
+            .Hint => 4u64
+        }
+        w.field_u64("severity", sev)
+        if !d.code.is_empty() { w.field_str("code", d.code) }
+        if !d.source.is_empty() { w.field_str("source", d.source) }
+        w.field_str("message", d.message)
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+fn build_initialize_response(id: u64) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("jsonrpc", "2.0")
+    w.field_u64("id", id)
+    w.key("result")
+    w.begin_object()
+    w.key("capabilities")
+    w.begin_object()
+    w.field_str("positionEncoding", "utf-16")
+    w.key("textDocumentSync")
+    w.begin_object()
+    w.field_bool("openClose", true)
+    w.field_u64("change", 1u64)
+    w.key("save")
+    w.begin_object()
+    w.field_bool("includeText", true)
+    w.end_object()
+    w.end_object()
+    w.key("completionProvider")
+    w.begin_object()
+    w.field_bool("resolveProvider", false)
+    w.key("triggerCharacters")
+    w.begin_array()
+    w.str(".")
+    w.str("@")
+    w.str(":")
+    w.end_array()
+    w.end_object()
+    w.field_bool("hoverProvider", true)
+    w.field_bool("definitionProvider", true)
+    w.field_bool("documentSymbolProvider", true)
+    w.field_bool("workspaceSymbolProvider", true)
+    w.field_bool("foldingRangeProvider", true)
+    w.end_object()
+    w.key("serverInfo")
+    w.begin_object()
+    w.field_str("name", "moss-lsp")
+    w.field_str("version", "0.1.0")
+    w.end_object()
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+fn build_completion_response(id: u64, items: [moss.CompletionItem]) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("jsonrpc", "2.0")
+    w.field_u64("id", id)
+    w.key("result")
+    w.begin_object()
+    w.field_bool("isIncomplete", false)
+    w.key("items")
+    w.begin_array()
+    for i in 0..items.len() {
+        let it = items[i]
+        w.begin_object()
+        w.field_str("label", it.label)
+        w.field_u64("kind", completion_kind_to_lsp(it.kind))
+        if !it.detail.is_empty() { w.field_str("detail", it.detail) }
+        if !it.insert_text.is_empty() { w.field_str("insertText", it.insert_text) }
+        if !it.sort_text.is_empty() { w.field_str("sortText", it.sort_text) }
+        if !it.doc.is_empty() {
+            w.key("documentation")
+            w.begin_object()
+            w.field_str("kind", "markdown")
+            w.field_str("value", it.doc)
+            w.end_object()
+        }
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+fn build_hover_response(id: u64, md: str) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("jsonrpc", "2.0")
+    w.field_u64("id", id)
+    w.key("result")
+    w.begin_object()
+    w.key("contents")
+    w.begin_object()
+    w.field_str("kind", "markdown")
+    w.field_str("value", md)
+    w.end_object()
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+fn build_location_response(id: u64, loc: moss.Location, target_text: str) -> str {
+    let lines = target_text.lines()
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("jsonrpc", "2.0")
+    w.field_u64("id", id)
+    w.key("result")
+    w.begin_object()
+    w.field_str("uri", path_to_uri(loc.path))
+    w.key("range")
+    write_utf16_range(mut w, loc.range, lines.view_of())
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+fn build_doc_symbols_response(id: u64, syms: [moss.IndexedSym], text: str) -> str {
+    let lines = text.lines()
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("jsonrpc", "2.0")
+    w.field_u64("id", id)
+    w.key("result")
+    w.begin_array()
+    for i in 0..syms.len() {
+        let s = syms[i]
+        let r = moss.Range.new(moss.Pos.new(s.line, s.col), moss.Pos.new(s.end_line, s.end_col))
+        w.begin_object()
+        let full = if s.container.is_empty() { s.name.clone() } else { "${s.container}.${s.name}" }
+        w.field_str("name", full)
+        if !s.detail.is_empty() { w.field_str("detail", s.detail) }
+        w.field_u64("kind", s.sym_kind_lsp)
+        w.key("range")
+        write_utf16_range(mut w, r, lines.view_of())
+        w.key("selectionRange")
+        write_utf16_range(mut w, r, lines.view_of())
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+    w.finish()
+}
+
+fn build_workspace_symbols_response(id: u64, syms: [moss.IndexedSym], idx: moss.WorkspaceIndex) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("jsonrpc", "2.0")
+    w.field_u64("id", id)
+    w.key("result")
+    w.begin_array()
+    for i in 0..syms.len() {
+        let s = syms[i]
+        let r = moss.Range.new(moss.Pos.new(s.line, s.col), moss.Pos.new(s.end_line, s.end_col))
+        let lines: Vec<str> = []
+        if idx.file_texts.get_view(s.path) is .Some(t) {
+            lines = t.lines()
+        }
+        w.begin_object()
+        w.field_str("name", s.name)
+        if !s.container.is_empty() { w.field_str("containerName", s.container) }
+        w.field_u64("kind", s.sym_kind_lsp)
+        w.key("location")
+        w.begin_object()
+        w.field_str("uri", path_to_uri(s.path))
+        w.key("range")
+        write_utf16_range(mut w, r, lines.view_of())
+        w.end_object()
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+    w.finish()
+}
+
+fn build_folding_ranges_response(id: u64, ranges: [(u64, u64)]) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("jsonrpc", "2.0")
+    w.field_u64("id", id)
+    w.key("result")
+    w.begin_array()
+    for i in 0..ranges.len() {
+        w.begin_object()
+        w.field_u64("startLine", ranges[i].0)
+        w.field_u64("endLine", ranges[i].1)
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+    w.finish()
+}
+
+// ============================================================================
+// Pure Message Dispatcher (used by stdio loop & tests)
+// ============================================================================
+
+fn doc_text_for(st: moss.LspServerState, path: str) -> str {
+    if st.open_docs.get_view(path) is .Some(t) {
+        return t.to_owned()
+    }
+    if st.idx.file_texts.get_view(path) is .Some(t) {
+        return t.to_owned()
+    }
+    ""
+}
+
+fn extract_td_path(params: view std.json.Value) -> str {
+    let .Some(td) = params.get_view("textDocument") else { return "" }
+    let .Some(uri_v) = td.get_view("uri") else { return "" }
+    let .Some(uri) = uri_v.as_str() else { return "" }
+    uri_to_path(uri)
+}
+
+fn extract_pos_utf8(params: view std.json.Value, text: str) -> moss.Pos {
+    let .Some(pv) = params.get_view("position") else { return moss.Pos.zero() }
+    let line = if pv.get_view("line") is .Some(lv) { lv.as_u64() ?? 0u64 } else { 0u64 }
+    let ch = if pv.get_view("character") is .Some(cv) { cv.as_u64() ?? 0u64 } else { 0u64 }
+    let lines = text.lines()
+    let col = if line < lines.len() { utf16_col_to_utf8(lines[line], ch) } else { ch }
+    moss.Pos.new(line, col)
+}
+
+/// Processes one JSON-RPC message and returns 0+ outgoing JSON-RPC messages.
+pub fn handle_lsp_message(mut st: moss.LspServerState, json_text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let root = try { std.json.Value.parse(json_text)? } catch {
+        _ => {
+            out.push(build_error_response(.None, -32700i64, "Parse error"))
+            return out
+        }
+    }
+
+    let id: Option<u64> = if root.get_view("id") is .Some(idv) { idv.as_u64() } else { .None }
+    let method = if root.get_view("method") is .Some(mv) { mv.as_str() ?? "" } else { "" }
+    if method.is_empty() { return out }
+
+    if method == "initialize" {
+        if root.get_view("params") is .Some(params) {
+            if params.get_view("rootUri") is .Some(ru) {
+                if ru.as_str() is .Some(s) { st.root_path = uri_to_path(s) }
+            } else if params.get_view("rootPath") is .Some(rp) {
+                if rp.as_str() is .Some(s) { st.root_path = s }
+            }
+        }
+        st.initialized = true
+        if id is .Some(rid) {
+            out.push(build_initialize_response(rid))
+        }
+        return out
+    }
+
+    if method == "initialized" {
+        return out
+    }
+
+    if method == "shutdown" {
+        st.shutdown_requested = true
+        if id is .Some(rid) {
+            out.push(build_null_response(rid))
+        }
+        return out
+    }
+
+    if method == "exit" {
+        st.exit_code = if st.shutdown_requested { .Some(0u8) } else { .Some(1u8) }
+        return out
+    }
+
+    if method == "textDocument/didOpen" {
+        let .Some(params) = root.get_view("params") else { return out }
+        let .Some(td) = params.get_view("textDocument") else { return out }
+        let uri = if td.get_view("uri") is .Some(uv) { uv.as_str() ?? "" } else { "" }
+        let path = uri_to_path(uri)
+        let text = if td.get_view("text") is .Some(tv) { tv.as_str() ?? "" } else { "" }
+        let ver = if td.get_view("version") is .Some(vv) { vv.as_u64() ?? 0u64 } else { 0u64 }
+        if !path.is_empty() {
+            st.open_docs.insert(path.clone(), text.clone())
+            st.doc_versions.insert(path.clone(), ver)
+            st.idx.index_file(path, text)
+            let diags = compute_basic_diagnostics(text)
+            out.push(build_publish_diags_notif(path, text, diags.view_of()))
+        }
+        return out
+    }
+
+    if method == "textDocument/didChange" {
+        let .Some(params) = root.get_view("params") else { return out }
+        let path = extract_td_path(params)
+        if path.is_empty() { return out }
+        let ver = 0u64
+        if params.get_view("textDocument") is .Some(td) {
+            if td.get_view("version") is .Some(vv) { ver = vv.as_u64() ?? 0u64 }
+        }
+        if params.get_view("contentChanges") is .Some(changes) {
+            if changes.at_view(0u64) is .Some(ch0) {
+                if ch0.get_view("text") is .Some(tv) {
+                    if tv.as_str() is .Some(text) {
+                        st.open_docs.insert(path.clone(), text.clone())
+                        st.doc_versions.insert(path.clone(), ver)
+                        st.idx.index_file(path, text)
+                        let diags = compute_basic_diagnostics(text)
+                        out.push(build_publish_diags_notif(path, text, diags.view_of()))
+                    }
+                }
+            }
+        }
+        return out
+    }
+
+    if method == "textDocument/didSave" {
+        let .Some(params) = root.get_view("params") else { return out }
+        let path = extract_td_path(params)
+        if path.is_empty() { return out }
+        let text = if params.get_view("text") is .Some(tv) {
+            tv.as_str() ?? doc_text_for(st, path)
+        } else {
+            doc_text_for(st, path)
+        }
+        st.open_docs.insert(path.clone(), text.clone())
+        st.idx.index_file(path, text)
+        let diags = compute_basic_diagnostics(text)
+        out.push(build_publish_diags_notif(path, text, diags.view_of()))
+        return out
+    }
+
+    if method == "textDocument/didClose" {
+        let .Some(params) = root.get_view("params") else { return out }
+        let path = extract_td_path(params)
+        if !path.is_empty() {
+            let _ = st.open_docs.remove(path)
+            let _ = st.doc_versions.remove(path)
+            let empty_diags: Vec<moss.Diagnostic> = []
+            out.push(build_publish_diags_notif(path, "", empty_diags.view_of()))
+        }
+        return out
+    }
+
+    if method == "textDocument/completion" {
+        let .Some(rid) = id else { return out }
+        let .Some(params) = root.get_view("params") else { out.push(build_null_response(rid)); return out }
+        let path = extract_td_path(params)
+        let text = doc_text_for(st, path)
+        let pos = extract_pos_utf8(params, text)
+        let items = complete(st.idx, path, text, pos, 50u64)
+        out.push(build_completion_response(rid, items.view_of()))
+        return out
+    }
+
+    if method == "textDocument/definition" {
+        let .Some(rid) = id else { return out }
+        let .Some(params) = root.get_view("params") else { out.push(build_null_response(rid)); return out }
+        let path = extract_td_path(params)
+        let text = doc_text_for(st, path)
+        let pos = extract_pos_utf8(params, text)
+        if fallback_goto_definition(st.idx, path, text, pos) is .Some(loc) {
+            let target_text = doc_text_for(st, loc.path)
+            out.push(build_location_response(rid, loc, target_text))
+        } else {
+            out.push(build_null_response(rid))
+        }
+        return out
+    }
+
+    if method == "textDocument/hover" {
+        let .Some(rid) = id else { return out }
+        let .Some(params) = root.get_view("params") else { out.push(build_null_response(rid)); return out }
+        let path = extract_td_path(params)
+        let text = doc_text_for(st, path)
+        let pos = extract_pos_utf8(params, text)
+        if fallback_hover(st.idx, path, text, pos) is .Some(md) {
+            out.push(build_hover_response(rid, md))
+        } else {
+            out.push(build_null_response(rid))
+        }
+        return out
+    }
+
+    if method == "textDocument/documentSymbol" {
+        let .Some(rid) = id else { return out }
+        let .Some(params) = root.get_view("params") else { out.push(build_null_response(rid)); return out }
+        let path = extract_td_path(params)
+        let text = doc_text_for(st, path)
+        let syms = st.idx.file_symbols(path)
+        out.push(build_doc_symbols_response(rid, syms.view_of(), text))
+        return out
+    }
+
+    if method == "workspace/symbol" {
+        let .Some(rid) = id else { return out }
+        let query = ""
+        if root.get_view("params") is .Some(params) {
+            if params.get_view("query") is .Some(qv) { query = qv.as_str() ?? "" }
+        }
+        let syms = st.idx.find_symbols(query, 100u64)
+        out.push(build_workspace_symbols_response(rid, syms.view_of(), st.idx))
+        return out
+    }
+
+    if method == "textDocument/foldingRange" {
+        let .Some(rid) = id else { return out }
+        let .Some(params) = root.get_view("params") else { out.push(build_null_response(rid)); return out }
+        let path = extract_td_path(params)
+        let text = doc_text_for(st, path)
+        let ranges = compute_folding_ranges(text)
+        out.push(build_folding_ranges_response(rid, ranges.view_of()))
+        return out
+    }
+
+    if id is .Some(rid) {
+        out.push(build_error_response(.Some(rid), -32601i64, "Method not found: $method"))
+    }
+    out
+}
+
+// ============================================================================
+// Stdio Main Loop (`moss --lsp`)
+// ============================================================================
+
+/// Runs the standalone stdio Blood LSP server (`moss --lsp`).
+pub fn run_lsp_server() -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let st = moss.LspServerState.new()
+    let decoder = moss.LspDecoder.new()
+    let chunk = std.bytes.Bytes.with_capacity(4096u64)
+    let indexed_root = false
+
+    loop {
+        let n = try { std.sys.Stdio.read_in(mut chunk)? } catch { _ => { return 1u8 } }
+        if n == 0u64 {
+            return st.exit_code ?? 0u8
+        }
+        decoder.push_bytes(chunk.view_of())
+        chunk.clear()
+
+        loop {
+            let maybe_msg = try { decoder.try_next()? } catch {
+                _ => {
+                    let err_frame = encode_lsp_frame(build_error_response(.None, -32700i64, "Malformed Content-Length frame"))
+                    let _ = try { std.sys.Stdio.write_out(err_frame.view_of())? }
+                    return 1u8
+                }
+            }
+            let .Some(msg) = maybe_msg else { break }
+            let responses = handle_lsp_message(mut st, msg)
+            if !indexed_root && st.initialized && !st.root_path.is_empty() {
+                indexed_root = true
+                st.idx.index_dir(st.root_path)
+            }
+            for i in 0..responses.len() {
+                let frame = encode_lsp_frame(responses[i])
+                let _ = try { std.sys.Stdio.write_out(frame.view_of())? }
+            }
+            if st.exit_code is .Some(code) {
+                return code
+            }
+        }
+    }
+}
