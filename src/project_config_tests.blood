@@ -1,0 +1,530 @@
+/// Unit tests for `config.blood`, `project.blood`, `cli.blood`, and `ipc.blood`.
+namespace moss;
+
+test "config defaults and clamping" {
+    let cfg = moss.default_config()
+    assert cfg.font_family == "JetBrains Mono"
+    assert cfg.font_size == 15.0
+    assert cfg.line_height == 1.4
+    assert cfg.theme == "night-canopy"
+    assert cfg.tab_width == 2u64
+    assert cfg.blood_tab_width == 4u64
+    assert cfg.expand_tab
+    assert cfg.relative_numbers
+    assert cfg.line_numbers
+    assert !cfg.wrap
+    assert cfg.scrolloff == 4u64
+    assert cfg.cursor_line
+    assert cfg.lsp_enabled
+    assert moss.DEFAULT_LSP_REQUIRE_MANIFEST
+    assert cfg.terminal_shell == "/bin/zsh"
+    assert cfg.terminal_scrollback == 10000u64
+    assert cfg.leader == " "
+
+    let bad = moss.Config {
+        font_family: "   "
+        font_size: 2.0
+        terminal_font_size: 999.0
+        line_height: 0.2
+        theme: ""
+        tab_width: 0u64
+        blood_tab_width: 99u64
+        scrolloff: 500u64
+        terminal_shell: ""
+        terminal_scrollback: 10u64
+        leader: ""
+    }
+    let clamped = moss.clamp_config(bad)
+    assert clamped.font_family == "JetBrains Mono"
+    assert clamped.font_size == 6.0
+    assert clamped.terminal_font_size == 72.0
+    assert clamped.line_height == 0.8
+    assert clamped.theme == "night-canopy"
+    assert clamped.tab_width == 1u64
+    assert clamped.blood_tab_width == 16u64
+    assert clamped.scrolloff == 50u64
+    assert clamped.terminal_shell == "/bin/zsh"
+    assert clamped.terminal_scrollback == 100u64
+    assert clamped.leader == " "
+}
+
+test "config partial json merge and malformed fallback" {
+    let base = moss.default_config()
+    let partial = r#"{"theme": "blood-dark", "font_size": 18.5, "tab_width": 4, "wrap": true, "unknown_key": 123, "scrolloff": 999}"#
+    let merged = moss.merge_config_json(base, partial)
+    assert merged.theme == "blood-dark"
+    assert merged.font_size == 18.5
+    assert merged.tab_width == 4u64
+    assert merged.wrap
+    assert merged.scrolloff == 50u64
+    // Unspecified fields keep base values
+    assert merged.font_family == "JetBrains Mono"
+    assert merged.blood_tab_width == 4u64
+    assert merged.relative_numbers
+    assert merged.terminal_shell == "/bin/zsh"
+
+    // Wrong-typed fields and malformed JSON do not crash
+    let bad_types = r#"{"font_size": "huge", "wrap": 42, "theme": "one-light"}"#
+    let merged2 = moss.merge_config_json(base, bad_types)
+    assert merged2.theme == "one-light"
+    assert merged2.font_size == 15.0
+    assert !merged2.wrap
+
+    let broken = moss.merge_config_json(base, "{not valid json")
+    assert broken.theme == "night-canopy"
+    assert broken.font_size == 15.0
+
+    let arr = moss.merge_config_json(base, "[1, 2, 3]")
+    assert arr.theme == "night-canopy"
+}
+
+test "config save load round-trip and project merge" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("moss-cfg-")?
+        defer td.close_quiet()
+        let gpath = std.path.join(td.path(), "global/config.json")
+        let ppath = std.path.join(td.path(), "proj/.moss/config.json")
+
+        let custom = moss.default_config()
+        custom.theme = "catppuccin-mocha"
+        custom.font_family = "Dank Mono"
+        custom.font_size = 16.0
+        custom.keymap_overrides = [moss.KeymapOverride { mode: "normal", lhs: "<leader>x", rhs: ":w" }]
+        moss.save_config(custom, gpath)?
+
+        let saved_text = moss.read_file_text(gpath)?
+        assert saved_text.contains("\n  \"theme\": \"catppuccin-mocha\"")
+        let mtime = moss.config_mtime(gpath)
+        assert mtime > 0u64
+        assert moss.config_mtime(std.path.join(td.path(), "missing.json")) == 0u64
+
+        // Write partial project override
+        moss.create_dir(std.path.join(td.path(), "proj/.moss"))?
+        moss.write_file_text(ppath, r#"{"tab_width": 8, "relative_numbers": false}"#)?
+
+        let loaded = moss.load_config_from_paths(gpath, ppath)
+        assert loaded.theme == "catppuccin-mocha"
+        assert loaded.font_family == "Dank Mono"
+        assert loaded.font_size == 16.0
+        assert loaded.tab_width == 8u64
+        assert !loaded.relative_numbers
+        assert loaded.keymap_overrides.len() == 1u64
+        assert loaded.keymap_overrides[0u64].lhs == "<leader>x"
+    }
+}
+
+test "config cli overrides" {
+    let base = moss.default_config()
+    let args = moss.parse_args(["--theme", "one-dark", "--font=Dank Mono", "--font-size", "20.5", "--no-lsp"])
+    let cfg = moss.apply_cli_overrides(base, args)
+    assert cfg.theme == "one-dark"
+    assert cfg.font_family == "Dank Mono"
+    assert cfg.font_size == 20.5
+    assert !cfg.lsp_enabled
+
+    let args_clamp = moss.parse_args(["--font-size=200", "--no-lsp"])
+    let cfg2 = moss.apply_cli_overrides(base, args_clamp)
+    assert cfg2.font_size == 72.0
+    assert !cfg2.lsp_enabled
+
+    let args_lsp = moss.parse_args(["--lsp"])
+    let cfg3 = moss.apply_cli_overrides(base, args_lsp)
+    assert args_lsp.mode == .Lsp
+    assert cfg3.lsp_enabled
+}
+
+test "parse_path_location cases" {
+    let (p1, l1, c1) = moss.parse_path_location("foo.blood")
+    assert p1 == "foo.blood" && l1 == 0u64 && c1 == 0u64
+
+    let (p2, l2, c2) = moss.parse_path_location("foo.blood:42")
+    assert p2 == "foo.blood" && l2 == 42u64 && c2 == 0u64
+
+    let (p3, l3, c3) = moss.parse_path_location("src/foo.blood:42:7")
+    assert p3 == "src/foo.blood" && l3 == 42u64 && c3 == 7u64
+
+    let (p4, l4, c4) = moss.parse_path_location("foo:bar.blood")
+    assert p4 == "foo:bar.blood" && l4 == 0u64 && c4 == 0u64
+
+    let (p5, l5, c5) = moss.parse_path_location("a:b/foo.blood:12")
+    assert p5 == "a:b/foo.blood" && l5 == 12u64 && c5 == 0u64
+
+    let (p6, l6, c6) = moss.parse_path_location("foo.blood:")
+    assert p6 == "foo.blood:" && l6 == 0u64 && c6 == 0u64
+
+    let (p7, l7, c7) = moss.parse_path_location("C:\\work\\foo.blood:15:3")
+    assert p7 == "C:\\work\\foo.blood" && l7 == 15u64 && c7 == 3u64
+
+    let (p8, l8, c8) = moss.parse_path_location("C:\\work\\foo.blood")
+    assert p8 == "C:\\work\\foo.blood" && l8 == 0u64 && c8 == 0u64
+
+    let (p9, l9, c9) = moss.parse_path_location("")
+    assert p9 == "" && l9 == 0u64 && c9 == 0u64
+}
+
+test "detect_project_root priority" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("moss-root-")?
+        defer td.close_quiet()
+        let ws = std.path.join(td.path(), "ws")
+        let pkg = std.path.join(ws, "sub/pkg")
+        let deep = std.path.join(pkg, "src/inner")
+        moss.create_dir(deep)?
+        moss.write_file_text(std.path.join(ws, "workspace.blood"), "Workspace {}")?
+        moss.write_file_text(std.path.join(pkg, "package.blood"), "Package {}")?
+        moss.create_dir(std.path.join(pkg, ".git"))?
+        let file = std.path.join(deep, "mod.blood")
+        moss.write_file_text(file, "namespace m;")?
+
+        // workspace.blood beats package.blood and .git
+        assert moss.detect_project_root(file) == std.path.normalize(ws)
+        assert moss.is_dir(deep)
+        assert !moss.is_dir(file)
+        assert !moss.is_dir(std.path.join(td.path(), "does-not-exist"))
+
+        // Relative paths resolved against explicit cwd find workspace/package root
+        assert moss.resolve_path_abs(".", pkg) == std.path.normalize(pkg)
+        assert moss.resolve_path_abs("src/inner/mod.blood", pkg) == std.path.normalize(file)
+        assert moss.resolve_path_abs("../..", deep) == std.path.normalize(pkg)
+        assert moss.resolve_path_abs(file, "/other") == std.path.normalize(file)
+        assert moss.detect_project_root_in("src/inner/mod.blood", pkg) == std.path.normalize(ws)
+        assert moss.detect_project_root_in(".", pkg) == std.path.normalize(ws)
+
+        // Without workspace.blood, package.blood beats .git
+        let p_only = std.path.join(td.path(), "ponly")
+        let p_sub = std.path.join(p_only, "src")
+        moss.create_dir(std.path.join(p_only, ".git"))?
+        moss.create_dir(p_sub)?
+        moss.write_file_text(std.path.join(p_only, "package.blood"), "Package {}")?
+        assert moss.detect_project_root(p_sub) == std.path.normalize(p_only)
+
+        // Fallback to parent dir of file when no markers exist
+        let plain = std.path.join(td.path(), "plain")
+        moss.create_dir(plain)?
+        let plain_file = std.path.join(plain, "note.txt")
+        moss.write_file_text(plain_file, "hi")?
+        assert moss.detect_project_root(plain_file) == std.path.normalize(plain)
+    }
+}
+
+test "project tree scan toggle ignore refresh and file ops" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("moss-tree-")?
+        defer td.close_quiet()
+        let root = td.path()
+        moss.create_dir(std.path.join(root, "src"))?
+        moss.create_dir(std.path.join(root, ".git"))?
+        moss.create_dir(std.path.join(root, "node_modules"))?
+        moss.create_dir(std.path.join(root, "target"))?
+        moss.write_file_text(std.path.join(root, "src/main.blood"), "fn main() {}")?
+        moss.write_file_text(std.path.join(root, "src/lib.blood"), "fn helper() {}")?
+        moss.write_file_text(std.path.join(root, "README.md"), "hello")?
+        moss.write_file_text(std.path.join(root, ".git/HEAD"), "ref: refs/heads/main")?
+        moss.write_file_text(std.path.join(root, "node_modules/x.js"), "x")?
+        moss.write_file_text(std.path.join(root, "target/out"), "bin")?
+
+        let tree = moss.scan_tree(root, 100u64)
+        // Ignored dirs must not appear in entries or all_files
+        for e in tree.entries {
+            assert e.name != ".git"
+            assert e.name != "node_modules"
+            assert e.name != "target"
+        }
+        assert tree.all_files.len() == 3u64
+
+        // Initially `src` is collapsed so only top-level `src` and `README.md` are visible
+        let vis0 = moss.visible_entries(tree)
+        assert vis0.len() == 2u64
+        assert vis0[0u64].name == "src" && vis0[0u64].is_dir && !vis0[0u64].expanded
+        assert vis0[1u64].name == "README.md" && !vis0[1u64].is_dir
+
+        // Expand `src`
+        let src_dir = std.path.join(root, "src")
+        moss.toggle_dir(mut tree, src_dir)
+        let vis1 = moss.visible_entries(tree)
+        assert vis1.len() == 4u64
+        assert vis1[0u64].expanded
+
+        // Create + rename + refresh keeps `src` expanded
+        let added = std.path.join(root, "src/tmp.blood")
+        let renamed = std.path.join(root, "src/util.blood")
+        moss.create_file(added)?
+        moss.rename_path(added, renamed)?
+        moss.refresh(mut tree)
+        let vis2 = moss.visible_entries(tree)
+        assert vis2.len() == 5u64
+        assert tree.all_files.len() == 4u64
+
+        // Collapse again
+        moss.toggle_dir(mut tree, src_dir)
+        assert moss.visible_entries(tree).len() == 2u64
+
+        // Regression: unnormalized paths (e.g. "./src" from root=".") must still toggle and expand
+        let rel_tree = moss.ProjectTree {
+            root: "."
+            entries: [
+                moss.FileEntry { path: "./src", rel_path: "src", name: "src", is_dir: true, depth: 0u64, expanded: false },
+                moss.FileEntry { path: "./src/main.blood", rel_path: "src/main.blood", name: "main.blood", is_dir: false, depth: 1u64, expanded: false },
+            ]
+        }
+        assert moss.visible_entries(rel_tree).len() == 1u64
+        moss.toggle_dir(mut rel_tree, "./src")
+        let rel_vis = moss.visible_entries(rel_tree)
+        assert rel_vis.len() == 2u64 && rel_vis[0u64].expanded && rel_vis[1u64].name == "main.blood"
+        moss.toggle_dir(mut rel_tree, "src")
+        assert moss.visible_entries(rel_tree).len() == 1u64
+    }
+}
+
+test "fuzzy_find_files and grep_project" {
+    let files: Vec<str> = [
+        "src/config.blood"
+        "src/contracts.blood"
+        "src/project.blood"
+        "src/cli.blood"
+        "docs/design-spec.md"
+    ]
+    let top = moss.fuzzy_find_files(files.view_of(), "cfg", 3u64)
+    assert top.len() >= 1u64
+    assert top[0u64] == "src/config.blood"
+
+    let all_lim = moss.fuzzy_find_files(files.view_of(), "", 2u64)
+    assert all_lim.len() == 2u64
+    assert all_lim[0u64] == "src/config.blood"
+
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("moss-grep-")?
+        defer td.close_quiet()
+        let root = td.path()
+        moss.create_dir(std.path.join(root, "src"))?
+        moss.write_file_text(std.path.join(root, "src/a.blood"), "alpha line\nBetaNeedle here\nthird line\n")?
+        moss.write_file_text(std.path.join(root, "src/b.blood"), "no match\nbetaneedle lower\n")?
+        // Binary file containing NUL byte should be skipped
+        let bin_bytes: Vec<u8> = [66u8, 101u8, 116u8, 97u8, 0u8, 110u8]
+        std.sys.Fs.write(std.path.join(root, "src/bin.dat"), bin_bytes)?
+
+        // Smart-case lowercase query matches both cases
+        let hits_ci = moss.grep_project(root, "betaneedle", true, 20u64)
+        assert hits_ci.len() == 2u64
+
+        // Smart-case with uppercase matches only exact case
+        let hits_cs = moss.grep_project(root, "BetaNeedle", true, 20u64)
+        assert hits_cs.len() == 1u64
+        assert hits_cs[0u64].line == 1u64
+        assert hits_cs[0u64].col == 0u64
+        assert hits_cs[0u64].preview == "BetaNeedle here"
+
+        // Limit respected
+        let hits_lim = moss.grep_project(root, "betaneedle", true, 1u64)
+        assert hits_lim.len() == 1u64
+    }
+}
+
+test "cli parse_args all flags and modes" {
+    let a1 = moss.parse_args([
+        "--theme", "blood-dark",
+        "--font", "JetBrains Mono",
+        "--font-size", "16.5",
+        "--no-lsp",
+        "--new-window",
+        "--wait",
+        "--cwd", "/tmp/work",
+        "src/main.blood:42:7",
+        "README.md"
+    ])
+    assert a1.mode == .Gui
+    assert a1.theme == .Some("blood-dark")
+    assert a1.font == .Some("JetBrains Mono")
+    assert a1.font_size == .Some(16.5)
+    assert a1.lsp == .Some(false)
+    assert a1.new_window
+    assert a1.wait
+    assert a1.cwd == "/tmp/work"
+    assert a1.paths.len() == 2u64
+    assert a1.paths[0u64] == "src/main.blood"
+    assert a1.paths[1u64] == "README.md"
+    assert a1.goto_line == 42u64
+    assert a1.goto_col == 7u64
+
+    let a_eq = moss.parse_args([
+        "--theme=one-light",
+        "--font=Dank Mono",
+        "--font-size=14",
+        "--lsp",
+        "--cwd=/var/tmp",
+        "-w"
+    ])
+    assert a_eq.theme == .Some("one-light")
+    assert a_eq.font == .Some("Dank Mono")
+    assert a_eq.font_size == .Some(14.0)
+    assert a_eq.mode == .Lsp
+    assert a_eq.lsp == .Some(true)
+    assert a_eq.cwd == "/var/tmp"
+    assert a_eq.wait
+
+    let a_hl = moss.parse_args(["--headless-render", "/tmp/out.png", "--frames", "5", "--show-term", "--bogus", "-z", "src/a.blood"])
+    assert a_hl.headless_render == .Some("/tmp/out.png")
+    assert a_hl.headless_frames == 5u64
+    assert a_hl.show_term
+    assert a_hl.unknown_flags.len() == 2u64
+    assert a_hl.unknown_flags[0u64] == "--bogus"
+    assert a_hl.unknown_flags[1u64] == "-z"
+    assert a_hl.paths.len() == 1u64 && a_hl.paths[0u64] == "src/a.blood"
+
+    let a_hl_eq = moss.parse_args(["--headless-render=/tmp/eq.png", "--frames=3"])
+    assert a_hl_eq.headless_render == .Some("/tmp/eq.png")
+    assert a_hl_eq.headless_frames == 3u64
+
+    assert moss.parse_args(["lsp"]).mode == .Lsp
+    assert moss.parse_args(["--lsp"]).mode == .Lsp
+    assert moss.parse_args(["--check"]).mode == .Check
+    assert moss.parse_args(["--version"]).mode == .Version
+    assert moss.parse_args(["-V"]).mode == .Version
+    assert moss.parse_args(["--help"]).mode == .Help
+    assert moss.parse_args(["-h"]).mode == .Help
+    assert moss.help_text().contains("--headless-render")
+    assert moss.help_text().contains("--show-term")
+    assert moss.help_text().ends_with("\n")
+    assert moss.version_text().contains("moss")
+    assert moss.version_text().ends_with("\n")
+
+    // `--` stops flag parsing
+    let a_dd = moss.parse_args(["--", "--weird.blood"])
+    assert a_dd.paths.len() == 1u64
+    assert a_dd.paths[0u64] == "--weird.blood"
+}
+
+test "ipc encode decode and atomic file queue round-trip" {
+    let req = moss.IpcRequest {
+        cmd: "open"
+        paths: ["src/main.blood", "src/cli.blood"]
+        cwd: "/tmp/proj"
+        line: 12u64
+        col: 4u64
+        theme: "blood-dark"
+    }
+    let encoded = moss.encode_ipc_request(req)
+    let decoded = moss.decode_ipc_request("$encoded\n")?
+    assert decoded == req
+
+    let cli_req = moss.ipc_request_from_cli(moss.parse_args(["--theme=one-dark", "--cwd=/work", "src/a.blood:7:3"]))
+    assert cli_req.cmd == "open"
+    assert cli_req.theme == "one-dark"
+    assert cli_req.cwd == "/work"
+    assert cli_req.line == 7u64 && cli_req.col == 3u64
+    assert cli_req.paths.len() == 1u64 && cli_req.paths[0u64] == "src/a.blood"
+
+    let resp = moss.IpcResponse { ok: true, done: true, message: "opened" }
+    let resp_dec = moss.decode_ipc_response(moss.encode_ipc_response(resp))?
+    assert resp_dec == resp
+
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("moss-ipc-")?
+        defer td.close_quiet()
+        let dir = std.path.join(td.path(), "ipc")
+        assert !moss.ipc_has_active_instance(dir)
+        // Legacy unparseable `"gui"` claim is normalized to live `pid:<current_pid>`
+        moss.ipc_claim_instance(dir, "gui")?
+        assert moss.ipc_has_active_instance(dir)
+
+        // Raw legacy `"gui"` file written directly is treated as stale and removed
+        moss.write_file_text(moss.ipc_lock_path(dir), "gui")?
+        assert !moss.ipc_has_active_instance(dir)
+        assert !(std.sys.Fs.exists(moss.ipc_lock_path(dir)) catch { std.sys.IoError { .. } => true })
+
+        // Dead PID lock file is treated as stale and removed
+        moss.ipc_claim_instance(dir, "pid:999999")?
+        assert !moss.ipc_has_active_instance(dir)
+        assert !(std.sys.Fs.exists(moss.ipc_lock_path(dir)) catch { std.sys.IoError { .. } => true })
+
+        // Live current PID lock stays active
+        moss.ipc_claim_instance(dir, "pid:${std.os.current_pid()}")?
+        assert moss.ipc_has_active_instance(dir)
+
+        let r1 = moss.IpcRequest { cmd: "open", paths: ["a.blood"], cwd: "/tmp", line: 1u64, col: 0u64, theme: "" }
+        let r2 = moss.IpcRequest { cmd: "open", paths: ["b.blood"], cwd: "/tmp", line: 5u64, col: 2u64, theme: "one-dark" }
+        let _ = moss.ipc_enqueue_request(dir, "0001", r1)?
+        let _ = moss.ipc_enqueue_request(dir, "0002", r2)?
+        // Drop a corrupt file to verify it is cleaned up without breaking valid requests
+        moss.write_file_text(std.path.join(dir, "req-0003-bad.json"), "{corrupt")?
+
+        let got = moss.ipc_poll_requests(dir)
+        assert got.len() == 2u64
+        assert got[0u64] == r1
+        assert got[1u64] == r2
+        // Second poll should be empty
+        assert moss.ipc_poll_requests(dir).len() == 0u64
+
+        moss.ipc_release_instance(dir)
+        assert !moss.ipc_has_active_instance(dir)
+    }
+}
+
+test "ripgrep comment tag scanner matches fallback and handles zero hits" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("moss-rg-todos-")?
+        defer td.close_quiet()
+        let root = td.path()
+        let empty_dir = std.path.join(root, "empty")
+        moss.create_dir(empty_dir)?
+
+        let p_src = std.path.join(root, "src/main.blood")
+        let p_ign = std.path.join(root, "target/ignored.blood")
+        let p_plain = std.path.join(root, "notes.txt")
+        moss.create_file(p_src)?
+        moss.create_file(p_ign)?
+        moss.create_file(p_plain)?
+        moss.write_file_text(p_src, "// FIXME: broken edge\nlet s = \"TODO: ignored\"\n/// NOTE: keep fast\n")?
+        moss.write_file_text(p_ign, "// TODO: should ignore target dir\n")?
+        moss.write_file_text(p_plain, "TODO: plain text skipped\n")?
+
+        let roots: Vec<str> = [root.clone()]
+        let fallback = moss.scan_project_comment_tags(roots.view_of(), 64u64)
+        assert fallback.len() == 2u64
+        assert fallback[0u64].label == "FIXME"
+        assert fallback[1u64].label == "NOTE"
+
+        assert moss.scan_project_comment_tags_rg(roots.view_of(), 64u64, "/nonexistent/moss-no-such-rg").is_none()
+
+        if moss.find_ripgrep() is .Some(rg_bin) {
+            let fast_opt = moss.scan_project_comment_tags_rg(roots.view_of(), 64u64, rg_bin)
+            assert fast_opt.is_some()
+            if fast_opt is .Some(fast) {
+                assert fast.len() == fallback.len()
+                for i in 0u64..fast.len() {
+                    assert fast[i] == fallback[i]
+                }
+            }
+
+            let none_opt = moss.scan_project_comment_tags_rg([empty_dir], 64u64, rg_bin)
+            assert none_opt.is_some()
+            if none_opt is .Some(none_hits) {
+                assert none_hits.len() == 0u64
+            }
+        }
+    }
+}
+
+test "broad auto roots are blocked from recursive scanning" {
+    provide { std.sys.Host } {
+        assert moss.is_broad_auto_root("", "/Users/tester")
+        assert moss.is_broad_auto_root("/", "/Users/tester")
+        assert moss.is_broad_auto_root("/Users", "/Users/tester")
+        assert moss.is_broad_auto_root("/Users/tester", "/Users/tester")
+        assert moss.is_broad_auto_root("/Users/tester/", "/Users/tester")
+        assert moss.is_broad_auto_root("/Applications", "/Users/tester")
+        assert moss.is_broad_auto_root("/System", "/Users/tester")
+        assert !moss.is_broad_auto_root("/Users/tester/Work/bled", "/Users/tester")
+
+        let root_tree = moss.scan_tree("/", 100u64)
+        assert root_tree.root.is_empty()
+        assert root_tree.entries.len() == 0u64
+        assert root_tree.all_files.len() == 0u64
+
+        let multi_tree = moss.scan_multi_tree(["/", ""], 100u64)
+        assert multi_tree.root.is_empty()
+        assert multi_tree.entries.len() == 0u64
+
+        assert moss.scan_project_comment_tags(["/", ""], 32u64).len() == 0u64
+    }
+}

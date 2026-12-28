@@ -1,0 +1,400 @@
+namespace moss
+
+fn slice_tok(line: str, tok: moss.SyntaxToken) -> str {
+    line[tok.start..tok.end].clone()
+}
+
+fn assert_tokens_valid(line: str, toks: [moss.SyntaxToken]) {
+    let n = line.len()
+    let prev_end = 0u64
+    for tok in toks {
+        assert tok.end > tok.start
+        assert tok.end <= n
+        assert tok.start >= prev_end
+        prev_end = tok.end
+    }
+}
+
+fn find_tok_kind(line: str, toks: [moss.SyntaxToken], text: str) -> Option<moss.TokenKind> {
+    for tok in toks {
+        if slice_tok(line, tok) == text {
+            return .Some(tok.kind)
+        }
+    }
+    .None
+}
+
+fn has_tok(line: str, toks: [moss.SyntaxToken], text: str, kind: moss.TokenKind) -> bool {
+    for tok in toks {
+        if slice_tok(line, tok) == text && tok.kind == kind {
+            return true
+        }
+    }
+    false
+}
+
+test "detect_lang covers blood and fallbacks" {
+    assert moss.detect_lang("src/main.blood") == .Blood
+    assert moss.detect_lang("/tmp/theme.jsonc") == .Json
+    assert moss.detect_lang("config.json") == .Json
+    assert moss.detect_lang("Cargo.toml") == .Toml
+    assert moss.detect_lang("ci.yml") == .Yaml
+    assert moss.detect_lang("README.md") == .Markdown
+    assert moss.detect_lang("build.sh") == .Shell
+    assert moss.detect_lang("Makefile") == .Shell
+    assert moss.detect_lang("native/ghostty_bridge.c") == .C
+    assert moss.detect_lang("native/ghostty_bridge.h") == .C
+    assert moss.detect_lang("lib.rs") == .Rust
+    assert moss.detect_lang("main.go") == .Go
+    assert moss.detect_lang("script.py") == .Python
+    assert moss.detect_lang("app.js") == .JavaScript
+    assert moss.detect_lang("bloodSyntax.ts") == .TypeScript
+    assert moss.detect_lang("App.swift") == .Swift
+    assert moss.detect_lang("build.zig") == .Zig
+    assert moss.detect_lang("init.lua") == .Lua
+    assert moss.detect_lang("notes.txt") == .Plain
+}
+
+test "blood comments and invalid block comments" {
+    let l1 = "/// doc comment"
+    let (t1, s1) = moss.lex_line(.Blood, l1, moss.LexState.initial())
+    assert_tokens_valid(l1, t1.view_of())
+    assert s1.kind == .None
+    assert has_tok(l1, t1.view_of(), "/// doc comment", .DocComment)
+
+    let l2 = "let x = 1 // line comment"
+    let (t2, s2) = moss.lex_line(.Blood, l2, moss.LexState.initial())
+    assert_tokens_valid(l2, t2.view_of())
+    assert s2.kind == .None
+    assert has_tok(l2, t2.view_of(), "// line comment", .Comment)
+
+    let lines = ["let a = /* start", "still bad", "end */ let b = 2"]
+    let all = moss.lex_lines(.Blood, lines)
+    assert all.len() == 3u64
+    assert_tokens_valid(lines[0], all[0].view_of())
+    assert_tokens_valid(lines[1], all[1].view_of())
+    assert_tokens_valid(lines[2], all[2].view_of())
+    assert has_tok(lines[0], all[0].view_of(), "/* start", .Error)
+    assert has_tok(lines[1], all[1].view_of(), "still bad", .Error)
+    assert has_tok(lines[2], all[2].view_of(), "end */", .Error)
+    assert has_tok(lines[2], all[2].view_of(), "let", .Keyword)
+}
+
+test "blood strings interpolation raw byte block and chars" {
+    let l = "\"hi $$name ($${u.age + 1}) $$$$\""
+    let (toks, st) = moss.lex_line(.Blood, l, moss.LexState.initial())
+    assert_tokens_valid(l, toks.view_of())
+    assert st.kind == .None
+    assert has_tok(l, toks.view_of(), "$$name", .StringInterp)
+    assert has_tok(l, toks.view_of(), "$${", .StringInterp)
+    assert has_tok(l, toks.view_of(), "1", .Number)
+    assert has_tok(l, toks.view_of(), "}", .StringInterp)
+    assert has_tok(l, toks.view_of(), "$$$$", .StringInterp)
+
+    let byte_str = "b\"raw $$not_interp\""
+    let (bt, _) = moss.lex_line(.Blood, byte_str, moss.LexState.initial())
+    assert_tokens_valid(byte_str, bt.view_of())
+    assert bt.len() == 1u64
+    assert bt[0].kind == .String
+
+    let raw_lines = ["let r = r#\"line $$x", "end\"# let z = 1"]
+    let rt = moss.lex_lines(.Blood, raw_lines)
+    assert_tokens_valid(raw_lines[0], rt[0].view_of())
+    assert_tokens_valid(raw_lines[1], rt[1].view_of())
+    assert has_tok(raw_lines[0], rt[0].view_of(), "r#\"line $$x", .String)
+    assert has_tok(raw_lines[1], rt[1].view_of(), "end\"#", .String)
+    assert has_tok(raw_lines[1], rt[1].view_of(), "let", .Keyword)
+
+    let blk_lines = ["let s = \"\"\"hello $$who", "world\"\"\""]
+    let blk = moss.lex_lines(.Blood, blk_lines)
+    assert_tokens_valid(blk_lines[0], blk[0].view_of())
+    assert_tokens_valid(blk_lines[1], blk[1].view_of())
+    assert has_tok(blk_lines[0], blk[0].view_of(), "$$who", .StringInterp)
+    assert has_tok(blk_lines[1], blk[1].view_of(), "world\"\"\"", .String)
+
+    let ch_line = "let c = 'a' let n = '\\n' let h = '\\x41'"
+    let (ct, _) = moss.lex_line(.Blood, ch_line, moss.LexState.initial())
+    assert_tokens_valid(ch_line, ct.view_of())
+    assert has_tok(ch_line, ct.view_of(), "'a'", .Char)
+    assert has_tok(ch_line, ct.view_of(), "'\\n'", .Char)
+    assert has_tok(ch_line, ct.view_of(), "'\\x41'", .Char)
+}
+
+test "blood keywords effects decls variants attributes raw idents holes and numbers" {
+    let l1 = "@derive(Copy, Eq) pub fn Foo.bar(x: Vec<u64>) -> Option<str> needs { Host } fails { NotFound }"
+    let (t1, _) = moss.lex_line(.Blood, l1, moss.LexState.initial())
+    assert_tokens_valid(l1, t1.view_of())
+    assert has_tok(l1, t1.view_of(), "@derive", .Attribute)
+    assert has_tok(l1, t1.view_of(), "Copy", .Trait)
+    assert has_tok(l1, t1.view_of(), "pub", .Keyword)
+    assert has_tok(l1, t1.view_of(), "fn", .Keyword)
+    assert has_tok(l1, t1.view_of(), "Foo", .Type)
+    assert has_tok(l1, t1.view_of(), "bar", .Method)
+    assert has_tok(l1, t1.view_of(), "Vec", .Type)
+    assert has_tok(l1, t1.view_of(), "u64", .Type)
+    assert has_tok(l1, t1.view_of(), "needs", .KeywordEffect)
+    assert has_tok(l1, t1.view_of(), "fails", .KeywordEffect)
+    assert has_tok(l1, t1.view_of(), "NotFound", .Type)
+
+    let l2 = "if r#region == .Some(1..5) { dbg(?0); region; recur }"
+    let (t2, _) = moss.lex_line(.Blood, l2, moss.LexState.initial())
+    assert_tokens_valid(l2, t2.view_of())
+    assert has_tok(l2, t2.view_of(), "if", .KeywordControl)
+    assert has_tok(l2, t2.view_of(), "r#region", .Variable)
+    assert has_tok(l2, t2.view_of(), "Some", .Variant)
+    assert has_tok(l2, t2.view_of(), "1", .Number)
+    assert has_tok(l2, t2.view_of(), "..", .Operator)
+    assert has_tok(l2, t2.view_of(), "5", .Number)
+    assert has_tok(l2, t2.view_of(), "dbg", .Macro)
+    assert has_tok(l2, t2.view_of(), "?0", .Macro)
+    assert has_tok(l2, t2.view_of(), "region", .Warning)
+    assert has_tok(l2, t2.view_of(), "recur", .Warning)
+
+    let l3 = "let x = 0xFF_u64 + 0b1010 + 0o755 + 3.14f32 + 1e5"
+    let (t3, _) = moss.lex_line(.Blood, l3, moss.LexState.initial())
+    assert_tokens_valid(l3, t3.view_of())
+    assert has_tok(l3, t3.view_of(), "0xFF_u64", .Number)
+    assert has_tok(l3, t3.view_of(), "0b1010", .Number)
+    assert has_tok(l3, t3.view_of(), "0o755", .Number)
+    assert has_tok(l3, t3.view_of(), "3.14f32", .Number)
+    assert has_tok(l3, t3.view_of(), "1e5", .Number)
+
+    let l4 = "pub fn helper() -> bool { true }"
+    let (t4, _) = moss.lex_line(.Blood, l4, moss.LexState.initial())
+    assert_tokens_valid(l4, t4.view_of())
+    assert has_tok(l4, t4.view_of(), "helper", .Function)
+    assert has_tok(l4, t4.view_of(), "true", .Bool)
+}
+
+test "fallback lexers produce valid tokens" {
+    let jline = "  \"editor.background\": \"#222436\", // jsonc"
+    let (jt, _) = moss.lex_line(.Json, jline, moss.LexState.initial())
+    assert_tokens_valid(jline, jt.view_of())
+    assert has_tok(jline, jt.view_of(), "\"editor.background\"", .Field)
+    assert has_tok(jline, jt.view_of(), "\"#222436\"", .String)
+    assert has_tok(jline, jt.view_of(), "// jsonc", .Comment)
+
+    let tline = "tab_width = 4 # spaces"
+    let (tt, _) = moss.lex_line(.Toml, tline, moss.LexState.initial())
+    assert_tokens_valid(tline, tt.view_of())
+    assert has_tok(tline, tt.view_of(), "tab_width", .Field)
+    assert has_tok(tline, tt.view_of(), "4", .Number)
+
+    let yline = "theme: tokyonight-moon # default"
+    let (yt, _) = moss.lex_line(.Yaml, yline, moss.LexState.initial())
+    assert_tokens_valid(yline, yt.view_of())
+    assert has_tok(yline, yt.view_of(), "theme", .Field)
+
+    let md_lines = ["# Title", "```blood", "fn main() {}", "```"]
+    let mdt = moss.lex_lines(.Markdown, md_lines)
+    assert_tokens_valid(md_lines[0], mdt[0].view_of())
+    assert_tokens_valid(md_lines[1], mdt[1].view_of())
+    assert_tokens_valid(md_lines[2], mdt[2].view_of())
+    assert mdt[0][0].kind == .Function
+    assert mdt[2][0].kind == .String
+
+    let sh_line = "echo \"$$HOME\" --flag # hi"
+    let (st, _) = moss.lex_line(.Shell, sh_line, moss.LexState.initial())
+    assert_tokens_valid(sh_line, st.view_of())
+    assert has_tok(sh_line, st.view_of(), "echo", .Keyword)
+    assert has_tok(sh_line, st.view_of(), "--flag", .Attribute)
+
+    let py_line = "def greet(name: str) -> None: # doc"
+    let (pt, _) = moss.lex_line(.Python, py_line, moss.LexState.initial())
+    assert_tokens_valid(py_line, pt.view_of())
+    assert has_tok(py_line, pt.view_of(), "def", .Keyword)
+    assert has_tok(py_line, pt.view_of(), "# doc", .Comment)
+
+    let lua_line = "local x = 1 -- comment"
+    let (lt, _) = moss.lex_line(.Lua, lua_line, moss.LexState.initial())
+    assert_tokens_valid(lua_line, lt.view_of())
+    assert has_tok(lua_line, lt.view_of(), "local", .Keyword)
+    assert has_tok(lua_line, lt.view_of(), "-- comment", .Comment)
+
+    let rs_line = "pub fn run() -> Result<(), Error> { return }"
+    let (rt, _) = moss.lex_line(.Rust, rs_line, moss.LexState.initial())
+    assert_tokens_valid(rs_line, rt.view_of())
+    assert has_tok(rs_line, rt.view_of(), "pub", .Keyword)
+    assert has_tok(rs_line, rt.view_of(), "return", .KeywordControl)
+}
+
+test "all 6 bundled themes exist with exact colors" {
+    let names = moss.list_themes()
+    assert names.len() == 9u64
+    assert names[0] == "night-canopy"
+    for name in names {
+        assert moss.builtin_theme(name).is_some()
+    }
+    let nc = moss.theme_night_canopy()
+    assert nc.bg == 0x0A100CFFu32
+    assert nc.bg_sidebar == 0x070B08FFu32
+    assert nc.accent == 0x8CC092FFu32
+    assert nc.fg == 0xEAE8DCFFu32
+    assert !nc.is_light
+    let dp = moss.theme_deep_pine()
+    assert dp.bg == 0x0E1510FFu32
+    let wl = moss.theme_warm_lichen()
+    assert wl.bg == 0x121912FFu32
+    let md = moss.theme_moss_dark()
+    assert md.bg == 0x1C221EFFu32
+    assert md.bg_sidebar == 0x161B18FFu32
+    assert md.accent == 0x8FBC8FFFu32
+    assert md.fg == 0xE6E3D6FFu32
+    assert !md.is_light
+    assert md.token_color(.Keyword) == 0xE0917AFFu32
+    assert md.token_color(.KeywordEffect) == 0xCFA3B8FFu32
+    assert md.token_color(.Type) == 0xE2C285FFu32
+    assert md.token_color(.Function) == 0x8FB3C9FFu32
+    assert md.token_color(.String) == 0xA3BE8CFFu32
+
+    let tn = moss.theme_tokyonight_moon()
+    assert tn.bg == 0x222436FFu32
+    assert tn.fg == 0xC8D3F5FFu32
+    assert !tn.is_light
+    assert tn.token_color(.Keyword) == 0xC099FFFFu32
+
+    let bd = moss.theme_blood_dark()
+    assert bd.bg == 0x0A0A0AFFu32
+    assert bd.accent == 0xDC1F3AFFu32
+    assert bd.token_color(.Keyword) == 0xDC1F3AFFu32
+    assert bd.token_color(.Function) == 0xFFFFFFFFu32
+
+    let cm = moss.theme_catppuccin_mocha()
+    assert cm.bg == 0x1E1E2EFFu32
+    assert cm.token_color(.Keyword) == 0xCBA6F7FFu32
+
+    let od = moss.theme_one_dark()
+    assert od.bg == 0x282C34FFu32
+    assert !od.is_light
+
+    let ol = moss.theme_one_light()
+    assert ol.bg == 0xFAFAFAFFu32
+    assert ol.is_light
+
+    assert moss.builtin_theme("unknown-theme-xyz").is_none()
+}
+
+test "parse_hex_color and strip_jsonc" {
+    assert moss.parse_hex_color("#fff") == .Some(0xFFFFFFFFu32)
+    assert moss.parse_hex_color("#0f08") == .Some(0x00FF0088u32)
+    assert moss.parse_hex_color("#222436") == .Some(0x222436FFu32)
+    assert moss.parse_hex_color("#222436aa") == .Some(0x222436AAu32)
+    assert moss.parse_hex_color("not-hex").is_none()
+
+    let jsonc = "{\n  // comment\n  \"a\": \"http://x,}\", /* block */\n  \"b\": [1, 2,],\n}"
+    let clean = moss.strip_jsonc(jsonc)
+    assert clean.contains("\"http://x,}\"")
+    assert !clean.contains("// comment")
+    assert !clean.contains("/* block */")
+    assert !clean.contains(",]")
+    assert !clean.contains("],\n}")
+}
+
+test "parse_vscode_theme loads jsonc colors tokenColors and specificity" {
+    let src = """
+    {
+      // Sample VS Code JSONC theme
+      "name": "Moss Test",
+      "type": "dark",
+      "colors": {
+        "editor.background": "#161b18",
+        "editor.foreground": "#e6e3d6",
+        "focusBorder": "#8fbc8f",
+      },
+      "tokenColors": [
+        { "scope": "comment", "settings": { "foreground": "#55665c" } },
+        { "scope": "comment.block.documentation", "settings": { "foreground": "#88998f" } },
+        { "scope": ["keyword", "storage.type"], "settings": { "foreground": "#e0917a" } },
+        { "scope": "keyword.control, keyword.operator", "settings": { "foreground": "#e2c285" } },
+        { "scope": "entity.name.function", "settings": { "foreground": "#a3be8c" } },
+        { "scope": "string", "settings": { "foreground": "#8fb3c9" } },
+      ],
+      "semanticTokenColors": {
+        "property": "#d1bc8c",
+      },
+    }
+    """
+    let t = moss.parse_vscode_theme(src, "fallback")?
+    assert t.name == "Moss Test"
+    assert !t.is_light
+    assert t.bg == 0x161B18FFu32
+    assert t.fg == 0xE6E3D6FFu32
+    assert t.accent == 0x8FBC8FFFu32
+    assert t.syn_comment == 0x55665CFFu32
+    assert t.syn_doc_comment == 0x88998FFFu32
+    assert t.syn_keyword == 0xE0917AFFu32
+    assert t.syn_keyword_control == 0xE2C285FFu32
+    assert t.syn_operator == 0xE2C285FFu32
+    assert t.syn_function == 0xA3BE8CFFu32
+    assert t.syn_string == 0x8FB3C9FFu32
+    assert t.syn_field == 0xD1BC8CFFu32
+}
+
+test "discover_themes and load_theme from temp dir" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("moss-themes")?
+        defer dir.close() catch { std.sys.IoError { .. } => () }
+        let theme_path = std.path.join(dir.path(), "my-custom.jsonc")
+        std.sys.write_text(theme_path, "{\n  \"name\": \"My Custom\",\n  \"type\": \"light\",\n  \"colors\": { \"editor.background\": \"#fdf6e3\", },\n}")?
+
+        let found = moss.discover_themes([dir.path()])
+        assert found.contains("moss-dark")
+        assert found.contains("tokyonight-moon")
+        assert found.contains("blood-dark")
+        assert found.contains("my-custom")
+
+        let loaded = moss.load_theme("my-custom", [dir.path()])
+        assert loaded.name == "My Custom"
+        assert loaded.is_light
+        assert loaded.bg == 0xFDF6E3FFu32
+
+        let by_path = moss.load_theme(theme_path, [])
+        assert by_path.bg == 0xFDF6E3FFu32
+
+        let fallback = moss.load_theme("does-not-exist-theme", [dir.path()])
+        assert fallback.name == "night-canopy"
+    }
+}
+
+test "comment annotation tags scan across languages without matching strings" {
+    let l1 = "// FIXME: preserve depth in raw strings"
+    let (t1, _) = moss.lex_line(.Blood, l1, moss.LexState.initial())
+    let h1 = moss.scan_line_comment_tags("a.blood", 3u64, l1, t1.view_of())
+    assert h1.len() == 1u64
+    assert h1[0u64].kind == moss.CommentTagKind.Fixme
+    assert h1[0u64].label == "FIXME"
+    assert h1[0u64].line == 3u64
+    assert h1[0u64].message == "preserve depth in raw strings"
+
+    let l2 = "/// TODO: share scanner for md & shell"
+    let (t2, _) = moss.lex_line(.Blood, l2, moss.LexState.initial())
+    let h2 = moss.scan_line_comment_tags("a.blood", 5u64, l2, t2.view_of())
+    assert h2.len() == 1u64
+    assert h2[0u64].kind == moss.CommentTagKind.Todo
+    assert h2[0u64].label == "TODO"
+
+    let l3 = "let s = \"TODO: not a comment\""
+    let (t3, _) = moss.lex_line(.Blood, l3, moss.LexState.initial())
+    let h3 = moss.scan_line_comment_tags("a.blood", 6u64, l3, t3.view_of())
+    assert h3.len() == 0u64
+
+    let l4 = "# NOTE: python comment tag"
+    let (t4, _) = moss.lex_line(.Python, l4, moss.LexState.initial())
+    let h4 = moss.scan_line_comment_tags("a.py", 0u64, l4, t4.view_of())
+    assert h4.len() == 1u64
+    assert h4[0u64].kind == moss.CommentTagKind.Note
+
+    let l5 = "-- HACK: lua workaround"
+    let (t5, _) = moss.lex_line(.Lua, l5, moss.LexState.initial())
+    let h5 = moss.scan_line_comment_tags("a.lua", 1u64, l5, t5.view_of())
+    assert h5.len() == 1u64
+    assert h5[0u64].kind == moss.CommentTagKind.Hack
+
+    let l6 = "/* BUG: clean up later */"
+    let (t6, _) = moss.lex_line(.C, l6, moss.LexState.initial())
+    let h6 = moss.scan_line_comment_tags("a.c", 2u64, l6, t6.view_of())
+    assert h6.len() == 1u64
+    assert h6[0u64].kind == moss.CommentTagKind.Fixme
+    assert h6[0u64].label == "BUG"
+    assert h6[0u64].message == "clean up later"
+}

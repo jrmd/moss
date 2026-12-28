@@ -1,0 +1,488 @@
+/// Integration tests for `src/app.blood` (headless multi-buffer, directory handling,
+/// relative paths, Vim + `gs"`, live completion, overlay z-order + SF Symbols, theme swatches,
+/// fuzzy picker, and `LspBridge` diagnostics/hover/definition/fallback).
+namespace moss
+
+test "app open, dir guard, vim gs surround, completion, icons, overlays, and theme swatches" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("moss-app-")?
+        defer td.close()?
+        let fpath = std.path.join(td.path(), "hello.blood")
+        moss.write_file_text(fpath, "namespace demo\npub fn hi() {\n    let s: str = \"ok\"\n    let _ = s.\n}\n")?
+
+        let cfg = moss.default_config()
+        let theme = moss.theme_moss_dark()
+        let app = moss.App.new(cfg, theme, td.path())
+
+        // Opening a directory sets project root instead of creating a `.` buffer!
+        app.open_file_at(td.path(), 0u64, 0u64)
+        assert app.buffers.len() == 1u64
+        assert app.buffers[0u64].path.is_empty()
+
+        // Relative path resolves against project_root.
+        app.open_file_at("hello.blood", 2u64, 17u64)
+        assert app.buffers.len() == 1u64
+        assert app.buffers[0u64].title == "hello.blood"
+
+        // Normal-mode direct `gs"` surrounds word under cursor!
+        let _ = app.handle_editor_key(moss.KeyEvent { code: 103u32, text: "g" })
+        let _ = app.handle_editor_key(moss.KeyEvent { code: 115u32, text: "s" })
+        let _ = app.handle_editor_key(moss.KeyEvent { code: 34u32, text: "\"" })
+        assert app.buffers[0u64].line(2u64).contains("\"ok\"")
+
+        // Trigger completion on line 3 after `s.`!
+        app.buffers[0u64].cursor = moss.Pos.new(3u64, 14u64)
+        app.trigger_completion()
+        assert app.comp_active && app.comp_items.len() > 0u64
+
+        // Render full frame headlessly and verify Moss Dark UI, SF Symbol icons, and overlay flags.
+        app.show_term = true
+        let dl = moss.render_app_frame(mut app, 1440.0, 900.0)
+        assert dl.quads.len() > 10u64
+        assert dl.runs.len() > 10u64
+        assert dl.icons.len() > 0u64
+        let raw = dl.text.to_str()?
+        assert raw.contains("zsh")
+        assert !raw.contains("GHOSTTY")
+        assert raw.contains("hello.blood")
+        assert raw.contains("blood-lsp")
+
+        // Verify at least one overlay quad emitted for the live completion popup.
+        let has_ov_quad = false
+        for i in 0..dl.quads.len() {
+            if (dl.quads[i].flags & ui.engine.QUAD_OVERLAY) != 0u32 { has_ov_quad = true; break }
+        }
+        assert has_ov_quad
+
+        // Switch theme live via action router.
+        let _ = app.apply_action(.SetTheme("tokyonight-moon"))
+        assert app.theme.name == "tokyonight-moon"
+
+        // Theme picker populates 5-dot swatches and marks active theme, and Tab cycles modes.
+        app.open_picker(.Themes)
+        assert app.picker_active && app.picker_items.len() >= 9u64
+        assert app.picker_items[0u64].swatches.len() == 5u64
+        app.handle_picker_key(moss.KeyEvent { code: moss.VIM_KEY_TAB })
+        assert app.picker_kind == moss.PickerKind.Files
+        app.handle_picker_key(moss.KeyEvent { code: moss.VIM_KEY_TAB })
+        assert app.picker_kind == moss.PickerKind.Commands
+        app.close_picker()
+        assert !app.picker_active
+
+        // Settings tab toggles cleanly and renders Appearance/Theme/Typography.
+        app.open_settings()
+        assert app.settings_active
+        let sdl = moss.render_app_frame(mut app, 1440.0, 900.0)
+        let sraw = sdl.text.to_str()?
+        assert sraw.contains("Appearance")
+        assert sraw.contains("Night Canopy")
+        assert sraw.contains("TYPOGRAPHY")
+        assert sraw.contains("Open config.json")
+        app.toggle_settings()
+        assert !app.settings_active
+    }
+}
+
+test "lsp bridge handles initialize, publishDiagnostics, hover, definition, and fallback" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("moss-lspb-")?
+        defer td.close()?
+        let fpath = std.path.join(td.path(), "main.blood")
+        moss.write_file_text(fpath, "namespace demo\nfn helper(x: u64) -> u64 {\n    x + 1\n}\npub fn main() {\n    let v = helper(1)\n    let _ = v\n}\n")?
+
+        let cfg = moss.default_config()
+        let theme = moss.theme_moss_dark()
+        let app = moss.App.new(cfg, theme, td.path())
+        app.open_file_at(fpath, 5u64, 14u64)
+
+        let bridge = moss.LspBridge.new()
+        bridge.init_id = 1u64
+        moss.process_lsp_message(mut app, mut bridge, "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"capabilities\":{}}}")
+        assert bridge.initialized
+        assert app.lsp_status == "blood-lsp"
+
+        let uri = moss.path_to_uri(fpath)
+        let diag_msg = "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{\"uri\":\"$uri\",\"diagnostics\":[{\"range\":{\"start\":{\"line\":5,\"character\":12},\"end\":{\"line\":5,\"character\":18}},\"severity\":1,\"code\":\"type_mismatch\",\"source\":\"blood\",\"message\":\"expected u64\"}]}}"
+        moss.process_lsp_message(mut app, mut bridge, diag_msg)
+        assert app.buffers[0u64].diagnostics.len() == 1u64
+        assert app.buffers[0u64].diagnostics[0u64].code == "type_mismatch"
+
+        bridge.pending_hover_id = 2u64
+        moss.process_lsp_message(mut app, mut bridge, "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"contents\":{\"kind\":\"markdown\",\"value\":\"fn helper(x: u64) -> u64\"}}}")
+        assert app.hover_active && app.hover_text.contains("fn helper")
+
+        bridge.pending_def_id = 3u64
+        moss.process_lsp_message(mut app, mut bridge, "{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":null}")
+        assert app.buffers[0u64].cursor.line == 1u64
+
+        bridge.pending_def_id = 4u64
+        let def_msg = "{\"jsonrpc\":\"2.0\",\"id\":4,\"result\":{\"uri\":\"$uri\",\"range\":{\"start\":{\"line\":4,\"character\":7},\"end\":{\"line\":4,\"character\":11}}}}"
+        moss.process_lsp_message(mut app, mut bridge, def_msg)
+        assert app.buffers[0u64].cursor.line == 4u64
+    }
+}
+
+test "app sidebar click toggles folders, opens exact offset-free file rows, and clamps scroll" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("moss-sb-")?
+        defer td.close()?
+        let root = td.path()
+        let dirs: [str] = ["d0", "d1", "d2", "d3", "d4", "d5"]
+        for d in dirs {
+            let dp = std.path.join(root, d)
+            moss.create_dir(dp)?
+            moss.write_file_text(std.path.join(dp, "inner.blood"), "fn f() {}")?
+        }
+        let files: [str] = ["f0.txt", "f1.txt", "f2.txt", "f3.txt", "f4.txt", "f5.txt"]
+        for f in files {
+            moss.write_file_text(std.path.join(root, f), f)?
+        }
+
+        let app = moss.App.new(moss.default_config(), moss.theme_moss_dark(), root)
+        let m = app.metrics()
+        let layout = moss.compute_layout(m, false, 1u64)
+        let row_h = moss.tree_row_h(m)
+        let start_y = layout.sidebar.y + 36.0
+        assert app.tree_rows.len() == 12u64
+
+        // Clicking bottom of folder row 5 ("d5") must toggle "d5" (old 23.5 hit row 6 file!).
+        let d5_y_bot = start_y + 5.0 * row_h + row_h - 1.5
+        assert app.handle_sidebar_click(40.0, d5_y_bot)
+        assert app.tree_rows.len() == 13u64
+        assert app.tree_rows[5u64].name == "d5" && app.tree_rows[5u64].expanded
+        assert app.tree_rows[6u64].name == "inner.blood"
+
+        // Collapse "d5" again by clicking its center.
+        let d5_y_mid = start_y + 5.0 * row_h + row_h * 0.5
+        assert app.handle_sidebar_click(40.0, d5_y_mid)
+        assert app.tree_rows.len() == 12u64
+        assert !app.tree_rows[5u64].expanded
+
+        // Clicking center/bottom of rows 9, 10, 11 must open the exact matching file.
+        let row9_mid = start_y + 9.0 * row_h + row_h * 0.5
+        assert app.handle_sidebar_click(40.0, row9_mid)
+        assert app.buffers[app.active_buf].title == "f3.txt"
+
+        let row10_bot = start_y + 10.0 * row_h + row_h - 1.5
+        assert app.handle_sidebar_click(40.0, row10_bot)
+        assert app.buffers[app.active_buf].title == "f4.txt"
+
+        let row11_mid = start_y + 11.0 * row_h + row_h * 0.5
+        assert app.handle_sidebar_click(40.0, row11_mid)
+        assert app.buffers[app.active_buf].title == "f5.txt"
+
+        // Scroll clamping on a short list clamps back to 0.0 (both negative and overscroll).
+        app.tree_scroll_y = 200.0
+        app.clamp_tree_scroll()
+        assert app.tree_scroll_y == 0.0
+        app.tree_scroll_y = -40.0
+        app.clamp_tree_scroll()
+        assert app.tree_scroll_y == 0.0
+    }
+}
+
+test "app scroll accumulator, horizontal scroll, unsaved guards, cmd shortcuts, and visual modes" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("moss-fix-")?
+        defer td.close()?
+        let fpath = std.path.join(td.path(), "crlf.txt")
+        let body = "aé🦀z\r\n"
+        for i in 0u64..40u64 {
+            body.push("line_$i with some long horizontal content for scrolling tests\r\n")
+        }
+        moss.write_file_text(fpath, body)?
+
+        let app = moss.App.new(moss.default_config(), moss.theme_moss_dark(), td.path())
+        // Honest initial LSP status (idle empty before spawn).
+        assert app.lsp_status == ""
+
+        app.open_file_at(fpath, 0u64, 0u64)
+        app.pointer_x = 600.0
+        app.pointer_y = 300.0
+
+        // C2: Precise fractional scroll accumulates without jumping 3 lines per micro-event.
+        let p_mods = ui.engine.WHEEL_PRECISE
+        let _ = app.handle_scroll(0i32, -80i32, p_mods) // +5pt (< line_h)
+        assert app.scroll_line == 0u64
+        assert app.scroll_accum_y > 0.0
+        let _ = app.handle_scroll(0i32, -400i32, p_mods) // +25pt -> crosses 1 line
+        assert app.scroll_line >= 1u64
+        // Horizontal precise scroll updates scroll_col.
+        let _ = app.handle_scroll(-320i32, 0i32, p_mods) // +20pt horizontal
+        assert app.scroll_col >= 1u64
+        // Ended phase resets accumulators.
+        let end_mods = ui.engine.pack_wheel_mods(ui.Mods {}, ui.ScrollPhase.Ended, ui.ScrollPhase.None, true)
+        let _ = app.handle_scroll(0i32, 0i32, end_mods)
+        assert app.scroll_accum_y == 0.0 && app.scroll_accum_x == 0.0
+
+        // H5: Code click converts visual col -> UTF-8 byte col and resets transient state.
+        let m = app.metrics()
+        let layout = moss.compute_layout(m, false, app.buffers[0u64].line_count())
+        app.scroll_line = 0u64
+        app.scroll_col = 0u64
+        app.hover_active = true
+        app.vim.mode = moss.EditorMode.Visual
+        app.buffers[0u64].selection_anchor = .Some(moss.Pos.zero())
+        app.vim.pending_keys = "g"
+        // Line 0 is "aé🦀z"; visual col 3 is 'z' (byte col 7).
+        assert app.handle_code_click(layout.code_area.x + 16.0 + 3.0 * m.cell_w, layout.code_area.y + 24.0)
+        assert app.buffers[0u64].cursor == moss.Pos.new(0u64, 7u64)
+        assert app.buffers[0u64].selection_anchor is .None
+        assert app.vim.mode == moss.EditorMode.Normal
+        assert !app.hover_active
+        assert app.vim.pending_keys == ""
+
+        // C5: Cmd+A sets Visual mode; Cmd+C respects VisualLine & inclusive UTF-8 end char.
+        select_all_active(mut app)
+        assert app.vim.mode == moss.EditorMode.Visual
+        assert app.buffers[0u64].selection_anchor is .Some(_)
+        app.buffers[0u64].selection_anchor = .Some(moss.Pos.new(0u64, 1u64))
+        app.buffers[0u64].cursor = moss.Pos.new(0u64, 3u64) // 'é' .. '🦀'
+        assert copy_active_selection_or_line(app) == "é🦀"
+        app.vim.mode = moss.EditorMode.VisualLine
+        app.buffers[0u64].selection_anchor = .Some(moss.Pos.new(0u64, 0u64))
+        app.buffers[0u64].cursor = moss.Pos.new(0u64, 0u64)
+        assert copy_active_selection_or_line(app) == "aé🦀z"
+        // Cut without selection deletes the line.
+        app.buffers[0u64].selection_anchor = .None
+        app.vim.mode = moss.EditorMode.Normal
+        let before_lc = app.buffers[0u64].line_count()
+        let cut = cut_active_selection_or_line(mut app)
+        assert cut == "aé🦀z"
+        assert app.buffers[0u64].line_count() == before_lc - 1u64
+
+        // C4: Dirty buffer guards close_buffer_at, :q, :qa while :q! quits immediately.
+        assert app.buffers[0u64].dirty
+        let _ = app.apply_action(.CloseBuffer)
+        assert app.buffers.len() == 1u64 && !app.should_quit && app.status_is_err
+        let _ = app.apply_action(.Quit)
+        assert !app.should_quit && app.status_is_err
+        let _ = app.apply_action(.QuitAll)
+        assert !app.should_quit && app.status_is_err
+        // Undo clears selection_anchor and restores buffer cleanliness.
+        app.buffers[0u64].selection_anchor = .Some(moss.Pos.zero())
+        undo_or_redo_active(mut app, false)
+        assert app.buffers[0u64].selection_anchor is .None
+        assert !app.buffers[0u64].dirty
+        // Closing last clean buffer resets to fresh empty untitled instead of quitting!
+        let _ = app.apply_action(.CloseBuffer)
+        assert !app.should_quit && app.buffers.len() == 1u64 && app.buffers[0u64].path.is_empty()
+        let _ = app.apply_action(.ForceQuit)
+        assert app.should_quit
+
+        // L2: Breadcrumb meta shows configured indent and buffer CRLF line ending.
+        app.should_quit = false
+        app.open_file_at(fpath, 0u64, 0u64)
+        let dl = moss.render_app_frame(mut app, 1440.0, 900.0)
+        let raw = dl.text.to_str()?
+        assert raw.contains("2 spaces")
+        assert raw.contains("CRLF")
+
+        // M7: Case-insensitive picker filtering matches theme display names.
+        app.open_picker(.Themes)
+        app.picker_query = "TOKYO NIGHT"
+        app.refresh_picker_items()
+        assert app.picker_items.len() == 1u64
+        assert app.picker_items[0u64].label == "Tokyo Night Moon"
+        app.close_picker()
+
+        // H7: Buffer switch clears transient state.
+        let other = std.path.join(td.path(), "other.txt")
+        moss.write_file_text(other, "hello")?
+        app.open_file_at(other, 0u64, 0u64)
+        app.term_focused = true
+        app.hover_active = true
+        app.comp_active = true
+        app.vim.pending_keys = "d"
+        let _ = app.apply_action(.PrevBuffer)
+        assert !app.term_focused && !app.hover_active && !app.comp_active && app.vim.pending_keys == ""
+
+        // H6: Opening a different directory sets lsp_want_restart.
+        let sub = std.path.join(td.path(), "sub")
+        moss.create_dir(sub)?
+        app.lsp_want_restart = false
+        app.open_file_at(sub, 0u64, 0u64)
+        assert app.lsp_want_restart
+    }
+}
+
+test "app lsp utf16 conversion, normalized diagnostic paths, completion dismiss, and visual block/line" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("moss-u16-")?
+        defer td.close()?
+        let fpath = std.path.join(td.path(), "demo.blood")
+        moss.write_file_text(fpath, "let x = \"🦀\" + y\nlet z = 12345\n")?
+
+        let app = moss.App.new(moss.default_config(), moss.theme_moss_dark(), td.path())
+        app.open_file_at(fpath, 0u64, 0u64)
+
+        // H6: Normalized path matches and UTF-16 col converts to UTF-8 byte col.
+        // In "let x = \"🦀\" + y": '🦀' is 4 UTF-8 bytes (2 UTF-16 units); 'y' is UTF-16 col 15, UTF-8 byte 17.
+        let bridge = moss.LspBridge.new()
+        let unnorm_uri = moss.path_to_uri("${td.path()}/./demo.blood")
+        let diag_msg = "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{\"uri\":\"$unnorm_uri\",\"diagnostics\":[{\"range\":{\"start\":{\"line\":0,\"character\":15},\"end\":{\"line\":0,\"character\":16}},\"severity\":1,\"message\":\"bad\"}]}}"
+        moss.process_lsp_message(mut app, mut bridge, diag_msg)
+        assert app.buffers[0u64].diagnostics.len() == 1u64
+        assert app.buffers[0u64].diagnostics[0u64].range.start.col == 17u64
+
+        // H6: goto definition converts UTF-16 col to UTF-8 byte col.
+        bridge.pending_def_id = 7u64
+        let def_msg = "{\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{\"uri\":\"$unnorm_uri\",\"range\":{\"start\":{\"line\":0,\"character\":15},\"end\":{\"line\":0,\"character\":16}}}}"
+        moss.process_lsp_message(mut app, mut bridge, def_msg)
+        assert app.buffers[0u64].cursor == moss.Pos.new(0u64, 17u64)
+
+        // M1: Completion dismisses on Left/Right/Home/End and delimiter keys; hover dismisses on move.
+        app.comp_active = true
+        app.vim.mode = moss.EditorMode.Insert
+        app.hover_active = true
+        let _ = app.handle_editor_key(moss.KeyEvent { code: moss.VIM_KEY_LEFT, text: "" })
+        assert !app.comp_active
+        assert !app.hover_active
+
+        app.comp_active = true
+        let _ = app.handle_editor_key(moss.KeyEvent { code: 0u32, text: ";" })
+        assert !app.comp_active
+
+        // H3: Render VisualLine and VisualBlock frames without UTF-8 boundary panic.
+        app.vim.mode = moss.EditorMode.VisualLine
+        app.buffers[0u64].selection_anchor = .Some(moss.Pos.new(0u64, 9u64))
+        app.buffers[0u64].cursor = moss.Pos.new(1u64, 2u64)
+        let dl1 = moss.render_app_frame(mut app, 1440.0, 900.0)
+        assert dl1.quads.len() > 10u64
+
+        app.vim.mode = moss.EditorMode.VisualBlock
+        app.buffers[0u64].selection_anchor = .Some(moss.Pos.new(0u64, 9u64))
+        app.buffers[0u64].cursor = moss.Pos.new(1u64, 10u64)
+        let dl2 = moss.render_app_frame(mut app, 1440.0, 900.0)
+        assert dl2.quads.len() > 10u64
+    }
+}
+
+test "comment tags jump motions, palette filtering, and live cache updates" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("moss_todos_test")?
+        defer td.close() catch { std.sys.IoError { .. } => () }
+        let p1 = std.path.join(td.path(), "main.blood")
+        let p2 = std.path.join(td.path(), "other.blood")
+        moss.write_file_text(p1, "// FIXME: first bug\nlet x = 1\n// TODO: second task\nlet s = \"TODO: ignored\"")?
+        moss.write_file_text(p2, "// NOTE: workspace note\n")?
+
+        let cfg = moss.Config {}
+        let theme = moss.builtin_theme("night-canopy") ?? moss.load_theme("night-canopy", [])
+        let app = moss.App.new(cfg, theme, td.path())
+        app.open_file_at(p1, 0u64, 0u64)
+        app.ensure_cache(app.active_buf)
+        assert app.buf_caches[app.active_buf].tags.len() == 2u64
+
+        // ]t jumps forward to line 2 TODO:, then wraps back to line 0 FIXME:
+        app.jump_todo(true)
+        assert app.buffers[app.active_buf].cursor.line == 2u64
+        app.jump_todo(true)
+        assert app.buffers[app.active_buf].cursor.line == 0u64
+        app.jump_todo(false)
+        assert app.buffers[app.active_buf].cursor.line == 2u64
+
+        // Vim bindings: ]t / [t / <leader>st / :todos
+        let a_next = moss.handle_key(mut app.vim, mut app.buffers[app.active_buf], moss.KeyEvent { text: "]" })
+        let a_next2 = moss.handle_key(mut app.vim, mut app.buffers[app.active_buf], moss.KeyEvent { text: "t" })
+        assert a_next.len() >= 1u64
+        let saw_next = false
+        for a in a_next2 {
+            if a is .NextTodo { saw_next = true }
+        }
+        assert saw_next
+
+        let a_ex = moss.execute_ex_command(mut app.vim, mut app.buffers[app.active_buf], "todos")
+        let saw_picker = false
+        for a in a_ex {
+            if a is .TodoPicker { saw_picker = true }
+        }
+        assert saw_picker
+
+        // Unified ⌘K Todos picker finds both live buffer and workspace tags, supports `fixme:` prefix filter
+        app.open_picker(.Todos)
+        assert app.picker_items.len() == 3u64
+        app.picker_query = "fixme:"
+        app.refresh_picker_items()
+        assert app.picker_items.len() == 1u64
+        assert app.picker_items[0u64].badge == "tag:fixme:FIXME"
+    }
+}
+
+test "workspace comment tags auto-check detects external edits via ripgrep" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("moss_todos_auto")?
+        defer td.close_quiet()
+        let p1 = std.path.join(td.path(), "a.blood")
+        let p2 = std.path.join(td.path(), "b.blood")
+        moss.write_file_text(p1, "// TODO: initial\n")?
+
+        let cfg = moss.Config {}
+        let theme = moss.builtin_theme("night-canopy") ?? moss.load_theme("night-canopy", [])
+        let app = moss.App.new(cfg, theme, td.path())
+        assert app.refresh_ws_todos_fast()
+        assert !app.ws_todos_dirty
+        assert app.ws_todos.len() == 1u64
+        assert app.ws_todos[0u64].label == "TODO"
+
+        // Second check without changes reports false (no spurious repaint).
+        assert !app.poll_ws_todos_auto()
+
+        if moss.find_ripgrep() is .Some(_) {
+            moss.write_file_text(p2, "// FIXME: added externally\n// NOTE: also external\n")?
+            assert app.poll_ws_todos_auto()
+            assert app.ws_todos.len() == 3u64
+            assert !app.poll_ws_todos_auto()
+        }
+    }
+}
+
+test "settings terminal install cli row, click handling, and path check" {
+    provide { std.sys.Host } {
+        assert moss.path_contains_dir("/usr/bin:/Users/dev/.local/bin:/opt/homebrew/bin", "/Users/dev/.local/bin")
+        assert moss.path_contains_dir("/Users/dev/.local/bin/", "/Users/dev/.local/bin")
+        assert !moss.path_contains_dir("/usr/bin:/opt/homebrew/bin", "/Users/dev/.local/bin")
+        assert !moss.path_contains_dir("", "/Users/dev/.local/bin")
+
+        let td = std.r#test.TempDir.with_prefix("moss_cli_test")?
+        defer td.close() catch { std.sys.IoError { .. } => () }
+        let cfg = moss.default_config()
+        let theme = moss.builtin_theme("night-canopy") ?? moss.load_theme("night-canopy", [])
+        let app = moss.App.new(cfg, theme, td.path())
+        app.open_settings()
+        assert app.cli_want_refresh
+        app.settings_cat = 3u64
+        app.cli_state = 0u64
+        app.cli_status = "Symlink moss into ~/.local/bin/moss"
+
+        let dl = moss.render_app_frame(mut app, 1440.0, 900.0)
+        let raw = dl.text.to_str()?
+        assert raw.contains("Command line (moss)")
+        assert raw.contains("Install CLI")
+
+        // Clicking the label side should not trigger install.
+        app.cli_want_install = false
+        let _ = app.handle_settings_click(600.0, 362.0)
+        assert !app.cli_want_install
+
+        // Clicking the button side triggers install.
+        let _ = app.handle_settings_click(1143.0, 362.0)
+        assert app.cli_want_install
+
+        // State 1 renders Installed; state 3 renders Update CLI.
+        app.cli_state = 1u64
+        let dl_ok = moss.render_app_frame(mut app, 1440.0, 900.0)
+        assert dl_ok.text.to_str()?.contains("Installed")
+
+        app.cli_state = 3u64
+        let dl_upd = moss.render_app_frame(mut app, 1440.0, 900.0)
+        assert dl_upd.text.to_str()?.contains("Update CLI")
+
+        // Command palette lists Install CLI (moss).
+        app.open_picker(.Commands)
+        app.picker_query = "install cli"
+        app.refresh_picker_items()
+        assert app.picker_items.len() == 1u64
+        assert app.picker_items[0u64].label == "Install CLI (moss)"
+    }
+}

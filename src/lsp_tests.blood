@@ -1,0 +1,417 @@
+/// Comprehensive tests for `lsp_complete.blood`, `lsp_client.blood`, and `lsp_server.blood`.
+namespace moss
+
+fn has_completion(items: [moss.CompletionItem], label: str) -> bool {
+    for i in 0..items.len() {
+        if items[i].label == label { return true }
+    }
+    false
+}
+
+test "lsp content-length framing incl split chunks and utf8" {
+    let body1 = "{\"jsonrpc\":\"2.0\",\"id\":1,\"msg\":\"hello 🚀\"}"
+    let body2 = "{\"jsonrpc\":\"2.0\",\"id\":2,\"ok\":true}"
+    let f1 = moss.encode_lsp_frame(body1)
+    let f2 = moss.encode_lsp_frame(body2)
+
+    // Combine both frames and feed byte-by-byte
+    let stream: Vec<u8> = []
+    for i in 0..f1.len() { stream.push(f1[i]) }
+    for i in 0..f2.len() { stream.push(f2[i]) }
+
+    let dec = moss.LspDecoder.new()
+    let got: Vec<str> = []
+    for i in 0..stream.len() {
+        dec.push_bytes(stream.slice(i, i + 1u64).view_of())
+        if dec.try_next()? is .Some(m) {
+            got.push(m)
+        }
+    }
+    assert got.len() == 2u64
+    assert got[0u64] == body1
+    assert got[1u64] == body2
+    assert dec.pending_len() == 0u64
+
+    // Also accept LF-only header terminator
+    dec.push_str("content-length: 2\n\n{}")
+    let lf = dec.try_next()?
+    assert lf == .Some("{}")
+}
+
+test "lsp path uri conversion" {
+    let p = "/Users/jerome/Work/my project/src/main.blood"
+    let uri = moss.path_to_uri(p)
+    assert uri == "file:///Users/jerome/Work/my%20project/src/main.blood"
+    assert moss.uri_to_path(uri) == p
+}
+
+test "lsp utf16 utf8 conversion with ascii and multibyte emoji" {
+    // "a" (1B, 1 u16) + "é" (2B, 1 u16) + "中" (3B, 1 u16) + "🚀" (4B, 2 u16) + "z" (1B, 1 u16)
+    let line = "aé中🚀z"
+    assert line.len() == 11u64
+
+    assert moss.utf8_col_to_utf16(line, 0u64) == 0u64
+    assert moss.utf8_col_to_utf16(line, 1u64) == 1u64   // after 'a'
+    assert moss.utf8_col_to_utf16(line, 3u64) == 2u64   // after 'é'
+    assert moss.utf8_col_to_utf16(line, 6u64) == 3u64   // after '中'
+    assert moss.utf8_col_to_utf16(line, 10u64) == 5u64  // after '🚀' (surrogate pair = 2 UTF-16 units)
+    assert moss.utf8_col_to_utf16(line, 11u64) == 6u64  // after 'z'
+
+    assert moss.utf16_col_to_utf8(line, 0u64) == 0u64
+    assert moss.utf16_col_to_utf8(line, 1u64) == 1u64
+    assert moss.utf16_col_to_utf8(line, 2u64) == 3u64
+    assert moss.utf16_col_to_utf8(line, 3u64) == 6u64
+    assert moss.utf16_col_to_utf8(line, 5u64) == 10u64
+    assert moss.utf16_col_to_utf8(line, 6u64) == 11u64
+    assert moss.utf16_col_to_utf8(line, 99u64) == 11u64 // clamp safely
+
+    // Wrapper functions & mid-character / mid-surrogate clamping
+    assert moss.lsp_pos_to_utf8(line, 4u64) == 6u64    // inside '🚀' surrogate pair -> before '🚀'
+    assert moss.lsp_pos_to_utf8(line, 5u64) == 10u64   // after '🚀'
+    assert moss.utf8_pos_to_lsp(line, 2u64) == 1u64    // inside 'é' -> before 'é'
+    assert moss.utf8_pos_to_lsp(line, 8u64) == 3u64    // inside '🚀' -> before '🚀'
+    assert moss.lsp_pos_to_utf8("", 5u64) == 0u64
+    assert moss.utf8_pos_to_lsp("", 5u64) == 0u64
+
+    // Consecutive surrogate pairs
+    let rockets = "🚀🚀"
+    assert rockets.len() == 8u64
+    assert moss.utf8_pos_to_lsp(rockets, 4u64) == 2u64
+    assert moss.utf8_pos_to_lsp(rockets, 8u64) == 4u64
+    assert moss.lsp_pos_to_utf8(rockets, 2u64) == 4u64
+    assert moss.lsp_pos_to_utf8(rockets, 3u64) == 4u64
+    assert moss.lsp_pos_to_utf8(rockets, 4u64) == 8u64
+
+    // BMP boundary: U+FFFF (3B UTF-8, 1 UTF-16) vs U+10000 (4B UTF-8, 2 UTF-16)
+    let boundary = "\u{FFFF}\u{10000}!"
+    assert boundary.len() == 8u64
+    assert moss.utf8_pos_to_lsp(boundary, 3u64) == 1u64
+    assert moss.utf8_pos_to_lsp(boundary, 7u64) == 3u64
+    assert moss.utf8_pos_to_lsp(boundary, 8u64) == 4u64
+    assert moss.lsp_pos_to_utf8(boundary, 1u64) == 3u64
+    assert moss.lsp_pos_to_utf8(boundary, 2u64) == 3u64
+    assert moss.lsp_pos_to_utf8(boundary, 3u64) == 7u64
+    assert moss.lsp_pos_to_utf8(boundary, 4u64) == 8u64
+}
+
+test "lsp workspace index extraction and removal" {
+    let src = """
+/// Represents a user.
+pub struct User {
+    name: str
+    age: u64 = 0u64
+}
+
+pub enum Role {
+    Admin
+    Member
+}
+
+/// Formats a greeting for the user.
+pub fn User.greet(u: User) -> str {
+    "hi $${u.name}"
+}
+
+pub const MAX_USERS: u64 = 100u64
+"""
+    let idx = moss.WorkspaceIndex.new()
+    idx.index_file("/proj/user.blood", src)
+    assert idx.file_count() == 1u64
+    let syms = idx.file_symbols("/proj/user.blood")
+    assert syms.len() >= 7u64
+
+    let found_greet = idx.find_symbols("greet", 10u64)
+    assert found_greet.len() >= 1u64
+    assert found_greet[0u64].container == "User"
+    assert found_greet[0u64].ret_type == "str"
+    assert found_greet[0u64].doc.contains("Formats a greeting")
+
+    idx.remove_file("/proj/user.blood")
+    assert idx.file_count() == 0u64
+}
+
+test "lsp autocomplete dot methods on str vec and user struct" {
+    let src = """
+pub struct User {
+    name: str
+    age: u64
+}
+
+pub fn User.greet(u: User) -> str {
+    u.name
+}
+
+fn demo(s: str, u: User) {
+    let v: Vec<str> = []
+    let _a = s.
+    let _b = v.
+    let _c = u.
+}
+"""
+    let idx = moss.WorkspaceIndex.new()
+    let path = "/proj/demo.blood"
+    idx.index_file(path, src)
+
+    // `s.` -> str methods
+    let s_items = moss.complete(idx, path, src, moss.Pos.new(11u64, 15u64), 40u64)
+    assert has_completion(s_items.view_of(), "len")
+    assert has_completion(s_items.view_of(), "split")
+    assert has_completion(s_items.view_of(), "trim")
+    assert has_completion(s_items.view_of(), "starts_with")
+
+    // `v.` -> Vec methods
+    let v_items = moss.complete(idx, path, src, moss.Pos.new(12u64, 15u64), 40u64)
+    assert has_completion(v_items.view_of(), "push")
+    assert has_completion(v_items.view_of(), "pop")
+    assert has_completion(v_items.view_of(), "get_view")
+    assert has_completion(v_items.view_of(), "len")
+
+    // `u.` -> User fields and methods
+    let u_items = moss.complete(idx, path, src, moss.Pos.new(13u64, 15u64), 40u64)
+    assert has_completion(u_items.view_of(), "name")
+    assert has_completion(u_items.view_of(), "age")
+    assert has_completion(u_items.view_of(), "greet")
+}
+
+test "lsp autocomplete variants attributes paths effects and errors" {
+    let enum_src = """
+pub enum Color {
+    Red
+    Blue
+}
+"""
+    let idx = moss.WorkspaceIndex.new()
+    idx.index_file("/proj/color.blood", enum_src)
+
+    // Variant dot after `=`
+    let var_src = "let x: Option<u64> = ."
+    let v_items = moss.complete(idx, "/proj/a.blood", var_src, moss.Pos.new(0u64, var_src.len()), 30u64)
+    assert has_completion(v_items.view_of(), "Some")
+    assert has_completion(v_items.view_of(), "None")
+    assert has_completion(v_items.view_of(), "Ok")
+    assert has_completion(v_items.view_of(), "Err")
+    assert has_completion(v_items.view_of(), "Red")
+
+    // Attribute `@derive`
+    let attr_src = "@der"
+    let a_items = moss.complete(idx, "/proj/a.blood", attr_src, moss.Pos.new(0u64, attr_src.len()), 20u64)
+    assert has_completion(a_items.view_of(), "derive")
+    assert has_completion(a_items.view_of(), "derive(Copy)")
+    assert has_completion(a_items.view_of(), "derive(std.Json)")
+
+    // Qualified path `std.sys.`
+    let path_src = "std.sys."
+    let p_items = moss.complete(idx, "/proj/a.blood", path_src, moss.Pos.new(0u64, path_src.len()), 30u64)
+    assert has_completion(p_items.view_of(), "Fs")
+    assert has_completion(p_items.view_of(), "Stdio")
+    assert has_completion(p_items.view_of(), "Env")
+    assert has_completion(p_items.view_of(), "Process")
+    assert has_completion(p_items.view_of(), "Host")
+    assert has_completion(p_items.view_of(), "spawn_io")
+
+    // `needs {` effects
+    let eff_src = "fn run() needs { std.sys."
+    let e_items = moss.complete(idx, "/proj/a.blood", eff_src, moss.Pos.new(0u64, eff_src.len()), 20u64)
+    assert has_completion(e_items.view_of(), "std.sys.Fs")
+    assert has_completion(e_items.view_of(), "std.sys.Host")
+
+    // `fails {` errors
+    let err_src = "fn read() fails { "
+    let err_items = moss.complete(idx, "/proj/a.blood", err_src, moss.Pos.new(0u64, err_src.len()), 20u64)
+    assert has_completion(err_items.view_of(), "NotFound")
+    assert has_completion(err_items.view_of(), "Malformed")
+    assert has_completion(err_items.view_of(), "std.sys.IoError")
+    assert has_completion(err_items.view_of(), "std.json.Bad")
+}
+
+test "lsp fallback goto definition and hover" {
+    let src = """
+/// Computes the answer.
+pub fn answer(x: u64) -> u64 {
+    x + 42u64
+}
+
+fn caller() -> u64 {
+    answer(1u64)
+}
+"""
+    let idx = moss.WorkspaceIndex.new()
+    let path = "/proj/main.blood"
+    idx.index_file(path, src)
+
+    let def = moss.fallback_goto_definition(idx, path, src, moss.Pos.new(6u64, 6u64))
+    assert def.is_some()
+    let .Some(loc) = def else { assert false; return }
+    assert loc.path == path
+    assert loc.range.start.line == 1u64
+
+    let hov = moss.fallback_hover(idx, path, src, moss.Pos.new(6u64, 6u64))
+    assert hov.is_some()
+    let .Some(md) = hov else { assert false; return }
+    assert md.contains("pub fn answer(x: u64) -> u64")
+    assert md.contains("Computes the answer.")
+
+    // Stdlib catalog hover fallback
+    let std_hov = moss.fallback_hover(idx, path, "std.sys.spawn_io", moss.Pos.new(0u64, 10u64))
+    assert std_hov.is_some()
+    let .Some(smd) = std_hov else { assert false; return }
+    assert smd.contains("IoChild")
+}
+
+test "lsp server json-rpc full round trip" {
+    let st = moss.LspServerState.new()
+    let path = "/proj/hello.blood"
+    let doc = """
+/// Say hello.
+pub fn greet(s: str) -> str {
+    let _x = s.
+    region { s }
+}
+/* bad */
+"""
+    // 1. initialize
+    let init_req = moss.build_initialize_req(1u64, "/proj")
+    let r_init = moss.handle_lsp_message(mut st, init_req)
+    assert r_init.len() == 1u64
+    let caps = moss.parse_initialize_caps(r_init[0u64])?
+    assert caps.completion
+    assert caps.hover
+    assert caps.definition
+    assert caps.doc_symbol
+    assert caps.workspace_symbol
+    assert caps.folding_range
+    assert caps.utf16
+    assert caps.full_sync
+
+    // 2. initialized
+    let r_inited = moss.handle_lsp_message(mut st, moss.build_initialized_notif())
+    assert r_inited.len() == 0u64
+
+    // 3. didOpen -> diagnostics emitted for `region` warning + `/* */` error
+    let r_open = moss.handle_lsp_message(mut st, moss.build_did_open_notif(path, "blood", 1u64, doc))
+    assert r_open.len() == 1u64
+    let (dpath, diags) = moss.parse_publish_diagnostics(r_open[0u64], doc)?
+    assert dpath == path
+    assert diags.len() >= 2u64
+
+    // 4. completion at `s.` (line 2, col 15)
+    let r_comp = moss.handle_lsp_message(mut st, moss.build_completion_req(2u64, path, moss.Pos.new(2u64, 15u64), "."))
+    assert r_comp.len() == 1u64
+    let comp_items = moss.parse_completion_response(r_comp[0u64])?
+    assert has_completion(comp_items.view_of(), "trim")
+    assert has_completion(comp_items.view_of(), "len")
+
+    // 5. hover on `greet`
+    let r_hov = moss.handle_lsp_message(mut st, moss.build_hover_req(3u64, path, moss.Pos.new(1u64, 8u64)))
+    assert r_hov.len() == 1u64
+    let hov = moss.parse_hover_response(r_hov[0u64])?
+    assert hov.is_some()
+
+    // 6. definition on `greet`
+    let r_def = moss.handle_lsp_message(mut st, moss.build_definition_req(4u64, path, moss.Pos.new(1u64, 8u64)))
+    assert r_def.len() == 1u64
+    let locs = moss.parse_definition_response(r_def[0u64])?
+    assert locs.len() == 1u64
+    assert locs[0u64].range.start.line == 1u64
+
+    // 7. documentSymbol & workspace/symbol & foldingRange
+    let r_ds = moss.handle_lsp_message(mut st, moss.build_doc_symbols_req(5u64, path))
+    let dsyms = moss.parse_doc_symbols_response(r_ds[0u64])?
+    assert dsyms.len() >= 1u64
+    assert dsyms[0u64].name == "greet"
+
+    let r_ws = moss.handle_lsp_message(mut st, moss.build_workspace_symbol_req(6u64, "greet"))
+    let wsyms = moss.parse_workspace_symbols_response(r_ws[0u64])?
+    assert wsyms.len() >= 1u64
+
+    let r_fr = moss.handle_lsp_message(mut st, moss.build_folding_range_req(7u64, path))
+    let folds = moss.parse_folding_ranges_response(r_fr[0u64])?
+    assert folds.len() >= 1u64
+
+    // 8. didChange -> clean doc clears diagnostics
+    let clean = "pub fn greet(s: str) -> str { s }\n"
+    let r_chg = moss.handle_lsp_message(mut st, moss.build_did_change_full_notif(path, 2u64, clean))
+    let (_, clean_diags) = moss.parse_publish_diagnostics(r_chg[0u64], clean)?
+    assert clean_diags.len() == 0u64
+
+    // 9. didClose -> empty diagnostics
+    let r_close = moss.handle_lsp_message(mut st, moss.build_did_close_notif(path))
+    assert r_close.len() == 1u64
+
+    // 10. shutdown + exit
+    let r_sd = moss.handle_lsp_message(mut st, moss.build_shutdown_req(8u64))
+    assert r_sd.len() == 1u64
+    let env = moss.parse_lsp_envelope(r_sd[0u64])?
+    assert env.id == .Some(8u64)
+
+    let _ = moss.handle_lsp_message(mut st, moss.build_exit_notif())
+    assert st.exit_code == .Some(0u8)
+}
+
+test "lsp find blood root via memfs" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/repo/src")?
+        std.sys.write_text("/repo/package.blood", "Package { name: \"repo\" }\n")?
+        std.sys.write_text("/repo/src/main.blood", "pub fn main() -> u8 { 0u8 }\n")?
+        let root = moss.find_blood_root("/repo/src/main.blood")
+        assert root == .Some("/repo")
+        assert moss.find_blood_root("/nowhere/file.blood").is_none()
+        // Relative paths resolved against `cwd`
+        assert moss.find_blood_root_in(".", "/repo") == .Some("/repo")
+        assert moss.find_blood_root_in("src/main.blood", "/repo") == .Some("/repo")
+        assert moss.find_blood_root_in("../repo/src/main.blood", "/repo/src") == .Some("/repo")
+        assert moss.find_blood_root_in("src/main.blood", "/empty").is_none()
+        assert moss.find_blood_root_in("/nowhere/file.blood", "/repo").is_none()
+    }
+}
+
+test "lsp poll_messages detects EOF on exited process" {
+    provide { std.sys.Host } {
+        // 1. Process exits immediately with no output -> UnexpectedEof
+        let args1: Vec<str> = ["-c", "exit 0"]
+        let p1 = moss.BloodLspProcess.start("/bin/sh", args1, "/tmp")?
+        let got_eof1 = false
+        for _ in 0..100 {
+            let r = try { p1.poll_messages()? } catch {
+                std.sys.IoError { kind: .UnexpectedEof, .. } => {
+                    got_eof1 = true
+                    break
+                }
+                e => {
+                    p1.stop()
+                    fail e
+                }
+            }
+            assert r.is_empty()
+            std.sys.Clock.sleep(std.time.Duration { ns: 10_000_000i64 })
+        }
+        p1.stop()
+        assert got_eof1
+
+        // 2. Process emits one complete frame then exits -> delivers frame, then UnexpectedEof
+        let args2: Vec<str> = ["-c", "printf 'Content-Length: 2\\r\\n\\r\\n{}'"]
+        let p2 = moss.BloodLspProcess.start("/bin/sh", args2, "/tmp")?
+        let got_msg = false
+        let got_eof2 = false
+        for _ in 0..100 {
+            let msgs = try { p2.poll_messages()? } catch {
+                std.sys.IoError { kind: .UnexpectedEof, .. } => {
+                    got_eof2 = true
+                    break
+                }
+                e => {
+                    p2.stop()
+                    fail e
+                }
+            }
+            for mi in 0..msgs.len() {
+                assert msgs[mi] == "{}"
+                got_msg = true
+            }
+            std.sys.Clock.sleep(std.time.Duration { ns: 10_000_000i64 })
+        }
+        p2.stop()
+        assert got_msg
+        assert got_eof2
+    }
+}

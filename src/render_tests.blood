@@ -1,0 +1,778 @@
+/// Unit tests for `src/render.blood` unified macOS layout invariants, overlay z-order flags,
+/// SF Symbol icons, terminal font/theme fidelity, coalesced spans, and shared hit-testing.
+namespace moss
+
+priv fn sample_theme() -> moss.Theme {
+    let pal: [u32; 16] = [
+        0x232B26FFu32, 0xE07A6BFFu32, 0x8FBC8FFFu32, 0xE2C285FFu32,
+        0x8FB3C9FFu32, 0xCFA3B8FFu32, 0x9BC1BCFFu32, 0xB8B8AAFFu32,
+        0x55645BFFu32, 0xE0917AFFu32, 0xA3BE8CFFu32, 0xEBD29EFFu32,
+        0xA3C4D8FFu32, 0xDAB5C6FFu32, 0xB2D2CDFFu32, 0xE6E3D6FFu32,
+    ]
+    moss.Theme {
+        name: "moss-dark"
+        bg: 0x1C221EFFu32
+        bg_dark: 0x141916FFu32
+        bg_sidebar: 0x161B18FFu32
+        bg_status: 0x141916FFu32
+        bg_tab_bar: 0x141916FFu32
+        bg_tab_active: 0x232B26FFu32
+        bg_popup: 0x232B26FFu32
+        bg_cursor_line: 0x222A25FFu32
+        bg_selection: 0x2F3E34FFu32
+        bg_search_match: 0x3A524099u32
+        bg_search_current: 0xE2C285FFu32
+        border: 0x2B352FFFu32
+        accent: 0x8FBC8FFFu32
+        fg: 0xE6E3D6FFu32
+        fg_muted: 0xB8B8AAFFu32
+        fg_gutter: 0x6E7F74FFu32
+        fg_gutter_active: 0xE6E3D6FFu32
+        cursor: 0x8FBC8FFFu32
+        cursor_insert: 0x8FBC8FFFu32
+        cursor_visual: 0xA3BE8CFFu32
+        diag_error: 0xE0917AFFu32
+        diag_warning: 0xE2C285FFu32
+        diag_info: 0x8FB3C9FFu32
+        diag_hint: 0x8FBC8FFFu32
+        git_add: 0x8FBC8FFFu32
+        git_change: 0xE2C285FFu32
+        git_delete: 0xE07A6BFFu32
+        term_fg: 0xE6E3D6FFu32
+        term_bg: 0x171C19FFu32
+        term_cursor: 0x8FBC8FFFu32
+        term_palette: pal
+        syn_keyword: 0xE0917AFFu32
+        syn_keyword_control: 0xE0917AFFu32
+        syn_keyword_effect: 0xCFA3B8FFu32
+        syn_type: 0xE2C285FFu32
+        syn_trait: 0xE2C285FFu32
+        syn_function: 0x8FB3C9FFu32
+        syn_method: 0x8FB3C9FFu32
+        syn_variable: 0xE6E3D6FFu32
+        syn_parameter: 0xB8B8AAFFu32
+        syn_field: 0x9BC1BCFFu32
+        syn_variant: 0x9BC1BCFFu32
+        syn_string: 0xA3BE8CFFu32
+        syn_string_interp: 0xD4B48CFFu32
+        syn_char: 0xA3BE8CFFu32
+        syn_number: 0xD4B48CFFu32
+        syn_bool: 0xD4B48CFFu32
+        syn_comment: 0x6E7F74FFu32
+        syn_doc_comment: 0x87998EFFu32
+        syn_attribute: 0xD9A78CFFu32
+        syn_operator: 0xA9B4ABFFu32
+        syn_punctuation: 0x7B8A80FFu32
+        syn_macro: 0xCFA3B8FFu32
+        syn_constant: 0xD4B48CFFu32
+        syn_error: 0xE07A6BFFu32
+        syn_warning: 0xE2C285FFu32
+    }
+}
+
+test "compute_layout unified top bar clears traffic lights and clamps tiny windows" {
+    let m = moss.LayoutMetrics {}
+    let l = moss.compute_layout(m, true, 1200u64)
+    assert l.tab_bar.x == 0.0
+    assert l.tab_bar.y == 0.0
+    assert l.tab_bar.w == 1440.0
+    assert l.tab_bar.h == 38.0
+    assert l.sidebar.x == 0.0
+    assert l.sidebar.y == 38.0
+    assert l.sidebar.w == 224.0
+    assert l.breadcrumb.h == 28.0
+    assert l.breadcrumb.y == l.editor_pane.y
+    assert l.code_area.y == l.breadcrumb.bottom()
+    assert l.term_pane.h == 184.0
+    assert l.term_header.h == 30.0
+    assert l.status_bar.h == 26.0
+    assert l.status_bar.bottom() == m.win_h
+    // Floating command popover sits above the status bar without shifting the workspace layout.
+    assert l.cmd_bar.bottom() < l.status_bar.y
+    assert l.cmd_bar.h == 38.0
+    let l_closed = moss.compute_layout(m, false, 1200u64)
+    assert l.editor_pane == l_closed.editor_pane
+    assert l.term_pane == l_closed.term_pane
+    assert l.sidebar == l_closed.sidebar
+    assert l_closed.cmd_bar.h == 0.0
+    assert l.gutter.right() == l.code_area.x
+    assert l.gutter.w + l.code_area.w == l.editor_pane.w
+    let (cols, rows) = moss.term_grid_size(l, m)
+    assert cols > 50u32 && rows >= 5u32
+
+    let tiny = moss.LayoutMetrics { win_w: 120.0, win_h: 80.0, show_sidebar: true, show_term: true }
+    let tl = moss.compute_layout(tiny, true, 5u64)
+    assert tl.sidebar.w >= 0.0 && tl.sidebar.h >= 0.0
+    assert tl.breadcrumb.h == 0.0
+    assert tl.editor_pane.w >= 0.0 && tl.editor_pane.h >= 0.0
+    assert tl.term_pane.w >= 0.0 && tl.term_pane.h >= 0.0
+    assert tl.status_bar.w >= 0.0 && tl.status_bar.h >= 0.0
+}
+
+test "draw_list text byte offsets and overlay bits" {
+    let dl = moss.DrawList.new()
+    let clip = moss.Rect.new(0.0, 0.0, 500.0, 200.0)
+    dl.text_run(moss.Rect.new(0.0, 0.0, 100.0, 20.0), clip, "pub ", 13.5, 4u32, 0xE0917AFFu32)
+    dl.text_run_overlay(moss.Rect.new(36.0, 0.0, 100.0, 20.0), clip, "fn", 13.5, 4u32, 0x8FB3C9FFu32)
+    dl.quad_overlay(moss.Rect.new(10.0, 10.0, 100.0, 40.0), 0x232B26FFu32, 0x39473EFFu32, 1.0, 8.0, 16.0, 6.0, 0.4, clip)
+    dl.icon(moss.Rect.new(0.0, 0.0, 14.0, 14.0), clip, "leaf.fill", 12.0, 2u8, 0x8FBC8FFFu32, true)
+    assert dl.runs.len() == 2u64
+    assert dl.runs[0u64].align == 0u8
+    assert (dl.runs[1u64].align & moss.TEXT_ALIGN_OVERLAY) != 0u8
+    assert (dl.quads[0u64].flags & ui.engine.QUAD_OVERLAY) != 0u32
+    assert dl.icons.len() == 1u64
+    assert (dl.icons[0u64].kind & ui.engine.ICON_OVERLAY) != 0u8
+}
+
+test "build_frame emits traffic-light clearance, SF icons, overlay z-order, term font size, and swatches" {
+    let m = moss.LayoutMetrics { font_size: 15.0, term_font_size: 12.0 }
+    let theme = sample_theme()
+    let layout = moss.compute_layout(m, true, 100u64)
+
+    // Terminal snapshot: verify coalescing + term_font_size (12.0 -> size_milli 192, NOT 15.0 -> 240!).
+    let tcells: Vec<moss.TerminalCell> = []
+    let msg = "HELLO_VT"
+    for i in 0..msg.len() {
+        tcells.push(moss.TerminalCell { cp: msg.byte(i).to_u32(), fg: 0u32, bg: 0x232B26FFu32, flags: 0u32 })
+    }
+    let term_snap = moss.TerminalSnapshot { cols: 8u32, rows: 1u32, cells: move tcells, cursor_col: 0u32, cursor_row: 0u32, cursor_visible: true, cursor_style: 1u32, title: "zsh", alive: true }
+
+    let toks: Vec<moss.SyntaxToken> = [
+        moss.SyntaxToken.new(0u64, 3u64, moss.TokenKind.Keyword),
+        moss.SyntaxToken.new(4u64, 6u64, moss.TokenKind.Keyword),
+    ]
+    let scene = moss.RenderScene {
+        tabs: [
+            moss.TabView { title: "vim.blood", active: true, dirty: true },
+            moss.TabView { title: "main.blood", active: false, dirty: false },
+        ]
+        tree_rows: [
+            moss.TreeRowView { label: "src", depth: 0u64, is_dir: true, expanded: true },
+            moss.TreeRowView { label: "vim.blood", depth: 1u64, active: true },
+        ]
+        code_lines: [
+            moss.CodeLineView {
+                line_num: 0u64
+                text: "pub fn wrap()"
+                tokens: move toks
+                is_cursor_line: true
+                has_warn: true
+                sel_range: .Some((4u64, 6u64))
+                diag_ranges: [(7u64, 11u64, moss.DiagSeverity.Warning)]
+            },
+        ]
+        line_count: 100u64
+        cursor: moss.Pos.new(0u64, 4u64)
+        completion: .Some(moss.OverlayView {
+            items: [moss.PopupItemView { label: "split", detail: "fn(self) -> Vec<str>", badge: "fn", selected: true }]
+            footer_left: "Splits string on separator"
+            footer_right: "blood-lsp"
+        })
+        picker: .Some(moss.OverlayView {
+            title: "Color Themes"
+            query: "moss"
+            items: [
+                moss.PopupItemView {
+                    label: "Moss Dark"
+                    detail: "default"
+                    selected: true
+                    active: true
+                    swatches: [0x1C221EFFu32, 0x8FBC8FFFu32, 0xE0917AFFu32, 0xE2C285FFu32, 0x8FB3C9FFu32]
+                },
+            ]
+        })
+        hover: .Some(moss.HoverView { text: "enum moss.SurroundOp", anchor_x: 320.0, anchor_y: 80.0 })
+        term: .Some(move term_snap)
+        term_focused: true
+        term_title: "zsh"
+        status: moss.StatusView {
+            mode: moss.EditorMode.SurroundAdd
+            file_label: "src/vim.blood"
+            dirty: true
+            line: 0u64
+            col: 4u64
+            lang: "Blood"
+            lsp_status: "blood-lsp"
+            errors: 0u64
+            warnings: 1u64
+            theme_name: "Moss Dark"
+            pending_keys: "gs\""
+            cmd_prefix: ":"
+            cmd_text: "w"
+            breadcrumb_symbol: "wrap"
+            git_summary: "main  ·  1 modified"
+        }
+        show_cmd_bar: true
+    }
+
+    let dl = moss.build_frame(layout, m, theme, scene, 16u32, 0u32)
+    assert dl.quads.len() > 25u64
+    assert dl.icons.len() >= 10u64
+    assert dl.runs.len() > 20u64
+
+    // Traffic-light zone (x < 78, y < 44) must have NO base text runs or icons!
+    for i in 0..dl.runs.len() {
+        let r = dl.runs[i]
+        if (r.align & moss.TEXT_ALIGN_OVERLAY) == 0u8 {
+            let rx = std.simd.f32x4.to_array(r.rect)
+            assert !(rx[0u64] < 78.0 && rx[1u64] < 44.0)
+        }
+    }
+    for i in 0..dl.icons.len() {
+        let ic = dl.icons[i]
+        if (ic.kind & ui.engine.ICON_OVERLAY) == 0u8 {
+            let ix = std.simd.f32x4.to_array(ic.rect)
+            assert !(ix[0u64] < 78.0 && ix[1u64] < 44.0)
+        }
+    }
+
+    // Verify overlay quads, overlay text, and overlay icons are emitted for popups/palette.
+    let ov_quads: u64 = 0u64
+    let ov_runs: u64 = 0u64
+    let ov_icons: u64 = 0u64
+    for i in 0..dl.quads.len() { if (dl.quads[i].flags & ui.engine.QUAD_OVERLAY) != 0u32 { ov_quads += 1u64 } }
+    for i in 0..dl.runs.len() { if (dl.runs[i].align & moss.TEXT_ALIGN_OVERLAY) != 0u8 { ov_runs += 1u64 } }
+    for i in 0..dl.icons.len() { if (dl.icons[i].kind & ui.engine.ICON_OVERLAY) != 0u8 { ov_icons += 1u64 } }
+    assert ov_quads >= 6u64
+    assert ov_runs >= 10u64
+    assert ov_icons >= 2u64
+
+    let raw = dl.text.to_str()?
+    assert raw.contains("HELLO_VT")
+    assert !raw.contains("GHOSTTY")
+    assert raw.contains("main  ·  1 modified")
+    assert raw.contains("Moss Dark")
+    assert raw.contains("↑↓ move")
+    assert raw.contains("gd def")
+    assert raw.contains("⏎ run · esc")
+
+    // Verify terminal text run used term_font_size (12.0 -> 192), NOT editor font_size (15.0 -> 240).
+    let hello_count: u64 = 0u64
+    for i in 0..dl.runs.len() {
+        let r = dl.runs[i]
+        let s = raw[r.byte_off.to_u64()..(r.byte_off + r.byte_len).to_u64()]
+        if s == "HELLO_VT" {
+            hello_count += 1u64
+            assert r.size_milli == 192u16
+            // Default fg 0u32 must resolve to theme.term_fg (0xE6E3D6FF).
+            assert r.rgba[0u64] == 0xE6u8 && r.rgba[1u64] == 0xE3u8 && r.rgba[2u64] == 0xD6u8
+        }
+    }
+    assert hello_count == 1u64
+}
+
+test "hit-testing helpers match unified layout geometry" {
+    let m = moss.LayoutMetrics { win_w: 1440.0, win_h: 900.0, show_sidebar: true, show_term: true }
+    let layout = moss.compute_layout(m, false, 100u64)
+
+    // Option A titlebar: sidebar toggle right of workspace name, right actions are ⌘K / Settings / ACP (no theme pill).
+    assert moss.hit_sidebar_toggle(layout, 202.0, 19.0)
+    assert !moss.hit_sidebar_toggle(layout, 20.0, 19.0)
+    assert moss.hit_workspace_btn(layout, 110.0, 19.0)
+    assert !moss.hit_theme_pill(layout, 1380.0, 19.0, "Night Canopy")
+    assert moss.hit_agent_btn(layout, 1416.0, 19.0)
+    assert moss.hit_settings_btn(layout, 1386.0, 19.0)
+    assert moss.hit_find_pill(layout, 1340.0, 19.0, "Night Canopy")
+
+    assert moss.hit_tab(layout, 250.0, 19.0, 2u64, "Night Canopy") == .Some(0u64)
+    assert moss.hit_tab(layout, 450.0, 19.0, 2u64, "Night Canopy") == .Some(1u64)
+    assert moss.hit_tab_close(layout, 410.0, 19.0, 2u64, "Night Canopy") == .Some(0u64)
+    assert moss.hit_tab(layout, 40.0, 19.0, 2u64, "Night Canopy") == .None
+
+    assert moss.hit_sidebar_new_file(layout, layout.sidebar.right() - 18.0, layout.sidebar.y + 16.0)
+    // First row starts at sidebar.y + 36.0 (zero drift from draw_sidebar!).
+    assert moss.hit_tree_row(layout, 20.0, layout.sidebar.y + 38.0, 26.0, 0.0) == .Some(0u64)
+    assert moss.hit_tree_row(layout, 20.0, layout.sidebar.y + 64.0, 26.0, 0.0) == .Some(1u64)
+    assert moss.hit_tree_row(layout, 20.0, layout.sidebar.bottom() - 10.0, 26.0, 0.0) == .None
+
+    assert moss.hit_term_close(layout, layout.term_header.right() - 20.0, layout.term_header.y + 15.0)
+    assert moss.hit_term_split(layout, layout.term_header.right() - 46.0, layout.term_header.y + 15.0)
+    assert moss.hit_term_plus(layout, layout.term_header.right() - 72.0, layout.term_header.y + 15.0)
+
+    let p = moss.hit_code_pos(layout, m, layout.code_area.x + 30.0, layout.code_area.y + 68.0, 10u64, 2u64)
+    assert p is .Some(pos) && pos.line == 12u64 && pos.col >= 3u64
+
+    let ov = moss.OverlayView {
+        title: "Files"
+        tabs: ["Files", "Commands", "Symbols", "Themes"]
+        active_tab_idx: 0u64
+        items: [
+            moss.PopupItemView { label: "Night Canopy" },
+            moss.PopupItemView { label: "Tokyo Night Moon" },
+        ]
+    }
+    assert moss.hit_picker_tab(m, 440.0, 160.0, ov) == .Some(0u64)
+    assert moss.hit_picker_row(m, 720.0, 240.0, ov) == .Some(0u64)
+    assert moss.hit_picker_row(m, 720.0, 276.0, ov) == .Some(1u64)
+}
+
+test "sidebar hit_tree_row matches rendered row positions with zero drift and rejects scrolled header" {
+    let m = moss.LayoutMetrics { win_w: 1440.0, win_h: 900.0, ui_font_size: 12.5, show_sidebar: true, show_term: true }
+    let layout = moss.compute_layout(m, false, 100u64)
+    let row_h = moss.tree_row_h(m)
+    assert row_h == 26.0
+
+    let rows: Vec<moss.TreeRowView> = []
+    for i in 0u64..14u64 {
+        rows.push(moss.TreeRowView { label: "item_$i", depth: 0u64, is_dir: i < 6u64, expanded: false })
+    }
+    let scene = moss.RenderScene { tree_rows: move rows, tree_scroll_y: 0.0, tree_title: "proj" }
+    let dl = moss.build_frame(layout, m, sample_theme(), scene, 16u32, 0u32)
+    let raw = dl.text.to_str()?
+
+    // Verify every rendered label's vertical span maps back to its exact row index.
+    let checked: u64 = 0u64
+    for r_idx in 0..dl.runs.len() {
+        let run = dl.runs[r_idx]
+        let txt = raw[run.byte_off.to_u64()..(run.byte_off + run.byte_len).to_u64()]
+        if txt.starts_with("item_") {
+            let expected = std.num.parse_u64(txt[5u64..txt.len()])?
+            let arr = std.simd.f32x4.to_array(run.rect)
+            let ry_top = arr[1u64] + 0.5
+            let ry_mid = arr[1u64] + arr[3u64] * 0.5
+            let ry_bot = arr[1u64] + arr[3u64] - 0.5
+            assert moss.hit_tree_row(layout, 40.0, ry_top, row_h, 0.0) == .Some(expected)
+            assert moss.hit_tree_row(layout, 40.0, ry_mid, row_h, 0.0) == .Some(expected)
+            assert moss.hit_tree_row(layout, 40.0, ry_bot, row_h, 0.0) == .Some(expected)
+            checked += 1u64
+        }
+    }
+    assert checked == 14u64
+
+    // Header must never match even when scrolled.
+    assert moss.hit_tree_row(layout, 40.0, layout.sidebar.y + 15.0, row_h, 120.0) == .None
+    assert moss.hit_tree_row(layout, 40.0, layout.sidebar.y + 31.5, row_h, 120.0) == .None
+    // Footer must never match.
+    assert moss.hit_tree_row(layout, 40.0, layout.sidebar.bottom() - 16.0, row_h, 0.0) == .None
+    assert moss.hit_tree_row(layout, 40.0, layout.sidebar.bottom() - 32.0, row_h, 0.0) == .None
+
+    // Scroll clamping bounds: short lists clamp to 0, long lists allow scrolling to last row.
+    assert moss.tree_max_scroll_y(layout, m, 5u64) == 0.0
+    assert moss.tree_max_scroll_y(layout, m, 60u64) > 500.0
+}
+
+test "popup scroll window keeps selection past row 9 visible and clickable" {
+    let m = moss.LayoutMetrics { win_w: 1440.0, win_h: 900.0, show_sidebar: true, show_term: true }
+    let layout = moss.compute_layout(m, false, 100u64)
+
+    assert moss.popup_scroll_offset(0u64, 15u64, 10u64) == 0u64
+    assert moss.popup_scroll_offset(9u64, 15u64, 10u64) == 0u64
+    assert moss.popup_scroll_offset(10u64, 15u64, 10u64) == 1u64
+    assert moss.popup_scroll_offset(14u64, 15u64, 10u64) == 5u64
+    assert moss.popup_scroll_offset(2u64, 5u64, 10u64) == 0u64
+
+    let p_items: Vec<moss.PopupItemView> = []
+    let c_items: Vec<moss.PopupItemView> = []
+    for i in 0u64..15u64 {
+        p_items.push(moss.PopupItemView { label: "pick_$i", selected: i == 12u64 })
+        c_items.push(moss.PopupItemView { label: "comp_$i", badge: "fn", selected: i == 12u64 })
+    }
+    let pov = moss.OverlayView { title: "Files", items: move p_items, selected_idx: 12u64 }
+    let cov = moss.OverlayView { items: move c_items, selected_idx: 12u64 }
+
+    // Offset is 12 + 1 - 10 = 3, so last visible row (row 9) is item index 12.
+    assert moss.hit_picker_row(m, 720.0, 210.0, pov) == .Some(3u64)
+    assert moss.hit_picker_row(m, 720.0, 210.0 + 9.0 * 36.0, pov) == .Some(12u64)
+
+    let cy = layout.code_area.y + 16.0 + m.line_h + 4.0 + 6.0 + 9.0 * 28.0 + 10.0
+    let cx = layout.code_area.x + 40.0
+    assert moss.hit_completion_row(layout, m, cx, cy, 0u64, 0u64, 0u64, 0.0, cov) == .Some(12u64)
+
+    let scene = moss.RenderScene {
+        picker: .Some(pov)
+        completion: .Some(cov)
+        cursor: moss.Pos.new(0u64, 0u64)
+    }
+    let dl = moss.build_frame(layout, m, sample_theme(), scene, 16u32, 0u32)
+    let raw = dl.text.to_str()?
+    assert !raw.contains("pick_0")
+    assert raw.contains("pick_3")
+    assert raw.contains("pick_12")
+    assert !raw.contains("comp_0")
+    assert raw.contains("comp_3")
+    assert raw.contains("comp_12")
+}
+
+test "byte_col_for_visual handles tabs and multi-byte utf8 and hover strips code fences" {
+    let s = "aé🦀z"
+    assert moss.byte_col_for_visual(s, 0u64) == 0u64
+    assert moss.byte_col_for_visual(s, 1u64) == 1u64
+    assert moss.byte_col_for_visual(s, 2u64) == 3u64
+    assert moss.byte_col_for_visual(s, 3u64) == 7u64
+    assert moss.byte_col_for_visual(s, 4u64) == 8u64
+
+    let t = "\tfoo"
+    assert moss.byte_col_for_visual(t, 0u64) == 0u64
+    assert moss.byte_col_for_visual(t, 2u64) == 0u64
+    assert moss.byte_col_for_visual(t, 4u64) == 1u64
+    assert moss.byte_col_for_visual(t, 5u64) == 2u64
+
+    let m = moss.LayoutMetrics { win_w: 1440.0, win_h: 900.0 }
+    let layout = moss.compute_layout(m, false, 10u64)
+    let scene = moss.RenderScene {
+        hover: .Some(moss.HoverView { text: "```blood\nfn hi() -> u64\n```", anchor_x: 320.0, anchor_y: 80.0 })
+    }
+    let dl = moss.build_frame(layout, m, sample_theme(), scene, 16u32, 0u32)
+    let raw = dl.text.to_str()?
+    assert raw.contains("fn hi() -> u64")
+    assert !raw.contains("```")
+}
+
+test "status bar and breadcrumb metadata segments are hit-testable with zero drift" {
+    let m = moss.LayoutMetrics { win_w: 1440.0, win_h: 900.0, show_sidebar: true, show_term: true }
+    let layout = moss.compute_layout(m, false, 10u64)
+    let st = moss.StatusView { lang: "Blood", indent_label: "4 spaces", line_ending: "LF" }
+    let scene = moss.RenderScene { status: st.clone() }
+    let dl = moss.build_frame(layout, m, sample_theme(), scene, 16u32, 0u32)
+    let raw = dl.text.to_str()?
+
+    let checked_sb: u64 = 0u64
+    let checked_bc: u64 = 0u64
+    for i in 0..dl.runs.len() {
+        let r = dl.runs[i]
+        let txt = raw[r.byte_off.to_u64()..(r.byte_off + r.byte_len).to_u64()]
+        let arr = std.simd.f32x4.to_array(run_rect_val(r))
+        let mx = arr[0u64] + 2.0
+        let my = arr[1u64] + arr[3u64] * 0.5
+        if layout.status_bar.contains(mx, my) {
+            if txt == "Blood" { assert moss.hit_status_lang(layout, mx, my, st); checked_sb += 1u64 }
+            if txt == "4 spaces" { assert moss.hit_status_indent(layout, mx, my, st); checked_sb += 1u64 }
+            if txt == "LF" { assert moss.hit_status_eol(layout, mx, my, st); checked_sb += 1u64 }
+        }
+        if layout.breadcrumb.contains(mx, my) {
+            if txt == "Blood" { assert moss.hit_breadcrumb_meta(layout, mx, my, st) == .Some(0u64); checked_bc += 1u64 }
+            if txt == "4 spaces" { assert moss.hit_breadcrumb_meta(layout, mx, my, st) == .Some(1u64); checked_bc += 1u64 }
+            if txt == "LF" { assert moss.hit_breadcrumb_meta(layout, mx, my, st) == .Some(2u64); checked_bc += 1u64 }
+        }
+    }
+    assert checked_sb == 3u64
+    assert checked_bc == 3u64
+}
+
+test "overflowing tabs scroll horizontally without bleeding onto cmd-K and workspace hitbox hugs label" {
+    let m = moss.LayoutMetrics { win_w: 1440.0, win_h: 900.0, show_sidebar: true, show_term: true }
+    let layout = moss.compute_layout(m, false, 10u64)
+
+    // Tight workspace selector hitbox: hits "bled" (x=95) and misses dead space beside toggle (x=172).
+    assert moss.hit_workspace_btn_for(layout, 95.0, 19.0, "bled", 26.0)
+    assert !moss.hit_workspace_btn_for(layout, 172.0, 19.0, "bled", 26.0)
+
+    // 14 tabs exceed viewport width -> horizontal scrolling active.
+    let tabs: Vec<moss.TabView> = []
+    for i in 0u64..14u64 {
+        tabs.push(moss.TabView { title: "file_$i.blood", active: i == 13u64 })
+    }
+    let max_s = moss.tab_max_scroll_x(layout, 14u64)
+    assert max_s > 200.0
+    let auto_s = moss.tab_scroll_to_show(layout, 14u64, 13u64, 0.0)
+    assert auto_s == max_s
+    assert moss.hit_tab_scrolled(layout, 250.0, 19.0, 14u64, auto_s) is .Some(ti) && ti >= 4u64
+
+    // Render with 14 tabs and verify NO tab text run clip exceeds strip right (leaves ⌘K clear!).
+    let scene = moss.RenderScene { tabs: move tabs, tab_scroll_x: 0.0 }
+    let dl = moss.build_frame(layout, m, sample_theme(), scene, 16u32, 0u32)
+    let raw = dl.text.to_str()?
+    for i in 0..dl.runs.len() {
+        let r = dl.runs[i]
+        let txt = raw[r.byte_off.to_u64()..(r.byte_off + r.byte_len).to_u64()]
+        if txt.starts_with("file_") {
+            let clip_arr = std.simd.f32x4.to_array(run_clip_val(r))
+            assert clip_arr[0u64] + clip_arr[2u64] <= 1304.0
+        }
+    }
+}
+
+priv fn run_rect_val(r: ui.engine.TextRun) -> simd<f32, 4> { r.rect }
+priv fn run_clip_val(r: ui.engine.TextRun) -> simd<f32, 4> { r.clip }
+
+test "comment tag pills, overview ruler, todos sidebar, and status counts hit-test cleanly" {
+    let m = moss.LayoutMetrics { win_w: 1440.0, win_h: 900.0, show_sidebar: true, show_term: false }
+    let layout = moss.compute_layout(m, false, 40u64)
+
+    assert moss.hit_sidebar_tab(layout, layout.sidebar.x + 24.0, layout.sidebar.y + 16.0) == .Some(0u64)
+    assert moss.hit_sidebar_tab(layout, layout.sidebar.x + 80.0, layout.sidebar.y + 16.0) == .Some(1u64)
+    assert moss.hit_todo_filter(layout, layout.sidebar.x + 20.0, layout.sidebar.y + 44.0) == .Some(0u64)
+    assert moss.hit_todo_filter(layout, layout.sidebar.x + 60.0, layout.sidebar.y + 44.0) == .Some(1u64)
+
+    let tg1 = moss.CommentTag {
+        path: "/repo/src/syntax.blood"
+        line: 5u64
+        start: 3u64
+        end: 9u64
+        kind: moss.CommentTagKind.Fixme
+        label: "FIXME"
+        message: "preserve depth"
+    }
+    let tg2 = moss.CommentTag {
+        path: "/repo/src/render.blood"
+        line: 20u64
+        start: 3u64
+        end: 8u64
+        kind: moss.CommentTagKind.Todo
+        label: "TODO"
+        message: "cache widths"
+    }
+    let line_txt = "// FIXME: preserve depth"
+    let (toks, _) = moss.lex_line(.Blood, line_txt, moss.LexState.initial())
+    let code_lines: Vec<moss.CodeLineView> = [
+        moss.CodeLineView {
+            line_num: 5u64
+            text: line_txt
+            tokens: move toks
+            is_cursor_line: true
+            tag_hits: [tg1.clone()]
+        },
+    ]
+    let ruler_tags: Vec<(u64, moss.CommentTagKind)> = [(5u64, .Fixme), (20u64, .Todo)]
+    let st = moss.StatusView {
+        lang: "Blood"
+        indent_label: "4 spaces"
+        line_ending: "LF"
+        lsp_status: "blood lsp"
+        todo_fixme: 1u64
+        todo_count: 1u64
+    }
+    let scene = moss.RenderScene {
+        sidebar_tab: 1u64
+        todo_total: 2u64
+        todo_counts: [1u64, 1u64, 0u64, 0u64]
+        todo_file_items: [tg1.clone()]
+        todo_ws_items: [tg2.clone()]
+        todo_ruler_tags: ruler_tags.clone()
+        code_lines: move code_lines
+        line_count: 40u64
+        status: st.clone()
+        active_path: "/repo/src/syntax.blood"
+        project_root: "/repo"
+    }
+    let dl = moss.build_frame(layout, m, sample_theme(), scene, 16u32, 0u32)
+    let raw = dl.text.to_str()?
+    assert raw.contains("FIXME:")
+    assert raw.contains("THIS FILE")
+    assert raw.contains("WORKSPACE")
+    assert dl.quads.len() > 8u64
+
+    let hit_f = moss.hit_todo_row(layout, layout.sidebar.x + 40.0, layout.sidebar.y + 32.0 + 30.0 + 10.0 + 22.0 + 14.0, 0.0, [tg1], [tg2])
+    assert hit_f == .Some((true, 0u64))
+
+    let hit_r = moss.hit_todo_ruler(layout, layout.editor_pane.right() - 4.0, layout.editor_pane.y + 120.0, 40u64, ruler_tags.view_of())
+    assert hit_r is .Some(_)
+
+    let ftr_y = layout.sidebar.bottom() - 16.0
+    assert moss.hit_todo_footer(layout, layout.sidebar.x + 28.0, ftr_y) == .Some(0u64)
+    assert moss.hit_todo_footer(layout, layout.sidebar.x + 100.0, ftr_y) == .Some(1u64)
+    assert moss.hit_todo_footer(layout, layout.sidebar.right() - 20.0, ftr_y) == .Some(2u64)
+}
+
+test "nerd font fallback candidate detection and run splitting" {
+    // Candidate codepoint classification.
+    assert moss.is_nerd_symbol_candidate(0xE0B0u32)
+    assert moss.is_nerd_symbol_candidate(0xE73Cu32)
+    assert moss.is_nerd_symbol_candidate(0xF120u32)
+    assert moss.is_nerd_symbol_candidate(0xF024Bu32)
+    assert moss.is_nerd_symbol_candidate(0x23FBu32)
+    assert moss.is_nerd_symbol_candidate(0x2B58u32)
+    assert !moss.is_nerd_symbol_candidate(65u32)
+    assert !moss.is_nerd_symbol_candidate(0x2500u32)
+    assert !moss.is_nerd_symbol_candidate(0x4E2Du32)
+
+    assert !moss.has_nerd_symbol_candidate("let x = 42 // plain ascii")
+    assert moss.has_nerd_symbol_candidate("dir \u{F024B} src")
+    assert moss.has_nerd_symbol_candidate("branch \u{E0A0} main")
+
+    let m = moss.LayoutMetrics { win_w: 1200.0, win_h: 800.0, show_sidebar: false, show_term: true }
+    let layout = moss.compute_layout(m, false, 10u64)
+
+    // Editor line splits only missing fallback glyphs onto nerd_face (18).
+    let code_lines: Vec<moss.CodeLineView> = [moss.CodeLineView { line_num: 0u64, text: "a \u{E0B0} b", tokens: [] }]
+    let term_cells: Vec<moss.TerminalCell> = [
+        moss.TerminalCell { cp: 0xF024Bu32, fg: 0x8FBC8FFFu32, bg: 0x171C19FFu32, flags: 0u32 },
+        moss.TerminalCell { cp: 32u32, fg: 0xE6E3D6FFu32, bg: 0x171C19FFu32, flags: 0u32 },
+        moss.TerminalCell { cp: 104u32, fg: 0xE6E3D6FFu32, bg: 0x171C19FFu32, flags: 0u32 },
+        moss.TerminalCell { cp: 105u32, fg: 0xE6E3D6FFu32, bg: 0x171C19FFu32, flags: 0u32 },
+    ]
+    let term_snap = moss.TerminalSnapshot { cols: 4u32, rows: 1u32, cells: move term_cells, alive: true }
+    let scene_fb = moss.RenderScene {
+        code_lines: move code_lines
+        line_count: 1u64
+        term: .Some(term_snap.clone())
+        term_face: 17u32
+        nerd_face: 18u32
+        code_nerd_fallback: [0xE0B0u32]
+        term_nerd_fallback: [0xF024Bu32]
+    }
+    let dl = moss.build_frame(layout, m, sample_theme(), scene_fb, 16u32, 0u32)
+    let raw = dl.text.to_str()?
+    let saw_code_nerd = false
+    let saw_code_main = false
+    let saw_term_nerd = false
+    let saw_term_main = false
+    for i in 0u64..dl.runs.len() {
+        let r = dl.runs[i]
+        let txt = raw[r.byte_off.to_u64()..(r.byte_off + r.byte_len).to_u64()]
+        if r.face == 18u8 && txt == "\u{E0B0}" { saw_code_nerd = true }
+        if r.face == 16u8 && txt == "a " { saw_code_main = true }
+        if r.face == 18u8 && txt == "\u{F024B}" { saw_term_nerd = true }
+        if r.face == 17u8 && txt == " hi" { saw_term_main = true }
+    }
+    assert saw_code_nerd
+    assert saw_code_main
+    assert saw_term_nerd
+    assert saw_term_main
+
+    // When active font supports the glyph (not listed in fallback vecs), keep primary faces.
+    let scene_native = moss.RenderScene {
+        code_lines: [moss.CodeLineView { line_num: 0u64, text: "a \u{E0B0} b", tokens: [] }]
+        line_count: 1u64
+        term: .Some(term_snap)
+        term_face: 17u32
+        nerd_face: 18u32
+        code_nerd_fallback: []
+        term_nerd_fallback: []
+    }
+    let dl_native = moss.build_frame(layout, m, sample_theme(), scene_native, 16u32, 0u32)
+    let nerd_runs = 0u64
+    for i in 0u64..dl_native.runs.len() {
+        if dl_native.runs[i].face == 18u8 { nerd_runs += 1u64 }
+    }
+    assert nerd_runs == 0u64
+}
+
+test "underline tabs fit measured text with symmetric horizontal padding and matching hit rects" {
+    let m = moss.LayoutMetrics { win_w: 1440.0, win_h: 900.0, show_sidebar: true, show_term: true }
+    let layout = moss.compute_layout(m, false, 40u64)
+
+    // 1. Terminal tab (`zsh` measured width 19.0 -> 10px padding each side -> 39px underline centered around text).
+    let term_scene = moss.RenderScene {
+        term_focused: true
+        term_title: "zsh"
+        term_title_w: 19.0
+    }
+    let dl_term = moss.build_frame(layout, m, sample_theme(), term_scene, 16u32, 0u32)
+    let raw_term = dl_term.text.to_str()?
+    let term_text_x: f32 = -1.0
+    for i in 0u64..dl_term.runs.len() {
+        let r = dl_term.runs[i]
+        let txt = raw_term[r.byte_off.to_u64()..(r.byte_off + r.byte_len).to_u64()]
+        if txt == "zsh" {
+            let arr = std.simd.f32x4.to_array(r.rect)
+            term_text_x = arr[0u64]
+            break
+        }
+    }
+    assert term_text_x > 0.0
+    let found_term_ul = false
+    for i in 0u64..dl_term.quads.len() {
+        let q = dl_term.quads[i]
+        let arr = std.simd.f32x4.to_array(q.rect)
+        if arr[3u64] == 1.5 && arr[1u64] > layout.term_header.y && arr[1u64] < layout.term_header.bottom() {
+            let left_pad = term_text_x - arr[0u64]
+            let right_pad = (arr[0u64] + arr[2u64]) - (term_text_x + 19.0)
+            assert left_pad == 10.0
+            assert right_pad == 10.0
+            found_term_ul = true
+            break
+        }
+    }
+    assert found_term_ul
+
+    // 2. Picker tabs (`Files` measured 26.0 -> 10px pad each side -> 46px underline; hit rects match all 5 tabs).
+    let tab_ws: Vec<f32> = [26.0, 58.0, 47.0, 33.0, 44.0]
+    let ov = moss.OverlayView {
+        title: "Files"
+        tabs: ["Files", "Commands", "Symbols", "Todos", "Themes"]
+        tab_widths: tab_ws.clone()
+        active_tab_idx: 0u64
+        items: [moss.PopupItemView { label: "src/app.blood" }]
+    }
+    let dl_pick = moss.build_frame(layout, m, sample_theme(), moss.RenderScene { picker: .Some(ov.clone()) }, 16u32, 0u32)
+    let raw_pick = dl_pick.text.to_str()?
+    let files_x: f32 = -1.0
+    let files_y: f32 = -1.0
+    for i in 0u64..dl_pick.runs.len() {
+        let r = dl_pick.runs[i]
+        let txt = raw_pick[r.byte_off.to_u64()..(r.byte_off + r.byte_len).to_u64()]
+        if txt == "Files" && (r.align & moss.TEXT_ALIGN_OVERLAY) != 0u8 {
+            let arr = std.simd.f32x4.to_array(r.rect)
+            files_x = arr[0u64]
+            files_y = arr[1u64] + arr[3u64] * 0.5
+            break
+        }
+    }
+    assert files_x > 0.0
+    let found_pick_ul = false
+    for i in 0u64..dl_pick.quads.len() {
+        let q = dl_pick.quads[i]
+        let arr = std.simd.f32x4.to_array(q.rect)
+        if arr[3u64] == 1.5 && (q.flags & ui.engine.QUAD_OVERLAY) != 0u32 {
+            let left_pad = files_x - arr[0u64]
+            let right_pad = (arr[0u64] + arr[2u64]) - (files_x + 26.0)
+            assert left_pad == 10.0
+            assert right_pad == 10.0
+            found_pick_ul = true
+            break
+        }
+    }
+    assert found_pick_ul
+
+    let cx = files_x - 10.0
+    for ti in 0u64..5u64 {
+        let tw = tab_ws[ti] + 20.0
+        assert moss.hit_picker_tab(m, cx + 1.0, files_y, ov) == .Some(ti)
+        assert moss.hit_picker_tab(m, cx + tw - 1.0, files_y, ov) == .Some(ti)
+        cx += tw + 4.0
+    }
+
+    // 3. Sidebar tabs (`Files` / `Todos`) & Settings scope switcher (`Global` / `Project`) match `_for` hit helpers.
+    let sb_ws: [f32; 2] = [26.0, 33.0]
+    let dl_sb = moss.build_frame(layout, m, sample_theme(), moss.RenderScene {
+        sidebar_tab: 0u64
+        sidebar_tab_widths: sb_ws
+        todo_total: 12u64
+    }, 16u32, 0u32)
+    let raw_sb = dl_sb.text.to_str()?
+    let sb_files_x: f32 = -1.0
+    for i in 0u64..dl_sb.runs.len() {
+        let r = dl_sb.runs[i]
+        let txt = raw_sb[r.byte_off.to_u64()..(r.byte_off + r.byte_len).to_u64()]
+        if txt == "Files" {
+            let arr = std.simd.f32x4.to_array(r.rect)
+            sb_files_x = arr[0u64]
+            break
+        }
+    }
+    assert sb_files_x > 0.0
+    assert moss.hit_sidebar_tab_for(layout, sb_files_x + 13.0, layout.sidebar.y + 16.0, sb_ws, 12u64) == .Some(0u64)
+    assert moss.hit_sidebar_tab_for(layout, sb_files_x + 26.0 + 8.0 + 4.0 + 25.0, layout.sidebar.y + 16.0, sb_ws, 12u64) == .Some(1u64)
+
+    let sc_ws: [f32; 2] = [35.0, 40.0]
+    let dl_set = moss.build_frame(layout, m, sample_theme(), moss.RenderScene {
+        settings: .Some(moss.SettingsView { project_scope: true, scope_widths: sc_ws })
+    }, 16u32, 0u32)
+    let raw_set = dl_set.text.to_str()?
+    let proj_x: f32 = -1.0
+    let proj_y: f32 = -1.0
+    for i in 0u64..dl_set.runs.len() {
+        let r = dl_set.runs[i]
+        let txt = raw_set[r.byte_off.to_u64()..(r.byte_off + r.byte_len).to_u64()]
+        if txt == "Project" {
+            let arr = std.simd.f32x4.to_array(r.rect)
+            proj_x = arr[0u64]
+            proj_y = arr[1u64] + arr[3u64] * 0.5
+            break
+        }
+    }
+    assert proj_x > 0.0
+    assert moss.hit_settings_scope_for(layout, proj_x + 20.0, proj_y, sc_ws) == .Some(true)
+    assert moss.hit_settings_scope_for(layout, proj_x - 24.0, proj_y, sc_ws) == .Some(false)
+    let found_scope_ul = false
+    for i in 0u64..dl_set.quads.len() {
+        let q = dl_set.quads[i]
+        let arr = std.simd.f32x4.to_array(q.rect)
+        if arr[3u64] == 1.5 && arr[0u64] == proj_x - 8.0 && arr[2u64] == 56.0 {
+            found_scope_ul = true
+            break
+        }
+    }
+    assert found_scope_ul
+}

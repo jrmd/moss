@@ -1,0 +1,624 @@
+/// Tests for `.editorconfig` parsing/loading, language override, LF/CRLF switching,
+/// and spaces/tabs indentation conversion (`retab` / `retab!`).
+namespace moss
+
+test "editorconfig glob matching and property parsing" {
+    let ec = "root = true\n\n[*]\nindent_style = space\nindent_size = 2\nend_of_line = lf\ninsert_final_newline = true\ntrim_trailing_whitespace = true\n\n[*.{blood,rs}]\nindent_size = 4\n\n[Makefile]\nindent_style = tab\nindent_size = tab\ntab_width = 8\n\n[src/**.txt]\nend_of_line = crlf\n"
+
+    let (r1, p1) = moss.parse_editorconfig(ec, "src/main.blood")
+    assert r1
+    assert p1.indent_style == .Some("space")
+    assert p1.indent_size == .Some(4u64)
+    assert p1.end_of_line == .Some("\n")
+    assert p1.insert_final_newline == .Some(true)
+    assert p1.trim_trailing_whitespace == .Some(true)
+
+    let (_, p2) = moss.parse_editorconfig(ec, "Makefile")
+    assert p2.indent_style == .Some("tab")
+    assert p2.tab_width == .Some(8u64)
+    assert p2.indent_size == .Some(8u64)
+
+    let (_, p3) = moss.parse_editorconfig(ec, "src/nested/notes.txt")
+    assert p3.end_of_line == .Some("\r\n")
+}
+
+test "buffer lang override, EOL switching, retab, and undo" {
+    let b = moss.Buffer.from_text("notes.txt", "\tfn a()\n\t\tlet x = 1\n")
+    assert b.line_ending == "\n"
+    assert b.lang_hint == "text"
+
+    // Language override
+    b.set_lang_hint("python")
+    assert b.lang_hint == "python"
+    assert moss.lang_from_name("py") == .Some(moss.Lang.Python)
+
+    // EOL switching
+    assert b.set_line_ending("crlf")
+    assert b.line_ending == "\r\n"
+    assert b.dirty
+    assert b.to_text().contains("\r\n")
+    assert !b.set_line_ending("crlf")
+    assert b.set_line_ending("lf")
+    assert b.line_ending == "\n"
+
+    // Convert tabs -> spaces (4)
+    let n1 = b.convert_indent_to_spaces(4u64)
+    assert n1 == 2u64
+    assert b.line(0u64) == "    fn a()"
+    assert b.line(1u64) == "        let x = 1"
+    assert b.expand_tab == .Some(true)
+    assert b.indent_width == .Some(4u64)
+
+    // Convert spaces -> tabs (4)
+    let n2 = b.convert_indent_to_tabs(4u64)
+    assert n2 == 2u64
+    assert b.line(0u64) == "\tfn a()"
+    assert b.line(1u64) == "\t\tlet x = 1"
+    assert b.expand_tab == .Some(false)
+
+    // Undo restores previous conversion cleanly in one step.
+    assert b.undo() is .Some(_)
+    assert b.line(0u64) == "    fn a()"
+    assert b.line(1u64) == "        let x = 1"
+}
+
+test "app loads editorconfig rules and executes lang/eol/indent commands" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("moss-ec-")?
+        defer td.close()?
+        let ec_path = std.path.join(td.path(), ".editorconfig")
+        moss.write_file_text(ec_path, "root = true\n[*.go]\nindent_style = tab\ntab_width = 4\nend_of_line = crlf\ntrim_trailing_whitespace = true\ninsert_final_newline = true\n")?
+        let go_path = std.path.join(td.path(), "main.go")
+        moss.write_file_text(go_path, "package main   \n    var x = 1\n")?
+
+        let app = moss.App.new(moss.default_config(), moss.theme_night_canopy(), td.path())
+        app.open_file_at(go_path, 0u64, 0u64)
+        assert app.buffers[0u64].expand_tab == .Some(false)
+        assert app.buffers[0u64].indent_width == .Some(4u64)
+        assert app.buffers[0u64].line_ending == "\r\n"
+        assert app.buffers[0u64].trim_trailing_ws == .Some(true)
+        assert app.buffers[0u64].insert_final_newline == .Some(true)
+
+        // Ex command :retab! converts spaces to tabs
+        let acts = moss.execute_ex_command(mut app.vim, mut app.buffers[0u64], "retab!")
+        for a in acts { let _ = app.apply_action(a) }
+        assert app.buffers[0u64].line(1u64) == "\tvar x = 1"
+
+        // Save trims trailing whitespace and keeps CRLF + final newline.
+        assert app.save_active()
+        let saved = moss.read_file_text(go_path)?
+        assert saved == "package main\r\n\tvar x = 1\r\n"
+
+        // Ex command :setf python overrides language and updates syntax cache.
+        let acts2 = moss.execute_ex_command(mut app.vim, mut app.buffers[0u64], "setf python")
+        for a in acts2 { let _ = app.apply_action(a) }
+        assert app.buffers[0u64].lang_hint == "python"
+        assert app.buf_caches[0u64].lang == moss.Lang.Python
+
+        // Pickers open and populate properly.
+        app.open_picker(.Languages)
+        assert app.picker_active && app.picker_items.len() >= 10u64
+        app.open_picker(.Indent)
+        assert app.picker_active && app.picker_items.len() == 7u64
+        app.open_picker(.LineEndings)
+        assert app.picker_active && app.picker_items.len() == 2u64
+        app.close_picker()
+    }
+}
+
+test "explicit multi-root projects do not auto-list siblings and support drag move/remove" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("moss-proj-")?
+        defer td.close()?
+        let proj_a = std.path.join(td.path(), "alpha")
+        let proj_b = std.path.join(td.path(), "beta")
+        let sub_dir = std.path.join(proj_a, "sub")
+        std.sys.Fs.make_dir_all(sub_dir)?
+        std.sys.Fs.make_dir_all(proj_b)?
+        let file_a = std.path.join(proj_a, "a.blood")
+        moss.write_file_text(file_a, "namespace alpha\n")?
+        moss.write_file_text(std.path.join(proj_b, "b.blood"), "namespace beta\n")?
+
+        // ProjectDef persistence
+        let pdef = moss.ProjectDef { name: "alpha", roots: [proj_a.clone()] }
+        assert moss.add_root_to_project(mut pdef, proj_b)
+        assert !moss.add_root_to_project(mut pdef, proj_b)
+        assert pdef.roots.len() == 2u64
+        let pp = std.path.join(td.path(), "projects.json")
+        moss.save_projects([pdef.clone()], pp)?
+        let loaded = moss.load_projects(pp)
+        assert loaded.len() == 1u64 && loaded[0u64].roots.len() == 2u64
+        assert moss.remove_root_from_project(mut pdef, proj_b)
+        assert !moss.remove_root_from_project(mut pdef, proj_a)
+
+        // Sibling `beta` must NOT auto-appear in Projects picker!
+        let app = moss.App.new(moss.default_config(), moss.theme_night_canopy(), proj_a)
+        app.open_picker(.Projects)
+        let has_alpha = false
+        let has_beta = false
+        let has_add = false
+        for i in 0..app.picker_items.len() {
+            let lbl = app.picker_items[i].label
+            if lbl == "alpha" { has_alpha = true; assert app.picker_items[i].active }
+            if lbl == "beta" { has_beta = true }
+            if lbl == "Add Project…" { has_add = true }
+        }
+        assert has_alpha && !has_beta && has_add
+        app.close_picker()
+
+        // Multi-root: adding `beta` creates collapsible root rows in sidebar.
+        app.add_folder_to_project(proj_b)
+        assert app.project_roots.len() == 2u64
+        assert app.tree_rows.len() >= 2u64
+        assert app.tree_rows[0u64].is_root
+
+        // Drag-and-drop move moves a.blood into sub/ and updates open buffer path.
+        app.open_file_at(file_a, 0u64, 0u64)
+        assert app.move_tree_item_to_dir(file_a, sub_dir)
+        assert std.path.normalize(app.buffers[0u64].path) == std.path.normalize(std.path.join(sub_dir, "a.blood"))
+        assert std.sys.Fs.exists(std.path.join(sub_dir, "a.blood"))?
+
+        // Dragging root `beta` outside sidebar removes it from project without deleting disk files.
+        let beta_row: Option<u64> = .None
+        for i in 0..app.tree_rows.len() {
+            if app.tree_rows[i].is_root && app.tree_rows[i].name == "beta" {
+                beta_row = .Some(i)
+                break
+            }
+        }
+        let .Some(br) = beta_row else { assert false; return }
+        let m = app.metrics()
+        let layout = moss.compute_layout(m, false, 1u64)
+        let start_y = layout.sidebar.y + 36.0 + br.to_f32() * moss.tree_row_h(m) + 10.0
+        assert app.handle_sidebar_drag_start(60.0, start_y)
+        app.handle_sidebar_drag_move(400.0, start_y)
+        assert app.drag_active && app.drag_hover_remove
+        app.handle_sidebar_drag_end(400.0, start_y)
+        assert app.project_roots.len() == 1u64
+        assert std.sys.Fs.exists(std.path.join(proj_b, "b.blood"))?
+
+        // Interactive AddFolder picker live-lists real directories without `:` prompt.
+        app.open_picker(.AddFolder)
+        assert app.picker_active
+        let saw_beta = false
+        for i in 0..app.picker_items.len() {
+            if app.picker_items[i].label == "beta" { saw_beta = true }
+        }
+        assert saw_beta
+        app.close_picker()
+
+        // Multi-root tree ignores `.build` so Swift/web repos never starve sibling roots.
+        let build_dir = std.path.join(proj_a, ".build")
+        std.sys.Fs.make_dir_all(build_dir)?
+        moss.write_file_text(std.path.join(build_dir, "artifact.o"), "x")?
+        let mt = moss.scan_multi_tree([proj_a, proj_b], 100u64)
+        assert !mt.all_files.contains("alpha/.build/artifact.o")
+        assert mt.all_files.contains("beta/b.blood")
+    }
+}
+
+test "non-vim standard mode, terminal font picker, and expanded keybindings" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("moss-ux-")?
+        defer td.close()?
+
+        // Non-Vim config defaults to true and merges cleanly when false.
+        let def_cfg = moss.default_config()
+        assert def_cfg.vim_mode
+        assert def_cfg.terminal_font_family.is_empty()
+        let std_cfg = moss.merge_config_json(def_cfg, "{\"vim_mode\":false,\"terminal_font_family\":\"SF Mono\"}")
+        assert !std_cfg.vim_mode
+        assert std_cfg.terminal_font_family == "SF Mono"
+
+        // In non-Vim mode, typing inserts, Shift+Left selects, Backspace deletes selection, Escape stays in Insert.
+        let buf = moss.Buffer.from_text("a.txt", "hello")
+        let vim = moss.VimState.new()
+        vim.vim_mode = false
+        vim.mode = moss.EditorMode.Insert
+        buf.cursor = moss.Pos.new(0u64, 5u64)
+        let _ = moss.handle_key(mut vim, mut buf, moss.KeyEvent { code: moss.VIM_KEY_LEFT, mods: moss.KeyMod { shift: true } })
+        let _ = moss.handle_key(mut vim, mut buf, moss.KeyEvent { code: moss.VIM_KEY_LEFT, mods: moss.KeyMod { shift: true } })
+        assert buf.selection_anchor is .Some(_)
+        let _ = moss.handle_key(mut vim, mut buf, moss.KeyEvent { code: moss.VIM_KEY_BACKSPACE })
+        assert buf.line(0u64) == "hel"
+        let _ = moss.handle_key(mut vim, mut buf, moss.KeyEvent { code: moss.VIM_KEY_ESCAPE })
+        assert vim.mode == moss.EditorMode.Insert
+
+        // Terminal & Editor font pickers + expanded Settings Keybindings view.
+        let app = moss.App.new(std_cfg, moss.theme_night_canopy(), td.path())
+        app.open_picker(.TerminalFonts)
+        assert app.picker_active && app.picker_items.len() >= 10u64
+        assert app.picker_items[0u64].label.contains("Same as editor")
+        app.open_picker(.EditorFonts)
+        assert app.picker_active && app.picker_items.len() >= 10u64
+        app.close_picker()
+
+        app.open_settings()
+        app.settings_cat = 4u64
+        let dl = moss.render_app_frame(mut app, 1440.0, 900.0)
+        let raw = dl.text.to_str()?
+        assert raw.contains("GENERAL")
+        assert raw.contains("FILES & BUFFERS")
+        assert raw.contains("NAVIGATION & SEARCH")
+        assert raw.contains("EDITING")
+    }
+}
+
+test "command suggestions, context menus, tab close actions, and confirm modal on project switch" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("moss-ctx-")?
+        defer td.close()?
+        let proj_a = std.path.join(td.path(), "pa")
+        let proj_b = std.path.join(td.path(), "pb")
+        std.sys.Fs.make_dir_all(proj_a)?
+        std.sys.Fs.make_dir_all(proj_b)?
+        let f1 = std.path.join(proj_a, "one.txt")
+        let f2 = std.path.join(proj_a, "two.txt")
+        let f3 = std.path.join(proj_a, "three.txt")
+        moss.write_file_text(f1, "1")?
+        moss.write_file_text(f2, "2")?
+        moss.write_file_text(f3, "3")?
+        moss.write_file_text(std.path.join(proj_b, "b.txt"), "b")?
+
+        let app = moss.App.new(moss.default_config(), moss.theme_night_canopy(), proj_a)
+        app.open_file_at(f1, 0u64, 0u64)
+        app.open_file_at(f2, 0u64, 0u64)
+        app.open_file_at(f3, 0u64, 0u64)
+        assert app.buffers.len() == 3u64
+
+        // Close to the right (clean) closes f3.
+        app.request_close_right(1u64)
+        assert app.buffers.len() == 2u64
+
+        // Close others (dirty) triggers Save / Don't Save / Cancel modal.
+        app.buffers[0u64].dirty = true
+        app.request_close_others(1u64)
+        assert app.confirm_action is .Some(_)
+        app.resolve_confirm(0u64) // Cancel keeps both buffers
+        assert app.buffers.len() == 2u64
+
+        // Switching project while dirty opens confirm modal; Don't Save closes old project buffers!
+        app.activate_project_def(moss.ProjectDef { name: "pb", roots: [proj_b.clone()] })
+        assert app.confirm_action is .Some(_)
+        let dl_m = moss.render_app_frame(mut app, 1440.0, 900.0)
+        let raw_m = dl_m.text.to_str()?
+        assert raw_m.contains("Don't Save") && raw_m.contains("Cancel") && raw_m.contains("Save")
+        app.resolve_confirm(1u64)
+        assert app.active_project_name == "pb"
+        assert app.buffers.len() == 1u64
+        assert app.buffers[0u64].path != f1
+
+        // Context menus render cleanly & `:` command suggestions show above popover.
+        app.open_tab_ctx_menu(300.0, 20.0, 0u64)
+        assert app.ctx_menu_active && app.ctx_menu_items.len() >= 5u64
+        app.vim.mode = moss.EditorMode.Command
+        app.vim.cmd_buf = "ret"
+        let dl_c = moss.render_app_frame(mut app, 1440.0, 900.0)
+        let raw_c = dl_c.text.to_str()?
+        assert raw_c.contains("Close Others")
+        assert raw_c.contains("retab")
+        app.close_ctx_menu()
+    }
+}
+
+test "session state saves and restores multi-root project, tabs, cursor, and panes" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("moss-sess-")?
+        defer td.close()?
+        let r1 = std.path.join(td.path(), "app")
+        let r2 = std.path.join(td.path(), "web")
+        std.sys.Fs.make_dir_all(r1)?
+        std.sys.Fs.make_dir_all(r2)?
+        let f1 = std.path.join(r1, "main.blood")
+        let f2 = std.path.join(r2, "index.html")
+        moss.write_file_text(f1, "line0\nline1\nline2\n")?
+        moss.write_file_text(f2, "<html></html>\n")?
+
+        let a1 = moss.App.new(moss.default_config(), moss.theme_night_canopy(), r1)
+        a1.add_folder_to_project(r2)
+        a1.open_file_at(f1, 2u64, 3u64)
+        a1.open_file_at(f2, 0u64, 0u64)
+        a1.switch_buffer(0u64)
+        a1.show_sidebar = false
+        a1.show_term = true
+        let sp = std.path.join(td.path(), "session.json")
+        moss.save_session(a1.capture_session(), sp)?
+
+        let loaded = moss.load_session(sp)
+        let .Some(sess) = loaded else { assert false; return }
+        let a2 = moss.App.new(moss.default_config(), moss.theme_night_canopy(), td.path())
+        assert a2.restore_session(sess)
+        assert a2.project_roots.len() == 2u64
+        assert a2.buffers.len() == 2u64
+        assert a2.buffers[a2.active_buf].path == f1
+        assert a2.buffers[a2.active_buf].cursor.line == 2u64
+        assert a2.buffers[a2.active_buf].cursor.col == 3u64
+        assert !a2.show_sidebar
+        assert a2.show_term
+    }
+}
+
+test "toggling vim_mode off syncs app.vim so typing works immediately without pressing i" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("moss-novim-")?
+        defer td.close()?
+        let fp = std.path.join(td.path(), "note.txt")
+        moss.write_file_text(fp, "")?
+
+        let app = moss.App.new(moss.default_config(), moss.theme_night_canopy(), td.path())
+        app.open_file_at(fp, 0u64, 0u64)
+        assert app.vim.vim_mode && app.vim.mode == moss.EditorMode.Normal
+
+        // Flip cfg.vim_mode off and sync via persist_config (exact Settings > Editor toggle path).
+        app.cfg.vim_mode = false
+        app.persist_config()
+        assert !app.vim.vim_mode && app.vim.mode == moss.EditorMode.Insert
+
+        // Typing 'a', 'b', 'c' inserts directly without needing 'i'.
+        let _ = app.handle_editor_key(moss.KeyEvent { code: 97u32, text: "a" })
+        let _ = app.handle_editor_key(moss.KeyEvent { code: 98u32, text: "b" })
+        let _ = app.handle_editor_key(moss.KeyEvent { code: 99u32, text: "c" })
+        assert app.buffers[0u64].line(0u64) == "abc"
+    }
+}
+
+test "standard macOS movement chords, word delete, multi-cursor Cmd+D, and undo" {
+    let b = moss.Buffer.from_text("t.txt", "foo bar foo\nfoo baz")
+    let vim = moss.VimState.new()
+    vim.vim_mode = false
+    vim.mode = moss.EditorMode.Insert
+
+    // Alt+Right jumps word-by-word; Alt+Shift+Right selects word.
+    let _ = moss.handle_key(mut vim, mut b, moss.KeyEvent { code: moss.VIM_KEY_RIGHT, mods: moss.KeyMod { alt: true } })
+    assert b.cursor.col == 4u64
+    let _ = moss.handle_key(mut vim, mut b, moss.KeyEvent { code: moss.VIM_KEY_RIGHT, mods: moss.KeyMod { alt: true, shift: true } })
+    assert b.selection_anchor == .Some(moss.Pos.new(0u64, 4u64))
+    assert b.cursor.col == 8u64
+
+    // Cmd+Right -> line end, Cmd+Left -> line start, Cmd+Down -> doc end.
+    let _ = moss.handle_key(mut vim, mut b, moss.KeyEvent { code: moss.VIM_KEY_RIGHT, mods: moss.KeyMod { super: true } })
+    assert b.cursor == moss.Pos.new(0u64, 11u64)
+    let _ = moss.handle_key(mut vim, mut b, moss.KeyEvent { code: moss.VIM_KEY_LEFT, mods: moss.KeyMod { super: true } })
+    assert b.cursor == moss.Pos.new(0u64, 0u64)
+    let _ = moss.handle_key(mut vim, mut b, moss.KeyEvent { code: moss.VIM_KEY_DOWN, mods: moss.KeyMod { super: true } })
+    assert b.cursor == moss.Pos.new(1u64, 7u64)
+
+    // Multi-cursor Cmd+D: select first "foo", add 2nd & 3rd occurrences, replace all with "qux" atomically!
+    b.cursor = moss.Pos.new(0u64, 1u64)
+    b.selection_anchor = .None
+    assert b.add_next_occurrence_cursor()
+    assert b.add_next_occurrence_cursor()
+    assert b.add_next_occurrence_cursor()
+    assert b.cursor_count() == 3u64
+    let _ = moss.handle_key(mut vim, mut b, moss.KeyEvent { code: 113u32, text: "q" })
+    let _ = moss.handle_key(mut vim, mut b, moss.KeyEvent { code: 117u32, text: "u" })
+    let _ = moss.handle_key(mut vim, mut b, moss.KeyEvent { code: 120u32, text: "x" })
+    assert b.line(0u64) == "qux bar qux"
+    assert b.line(1u64) == "qux baz"
+
+    // Escape collapses extra cursors back to 1.
+    let _ = moss.handle_key(mut vim, mut b, moss.KeyEvent { code: moss.VIM_KEY_ESCAPE })
+    assert b.cursor_count() == 1u64
+    assert vim.mode == moss.EditorMode.Insert
+
+    // Alt+Backspace deletes previous word.
+    b.cursor = moss.Pos.new(1u64, 7u64)
+    let _ = moss.handle_key(mut vim, mut b, moss.KeyEvent { code: moss.VIM_KEY_BACKSPACE, mods: moss.KeyMod { alt: true } })
+    assert b.line(1u64) == "qux "
+}
+
+test "welcome screen renders when all files are closed" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("moss-welcome-")?
+        defer td.close()?
+        let cfg = moss.default_config()
+        let app = moss.App.new(cfg, moss.theme_night_canopy(), td.path())
+        assert app.is_welcome_state()
+
+        let dl = moss.render_app_frame(mut app, 1280.0, 800.0)
+        let txt = dl.text.to_str()?
+        assert txt.contains("Open File…")
+        assert txt.contains("Switch Project…")
+        assert txt.contains("Press i to start typing")
+        assert !txt.contains("untitled")
+        assert !txt.contains("leaf")
+        assert dl.images.len() == 0u64
+
+        app.logo_image_id = 7u32
+        let dl_logo = moss.render_app_frame(mut app, 1280.0, 800.0)
+        assert dl_logo.images.len() == 1u64
+        app.logo_image_id = 0u32
+
+        // Hit-testing matches all 5 quick actions inside editor pane.
+        let m = app.metrics()
+        let layout = moss.compute_layout(m, false, 1u64)
+        let cx = layout.editor_pane.x + layout.editor_pane.w * 0.5
+        let hits: u64 = 0u64
+        for py_i in 0u64..80u64 {
+            let py = layout.editor_pane.y + py_i.to_f32() * 8.0
+            if moss.hit_welcome_action(layout, cx, py) is .Some(idx) {
+                if idx == hits { hits += 1u64 }
+            }
+        }
+        assert hits == 5u64
+        assert moss.hit_welcome_action(layout, 2.0, 2.0) is .None
+
+        // Vim mode: pressing `i` exits welcome screen immediately into live editor.
+        app.vim.mode = moss.EditorMode.Insert
+        assert !app.is_welcome_state()
+
+        // Non-Vim mode: closing all files keeps Insert mode AND shows welcome screen until typing.
+        app.cfg.vim_mode = false
+        app.vim.vim_mode = false
+        app.request_close_all()
+        assert app.is_welcome_state()
+        assert app.vim.mode == moss.EditorMode.Insert
+        let dl2 = moss.render_app_frame(mut app, 1280.0, 800.0)
+        let txt2 = dl2.text.to_str()?
+        assert txt2.contains("Start typing to edit a scratch buffer")
+        let _ = app.handle_editor_key(moss.KeyEvent { code: 97u32, text: "a" })
+        assert !app.is_welcome_state()
+        assert app.buffers[0u64].line(0u64) == "a"
+    }
+}
+
+test "multi-cursor Cmd+D word-end, Option+Click, vertical, Tab/Enter, and status count" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("moss-mc-")?
+        defer td.close()?
+        let fp = std.path.join(td.path(), "mc.txt")
+        moss.write_file_text(fp, "foo bar foo\nalpha\nbeta")?
+
+        let app = moss.App.new(moss.default_config(), moss.theme_night_canopy(), td.path())
+        app.open_file_at(fp, 0u64, 0u64)
+        app.status_msg = "Opened mc.txt"
+
+        // Cmd+D when cursor sits immediately AFTER a word ("foo| bar foo") still selects "foo".
+        app.buffers[0u64].cursor = moss.Pos.new(0u64, 3u64)
+        assert app.buffers[0u64].add_next_occurrence_cursor()
+        assert app.buffers[0u64].selection_anchor == .Some(moss.Pos.new(0u64, 0u64))
+        assert app.buffers[0u64].cursor == moss.Pos.new(0u64, 3u64)
+
+        // Option+Click adds extra cursor, enters Insert mode (even in Vim mode), clears stale status_msg.
+        let m = app.metrics()
+        let layout = moss.compute_layout(m, false, 3u64)
+        let cx = layout.code_area.x + 16.0 + 2.0 * m.cell_w
+        let cy = layout.code_area.y + 12.0 + 1.5 * m.line_h
+        assert app.handle_code_click_mods(cx, cy, false, true)
+        assert app.buffers[0u64].cursor_count() == 2u64
+        assert app.vim.mode == moss.EditorMode.Insert
+        assert app.status_msg == ""
+
+        let dl = moss.render_app_frame(mut app, 1280.0, 800.0)
+        let txt = dl.text.to_str()?
+        assert txt.contains("(2 cursors)")
+
+        // Vertical cursor addition across lines + Tab inserts at ALL cursors.
+        app.buffers[0u64].clear_extra_cursors()
+        app.buffers[0u64].selection_anchor = .None
+        app.buffers[0u64].cursor = moss.Pos.new(0u64, 0u64)
+        app.buffers[0u64].preferred_col = 0u64
+        assert app.buffers[0u64].add_cursor_vertical(true)
+        assert app.buffers[0u64].add_cursor_vertical(true)
+        assert app.buffers[0u64].cursor_count() == 3u64
+        let _ = app.handle_editor_key(moss.KeyEvent { code: moss.VIM_KEY_TAB })
+        assert app.buffers[0u64].line(0u64).starts_with("  foo")
+        assert app.buffers[0u64].line(1u64).starts_with("  alpha")
+        assert app.buffers[0u64].line(2u64).starts_with("  beta")
+
+        // Enter across multiple cursors splits every line cleanly with line-delta shifting.
+        let _ = app.handle_editor_key(moss.KeyEvent { code: moss.VIM_KEY_ENTER })
+        assert app.buffers[0u64].line_count() == 6u64
+        assert app.buffers[0u64].cursor == moss.Pos.new(1u64, 0u64)
+        assert app.buffers[0u64].extra_cursors[0u64].pos == moss.Pos.new(3u64, 0u64)
+        assert app.buffers[0u64].extra_cursors[1u64].pos == moss.Pos.new(5u64, 0u64)
+
+        // Exact user repro: primary on a LOWER line (2), extra cursor on an UPPER line (0).
+        // Typing multiple characters must NOT collapse cursors onto the same line!
+        let b = moss.Buffer.from_text("repro.txt", "alpha\nbeta\ngamma")
+        let vim = moss.VimState.new()
+        vim.vim_mode = false
+        vim.mode = moss.EditorMode.Insert
+        b.cursor = moss.Pos.new(2u64, 5u64)
+        b.toggle_extra_cursor(moss.Pos.new(0u64, 5u64))
+        assert b.cursor_count() == 2u64
+        let _ = moss.handle_key(mut vim, mut b, moss.KeyEvent { code: 97u32, text: "a" })
+        let _ = moss.handle_key(mut vim, mut b, moss.KeyEvent { code: 98u32, text: "b" })
+        let _ = moss.handle_key(mut vim, mut b, moss.KeyEvent { code: 99u32, text: "c" })
+        assert b.line(0u64) == "alphaabc"
+        assert b.line(1u64) == "beta"
+        assert b.line(2u64) == "gammaabc"
+        assert b.cursor_count() == 2u64
+        let _ = moss.handle_key(mut vim, mut b, moss.KeyEvent { code: moss.VIM_KEY_BACKSPACE })
+        assert b.line(0u64) == "alphaab"
+        assert b.line(2u64) == "gammaab"
+        assert b.cursor == moss.Pos.new(2u64, 7u64)
+        assert b.extra_cursors[0u64].pos == moss.Pos.new(0u64, 7u64)
+    }
+}
+
+test "Shift + (Cmd/Alt) + arrow selection across all directions, line wrap, and anchor collapse" {
+    let b = moss.Buffer.from_text("sel.txt", "  hello world\nsecond line\n\npara two\nlast line")
+    let vim = moss.VimState.new()
+    vim.vim_mode = true
+    vim.mode = moss.EditorMode.Insert
+
+    // Even with vim_mode=true, Insert mode supports Shift+Cmd+Right/Left, Shift+Alt+Left/Right, Shift+Alt+Up/Down, Shift+Cmd+Up/Down!
+    b.cursor = moss.Pos.new(0u64, 2u64)
+    let _ = moss.handle_key(mut vim, mut b, moss.KeyEvent { code: moss.VIM_KEY_RIGHT, mods: moss.KeyMod { shift: true, super: true } })
+    assert b.selection_anchor == .Some(moss.Pos.new(0u64, 2u64))
+    assert b.cursor == moss.Pos.new(0u64, 13u64)
+
+    // Shift+Cmd+Left back to smart line start collapses anchor cleanly to None.
+    let _ = moss.handle_key(mut vim, mut b, moss.KeyEvent { code: moss.VIM_KEY_LEFT, mods: moss.KeyMod { shift: true, super: true } })
+    assert b.cursor == moss.Pos.new(0u64, 2u64)
+    assert b.selection_anchor is .None
+
+    // Shift+Alt+Right selects word; Shift+Right at line end wraps to next line col 0!
+    let _ = moss.handle_key(mut vim, mut b, moss.KeyEvent { code: moss.VIM_KEY_RIGHT, mods: moss.KeyMod { shift: true, alt: true } })
+    assert b.selection_anchor == .Some(moss.Pos.new(0u64, 2u64))
+    assert b.cursor == moss.Pos.new(0u64, 8u64)
+    b.cursor = moss.Pos.new(0u64, 13u64)
+    let _ = moss.handle_key(mut vim, mut b, moss.KeyEvent { code: moss.VIM_KEY_RIGHT, mods: moss.KeyMod { shift: true } })
+    assert b.cursor == moss.Pos.new(1u64, 0u64)
+    let _ = moss.handle_key(mut vim, mut b, moss.KeyEvent { code: moss.VIM_KEY_LEFT, mods: moss.KeyMod { shift: true } })
+    assert b.cursor == moss.Pos.new(0u64, 13u64)
+
+    // Shift+Alt+Down selects to end of paragraph; Shift+Alt+Up selects back to top.
+    b.selection_anchor = .None
+    b.cursor = moss.Pos.new(0u64, 0u64)
+    let _ = moss.handle_key(mut vim, mut b, moss.KeyEvent { code: moss.VIM_KEY_DOWN, mods: moss.KeyMod { shift: true, alt: true } })
+    assert b.selection_anchor == .Some(moss.Pos.new(0u64, 0u64))
+    assert b.cursor == moss.Pos.new(1u64, 11u64)
+    let _ = moss.handle_key(mut vim, mut b, moss.KeyEvent { code: moss.VIM_KEY_DOWN, mods: moss.KeyMod { shift: true, alt: true } })
+    assert b.cursor == moss.Pos.new(4u64, 9u64)
+    let _ = moss.handle_key(mut vim, mut b, moss.KeyEvent { code: moss.VIM_KEY_UP, mods: moss.KeyMod { shift: true, alt: true } })
+    assert b.cursor == moss.Pos.new(3u64, 0u64)
+
+    // Shift+Cmd+Up selects to document start (0,0) and collapses anchor when starting at (0,0).
+    let _ = moss.handle_key(mut vim, mut b, moss.KeyEvent { code: moss.VIM_KEY_UP, mods: moss.KeyMod { shift: true, super: true } })
+    assert b.cursor == moss.Pos.zero()
+    assert b.selection_anchor is .None
+
+    // Shift+Cmd+Down selects entire document.
+    let _ = moss.handle_key(mut vim, mut b, moss.KeyEvent { code: moss.VIM_KEY_DOWN, mods: moss.KeyMod { shift: true, super: true } })
+    assert b.selection_anchor == .Some(moss.Pos.zero())
+    assert b.cursor == moss.Pos.new(4u64, 9u64)
+}
+
+test "unscoped and root app init skips scanning and rejects / session roots" {
+    provide { std.sys.Host } {
+        let app_empty = moss.App.new(moss.default_config(), moss.theme_night_canopy(), "")
+        assert app_empty.project_root.is_empty()
+        assert app_empty.project_roots.len() == 0u64
+        assert app_empty.tree_rows.len() == 0u64
+        assert app_empty.all_files.len() == 0u64
+        assert !app_empty.ws_todos_dirty
+        assert app_empty.is_welcome_state()
+
+        let app_slash = moss.App.new(moss.default_config(), moss.theme_night_canopy(), "/")
+        assert app_slash.project_root.is_empty()
+        assert app_slash.project_roots.len() == 0u64
+        assert app_slash.tree_rows.len() == 0u64
+        assert !app_slash.ws_todos_dirty
+
+        // A poisoned session referencing "/" is rejected instead of scanning the disk.
+        let bad_sess = moss.SessionState {
+            project_name: "/"
+            roots: ["/"]
+            tabs: []
+            active_tab_path: ""
+            show_sidebar: true
+            show_term: true
+        }
+        assert !app_empty.restore_session(bad_sess)
+        assert app_empty.project_root.is_empty()
+        assert app_empty.project_roots.len() == 0u64
+
+        // Explicitly attempting to open "/" as a folder also stays projectless.
+        app_empty.open_file_at("/", 0u64, 0u64)
+        assert app_empty.project_root.is_empty()
+        assert app_empty.project_roots.len() == 0u64
+        assert app_empty.tree_rows.len() == 0u64
+    }
+}

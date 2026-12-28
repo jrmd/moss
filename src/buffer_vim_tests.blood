@@ -1,0 +1,696 @@
+/// Thorough unit tests for `moss` Buffer, Vim input engine, `mini.surround` (`gs`),
+/// LazyVim bindings, Ex commands, and autopairs.
+namespace moss
+
+fn k(s: str) -> moss.KeyEvent {
+    moss.KeyEvent { code: 0u32, text: s.clone(), mods: moss.KeyMod.none() }
+}
+
+fn k_esc() -> moss.KeyEvent {
+    moss.KeyEvent { code: moss.VIM_KEY_ESCAPE, text: "", mods: moss.KeyMod.none() }
+}
+
+fn k_enter() -> moss.KeyEvent {
+    moss.KeyEvent { code: moss.VIM_KEY_ENTER, text: "", mods: moss.KeyMod.none() }
+}
+
+fn k_bs() -> moss.KeyEvent {
+    moss.KeyEvent { code: moss.VIM_KEY_BACKSPACE, text: "", mods: moss.KeyMod.none() }
+}
+
+fn k_ctrl(s: str) -> moss.KeyEvent {
+    moss.KeyEvent {
+        code: 0u32
+        text: s.clone()
+        mods: moss.KeyMod { ctrl: true }
+    }
+}
+
+fn k_alt(s: str) -> moss.KeyEvent {
+    moss.KeyEvent {
+        code: 0u32
+        text: s.clone()
+        mods: moss.KeyMod { alt: true }
+    }
+}
+
+fn k_space() -> moss.KeyEvent {
+    moss.KeyEvent { code: moss.VIM_KEY_SPACE, text: " ", mods: moss.KeyMod.none() }
+}
+
+fn send_keys(mut vim: moss.VimState, mut buf: moss.Buffer, keys: [str]) -> Vec<moss.EditorAction> {
+    let last: Vec<moss.EditorAction> = []
+    for i in 0u64..keys.len() {
+        let s = keys[i]
+        let ev = if s == "<Esc>" { moss.k_esc() }
+            else if s == "<CR>" { moss.k_enter() }
+            else if s == "<BS>" { moss.k_bs() }
+            else if s == "<Space>" { moss.k_space() }
+            else { moss.k(s) }
+        last = moss.handle_key(mut vim, mut buf, ev)
+    }
+    last
+}
+
+fn has_action_name(actions: Vec<moss.EditorAction>, name: str) -> bool {
+    for i in 0u64..actions.len() {
+        let a = actions.get_view(i)
+        if a is .Some(act) {
+            let shown = std.text.show(act)
+            if shown == name || shown.starts_with(name) || shown.contains(name) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+// ============================================================================
+// Buffer Tests
+// ============================================================================
+
+test "buffer empty safety and out-of-bounds" {
+    let b = moss.Buffer.new_empty()
+    assert b.line_count() == 1u64
+    assert b.line(0u64) == ""
+    assert b.line(99u64) == ""
+    assert b.is_empty()
+    assert b.to_text() == ""
+
+    let clamped = b.clamp_pos(moss.Pos.new(42u64, 999u64))
+    assert clamped == moss.Pos.zero()
+    assert b.slice_range(moss.Range.new(moss.Pos.zero(), moss.Pos.new(10u64, 10u64))) == ""
+
+    let deleted = b.delete_range(moss.Range.new(moss.Pos.zero(), moss.Pos.new(5u64, 5u64)))
+    assert deleted == ""
+    assert b.line_count() == 1u64
+    assert !b.dirty
+}
+
+test "buffer utf8 stepping and multi-byte edits" {
+    let s = "aé🦀z"
+    // byte offsets: 'a'=0(1), 'é'=1(2), '🦀'=3(4), 'z'=7(1), len=8
+    assert s.len() == 8u64
+    assert moss.char_len_at(s, 0u64) == 1u64
+    assert moss.char_len_at(s, 1u64) == 2u64
+    assert moss.char_len_at(s, 2u64) == 2u64
+    assert moss.char_len_at(s, 3u64) == 4u64
+    assert moss.char_len_at(s, 7u64) == 1u64
+    assert moss.char_len_at(s, 8u64) == 0u64
+
+    assert moss.next_char_col(s, 0u64) == 1u64
+    assert moss.next_char_col(s, 1u64) == 3u64
+    assert moss.next_char_col(s, 3u64) == 7u64
+    assert moss.next_char_col(s, 7u64) == 8u64
+    assert moss.next_char_col(s, 99u64) == 8u64
+
+    assert moss.prev_char_col(s, 8u64) == 7u64
+    assert moss.prev_char_col(s, 7u64) == 3u64
+    assert moss.prev_char_col(s, 3u64) == 1u64
+    assert moss.prev_char_col(s, 1u64) == 0u64
+    assert moss.prev_char_col(s, 0u64) == 0u64
+
+    let b = moss.Buffer.from_text("utf8.txt", s)
+    let mid = b.clamp_pos(moss.Pos.new(0u64, 5u64))
+    assert mid == moss.Pos.new(0u64, 3u64)
+    let del = b.delete_range(moss.Range.new(moss.Pos.new(0u64, 3u64), moss.Pos.new(0u64, 7u64)))
+    assert del == "🦀"
+    assert b.to_text() == "aéz"
+}
+
+test "buffer insert delete replace undo redo grouping" {
+    let b = moss.Buffer.from_text("src/main.blood", "hello\nworld")
+    assert b.lang_hint == "blood"
+    assert b.title == "main.blood"
+    assert b.line_count() == 2u64
+
+    let p = b.insert_text(moss.Pos.new(0u64, 5u64), "!\nmid")
+    assert p == moss.Pos.new(1u64, 3u64)
+    assert b.line_count() == 3u64
+    assert b.to_text() == "hello!\nmid\nworld"
+    assert b.dirty
+
+    // Grouped edits undo as one step
+    b.begin_undo_group()
+    let _ = b.replace_range(moss.Range.new(moss.Pos.new(1u64, 0u64), moss.Pos.new(1u64, 3u64)), "middle")
+    let _ = b.insert_text(moss.Pos.new(2u64, 5u64), "?")
+    b.end_undo_group()
+    assert b.to_text() == "hello!\nmiddle\nworld?"
+
+    let _ = b.undo()
+    assert b.to_text() == "hello!\nmid\nworld"
+    let _ = b.undo()
+    assert b.to_text() == "hello\nworld"
+    assert !b.dirty
+
+    let _ = b.redo()
+    assert b.to_text() == "hello!\nmid\nworld"
+    let _ = b.redo()
+    assert b.to_text() == "hello!\nmiddle\nworld?"
+}
+
+test "buffer crlf preservation and search" {
+    let b = moss.Buffer.from_text("win.txt", "Foo bar\r\nfoo baz\r\nFOO")
+    assert b.line_ending == "\r\n"
+    assert b.to_text() == "Foo bar\r\nfoo baz\r\nFOO"
+
+    // Smart case: lowercase matches all cases
+    let r1 = b.find_forward("foo", moss.Pos.new(0u64, 1u64), true)
+    assert r1 == .Some(moss.Range.new(moss.Pos.new(1u64, 0u64), moss.Pos.new(1u64, 3u64)))
+    // Wrap around
+    let r2 = b.find_forward("foo", moss.Pos.new(2u64, 1u64), true)
+    assert r2 == .Some(moss.Range.new(moss.Pos.new(0u64, 0u64), moss.Pos.new(0u64, 3u64)))
+    // Smart case: uppercase is case sensitive
+    let r3 = b.find_forward("Foo", moss.Pos.new(0u64, 1u64), true)
+    assert r3 == .Some(moss.Range.new(moss.Pos.new(0u64, 0u64), moss.Pos.new(0u64, 3u64)))
+    // Backward search
+    let r4 = b.find_backward("foo", moss.Pos.new(1u64, 2u64), true)
+    assert r4 == .Some(moss.Range.new(moss.Pos.new(1u64, 0u64), moss.Pos.new(1u64, 3u64)))
+}
+
+test "buffer word matching pair auto indent and comments" {
+    let b = moss.Buffer.from_text("a.blood", "fn demo(x: u64) {\n    if (x > 0) {\n        return x\n    }\n}")
+    let (wr, wtxt) = b.word_under_cursor(moss.Pos.new(0u64, 4u64))
+    assert wtxt == "demo"
+    assert wr == moss.Range.new(moss.Pos.new(0u64, 3u64), moss.Pos.new(0u64, 7u64))
+
+    assert b.matching_pair(moss.Pos.new(0u64, 16u64)) == .Some(moss.Pos.new(4u64, 0u64))
+    assert b.matching_pair(moss.Pos.new(4u64, 0u64)) == .Some(moss.Pos.new(0u64, 16u64))
+
+    assert moss.auto_indent_for_newline("fn f() { // comment {{{", 4u64, true) == "    "
+    assert moss.auto_indent_for_newline("    }", 4u64, true) == "    "
+    assert moss.auto_indent_for_newline("    } else {", 4u64, true) == "        "
+    assert moss.comment_prefix("x.blood") == "// "
+    assert moss.comment_prefix("x.py") == "# "
+    assert moss.comment_prefix("x.lua") == "-- "
+
+    b.toggle_comment_lines(1u64, 3u64)
+    assert b.line(1u64) == "    // if (x > 0) {"
+    assert b.line(2u64) == "    //     return x"
+    assert b.line(3u64) == "    // }"
+    b.toggle_comment_lines(1u64, 3u64)
+    assert b.line(1u64) == "    if (x > 0) {"
+    assert b.line(2u64) == "        return x"
+    assert b.line(3u64) == "    }"
+}
+
+// ============================================================================
+// mini.surround (`gs`) Tests
+// ============================================================================
+
+test "surround visual gs quote and gsa" {
+    let vim = moss.VimState.new()
+    let buf = moss.Buffer.from_text("t.blood", "hello world")
+    buf.cursor = moss.Pos.new(0u64, 6u64)
+    let _ = moss.send_keys(mut vim, mut buf, ["v", "e", "g", "s", "\""])
+    assert buf.to_text() == "hello \"world\""
+    assert vim.mode == moss.EditorMode.Normal
+
+    buf.cursor = moss.Pos.new(0u64, 0u64)
+    let _ = moss.send_keys(mut vim, mut buf, ["v", "e", "g", "s", "a", "("])
+    assert buf.to_text() == "(hello) \"world\""
+}
+
+test "surround normal direct gs quote and brackets" {
+    let vim = moss.VimState.new()
+    let buf = moss.Buffer.from_text("t.blood", "let name = moss")
+    buf.cursor = moss.Pos.new(0u64, 11u64)
+    let _ = moss.send_keys(mut vim, mut buf, ["g", "s", "\""])
+    assert buf.to_text() == "let name = \"moss\""
+
+    buf.cursor = moss.Pos.new(0u64, 4u64)
+    let _ = moss.send_keys(mut vim, mut buf, ["g", "s", "("])
+    assert buf.to_text() == "let (name) = \"moss\""
+}
+
+test "surround normal gsaiw gsa$ gsd gsr gsf" {
+    let vim = moss.VimState.new()
+    let buf = moss.Buffer.from_text("t.blood", "alpha beta")
+    buf.cursor = moss.Pos.new(0u64, 0u64)
+
+    // gsaiw"
+    let _ = moss.send_keys(mut vim, mut buf, ["g", "s", "a", "i", "w", "\""])
+    assert buf.to_text() == "\"alpha\" beta"
+
+    // gsd"
+    buf.cursor = moss.Pos.new(0u64, 2u64)
+    let _ = moss.send_keys(mut vim, mut buf, ["g", "s", "d", "\""])
+    assert buf.to_text() == "alpha beta"
+
+    // gsa$)
+    buf.cursor = moss.Pos.new(0u64, 6u64)
+    let _ = moss.send_keys(mut vim, mut buf, ["g", "s", "a", "$", ")"])
+    assert buf.to_text() == "alpha (beta)"
+
+    // gsr([
+    buf.cursor = moss.Pos.new(0u64, 8u64)
+    let _ = moss.send_keys(mut vim, mut buf, ["g", "s", "r", "(", "["])
+    assert buf.to_text() == "alpha [beta]"
+
+    // gsr["
+    buf.cursor = moss.Pos.new(0u64, 8u64)
+    let _ = moss.send_keys(mut vim, mut buf, ["g", "s", "r", "[", "\""])
+    assert buf.to_text() == "alpha \"beta\""
+
+    // gsr"'
+    buf.cursor = moss.Pos.new(0u64, 8u64)
+    let _ = moss.send_keys(mut vim, mut buf, ["g", "s", "r", "\"", "'"])
+    assert buf.to_text() == "alpha 'beta'"
+
+    // gsf( jumps to next paren
+    let buf2 = moss.Buffer.from_text("t.blood", "a (b) c (d)")
+    buf2.cursor = moss.Pos.new(0u64, 0u64)
+    let _ = moss.send_keys(mut vim, mut buf2, ["g", "s", "f", "("])
+    assert buf2.cursor == moss.Pos.new(0u64, 2u64)
+    let _ = moss.send_keys(mut vim, mut buf2, ["g", "s", "f", "("])
+    assert buf2.cursor == moss.Pos.new(0u64, 8u64)
+
+    // Nested gsd(
+    let buf3 = moss.Buffer.from_text("t.blood", "f((x))")
+    buf3.cursor = moss.Pos.new(0u64, 3u64)
+    let _ = moss.send_keys(mut vim, mut buf3, ["g", "s", "d", "("])
+    assert buf3.to_text() == "f(x)"
+}
+
+// ============================================================================
+// Core Vim Motions / Operators / Text Objects / Undo Tests
+// ============================================================================
+
+test "vim dd dw ciw di quote yi brace vi paren p undo redo" {
+    let vim = moss.VimState.new()
+    let buf = moss.Buffer.from_text("t.blood", "one two three\nfour five\nlet s = \"hi\"\n{body}")
+
+    // dw
+    let _ = moss.send_keys(mut vim, mut buf, ["d", "w"])
+    assert buf.line(0u64) == "two three"
+    // undo & redo
+    let _ = moss.send_keys(mut vim, mut buf, ["u"])
+    assert buf.line(0u64) == "one two three"
+    let _ = moss.handle_key(mut vim, mut buf, moss.k_ctrl("r"))
+    assert buf.line(0u64) == "two three"
+
+    // dd + p
+    let _ = moss.send_keys(mut vim, mut buf, ["d", "d"])
+    assert buf.line(0u64) == "four five"
+    let _ = moss.send_keys(mut vim, mut buf, ["p"])
+    assert buf.line(1u64) == "two three"
+
+    // ciw
+    buf.cursor = moss.Pos.new(0u64, 0u64)
+    let _ = moss.send_keys(mut vim, mut buf, ["c", "i", "w", "n", "i", "n", "e", "<Esc>"])
+    assert buf.line(0u64) == "nine five"
+
+    // di"
+    buf.cursor = moss.Pos.new(2u64, 9u64)
+    let _ = moss.send_keys(mut vim, mut buf, ["d", "i", "\""])
+    assert buf.line(2u64) == "let s = \"\""
+
+    // yi{
+    buf.cursor = moss.Pos.new(3u64, 2u64)
+    let _ = moss.send_keys(mut vim, mut buf, ["y", "i", "{"])
+    assert vim.register_unnamed == "body"
+
+    // vi(
+    let buf2 = moss.Buffer.from_text("t.blood", "call(arg1)")
+    buf2.cursor = moss.Pos.new(0u64, 6u64)
+    let _ = moss.send_keys(mut vim, mut buf2, ["v", "i", "("])
+    assert vim.mode == moss.EditorMode.Visual
+    assert buf2.selection_anchor == .Some(moss.Pos.new(0u64, 5u64))
+    assert buf2.cursor == moss.Pos.new(0u64, 8u64)
+}
+
+test "vim lazyvim leader lsp terminal and ex commands" {
+    let vim = moss.VimState.new()
+    let buf = moss.Buffer.from_text("src/app.blood", "line1\nline2\nline3")
+
+    let a_gd = moss.send_keys(mut vim, mut buf, ["g", "d"])
+    assert moss.has_action_name(a_gd, "GotoDef")
+
+    let a_gr = moss.send_keys(mut vim, mut buf, ["g", "r"])
+    assert moss.has_action_name(a_gr, "FindRefs")
+
+    let a_k = moss.handle_key(mut vim, mut buf, moss.k("K"))
+    assert moss.has_action_name(a_k, "Hover")
+
+    let a_ff = moss.send_keys(mut vim, mut buf, ["<Space>", "f", "f"])
+    assert moss.has_action_name(a_ff, "FilePicker")
+
+    let a_term = moss.handle_key(mut vim, mut buf, moss.k_ctrl("/"))
+    assert moss.has_action_name(a_term, "ToggleTerminal")
+
+    let a_save = moss.handle_key(mut vim, mut buf, moss.k_ctrl("s"))
+    assert moss.has_action_name(a_save, "Save")
+
+    // Ex commands
+    let a_w = moss.send_keys(mut vim, mut buf, [":", "w", "<CR>"])
+    assert moss.has_action_name(a_w, "Save")
+
+    let a_th = moss.send_keys(mut vim, mut buf, [":", "t", "h", "e", "m", "e", " ", "b", "l", "o", "o", "d", "-", "d", "a", "r", "k", "<CR>"])
+    assert moss.has_action_name(a_th, "SetTheme")
+
+    // :2 jumps to line 1 (0-based)
+    let _ = moss.send_keys(mut vim, mut buf, [":", "2", "<CR>"])
+    assert buf.cursor.line == 1u64
+
+    // :42 clamps cleanly to last line
+    let _ = moss.send_keys(mut vim, mut buf, [":", "4", "2", "<CR>"])
+    assert buf.cursor.line == 2u64
+}
+
+test "vim insert autopairs skip-over backspace and smart enter" {
+    let vim = moss.VimState.new()
+    let buf = moss.Buffer.from_text("t.blood", "")
+
+    let _ = moss.send_keys(mut vim, mut buf, ["i", "("])
+    assert buf.to_text() == "()"
+    assert buf.cursor == moss.Pos.new(0u64, 1u64)
+
+    // Backspace deletes empty pair
+    let _ = moss.handle_key(mut vim, mut buf, moss.k_bs())
+    assert buf.to_text() == ""
+
+    // Type quote and skip over closing quote
+    let _ = moss.send_keys(mut vim, mut buf, ["\"", "h", "i", "\""])
+    assert buf.to_text() == "\"hi\""
+    assert buf.cursor == moss.Pos.new(0u64, 4u64)
+
+    // Smart Enter between `{|}`
+    let buf2 = moss.Buffer.from_text("t.blood", "")
+    let _ = moss.send_keys(mut vim, mut buf2, ["<Esc>", "i", "f", "n", " ", "a", "(", ")", " ", "{", "<CR>"])
+    assert buf2.line_count() == 3u64
+    assert buf2.line(0u64) == "fn a() {"
+    assert buf2.line(1u64) == "    "
+    assert buf2.line(2u64) == "}"
+    assert buf2.cursor == moss.Pos.new(1u64, 4u64)
+
+    // Electric dedent on closing brace
+    let _ = moss.send_keys(mut vim, mut buf2, ["}"])
+    assert buf2.line(1u64) == "}"
+    assert buf2.line(2u64) == "}"
+}
+
+test "vim search slash n N star hash and surround find highlight" {
+    let vim = moss.VimState.new()
+    let buf = moss.Buffer.from_text("t.blood", "foo bar\nbaz foo\nqux (one) (two)")
+    let _ = moss.send_keys(mut vim, mut buf, ["/", "f", "o", "o", "<CR>"])
+    assert buf.cursor == moss.Pos.new(0u64, 0u64)
+    assert vim.search_highlighted
+    let _ = moss.send_keys(mut vim, mut buf, ["n"])
+    assert buf.cursor == moss.Pos.new(1u64, 4u64)
+    let _ = moss.send_keys(mut vim, mut buf, ["N"])
+    assert buf.cursor == moss.Pos.new(0u64, 0u64)
+    let _ = moss.send_keys(mut vim, mut buf, ["<Esc>"])
+    assert !vim.search_highlighted
+
+    // * word search
+    let _ = moss.send_keys(mut vim, mut buf, ["*"])
+    assert buf.cursor == moss.Pos.new(1u64, 4u64)
+    let _ = moss.send_keys(mut vim, mut buf, ["#"])
+    assert buf.cursor == moss.Pos.new(0u64, 0u64)
+
+    // gsF( and gsh(
+    buf.cursor = moss.Pos.new(2u64, 14u64)
+    let _ = moss.send_keys(mut vim, mut buf, ["g", "s", "F", "("])
+    assert buf.cursor == moss.Pos.new(2u64, 10u64)
+    let _ = moss.send_keys(mut vim, mut buf, ["g", "s", "h", "("])
+    assert vim.surround_highlight.is_some()
+}
+
+test "vim gcc comment and alt-j line move" {
+    let vim = moss.VimState.new()
+    let buf = moss.Buffer.from_text("t.blood", "alpha\nbeta\ngamma")
+    let _ = moss.send_keys(mut vim, mut buf, ["g", "c", "c"])
+    assert buf.line(0u64) == "// alpha"
+    let _ = moss.send_keys(mut vim, mut buf, ["g", "c", "c"])
+    assert buf.line(0u64) == "alpha"
+
+    let _ = moss.handle_key(mut vim, mut buf, moss.k_alt("j"))
+    assert buf.line(0u64) == "beta"
+    assert buf.line(1u64) == "alpha"
+}
+
+fn k_tab_shift() -> moss.KeyEvent {
+    moss.KeyEvent {
+        code: moss.VIM_KEY_TAB
+        text: ""
+        mods: moss.KeyMod { shift: true }
+    }
+}
+
+fn k_code(code: u32) -> moss.KeyEvent {
+    moss.KeyEvent { code, text: "", mods: moss.KeyMod.none() }
+}
+
+test "vim insert undo grouping coalesces session and nested enter" {
+    let vim = moss.VimState.new()
+    let buf = moss.Buffer.from_text("t.blood", "hello")
+    buf.cursor = moss.Pos.new(0u64, 5u64)
+
+    // Entire insert session undoes in a single `u`
+    let _ = moss.send_keys(mut vim, mut buf, ["a", "!", " ", "w", "o", "r", "l", "d", "<Esc>"])
+    assert buf.to_text() == "hello! world"
+    assert !vim.insert_undo_open
+    let _ = moss.send_keys(mut vim, mut buf, ["u"])
+    assert buf.to_text() == "hello"
+
+    // Smart bracket Enter inside Insert stays coalesced with surrounding typing
+    let buf2 = moss.Buffer.from_text("t.blood", "")
+    let _ = moss.send_keys(mut vim, mut buf2, ["i", "f", "n", " ", "f", "(", ")", " ", "{", "<CR>", "1", "<Esc>"])
+    assert buf2.line_count() == 3u64
+    assert buf2.line(1u64) == "    1"
+    let _ = moss.send_keys(mut vim, mut buf2, ["u"])
+    assert buf2.to_text() == ""
+
+    // ciw + typing + Ctrl+C closes group and undoes cleanly in 1 step
+    let buf3 = moss.Buffer.from_text("t.blood", "foo bar")
+    let _ = moss.send_keys(mut vim, mut buf3, ["c", "i", "w", "q", "u", "x"])
+    let _ = moss.handle_key(mut vim, mut buf3, moss.k_ctrl("c"))
+    assert vim.mode == moss.EditorMode.Normal
+    assert !vim.insert_undo_open
+    assert buf3.to_text() == "qux bar"
+    let _ = moss.send_keys(mut vim, mut buf3, ["u"])
+    assert buf3.to_text() == "foo bar"
+
+    // `o` + typing + Esc undoes cleanly in 1 step
+    let buf4 = moss.Buffer.from_text("t.blood", "top")
+    let _ = moss.send_keys(mut vim, mut buf4, ["o", "n", "e", "w", "<Esc>"])
+    assert buf4.to_text() == "top\nnew"
+    let _ = moss.send_keys(mut vim, mut buf4, ["u"])
+    assert buf4.to_text() == "top"
+}
+
+test "vim ime multi-char commit in insert and prompt" {
+    let vim = moss.VimState.new()
+    let buf = moss.Buffer.from_text("t.blood", "")
+    let _ = moss.send_keys(mut vim, mut buf, ["i"])
+    // Multi-codepoint UTF-8 and ASCII IME commits
+    let _ = moss.handle_key(mut vim, mut buf, moss.k("你好"))
+    let _ = moss.handle_key(mut vim, mut buf, moss.k("café"))
+    // Multi-char string starting with '{' must not trigger autopairs
+    let _ = moss.handle_key(mut vim, mut buf, moss.k("{x}"))
+    // Alt/Ctrl/special key codes must still be ignored
+    let _ = moss.handle_key(mut vim, mut buf, moss.k_alt("ab"))
+    let _ = moss.handle_key(mut vim, mut buf, moss.KeyEvent { code: 63236u32, text: "F1", mods: moss.KeyMod.none() })
+    assert buf.to_text() == "你好café{x}"
+    let _ = moss.handle_key(mut vim, mut buf, moss.k_esc())
+
+    // Prompt accepts multi-char IME commits
+    let _ = moss.send_keys(mut vim, mut buf, ["/"])
+    let _ = moss.handle_key(mut vim, mut buf, moss.k("你好"))
+    assert vim.cmd_buf == "你好"
+    assert vim.cmd_cursor == vim.cmd_buf.len()
+    let _ = moss.handle_key(mut vim, mut buf, moss.k_esc())
+}
+
+test "vim linewise change cw semantics and counts" {
+    let vim = moss.VimState.new()
+
+    // cc preserves leading indent
+    let b1 = moss.Buffer.from_text("t.blood", "    alpha\n    beta\n    gamma")
+    b1.cursor = moss.Pos.new(0u64, 6u64)
+    let _ = moss.send_keys(mut vim, mut b1, ["c", "c", "x", "<Esc>"])
+    assert b1.line(0u64) == "    x"
+    assert b1.line(1u64) == "    beta"
+    let _ = moss.send_keys(mut vim, mut b1, ["u"])
+    assert b1.line(0u64) == "    alpha"
+
+    // cj preserves indent of start line and changes full lines
+    b1.cursor = moss.Pos.new(0u64, 6u64)
+    let _ = moss.send_keys(mut vim, mut b1, ["c", "j", "y", "<Esc>"])
+    assert b1.to_text() == "    y\n    gamma"
+
+    // ck preserves indent of top line
+    let b1b = moss.Buffer.from_text("t.blood", "  one\n  two\n  three")
+    b1b.cursor = moss.Pos.new(1u64, 4u64)
+    let _ = moss.send_keys(mut vim, mut b1b, ["c", "k", "z", "<Esc>"])
+    assert b1b.to_text() == "  z\n  three"
+
+    // cG preserves indent of current line
+    let b1c = moss.Buffer.from_text("t.blood", "head\n    mid\n    tail")
+    b1c.cursor = moss.Pos.new(1u64, 6u64)
+    let _ = moss.send_keys(mut vim, mut b1c, ["c", "G", "e", "n", "d", "<Esc>"])
+    assert b1c.to_text() == "head\n    end"
+
+    // cw -> ce on non-whitespace (does not eat trailing space)
+    let b2 = moss.Buffer.from_text("t.blood", "hello world")
+    let _ = moss.send_keys(mut vim, mut b2, ["c", "w", "h", "i", "<Esc>"])
+    assert b2.to_text() == "hi world"
+
+    // cw on single-char word only changes that char
+    let b2b = moss.Buffer.from_text("t.blood", "a b")
+    let _ = moss.send_keys(mut vim, mut b2b, ["c", "w", "x", "<Esc>"])
+    assert b2b.to_text() == "x b"
+
+    // Counts on f/F/t/T and ;/,
+    let b3 = moss.Buffer.from_text("t.blood", "0a2a4a6a")
+    let _ = moss.send_keys(mut vim, mut b3, ["2", "f", "a"])
+    assert b3.cursor.col == 3u64
+    let _ = moss.send_keys(mut vim, mut b3, ["2", ";"])
+    assert b3.cursor.col == 7u64
+    let _ = moss.send_keys(mut vim, mut b3, ["2", ","])
+    assert b3.cursor.col == 3u64
+    b3.cursor = moss.Pos.new(0u64, 0u64)
+    let _ = moss.send_keys(mut vim, mut b3, ["2", "t", "a"])
+    assert b3.cursor.col == 2u64
+    let _ = moss.send_keys(mut vim, mut b3, ["2", "t", "a"])
+    assert b3.cursor.col == 4u64
+    let _ = moss.send_keys(mut vim, mut b3, ["2", "T", "a"])
+    assert b3.cursor.col == 2u64
+
+    // Counts on r, X, s, ~, p, P, J, u, Ctrl+R
+    let b4 = moss.Buffer.from_text("t.blood", "abcdef")
+    let _ = moss.send_keys(mut vim, mut b4, ["3", "r", "Z"])
+    assert b4.to_text() == "ZZZdef"
+    assert b4.cursor.col == 2u64
+    let _ = moss.send_keys(mut vim, mut b4, ["2", "X"])
+    assert b4.to_text() == "Zdef"
+    let _ = moss.send_keys(mut vim, mut b4, ["2", "s", "!", "<Esc>"])
+    assert b4.to_text() == "!ef"
+    b4.cursor = moss.Pos.new(0u64, 1u64)
+    let _ = moss.send_keys(mut vim, mut b4, ["2", "~"])
+    assert b4.to_text() == "!EF"
+    // p count
+    vim.register_unnamed = "x"
+    vim.register_linewise = false
+    b4.cursor = moss.Pos.new(0u64, 0u64)
+    let _ = moss.send_keys(mut vim, mut b4, ["3", "p"])
+    assert b4.to_text() == "!xxxEF"
+    // P count
+    let _ = moss.send_keys(mut vim, mut b4, ["2", "P"])
+    assert b4.to_text() == "!xxxxxEF"
+    // u count and Ctrl+R count
+    let _ = moss.send_keys(mut vim, mut b4, ["2", "u"])
+    assert b4.to_text() == "!EF"
+    let _ = moss.handle_key(mut vim, mut b4, moss.k("2"))
+    let _ = moss.handle_key(mut vim, mut b4, moss.k_ctrl("r"))
+    assert b4.to_text() == "!xxxxxEF"
+
+    // 3J joins 3 lines in one undo group
+    let b5 = moss.Buffer.from_text("t.blood", "one\ntwo\nthree\nfour")
+    let _ = moss.send_keys(mut vim, mut b5, ["3", "J"])
+    assert b5.to_text() == "one two three\nfour"
+    let _ = moss.send_keys(mut vim, mut b5, ["u"])
+    assert b5.to_text() == "one\ntwo\nthree\nfour"
+}
+
+test "vim prompt history cursor editing and empty search" {
+    let vim = moss.VimState.new()
+    let buf = moss.Buffer.from_text("t.blood", "alpha\nbeta\nalpha")
+
+    // Build history: `:noh`, `:2`
+    let _ = moss.send_keys(mut vim, mut buf, [":", "n", "o", "h", "<CR>"])
+    let _ = moss.send_keys(mut vim, mut buf, [":", "2", "<CR>"])
+    assert vim.cmd_history.len() == 2u64
+
+    // Up recalls `:2` then `:noh`, Down restores draft
+    let _ = moss.send_keys(mut vim, mut buf, [":", "d", "r"])
+    let _ = moss.handle_key(mut vim, mut buf, moss.k_code(moss.VIM_KEY_UP))
+    assert vim.cmd_buf == "2"
+    let _ = moss.handle_key(mut vim, mut buf, moss.k_code(moss.VIM_KEY_UP))
+    assert vim.cmd_buf == "noh"
+    let _ = moss.handle_key(mut vim, mut buf, moss.k_code(moss.VIM_KEY_DOWN))
+    assert vim.cmd_buf == "2"
+    let _ = moss.handle_key(mut vim, mut buf, moss.k_code(moss.VIM_KEY_DOWN))
+    assert vim.cmd_buf == "dr"
+
+    // Cursor editing: Home/End/Left/Right/Ctrl+A/Ctrl+E/Ctrl+U
+    let _ = moss.handle_key(mut vim, mut buf, moss.k_ctrl("a"))
+    assert vim.cmd_cursor == 0u64
+    let _ = moss.handle_key(mut vim, mut buf, moss.k("X"))
+    assert vim.cmd_buf == "Xdr"
+    let _ = moss.handle_key(mut vim, mut buf, moss.k_ctrl("e"))
+    assert vim.cmd_cursor == 3u64
+    let _ = moss.handle_key(mut vim, mut buf, moss.k_code(moss.VIM_KEY_LEFT))
+    let _ = moss.handle_key(mut vim, mut buf, moss.k("Y"))
+    assert vim.cmd_buf == "XdYr"
+    let _ = moss.handle_key(mut vim, mut buf, moss.k_ctrl("u"))
+    assert vim.cmd_buf == "r"
+    assert vim.cmd_cursor == 0u64
+    let _ = moss.handle_key(mut vim, mut buf, moss.k_ctrl("c"))
+    assert vim.mode == moss.EditorMode.Normal
+    assert vim.cmd_buf == ""
+
+    // Empty search with no last_search clears cleanly (no ErrorMsg)
+    let a_empty = moss.send_keys(mut vim, mut buf, ["/", "<CR>"])
+    assert !moss.has_action_name(a_empty, "ErrorMsg")
+    assert !vim.search_highlighted
+
+    // Search, then empty search repeats last search
+    buf.cursor = moss.Pos.zero()
+    let _ = moss.send_keys(mut vim, mut buf, ["/", "a", "l", "p", "h", "a", "<CR>"])
+    assert buf.cursor.line == 0u64
+    let a_rep = moss.send_keys(mut vim, mut buf, ["/", "<CR>"])
+    assert !moss.has_action_name(a_rep, "ErrorMsg")
+    assert buf.cursor.line == 2u64
+}
+
+test "vim custom leader ctrl-c reset surround highlight and shift-tab col" {
+    let vim = moss.VimState.new()
+    let buf = moss.Buffer.from_text("t.blood", "    hello\n(world)")
+
+    // Custom leader `,`
+    vim.leader = ","
+    let a_ff = moss.send_keys(mut vim, mut buf, [",", "f", "f"])
+    assert moss.has_action_name(a_ff, "FilePicker")
+    let a_fp = moss.send_keys(mut vim, mut buf, [",", ","])
+    assert moss.has_action_name(a_fp, "FilePicker")
+
+    // Empty leader defaults to Space
+    vim.leader = ""
+    let a_sp = moss.send_keys(mut vim, mut buf, ["<Space>", "f", "f"])
+    assert moss.has_action_name(a_sp, "FilePicker")
+
+    // Ctrl+C cancels pending operator and exits Visual
+    let _ = moss.send_keys(mut vim, mut buf, ["d"])
+    assert vim.mode == moss.EditorMode.OperatorPending
+    let _ = moss.handle_key(mut vim, mut buf, moss.k_ctrl("c"))
+    assert vim.mode == moss.EditorMode.Normal
+    assert vim.op_pending == ""
+    let _ = moss.send_keys(mut vim, mut buf, ["v", "l"])
+    assert vim.mode == moss.EditorMode.Visual
+    let _ = moss.handle_key(mut vim, mut buf, moss.k_ctrl("c"))
+    assert vim.mode == moss.EditorMode.Normal
+
+    // gsh keeps highlight, reset_pending clears it
+    buf.cursor = moss.Pos.new(1u64, 2u64)
+    let _ = moss.send_keys(mut vim, mut buf, ["g", "s", "h", "("])
+    assert vim.surround_highlight.is_some()
+    vim.reset_pending()
+    assert vim.surround_highlight.is_none()
+
+    // Shift+Tab in Insert preserves relative cursor column (clamped to 0)
+    buf.cursor = moss.Pos.new(0u64, 7u64)
+    let _ = moss.send_keys(mut vim, mut buf, ["i"])
+    let _ = moss.handle_key(mut vim, mut buf, moss.k_tab_shift())
+    assert buf.line(0u64) == "hello"
+    assert buf.cursor == moss.Pos.new(0u64, 3u64)
+    let _ = moss.handle_key(mut vim, mut buf, moss.k_esc())
+
+    // Shift+Tab with cursor inside leading indent clamps to 0
+    let buf2 = moss.Buffer.from_text("t.blood", "    hi")
+    buf2.cursor = moss.Pos.new(0u64, 2u64)
+    let _ = moss.send_keys(mut vim, mut buf2, ["i"])
+    let _ = moss.handle_key(mut vim, mut buf2, moss.k_tab_shift())
+    assert buf2.line(0u64) == "hi"
+    assert buf2.cursor == moss.Pos.new(0u64, 0u64)
+}
