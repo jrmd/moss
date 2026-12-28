@@ -1,0 +1,519 @@
+/// Tests for namespace indexing, dependency indexing, qualified paths, and local bindings in `lsp_complete.blood`.
+namespace moss
+
+fn find_completion(items: [moss.CompletionItem], label: str) -> Option<moss.CompletionItem> {
+    for i in 0..items.len() {
+        if items[i].label == label { return .Some(items[i].clone()) }
+    }
+    .None
+}
+
+test "lsp complete namespace free functions and structs" {
+    let mod_src = """
+namespace mymod
+
+/// Adds two numbers.
+pub fn add(a: u64, b: u64) -> u64 {
+    a + b
+}
+
+pub struct Widget {
+    title: str
+}
+
+priv fn hidden_helper() -> u64 {
+    0u64
+}
+
+pub const VERSION: u64 = 1u64
+"""
+    let idx = moss.WorkspaceIndex.new()
+    idx.index_file("/proj/mymod.blood", mod_src)
+
+    let caller = "let _x = mymod."
+    let items = moss.complete(idx, "/proj/main.blood", caller, moss.Pos.new(0u64, caller.len()), 40u64)
+    let add_item = find_completion(items.view_of(), "add")
+    assert add_item is .Some(a) && a.kind == moss.CompletionKind.Function
+    let widget_item = find_completion(items.view_of(), "Widget")
+    assert widget_item is .Some(w) && w.kind == moss.CompletionKind.Type
+    let ver_item = find_completion(items.view_of(), "VERSION")
+    assert ver_item is .Some(v) && v.kind == moss.CompletionKind.Constant
+    // Cross-file private item should not leak on `mymod.`
+    assert find_completion(items.view_of(), "hidden_helper").is_none()
+
+    // Struct fields should not leak into namespace completion
+    assert find_completion(items.view_of(), "title").is_none()
+
+    // Top-level ident completion emits `mymod` and `std` as Module
+    let ident_src = "my"
+    let id_items = moss.complete(idx, "/proj/main.blood", ident_src, moss.Pos.new(0u64, ident_src.len()), 40u64)
+    let mod_item = find_completion(id_items.view_of(), "mymod")
+    assert mod_item is .Some(m) && m.kind == moss.CompletionKind.Module
+
+    let std_src = "st"
+    let st_items = moss.complete(idx, "/proj/main.blood", std_src, moss.Pos.new(0u64, std_src.len()), 40u64)
+    let std_item = find_completion(st_items.view_of(), "std")
+    assert std_item is .Some(sm) && sm.kind == moss.CompletionKind.Module
+}
+
+test "lsp complete nested namespace ui.app" {
+    let app_src = """
+namespace ui.app
+
+pub fn run() -> u8 {
+    0u8
+}
+"""
+    let idx = moss.WorkspaceIndex.new()
+    idx.index_file("/pkgs/ui/app.blood", app_src)
+
+    // `ui.` -> `app` (Module)
+    let q1 = "ui."
+    let items1 = moss.complete(idx, "/proj/main.blood", q1, moss.Pos.new(0u64, q1.len()), 40u64)
+    let app_mod = find_completion(items1.view_of(), "app")
+    assert app_mod is .Some(am) && am.kind == moss.CompletionKind.Module
+
+    // `ui.app.` -> `run` (Function)
+    let q2 = "ui.app."
+    let items2 = moss.complete(idx, "/proj/main.blood", q2, moss.Pos.new(0u64, q2.len()), 40u64)
+    let run_fn = find_completion(items2.view_of(), "run")
+    assert run_fn is .Some(rf) && rf.kind == moss.CompletionKind.Function
+}
+
+test "lsp complete index_deps from package.blood package.lock and .blood/pkgs" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("moss-deps-")?
+        defer td.close_quiet()
+        let root = td.path()
+
+        let pkgs_sub = std.path.join(root, ".blood/pkgs/abc123")
+        std.sys.Fs.make_dir_all(pkgs_sub)?
+
+        let local_dep_dir = std.path.join(root, "local_csv")
+        std.sys.Fs.make_dir_all(local_dep_dir)?
+
+        let pkg_blood = """
+Package {
+    name: "demo"
+    deps: [
+        Dep { name: "dep", source: .Blood }
+        Dep { name: "localcsv", source: .Path { path: "local_csv" } }
+    ]
+}
+"""
+        std.sys.write_text(std.path.join(root, "package.blood"), pkg_blood)?
+
+        let pkg_lock = """
+Lock {
+  deps: [
+    LockedDep {
+      name: "locked_mod"
+      version: "0.1.0"
+    }
+  ]
+}
+"""
+        std.sys.write_text(std.path.join(root, "package.lock"), pkg_lock)?
+
+        let dep_src = """
+namespace dep
+
+pub fn hello(name: str) -> str {
+    name
+}
+
+pub struct Config {
+    debug: bool
+}
+"""
+        std.sys.write_text(std.path.join(pkgs_sub, "dep.blood"), dep_src)?
+
+        let local_csv_src = """
+namespace localcsv
+
+pub fn parse_row(line: str) -> Vec<str> {
+    line.split(",")
+}
+"""
+        std.sys.write_text(std.path.join(local_dep_dir, "csv.blood"), local_csv_src)?
+
+        let idx = moss.WorkspaceIndex.new()
+        idx.index_deps(root)
+
+        assert idx.dep_names.contains("dep")
+        assert idx.dep_names.contains("locked_mod")
+        assert idx.dep_names.contains("localcsv")
+        assert !idx.dep_names.contains("demo")
+
+        // `.blood/pkgs/abc123/dep.blood` indexed and completes on `dep.`
+        let q_dep = "dep."
+        let dep_items = moss.complete(idx, std.path.join(root, "src/main.blood"), q_dep, moss.Pos.new(0u64, q_dep.len()), 40u64)
+        assert find_completion(dep_items.view_of(), "hello") is .Some(h) && h.kind == moss.CompletionKind.Function
+        assert find_completion(dep_items.view_of(), "Config") is .Some(c) && c.kind == moss.CompletionKind.Type
+
+        // `.Path` dep indexed and completes on `localcsv.`
+        let q_csv = "localcsv."
+        let csv_items = moss.complete(idx, std.path.join(root, "src/main.blood"), q_csv, moss.Pos.new(0u64, q_csv.len()), 40u64)
+        assert find_completion(csv_items.view_of(), "parse_row") is .Some(pr) && pr.kind == moss.CompletionKind.Function
+
+        // Ident completion includes `locked_mod` from package.lock
+        let q_id = "locked_"
+        let id_items = moss.complete(idx, std.path.join(root, "src/main.blood"), q_id, moss.Pos.new(0u64, q_id.len()), 40u64)
+        assert find_completion(id_items.view_of(), "locked_mod") is .Some(lm) && lm.kind == moss.CompletionKind.Module
+    }
+}
+
+test "lsp complete workspace index clear removes stale symbols" {
+    let idx = moss.WorkspaceIndex.new()
+    idx.index_file("/proj_a/foo.blood", "namespace oldmod\npub fn stale_fn() -> u64 { 1u64 }\n")
+    let _ = idx.dep_names.insert("olddep")
+    assert idx.file_count() == 1u64
+    assert idx.namespaces.contains("oldmod")
+    assert idx.dep_names.contains("olddep")
+
+    idx.clear()
+    assert idx.file_count() == 0u64
+    assert idx.symbol_count() == 0u64
+    assert !idx.namespaces.contains("oldmod")
+    assert !idx.dep_names.contains("olddep")
+
+    let q = "oldmod."
+    let items = moss.complete(idx, "/proj_b/main.blood", q, moss.Pos.new(0u64, q.len()), 40u64)
+    assert find_completion(items.view_of(), "stale_fn").is_none()
+}
+
+test "lsp complete multiline fn params and pattern bindings" {
+    let src = """
+pub struct Profile {
+    display_name: str
+    score: u64
+}
+
+pub fn render(
+    name: str,
+    profile: Profile,
+    opt_profile: Option<Profile>,
+    items: Vec<Profile>,
+) {
+    if opt_profile is .Some(unwrapped) {
+        let _a = name.
+        let _b = profile.
+        let _c = unwrapped.
+    }
+    let .Some(p2) = opt_profile else { return }
+    let _d = p2.
+    for elem in items {
+        let _e = elem.
+    }
+    let txt = try { std.sys.Fs.read_text("a")? } catch { _ => "" }
+    let _f = txt.
+}
+"""
+    let idx = moss.WorkspaceIndex.new()
+    let path = "/proj/bindings.blood"
+    idx.index_file(path, src)
+
+    // `name.` (line 12, col 22) -> str methods
+    let name_items = moss.complete(idx, path, src, moss.Pos.new(12u64, 22u64), 40u64)
+    assert find_completion(name_items.view_of(), "trim").is_some()
+    assert find_completion(name_items.view_of(), "split").is_some()
+
+    // `profile.` (line 13, col 25) -> Profile fields
+    let prof_items = moss.complete(idx, path, src, moss.Pos.new(13u64, 25u64), 40u64)
+    assert find_completion(prof_items.view_of(), "display_name").is_some()
+    assert find_completion(prof_items.view_of(), "score").is_some()
+
+    // `unwrapped.` from `if opt_profile is .Some(unwrapped)` (line 14, col 27)
+    let unw_items = moss.complete(idx, path, src, moss.Pos.new(14u64, 27u64), 40u64)
+    assert find_completion(unw_items.view_of(), "display_name").is_some()
+
+    // `p2.` from `let .Some(p2) = opt_profile else ...` (line 17, col 16)
+    let p2_items = moss.complete(idx, path, src, moss.Pos.new(17u64, 16u64), 40u64)
+    assert find_completion(p2_items.view_of(), "score").is_some()
+
+    // `elem.` from `for elem in items` (line 19, col 22)
+    let elem_items = moss.complete(idx, path, src, moss.Pos.new(19u64, 22u64), 40u64)
+    assert find_completion(elem_items.view_of(), "display_name").is_some()
+
+    // `txt.` from `try { std.sys.Fs.read_text("a")? } catch { _ => "" }` (line 22, col 17)
+    let txt_items = moss.complete(idx, path, src, moss.Pos.new(22u64, 17u64), 40u64)
+    assert find_completion(txt_items.view_of(), "trim").is_some()
+}
+
+test "lsp complete dot fallback prefers current file over workspace" {
+    let other_src = """
+pub struct Unrelated {
+    zzz_other_field: u64
+}
+"""
+    let cur_src = """
+pub struct LocalThing {
+    local_field: str
+}
+
+fn demo(unknown_val) {
+    let _x = unknown_val.
+}
+"""
+    let idx = moss.WorkspaceIndex.new()
+    idx.index_file("/proj/other.blood", other_src)
+    idx.index_file("/proj/cur.blood", cur_src)
+
+    let items = moss.complete(idx, "/proj/cur.blood", cur_src, moss.Pos.new(5u64, 25u64), 40u64)
+    assert find_completion(items.view_of(), "local_field").is_some()
+    assert find_completion(items.view_of(), "zzz_other_field").is_none()
+}
+
+
+test "lsp complete blood map sig text and json parsing plus cache round trip" {
+    let sig_txt = """
+std/text.blood:
+  pub fn std.text.damerau_levenshtein(a: str, b: str, cap: u64) -> Option<u64>
+  pub fn std.text.find_from(s: str, needle: str, from: u64) -> u64 fails { NotFound }
+std/sys.blood:
+  pub shareable service std.sys.Clock default std.sys.Clock.Live
+  pub struct std.sys.IoError
+.blood/pkgs/abc/fuzzy.blood:
+  pub struct Matcher
+  pub fn Matcher.score_only(mut m: Matcher, needle: [u8], hay: [u8]) -> Option<i64>
+  pub fn Matcher.new(mode: CaseMode) -> Matcher
+"""
+    let parsed_txt = moss.parse_blood_map_sig_text(sig_txt, "fuzzy")
+    assert parsed_txt.len() >= 6u64
+
+    let idx = moss.WorkspaceIndex.new()
+    idx.ingest_external_syms(parsed_txt.view_of())
+    assert idx.external_symbol_count() >= 6u64
+
+    // `std.text.` has `damerau_levenshtein` with full sig
+    let st_items = moss.complete(idx, "/proj/a.blood", "std.text.dam", moss.Pos.new(0u64, 12u64), 20u64)
+    let dam = find_completion(st_items.view_of(), "damerau_levenshtein")
+    assert dam is .Some(d) && d.detail.contains("Option<u64>")
+
+    // `fuzzy.Matcher.` has `score_only` and `new`
+    let fm_items = moss.complete(idx, "/proj/a.blood", "fuzzy.Matcher.", moss.Pos.new(0u64, 14u64), 20u64)
+    assert find_completion(fm_items.view_of(), "score_only").is_some()
+    assert find_completion(fm_items.view_of(), "new").is_some()
+
+    // JSON parsing with docs + cache serialize/deserialize round trip
+    let map_json = r#"{"sigs":[
+        {"name":"std.test.TempDir","file":"std/test/temp_dir.blood","kind":"struct","visibility":"pub","sig":"pub linear struct std.test.TempDir","doc":"Auto-cleaned temp directory."},
+        {"name":"std.test.TempDir.with_prefix","file":"std/test/temp_dir.blood","kind":"fn","visibility":"pub","sig":"pub fn TempDir.with_prefix(prefix: str) -> std.test.TempDir needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError }","doc":"Create prefixed temp dir."},
+        {"name":"ui.app.run","file":".blood/pkgs/ui/app.blood","kind":"fn","visibility":"pub","sig":"pub fn ui.app.run() -> u8","doc":"Runs the native UI event loop."},
+        {"name":"ui.Eq_for_App","file":".blood/pkgs/ui/app.blood","kind":"impl","visibility":"pub","sig":"impl Eq for ui.App"},
+        {"name":"ui.priv_helper","file":".blood/pkgs/ui/app.blood","kind":"fn","visibility":"priv","sig":"priv fn priv_helper()"}
+    ]}"#
+    let jsyms = moss.parse_blood_map_json(map_json)
+    assert jsyms.len() == 3u64 // skips impl and priv
+
+    let serialized = moss.serialize_sig_cache(jsyms.view_of())
+    let restored = moss.parse_sig_cache(serialized)
+    assert restored.len() == 3u64
+    assert restored[0u64].doc == "Auto-cleaned temp directory."
+
+    let idx2 = moss.WorkspaceIndex.new()
+    idx2.ingest_external_syms(restored.view_of())
+
+    // Both `std.r#test.` and `std.test.` resolve `TempDir`!
+    let rt_items = moss.complete(idx2, "/proj/a.blood", "std.r#test.", moss.Pos.new(0u64, 11u64), 20u64)
+    assert find_completion(rt_items.view_of(), "TempDir") is .Some(td) && td.doc.contains("Auto-cleaned")
+
+    // `ui.` -> `app` module, `ui.app.` -> `run` fn with doc
+    let ui_items = moss.complete(idx2, "/proj/a.blood", "ui.", moss.Pos.new(0u64, 3u64), 20u64)
+    assert find_completion(ui_items.view_of(), "app") is .Some(am) && am.kind == moss.CompletionKind.Module
+    let uia_items = moss.complete(idx2, "/proj/a.blood", "ui.app.", moss.Pos.new(0u64, 7u64), 20u64)
+    assert find_completion(uia_items.view_of(), "run") is .Some(rf) && rf.doc.contains("native UI")
+
+    // Hover on hydrated external symbol shows full sig + doc + module
+    let hov = moss.fallback_hover(idx2, "/proj/a.blood", "ui.app.run()", moss.Pos.new(0u64, 8u64))
+    assert hov is .Some(md) && md.contains("pub fn ui.app.run() -> u8") && md.contains("native UI")
+}
+
+test "lsp complete workspace.blood members discovery" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("moss-ws-")?
+        defer td.close_quiet()
+        let root = td.path()
+
+        std.sys.Fs.make_dir_all(std.path.join(root, "crates/alpha/src"))?
+        std.sys.Fs.make_dir_all(std.path.join(root, "crates/beta/src"))?
+        std.sys.Fs.make_dir_all(std.path.join(root, "cli/src"))?
+
+        std.sys.write_text(std.path.join(root, "workspace.blood"), "Workspace {\n    members: [\"crates/*\", \"cli\"]\n}\n")?
+        std.sys.write_text(std.path.join(root, "crates/alpha/src/lib.blood"), "namespace alpha\npub fn alpha_fn() -> u64 { 1u64 }\n")?
+        std.sys.write_text(std.path.join(root, "crates/beta/src/lib.blood"), "namespace beta\npub fn beta_fn() -> u64 { 2u64 }\n")?
+        std.sys.write_text(std.path.join(root, "cli/src/main.blood"), "namespace mycli\npub fn cli_run() -> u8 { 0u8 }\n")?
+
+        let idx = moss.WorkspaceIndex.new()
+        idx.index_deps(root)
+
+        let a_items = moss.complete(idx, std.path.join(root, "app.blood"), "alpha.", moss.Pos.new(0u64, 6u64), 20u64)
+        assert find_completion(a_items.view_of(), "alpha_fn").is_some()
+        let b_items = moss.complete(idx, std.path.join(root, "app.blood"), "beta.", moss.Pos.new(0u64, 5u64), 20u64)
+        assert find_completion(b_items.view_of(), "beta_fn").is_some()
+        let c_items = moss.complete(idx, std.path.join(root, "app.blood"), "mycli.", moss.Pos.new(0u64, 6u64), 20u64)
+        assert find_completion(c_items.view_of(), "cli_run").is_some()
+    }
+}
+
+test "lsp complete chained calls indexing field chains and loop catch bindings" {
+    let src = """
+pub struct Config {
+    tab_width: u64
+    theme_name: str
+}
+
+pub struct Buffer {
+    title: str
+    line_count: u64
+}
+
+pub fn Buffer.line_at(b: Buffer, idx: u64) -> str {
+    b.title
+}
+
+pub struct Editor {
+    cfg: Config
+    buffers: Vec<Buffer>
+}
+
+fn demo(s: str, v: Vec<Buffer>, m: Map<str, Config>, self: Editor) {
+    let _a = s.trim().split(",").
+    let _b = v.get_cloned(0u64).
+    let _c = m.lookup("k").
+    let _d = self.buffers[0u64].
+    let _e = self.cfg.
+    let _f = (m.lookup("k") ?? self.cfg).
+    loop (idx: u64 = 0u64, label: str = "x") {
+        let _g = label.
+        break
+    }
+}
+"""
+    let idx = moss.WorkspaceIndex.new()
+    let path = "/proj/chains.blood"
+    idx.index_file(path, src)
+
+    // `s.trim().split(",").` -> Vec methods
+    let l_a = moss.complete(idx, path, src, moss.Pos.new(20u64, 33u64), 40u64)
+    assert find_completion(l_a.view_of(), "len").is_some()
+    assert find_completion(l_a.view_of(), "get_cloned").is_some()
+
+    // `v.get_cloned(0u64).` -> Option methods
+    let l_b = moss.complete(idx, path, src, moss.Pos.new(21u64, 32u64), 40u64)
+    assert find_completion(l_b.view_of(), "is_some").is_some()
+    assert find_completion(l_b.view_of(), "unwrap_or").is_some()
+
+    // `m.lookup("k").` -> Option methods
+    let l_c = moss.complete(idx, path, src, moss.Pos.new(22u64, 27u64), 40u64)
+    assert find_completion(l_c.view_of(), "is_none").is_some()
+    assert find_completion(l_c.view_of(), "unwrap_or").is_some()
+
+    // `self.buffers[0u64].` -> Buffer fields & methods!
+    let l_d = moss.complete(idx, path, src, moss.Pos.new(23u64, 32u64), 40u64)
+    assert find_completion(l_d.view_of(), "title").is_some()
+    assert find_completion(l_d.view_of(), "line_at").is_some()
+
+    // `self.cfg.` -> Config fields!
+    let l_e = moss.complete(idx, path, src, moss.Pos.new(24u64, 22u64), 40u64)
+    assert find_completion(l_e.view_of(), "tab_width").is_some()
+    assert find_completion(l_e.view_of(), "theme_name").is_some()
+
+    // `(m.lookup("k") ?? self.cfg).` -> Config fields!
+    let l_f = moss.complete(idx, path, src, moss.Pos.new(25u64, 41u64), 40u64)
+    assert find_completion(l_f.view_of(), "tab_width").is_some()
+
+    // `label.` from `loop (idx: u64 = 0u64, label: str = "x")` -> str methods
+    let l_g = moss.complete(idx, path, src, moss.Pos.new(27u64, 23u64), 40u64)
+    assert find_completion(l_g.view_of(), "trim").is_some()
+}
+
+test "lsp complete expected enum variant shorthand and derive attribute traits" {
+    let src = """
+pub enum PaintColor {
+    Crimson
+    Emerald
+    Cobalt
+}
+
+pub enum OtherEnum {
+    Alpha
+}
+
+pub struct ThemeSpec {
+    accent: PaintColor
+}
+
+fn pick_color() -> PaintColor {
+    return .
+}
+
+fn test_sites(c: PaintColor) {
+    let x: PaintColor = .
+    let t = ThemeSpec {
+        accent: .
+    }
+    match c {
+        .
+    }
+}
+
+@derive(Copy, 
+pub struct Pt { x: u64 }
+"""
+    let idx = moss.WorkspaceIndex.new()
+    let path = "/proj/enums.blood"
+    idx.index_file(path, src)
+
+    // `return .` inside `fn pick_color() -> PaintColor` ranks Crimson/Emerald/Cobalt first!
+    let r_items = moss.complete(idx, path, src, moss.Pos.new(15u64, 12u64), 20u64)
+    assert r_items.len() >= 3u64
+    assert r_items[0u64].label == "Cobalt" || r_items[0u64].label == "Crimson" || r_items[0u64].label == "Emerald"
+
+    // `let x: PaintColor = .` ranks PaintColor variants first
+    let l_items = moss.complete(idx, path, src, moss.Pos.new(19u64, 25u64), 20u64)
+    assert l_items.len() >= 3u64
+    assert l_items[0u64].label == "Cobalt" || l_items[0u64].label == "Crimson" || l_items[0u64].label == "Emerald"
+
+    // `accent: .` inside `ThemeSpec {` ranks PaintColor variants first
+    let s_items = moss.complete(idx, path, src, moss.Pos.new(21u64, 17u64), 20u64)
+    assert s_items.len() >= 3u64
+    assert s_items[0u64].label == "Cobalt" || s_items[0u64].label == "Crimson" || s_items[0u64].label == "Emerald"
+
+    // `match c { .` ranks PaintColor variants first
+    let m_items = moss.complete(idx, path, src, moss.Pos.new(24u64, 9u64), 20u64)
+    assert m_items.len() >= 3u64
+    assert m_items[0u64].label == "Cobalt" || m_items[0u64].label == "Crimson" || m_items[0u64].label == "Emerald"
+
+    // `@derive(Copy, ` offers Eq, Hash, Show, std.Json and excludes already-present Copy!
+    let d_items = moss.complete(idx, path, src, moss.Pos.new(28u64, 14u64), 20u64)
+    assert find_completion(d_items.view_of(), "Eq").is_some()
+    assert find_completion(d_items.view_of(), "Hash").is_some()
+    assert find_completion(d_items.view_of(), "Show").is_some()
+    assert find_completion(d_items.view_of(), "std.Json").is_some()
+    assert find_completion(d_items.view_of(), "Copy").is_none()
+}
+
+test "lsp complete live hydrate_std and hydrate_deps with real blood cli" {
+    provide { std.sys.Host } {
+        let idx = moss.WorkspaceIndex.new()
+        idx.hydrate_std()
+        // If `blood` is installed, std.* should be deeply hydrated across modules!
+        if idx.external_symbol_count() > 0u64 {
+            let std_root = moss.complete(idx, "/proj/a.blood", "std.", moss.Pos.new(0u64, 4u64), 80u64)
+            assert find_completion(std_root.view_of(), "text").is_some()
+            assert find_completion(std_root.view_of(), "sys").is_some()
+            assert find_completion(std_root.view_of(), "json").is_some()
+            assert find_completion(std_root.view_of(), "bytes").is_some()
+            assert find_completion(std_root.view_of(), "time").is_some()
+            assert find_completion(std_root.view_of(), "hash").is_some()
+            assert find_completion(std_root.view_of(), "crypto").is_some()
+
+            let time_items = moss.complete(idx, "/proj/a.blood", "std.time.", moss.Pos.new(0u64, 9u64), 60u64)
+            assert find_completion(time_items.view_of(), "Duration").is_some()
+
+            let rtest_items = moss.complete(idx, "/proj/a.blood", "std.r#test.", moss.Pos.new(0u64, 11u64), 60u64)
+            assert find_completion(rtest_items.view_of(), "TempDir").is_some()
+        }
+    }
+}

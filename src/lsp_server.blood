@@ -1,12 +1,16 @@
 /// Standalone stdio Blood LSP server (`moss --lsp`) providing full Blood 0.0.25
-/// autocomplete, definition (`gd`), hover (`K`), document/workspace symbols,
-/// folding ranges, and basic syntax diagnostics.
+/// autocomplete, live `blood check` diagnostics, definition (`gd`), hover (`K`),
+/// references, rename, signature help, inlay hints, code actions,
+/// document/workspace symbols, and folding ranges.
 namespace moss
 
 pub struct LspServerState {
     idx: moss.WorkspaceIndex = moss.WorkspaceIndex.new()
     open_docs: Map<str, str> = Map.new()
     doc_versions: Map<str, u64> = Map.new()
+    doc_diags: Map<str, Vec<moss.Diagnostic>> = Map.new()
+    pending_check_paths: Vec<str> = []
+    published_check_paths: Set<str> = Set.new()
     initialized: bool = false
     shutdown_requested: bool = false
     exit_code: Option<u8> = .None
@@ -18,6 +22,9 @@ pub fn LspServerState.new() -> moss.LspServerState {
         idx: moss.WorkspaceIndex.new()
         open_docs: Map.new()
         doc_versions: Map.new()
+        doc_diags: Map.new()
+        pending_check_paths: []
+        published_check_paths: Set.new()
         initialized: false
         shutdown_requested: false
         exit_code: .None
@@ -93,6 +100,19 @@ pub fn compute_basic_diagnostics(text: str) -> Vec<moss.Diagnostic> {
                         message: "Use `loop (...) { ... continue(...) }` instead of legacy `recur(...)`."
                         source: "moss-lsp"
                     })
+                } else if w == "let" {
+                    let sp = end
+                    while sp < n && (line.byte(sp) == ' ' || line.byte(sp) == '\t') { sp += 1u64 }
+                    if sp + 3u64 <= n && line[sp..(sp + 3u64)] == "mut" &&
+                       (sp + 3u64 >= n || !is_ident_byte_srv(line.byte(sp + 3u64))) {
+                        diags.push(moss.Diagnostic {
+                            range: moss.Range.new(moss.Pos.new(li, i), moss.Pos.new(li, sp + 3u64))
+                            severity: moss.DiagSeverity.Error
+                            code: "legacy-let-mut"
+                            message: "Blood removed `let mut`; write `let` instead (locals are mutable until borrowed)."
+                            source: "moss-lsp"
+                        })
+                    }
                 }
                 i = end
                 continue
@@ -138,6 +158,21 @@ pub fn compute_basic_diagnostics(text: str) -> Vec<moss.Diagnostic> {
                 }
             }
             i += 1u64
+        }
+        // Check trailing semicolon outside strings/comments
+        let (code_only, _) = split_code_and_comment(line)
+        let trim_end = code_only.len()
+        while trim_end > 0u64 && (code_only.byte(trim_end - 1u64) == ' ' || code_only.byte(trim_end - 1u64) == '\t' || code_only.byte(trim_end - 1u64) == '\r') {
+            trim_end -= 1u64
+        }
+        if trim_end > 0u64 && code_only.byte(trim_end - 1u64) == ';' {
+            diags.push(moss.Diagnostic {
+                range: moss.Range.new(moss.Pos.new(li, trim_end - 1u64), moss.Pos.new(li, trim_end))
+                severity: moss.DiagSeverity.Warning
+                code: "trailing-semicolon"
+                message: "Blood does not use trailing semicolons."
+                source: "moss-lsp"
+            })
         }
     }
 
@@ -303,6 +338,27 @@ fn build_initialize_response(id: u64) -> str {
     w.end_object()
     w.field_bool("hoverProvider", true)
     w.field_bool("definitionProvider", true)
+    w.field_bool("referencesProvider", true)
+    w.key("renameProvider")
+    w.begin_object()
+    w.field_bool("prepareProvider", true)
+    w.end_object()
+    w.key("signatureHelpProvider")
+    w.begin_object()
+    w.key("triggerCharacters")
+    w.begin_array()
+    w.str("(")
+    w.str(",")
+    w.end_array()
+    w.end_object()
+    w.field_bool("inlayHintProvider", true)
+    w.key("codeActionProvider")
+    w.begin_object()
+    w.key("codeActionKinds")
+    w.begin_array()
+    w.str("quickfix")
+    w.end_array()
+    w.end_object()
     w.field_bool("documentSymbolProvider", true)
     w.field_bool("workspaceSymbolProvider", true)
     w.field_bool("foldingRangeProvider", true)
@@ -310,7 +366,7 @@ fn build_initialize_response(id: u64) -> str {
     w.key("serverInfo")
     w.begin_object()
     w.field_str("name", "moss-lsp")
-    w.field_str("version", "0.1.0")
+    w.field_str("version", "0.2.0")
     w.end_object()
     w.end_object()
     w.end_object()
@@ -459,6 +515,178 @@ fn build_folding_ranges_response(id: u64, ranges: [(u64, u64)]) -> str {
     w.finish()
 }
 
+priv fn build_locations_response(id: u64, locs: [moss.Location], st: moss.LspServerState) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("jsonrpc", "2.0")
+    w.field_u64("id", id)
+    w.key("result")
+    w.begin_array()
+    for i in 0..locs.len() {
+        let loc = locs[i]
+        let lines = doc_text_for(st, loc.path).lines()
+        w.begin_object()
+        w.field_str("uri", path_to_uri(loc.path))
+        w.key("range")
+        write_utf16_range(mut w, loc.range, lines.view_of())
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+    w.finish()
+}
+
+priv fn build_prepare_rename_response(id: u64, r: moss.Range, placeholder: str, text: str) -> str {
+    let lines = text.lines()
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("jsonrpc", "2.0")
+    w.field_u64("id", id)
+    w.key("result")
+    w.begin_object()
+    w.key("range")
+    write_utf16_range(mut w, r, lines.view_of())
+    w.field_str("placeholder", placeholder)
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+priv fn build_workspace_edit_response(id: u64, edits_by_file: Map<str, Vec<moss.TextEdit>>, st: moss.LspServerState) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("jsonrpc", "2.0")
+    w.field_u64("id", id)
+    w.key("result")
+    w.begin_object()
+    w.key("changes")
+    w.begin_object()
+    let keys = edits_by_file.keys_view()
+    for fi in 0..keys.len() {
+        let fpath = keys[fi]
+        let .Some(edits) = edits_by_file.get_view(fpath) else { continue }
+        let lines = doc_text_for(st, fpath).lines()
+        w.key(path_to_uri(fpath))
+        w.begin_array()
+        for ei in 0..edits.len() {
+            w.begin_object()
+            w.key("range")
+            write_utf16_range(mut w, edits[ei].range, lines.view_of())
+            w.field_str("newText", edits[ei].new_text)
+            w.end_object()
+        }
+        w.end_array()
+    }
+    w.end_object()
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+priv fn build_signature_help_response(id: u64, info: moss.SignatureHelpInfo) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("jsonrpc", "2.0")
+    w.field_u64("id", id)
+    w.key("result")
+    w.begin_object()
+    w.key("signatures")
+    w.begin_array()
+    w.begin_object()
+    w.field_str("label", info.label)
+    if !info.doc.is_empty() {
+        w.key("documentation")
+        w.begin_object()
+        w.field_str("kind", "markdown")
+        w.field_str("value", info.doc)
+        w.end_object()
+    }
+    w.key("parameters")
+    w.begin_array()
+    for pi in 0..info.params.len() {
+        w.begin_object()
+        w.field_str("label", info.params[pi])
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+    w.end_array()
+    w.field_u64("activeSignature", 0u64)
+    w.field_u64("activeParameter", info.active_param)
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+priv fn build_inlay_hints_response(id: u64, hints: [moss.InlayHint], text: str) -> str {
+    let lines = text.lines()
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("jsonrpc", "2.0")
+    w.field_u64("id", id)
+    w.key("result")
+    w.begin_array()
+    for i in 0..hints.len() {
+        let h = hints[i]
+        let u16_col = if h.line < lines.len() { utf8_col_to_utf16(lines[h.line], h.col) } else { h.col }
+        w.begin_object()
+        w.key("position")
+        w.begin_object()
+        w.field_u64("line", h.line)
+        w.field_u64("character", u16_col)
+        w.end_object()
+        w.field_str("label", h.label)
+        let knum = match h.kind {
+            .Type => 1u64
+            .Parameter => 2u64
+        }
+        w.field_u64("kind", knum)
+        w.field_bool("paddingLeft", h.padding_left)
+        w.field_bool("paddingRight", h.padding_right)
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+    w.finish()
+}
+
+priv fn build_code_actions_response(id: u64, path: str, actions: [moss.BloodCodeAction], text: str) -> str {
+    let lines = text.lines()
+    let uri = path_to_uri(path)
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("jsonrpc", "2.0")
+    w.field_u64("id", id)
+    w.key("result")
+    w.begin_array()
+    for ai in 0..actions.len() {
+        let act = actions[ai]
+        w.begin_object()
+        w.field_str("title", act.title)
+        w.field_str("kind", act.kind)
+        w.key("edit")
+        w.begin_object()
+        w.key("changes")
+        w.begin_object()
+        w.key(uri)
+        w.begin_array()
+        for ei in 0..act.edits.len() {
+            w.begin_object()
+            w.key("range")
+            write_utf16_range(mut w, act.edits[ei].range, lines.view_of())
+            w.field_str("newText", act.edits[ei].new_text)
+            w.end_object()
+        }
+        w.end_array()
+        w.end_object()
+        w.end_object()
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+    w.finish()
+}
+
 // ============================================================================
 // Pure Message Dispatcher (used by stdio loop & tests)
 // ============================================================================
@@ -547,6 +775,8 @@ pub fn handle_lsp_message(mut st: moss.LspServerState, json_text: str) -> Vec<st
             st.doc_versions.insert(path.clone(), ver)
             st.idx.index_file(path, text)
             let diags = compute_basic_diagnostics(text)
+            st.doc_diags.insert(path.clone(), diags.clone())
+            st.pending_check_paths.push(path.clone())
             out.push(build_publish_diags_notif(path, text, diags.view_of()))
         }
         return out
@@ -568,6 +798,7 @@ pub fn handle_lsp_message(mut st: moss.LspServerState, json_text: str) -> Vec<st
                         st.doc_versions.insert(path.clone(), ver)
                         st.idx.index_file(path, text)
                         let diags = compute_basic_diagnostics(text)
+                        st.doc_diags.insert(path.clone(), diags.clone())
                         out.push(build_publish_diags_notif(path, text, diags.view_of()))
                     }
                 }
@@ -588,6 +819,8 @@ pub fn handle_lsp_message(mut st: moss.LspServerState, json_text: str) -> Vec<st
         st.open_docs.insert(path.clone(), text.clone())
         st.idx.index_file(path, text)
         let diags = compute_basic_diagnostics(text)
+        st.doc_diags.insert(path.clone(), diags.clone())
+        st.pending_check_paths.push(path.clone())
         out.push(build_publish_diags_notif(path, text, diags.view_of()))
         return out
     }
@@ -598,6 +831,7 @@ pub fn handle_lsp_message(mut st: moss.LspServerState, json_text: str) -> Vec<st
         if !path.is_empty() {
             let _ = st.open_docs.remove(path)
             let _ = st.doc_versions.remove(path)
+            let _ = st.doc_diags.remove(path)
             let empty_diags: Vec<moss.Diagnostic> = []
             out.push(build_publish_diags_notif(path, "", empty_diags.view_of()))
         }
@@ -675,9 +909,209 @@ pub fn handle_lsp_message(mut st: moss.LspServerState, json_text: str) -> Vec<st
         return out
     }
 
+    if method == "textDocument/references" {
+        let .Some(rid) = id else { return out }
+        let .Some(params) = root.get_view("params") else { out.push(build_null_response(rid)); return out }
+        let path = extract_td_path(params)
+        let text = doc_text_for(st, path)
+        let pos = extract_pos_utf8(params, text)
+        let include_decl = true
+        if params.get_view("context") is .Some(ctx) {
+            if ctx.get_view("includeDeclaration") is .Some(iv) {
+                include_decl = iv.as_bool() ?? true
+            }
+        }
+        let locs = find_references(st.idx, path, text, pos, include_decl)
+        out.push(build_locations_response(rid, locs.view_of(), st))
+        return out
+    }
+
+    if method == "textDocument/prepareRename" {
+        let .Some(rid) = id else { return out }
+        let .Some(params) = root.get_view("params") else { out.push(build_null_response(rid)); return out }
+        let path = extract_td_path(params)
+        let text = doc_text_for(st, path)
+        let pos = extract_pos_utf8(params, text)
+        if prepare_rename(st.idx, path, text, pos) is .Some((rng, placeholder)) {
+            out.push(build_prepare_rename_response(rid, rng, placeholder, text))
+        } else {
+            out.push(build_null_response(rid))
+        }
+        return out
+    }
+
+    if method == "textDocument/rename" {
+        let .Some(rid) = id else { return out }
+        let .Some(params) = root.get_view("params") else { out.push(build_null_response(rid)); return out }
+        let path = extract_td_path(params)
+        let text = doc_text_for(st, path)
+        let pos = extract_pos_utf8(params, text)
+        let new_name = if params.get_view("newName") is .Some(nv) { nv.as_str() ?? "" } else { "" }
+        let edits = compute_rename(st.idx, path, text, pos, new_name)
+        if edits.len() == 0u64 {
+            out.push(build_null_response(rid))
+        } else {
+            out.push(build_workspace_edit_response(rid, edits, st))
+        }
+        return out
+    }
+
+    if method == "textDocument/signatureHelp" {
+        let .Some(rid) = id else { return out }
+        let .Some(params) = root.get_view("params") else { out.push(build_null_response(rid)); return out }
+        let path = extract_td_path(params)
+        let text = doc_text_for(st, path)
+        let pos = extract_pos_utf8(params, text)
+        if compute_signature_help(st.idx, path, text, pos) is .Some(info) {
+            out.push(build_signature_help_response(rid, info))
+        } else {
+            out.push(build_null_response(rid))
+        }
+        return out
+    }
+
+    if method == "textDocument/inlayHint" {
+        let .Some(rid) = id else { return out }
+        let .Some(params) = root.get_view("params") else { out.push(build_null_response(rid)); return out }
+        let path = extract_td_path(params)
+        let text = doc_text_for(st, path)
+        let lines = text.lines()
+        let start_l = 0u64
+        let end_l = if lines.len() > 0u64 { lines.len() - 1u64 } else { 0u64 }
+        if params.get_view("range") is .Some(rv) {
+            if rv.get_view("start") is .Some(sv) {
+                if sv.get_view("line") is .Some(lv) { start_l = lv.as_u64() ?? 0u64 }
+            }
+            if rv.get_view("end") is .Some(ev) {
+                if ev.get_view("line") is .Some(lv) { end_l = lv.as_u64() ?? end_l }
+            }
+        }
+        let hints = compute_inlay_hints(st.idx, path, text, start_l, end_l)
+        out.push(build_inlay_hints_response(rid, hints.view_of(), text))
+        return out
+    }
+
+    if method == "textDocument/codeAction" {
+        let .Some(rid) = id else { return out }
+        let .Some(params) = root.get_view("params") else { out.push(build_null_response(rid)); return out }
+        let path = extract_td_path(params)
+        let text = doc_text_for(st, path)
+        let lines = text.lines()
+        let req_range = moss.Range.empty(moss.Pos.zero())
+        if params.get_view("range") is .Some(rv) {
+            let s_line = if rv.get_view("start") is .Some(sv) { (if sv.get_view("line") is .Some(lv) { lv.as_u64() ?? 0u64 } else { 0u64 }) } else { 0u64 }
+            let s_ch = if rv.get_view("start") is .Some(sv) { (if sv.get_view("character") is .Some(cv) { cv.as_u64() ?? 0u64 } else { 0u64 }) } else { 0u64 }
+            let e_line = if rv.get_view("end") is .Some(ev) { (if ev.get_view("line") is .Some(lv) { lv.as_u64() ?? s_line } else { s_line }) } else { s_line }
+            let e_ch = if rv.get_view("end") is .Some(ev) { (if ev.get_view("character") is .Some(cv) { cv.as_u64() ?? s_ch } else { s_ch }) } else { s_ch }
+            let sc = if s_line < lines.len() { utf16_col_to_utf8(lines[s_line], s_ch) } else { s_ch }
+            let ec = if e_line < lines.len() { utf16_col_to_utf8(lines[e_line], e_ch) } else { e_ch }
+            req_range = moss.Range.new(moss.Pos.new(s_line, sc), moss.Pos.new(e_line, ec))
+        }
+        let diags: Vec<moss.Diagnostic> = []
+        if params.get_view("context") is .Some(ctx) {
+            if ctx.get_view("diagnostics") is .Some(darr) {
+                let di: u64 = 0u64
+                loop {
+                    let .Some(dv) = darr.at_view(di) else { break }
+                    di += 1u64
+                    let msg = if dv.get_view("message") is .Some(mv) { mv.as_str() ?? "" } else { "" }
+                    let code = if dv.get_view("code") is .Some(kv) { kv.as_str() ?? "" } else { "" }
+                    let src = if dv.get_view("source") is .Some(sv) { sv.as_str() ?? "" } else { "" }
+                    let dr = moss.Range.empty(req_range.start)
+                    if dv.get_view("range") is .Some(drv) {
+                        let dsl = if drv.get_view("start") is .Some(sv) { (if sv.get_view("line") is .Some(lv) { lv.as_u64() ?? 0u64 } else { 0u64 }) } else { 0u64 }
+                        let dsc = if drv.get_view("start") is .Some(sv) { (if sv.get_view("character") is .Some(cv) { cv.as_u64() ?? 0u64 } else { 0u64 }) } else { 0u64 }
+                        let del = if drv.get_view("end") is .Some(ev) { (if ev.get_view("line") is .Some(lv) { lv.as_u64() ?? dsl } else { dsl }) } else { dsl }
+                        let dec = if drv.get_view("end") is .Some(ev) { (if ev.get_view("character") is .Some(cv) { cv.as_u64() ?? dsc } else { dsc }) } else { dsc }
+                        let u8s = if dsl < lines.len() { utf16_col_to_utf8(lines[dsl], dsc) } else { dsc }
+                        let u8e = if del < lines.len() { utf16_col_to_utf8(lines[del], dec) } else { dec }
+                        dr = moss.Range.new(moss.Pos.new(dsl, u8s), moss.Pos.new(del, u8e))
+                    }
+                    diags.push(moss.Diagnostic {
+                        range: dr
+                        severity: moss.DiagSeverity.Error
+                        code
+                        message: msg
+                        source: src
+                    })
+                }
+            }
+        }
+        // Merge cached server diagnostics (from `blood check` / basic checks)
+        if st.doc_diags.get_view(path) is .Some(cached) {
+            for ci in 0..cached.len() {
+                diags.push(cached[ci].clone())
+            }
+        }
+        let actions = compute_code_actions(path, text, req_range, diags.view_of())
+        out.push(build_code_actions_response(rid, path, actions.view_of(), text))
+        return out
+    }
+
     if id is .Some(rid) {
         out.push(build_error_response(.Some(rid), -32601i64, "Method not found: $method"))
     }
+    out
+}
+
+/// Applies parsed `blood check` diagnostics into `LspServerState`, merging with
+/// basic syntax diagnostics and clearing previously errored files that are now clean.
+pub fn apply_blood_check_diagnostics(
+    mut st: moss.LspServerState,
+    trigger_path: str,
+    check_diags: [moss.BloodCheckDiag],
+) -> Vec<str> {
+    let out: Vec<str> = []
+    let by_path: Map<str, Vec<moss.Diagnostic>> = Map.new()
+    let norm_trigger = if trigger_path.is_empty() { "" } else { std.path.normalize(trigger_path) }
+
+    for i in 0..check_diags.len() {
+        let cd = check_diags[i]
+        let p = if cd.path.is_empty() { norm_trigger.clone() } else { std.path.normalize(cd.path) }
+        if p.is_empty() { continue }
+        let list = by_path.lookup(p) ?? []
+        list.push(cd.diag.clone())
+        by_path.insert(p, move list)
+    }
+
+    // Ensure trigger_path itself gets refreshed (even if now clean)
+    if !norm_trigger.is_empty() && !by_path.contains(norm_trigger) {
+        by_path.insert(norm_trigger.clone(), [])
+    }
+
+    // Clear previously errored files that no longer have diagnostics
+    let prev = st.published_check_paths.items_view()
+    for i in 0..prev.len() {
+        let pp = prev[i]
+        if !by_path.contains(pp) {
+            by_path.insert(pp.clone(), [])
+        }
+    }
+
+    let next_published: Set<str> = Set.new()
+    let keys = by_path.keys_view()
+    for ki in 0..keys.len() {
+        let p = keys[ki]
+        let merged: Vec<moss.Diagnostic> = []
+        let text = doc_text_for(st, p)
+        if !text.is_empty() {
+            let basic = compute_basic_diagnostics(text)
+            for bi in 0..basic.len() {
+                merged.push(basic[bi].clone())
+            }
+        }
+        if by_path.get_view(p) is .Some(bdiags) {
+            if !bdiags.is_empty() {
+                let _ = next_published.insert(p.clone())
+            }
+            for ci in 0..bdiags.len() {
+                merged.push(bdiags[ci].clone())
+            }
+        }
+        st.doc_diags.insert(p.clone(), merged.clone())
+        out.push(build_publish_diags_notif(p, text, merged.view_of()))
+    }
+    st.published_check_paths = next_published
     out
 }
 
@@ -686,7 +1120,7 @@ pub fn handle_lsp_message(mut st: moss.LspServerState, json_text: str) -> Vec<st
 // ============================================================================
 
 /// Runs the standalone stdio Blood LSP server (`moss --lsp`).
-pub fn run_lsp_server() -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+pub fn run_lsp_server() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process } {
     let st = moss.LspServerState.new()
     let decoder = moss.LspDecoder.new()
     let chunk = std.bytes.Bytes.with_capacity(4096u64)
@@ -710,13 +1144,39 @@ pub fn run_lsp_server() -> u8 needs { std.sys.Fs, std.sys.Stdio } {
             }
             let .Some(msg) = maybe_msg else { break }
             let responses = handle_lsp_message(mut st, msg)
-            if !indexed_root && st.initialized && !st.root_path.is_empty() {
+            if !indexed_root && st.initialized {
                 indexed_root = true
-                st.idx.index_dir(st.root_path)
+                st.idx.hydrate_std()
+                if !st.root_path.is_empty() {
+                    st.idx.index_dir(st.root_path)
+                    st.idx.hydrate_deps(st.root_path)
+                }
             }
             for i in 0..responses.len() {
                 let frame = encode_lsp_frame(responses[i])
                 let _ = try { std.sys.Stdio.write_out(frame.view_of())? }
+            }
+            if !st.pending_check_paths.is_empty() {
+                let pending = st.pending_check_paths.clone()
+                st.pending_check_paths = []
+                let last_path = pending[pending.len() - 1u64]
+                let check_root = if moss.find_blood_root_in(last_path, st.root_path) is .Some(pkg_root) {
+                    let norm_pkg = std.path.normalize(pkg_root)
+                    if !st.idx.hydrated_deps.contains("__root__:$norm_pkg") {
+                        let _ = st.idx.hydrated_deps.insert("__root__:$norm_pkg")
+                        st.idx.index_dir(norm_pkg)
+                        st.idx.hydrate_deps(norm_pkg)
+                    }
+                    norm_pkg
+                } else {
+                    st.root_path.clone()
+                }
+                let check_diags = run_blood_check(check_root, last_path)
+                let diag_notifs = apply_blood_check_diagnostics(mut st, last_path, check_diags.view_of())
+                for di in 0..diag_notifs.len() {
+                    let frame = encode_lsp_frame(diag_notifs[di])
+                    let _ = try { std.sys.Stdio.write_out(frame.view_of())? }
+                }
             }
             if st.exit_code is .Some(code) {
                 return code

@@ -31,6 +31,7 @@ pub struct CatalogEntry {
 pub struct IndexedSym {
     name: str
     container: str = ""
+    namespace_path: str = ""
     detail: str = ""
     doc: str = ""
     kind: moss.CompletionKind = moss.CompletionKind.Function
@@ -53,16 +54,85 @@ pub struct LocalBinding {
     is_param: bool = false
 }
 
+@derive(Eq, Show)
+pub struct SignatureHelpInfo {
+    label: str = ""
+    doc: str = ""
+    params: Vec<str> = []
+    active_param: u64 = 0u64
+}
+
+@derive(Eq, Show)
+pub struct BloodCheckDiag {
+    path: str = ""
+    diag: moss.Diagnostic = moss.Diagnostic {}
+    hint: str = ""
+}
+
+@derive(Eq, Show)
+pub struct BloodCodeAction {
+    title: str = ""
+    kind: str = "quickfix"
+    edits: Vec<moss.TextEdit> = []
+}
+
 pub struct WorkspaceIndex {
     files: Map<str, Vec<moss.IndexedSym>> = Map.new()
     file_texts: Map<str, str> = Map.new()
+    namespaces: Set<str> = Set.new()
+    mod_children: Map<str, Set<str>> = Map.new()
+    dep_names: Set<str> = Set.new()
+    external_by_ns: Map<str, Vec<moss.IndexedSym>> = Map.new()
+    external_by_container: Map<str, Vec<moss.IndexedSym>> = Map.new()
+    external_effects: Vec<moss.IndexedSym> = []
+    external_errors: Vec<moss.IndexedSym> = []
+    std_hydrated: bool = false
+    hydrated_deps: Set<str> = Set.new()
 }
 
 pub fn WorkspaceIndex.new() -> moss.WorkspaceIndex {
     moss.WorkspaceIndex {
         files: Map.new()
         file_texts: Map.new()
+        namespaces: Set.new()
+        mod_children: Map.new()
+        dep_names: Set.new()
+        external_by_ns: Map.new()
+        external_by_container: Map.new()
+        external_effects: []
+        external_errors: []
+        std_hydrated: false
+        hydrated_deps: Set.new()
     }
+}
+
+pub fn WorkspaceIndex.clear(mut idx: moss.WorkspaceIndex) {
+    idx.files = Map.new()
+    idx.file_texts = Map.new()
+    idx.namespaces = Set.new()
+    idx.mod_children = Map.new()
+    idx.dep_names = Set.new()
+    idx.external_by_ns = Map.new()
+    idx.external_by_container = Map.new()
+    idx.external_effects = []
+    idx.external_errors = []
+    idx.std_hydrated = false
+    idx.hydrated_deps = Set.new()
+}
+
+pub fn WorkspaceIndex.external_symbol_count(idx: moss.WorkspaceIndex) -> u64 {
+    let total: u64 = 0u64
+    let ns_keys = idx.external_by_ns.keys_view()
+    for i in 0..ns_keys.len() {
+        let .Some(syms) = idx.external_by_ns.get_view(ns_keys[i]) else { continue }
+        total += syms.len()
+    }
+    let c_keys = idx.external_by_container.keys_view()
+    for i in 0..c_keys.len() {
+        let .Some(syms) = idx.external_by_container.get_view(c_keys[i]) else { continue }
+        total += syms.len()
+    }
+    total
 }
 
 pub fn WorkspaceIndex.file_count(idx: moss.WorkspaceIndex) -> u64 {
@@ -127,8 +197,39 @@ pub fn WorkspaceIndex.find_symbols(idx: moss.WorkspaceIndex, query: str, max_ite
     out
 }
 
+fn register_namespace(mut idx: moss.WorkspaceIndex, ns: str) {
+    let clean = ns.trim()
+    if clean.is_empty() { return }
+    let parts = clean.split(".")
+    let prefix = ""
+    for i in 0..parts.len() {
+        let seg = parts[i].trim()
+        if seg.is_empty() { continue }
+        let parent = prefix.clone()
+        if !prefix.is_empty() {
+            prefix.push(".")
+        }
+        prefix.push(seg)
+        let _ = idx.namespaces.insert(prefix.clone())
+        if !parent.is_empty() {
+            let children = idx.mod_children.lookup(parent) ?? Set.new()
+            let _ = children.insert(seg)
+            idx.mod_children.insert(parent, move children)
+        }
+    }
+}
+
 pub fn WorkspaceIndex.index_file(mut idx: moss.WorkspaceIndex, path: str, text: str) {
     let syms = extract_symbols(path, text)
+    let file_ns = extract_namespaces(text)
+    for i in 0..file_ns.len() {
+        register_namespace(mut idx, file_ns[i])
+    }
+    for i in 0..syms.len() {
+        if !syms[i].namespace_path.is_empty() {
+            register_namespace(mut idx, syms[i].namespace_path)
+        }
+    }
     idx.files.insert(path.clone(), move syms)
     idx.file_texts.insert(path.clone(), text.clone())
 }
@@ -141,9 +242,841 @@ pub fn WorkspaceIndex.index_dir(mut idx: moss.WorkspaceIndex, root: str) needs {
     index_dir_walk(mut idx, clean, 0u64)
 }
 
+/// Indexes project dependencies from `package.blood`, `package.lock`, and `.blood/pkgs/`.
+pub fn WorkspaceIndex.index_deps(mut idx: moss.WorkspaceIndex, root: str) needs { std.sys.Fs } {
+    let raw = root.trim()
+    if raw.is_empty() { return }
+    let clean = std.path.normalize(raw)
+    if clean.is_empty() || clean == "/" { return }
+
+    // 1. Parse `<root>/package.blood` for `Dep { name: "...", source: .Path { path: "..." } }`
+    let pkg_blood_path = std.path.join(clean, "package.blood")
+    let pkg_blood_opt: Option<str> = try { std.sys.Fs.read_text(pkg_blood_path)? }
+    if pkg_blood_opt is .Some(pkg_text) {
+        let lines = pkg_text.lines()
+        let in_dep = false
+        let dep_depth: i64 = 0i64
+        let saw_open = false
+        let is_path_dep = false
+        for li in 0..lines.len() {
+            let (code, _) = split_code_and_comment(lines[li])
+            let tr = code.trim()
+            if tr.is_empty() { continue }
+            if !in_dep && contains_ident_word(code, "Dep") {
+                in_dep = true
+                dep_depth = 0i64
+                saw_open = false
+                is_path_dep = false
+            }
+            if in_dep {
+                if code.contains(".Path") {
+                    is_path_dep = true
+                }
+                if extract_quoted_field(code, "name") is .Some(dname) {
+                    if !dname.is_empty() {
+                        let _ = idx.dep_names.insert(dname.clone())
+                        register_namespace(mut idx, dname)
+                    }
+                }
+                if is_path_dep {
+                    if extract_quoted_field(code, "path") is .Some(rel_path) {
+                        if !rel_path.is_empty() {
+                            let resolved = if rel_path.starts_with("/") {
+                                std.path.normalize(rel_path)
+                            } else {
+                                std.path.normalize(std.path.join(clean, rel_path))
+                            }
+                            if !resolved.is_empty() && resolved != "/" {
+                                index_deps_walk(mut idx, resolved, 0u64)
+                            }
+                        }
+                    }
+                }
+                for bi in 0..code.len() {
+                    let c = code.byte(bi)
+                    if c == '{' {
+                        dep_depth += 1i64
+                        saw_open = true
+                    } else if c == '}' && dep_depth > 0i64 {
+                        dep_depth -= 1i64
+                    }
+                }
+                if saw_open && dep_depth == 0i64 {
+                    in_dep = false
+                    saw_open = false
+                    is_path_dep = false
+                }
+            }
+        }
+    }
+
+    // 2. Parse `<root>/package.lock` for `name: "..."` entries
+    let lock_path = std.path.join(clean, "package.lock")
+    let lock_opt: Option<str> = try { std.sys.Fs.read_text(lock_path)? }
+    if lock_opt is .Some(lock_text) {
+        let lines = lock_text.lines()
+        for li in 0..lines.len() {
+            let (code, _) = split_code_and_comment(lines[li])
+            if extract_quoted_field(code, "name") is .Some(dname) {
+                if !dname.is_empty() {
+                    let _ = idx.dep_names.insert(dname.clone())
+                    register_namespace(mut idx, dname)
+                }
+            }
+        }
+    }
+
+    // 3. Walk `<root>/.blood/pkgs/` directly (do not skip `.blood` itself)
+    let pkgs_dir = std.path.join(clean, ".blood/pkgs")
+    let pkgs_exists: Option<bool> = try { std.sys.Fs.exists(pkgs_dir)? }
+    if pkgs_exists == .Some(true) {
+        index_deps_walk(mut idx, pkgs_dir, 0u64)
+    }
+
+    // 4. Parse `<root>/workspace.blood` `members: [...]` (supports `dir/*` globs & nested dirs)
+    index_workspace_members(mut idx, clean)
+}
+
+priv fn index_workspace_members(mut idx: moss.WorkspaceIndex, root: str) needs { std.sys.Fs } {
+    let ws_path = std.path.join(root, "workspace.blood")
+    let ws_opt: Option<str> = try { std.sys.Fs.read_text(ws_path)? }
+    let .Some(ws_text) = ws_opt else { return }
+    let members = extract_workspace_members_list(ws_text)
+    for mi in 0..members.len() {
+        let pattern = members[mi].trim()
+        if pattern.is_empty() { continue }
+        if pattern.ends_with("/*") || pattern.ends_with("*") {
+            let base_rel = if pattern.ends_with("/*") {
+                lsp_sub_str(pattern, 0u64, pattern.len() - 2u64)
+            } else {
+                lsp_sub_str(pattern, 0u64, pattern.len() - 1u64)
+            }
+            let base_dir = if base_rel.is_empty() {
+                root.clone()
+            } else if base_rel.starts_with("/") {
+                std.path.normalize(base_rel)
+            } else {
+                std.path.normalize(std.path.join(root, base_rel))
+            }
+            let entries = std.sys.Fs.list(base_dir) catch { std.sys.IoError { .. } => { continue } }
+            for ei in 0..entries.len() {
+                let e = entries[ei]
+                if e.name.starts_with(".") { continue }
+                match e.kind {
+                    .Dir => {
+                        let mdir = std.path.join(base_dir, e.name)
+                        index_dir_walk(mut idx, mdir, 0u64)
+                    }
+                    _ => ()
+                }
+            }
+        } else {
+            let mdir = if pattern.starts_with("/") {
+                std.path.normalize(pattern)
+            } else {
+                std.path.normalize(std.path.join(root, pattern))
+            }
+            if !mdir.is_empty() && mdir != "/" && mdir != root {
+                index_dir_walk(mut idx, mdir, 0u64)
+            }
+        }
+    }
+}
+
+priv fn extract_workspace_members_list(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Ok(mpos) = try { text.find("members")? } else { return out }
+    let .Ok(lb) = try { text.find_from("[", mpos + 7u64)? } else { return out }
+    let .Ok(rb) = try { text.find_from("]", lb + 1u64)? } else { return out }
+    let inside = lsp_sub_str(text, lb + 1u64, rb)
+    let i: u64 = 0u64
+    let n = inside.len()
+    while i < n {
+        if inside.byte(i) == '"' {
+            i += 1u64
+            let s = i
+            while i < n && inside.byte(i) != '"' {
+                if inside.byte(i) == '\\' && i + 1u64 < n { i += 2u64 } else { i += 1u64 }
+            }
+            if i > s {
+                out.push(lsp_sub_str(inside, s, i))
+            }
+            if i < n { i += 1u64 }
+        } else {
+            i += 1u64
+        }
+    }
+    out
+}
+
+// ============================================================================
+// Authoritative `blood map --sig` Text/JSON Parsing, Caching & Hydration
+// ============================================================================
+
+priv fn normalize_ns_key(ns: str) -> str {
+    let s = ns.trim()
+    if s.contains("r#") {
+        return s.replace("r#", "")
+    }
+    s
+}
+
+priv fn split_qualified_sym_name(full: str, kind_str: str, fallback_ns: str) -> (str, str, str) {
+    let clean = full.trim()
+    if clean.is_empty() { return (fallback_ns.clone(), "", "") }
+    let parts = clean.split(".")
+    if parts.len() == 1u64 {
+        return (fallback_ns.clone(), "", parts[0u64].clone())
+    }
+    let is_fn = kind_str == "fn" || kind_str == "method"
+    if is_fn {
+        let last = parts[parts.len() - 1u64]
+        let prev = parts[parts.len() - 2u64]
+        let prev_is_type = prev.len() > 0u64 && prev.byte(0u64) >= 'A' && prev.byte(0u64) <= 'Z'
+        if prev_is_type {
+            let ns = ""
+            for i in 0..(parts.len() - 2u64) {
+                if i > 0u64 { ns.push(".") }
+                ns.push(parts[i])
+            }
+            if ns.is_empty() { ns = fallback_ns.clone() }
+            return (ns, prev.clone(), last.clone())
+        }
+        let ns = ""
+        for i in 0..(parts.len() - 1u64) {
+            if i > 0u64 { ns.push(".") }
+            ns.push(parts[i])
+        }
+        if ns.is_empty() { ns = fallback_ns.clone() }
+        return (ns, "", last.clone())
+    }
+    // Type / struct / enum / trait / service / layer / const
+    let last = parts[parts.len() - 1u64]
+    let ns = ""
+    for i in 0..(parts.len() - 1u64) {
+        if i > 0u64 { ns.push(".") }
+        ns.push(parts[i])
+    }
+    if ns.is_empty() { ns = fallback_ns.clone() }
+    (ns, "", last.clone())
+}
+
+priv fn map_kind_to_completion(kind_str: str, has_container: bool) -> (moss.CompletionKind, u64) {
+    if kind_str == "fn" || kind_str == "method" {
+        if has_container {
+            return (moss.CompletionKind.Method, 6u64)
+        }
+        return (moss.CompletionKind.Function, 12u64)
+    }
+    if kind_str == "struct" || kind_str == "linear_struct" { return (moss.CompletionKind.Type, 23u64) }
+    if kind_str == "enum" { return (moss.CompletionKind.Enum, 10u64) }
+    if kind_str == "trait" || kind_str == "service" || kind_str == "layer" { return (moss.CompletionKind.Trait, 11u64) }
+    if kind_str == "const" { return (moss.CompletionKind.Constant, 14u64) }
+    if kind_str == "type" || kind_str == "refined" { return (moss.CompletionKind.Type, 5u64) }
+    (moss.CompletionKind.Function, 12u64)
+}
+
+priv fn infer_ns_from_map_header(header_path: str, default_ns: str) -> str {
+    let p = header_path.trim()
+    if p.ends_with(":") { p = lsp_sub_str(p, 0u64, p.len() - 1u64).trim() }
+    if p.starts_with(".blood/pkgs/") {
+        return default_ns.clone()
+    }
+    if p.ends_with(".blood") {
+        p = lsp_sub_str(p, 0u64, p.len() - 6u64)
+    }
+    if p.starts_with("std/") {
+        let segs = p.split("/")
+        if segs.len() >= 2u64 {
+            let s1 = segs[1u64]
+            if s1 == "core" || s1 == "copy" || s1 == "arena" || s1 == "asserts" || s1 == "bits" || s1 == "cpu" || s1 == "bigint" {
+                return if s1 == "asserts" { "std.test" } else if s1 == "core" || s1 == "copy" { "std" } else { "std.$s1" }
+            }
+            if segs.len() == 2u64 {
+                return "std.$s1"
+            }
+            // e.g. std/sys/advise -> std.sys, std/test/temp_dir -> std.test, std/json/cursor -> std.json
+            return "std.$s1"
+        }
+        return "std"
+    }
+    default_ns.clone()
+}
+
+priv fn clean_map_sig_ret_type(sig: str) -> str {
+    let raw = extract_fn_return_type(sig)
+    if (try { raw.find(" = ")? }) is .Ok(eq_i) {
+        raw = lsp_sub_str(raw, 0u64, eq_i).trim()
+    }
+    if (try { raw.find(" from ")? }) is .Ok(fi) {
+        raw = lsp_sub_str(raw, 0u64, fi).trim()
+    }
+    raw
+}
+
+priv fn strip_leading_sig_qualifiers(raw: str) -> (bool, str) {
+    let s = raw.trim()
+    let is_pub = false
+    if s.starts_with("pub ") {
+        is_pub = true
+        s = lsp_sub_str(s, 4u64, s.len()).trim()
+    } else if s.starts_with("priv ") {
+        s = lsp_sub_str(s, 5u64, s.len()).trim()
+    }
+    loop {
+        if s.starts_with("shareable ") { s = lsp_sub_str(s, 10u64, s.len()).trim(); continue }
+        if s.starts_with("extern ") { s = lsp_sub_str(s, 7u64, s.len()).trim(); continue }
+        if s.starts_with("linear ") { s = lsp_sub_str(s, 7u64, s.len()).trim(); continue }
+        break
+    }
+    (is_pub, s)
+}
+
+/// Parses `blood map --sig` text output into `IndexedSym` entries.
+pub fn parse_blood_map_sig_text(text: str, default_ns: str) -> Vec<moss.IndexedSym> {
+    let out: Vec<moss.IndexedSym> = []
+    let lines = text.lines()
+    let cur_file = ""
+    let cur_ns = default_ns.clone()
+
+    for li in 0..lines.len() {
+        let raw = lines[li]
+        let tr = raw.trim()
+        if tr.is_empty() { continue }
+        let indented = raw.byte(0u64) == ' ' || raw.byte(0u64) == '\t'
+        if !indented && tr.ends_with(":") {
+            cur_file = lsp_sub_str(tr, 0u64, tr.len() - 1u64).trim()
+            cur_ns = infer_ns_from_map_header(cur_file, default_ns)
+            continue
+        }
+        if tr.starts_with("impl ") || tr.starts_with("impl<") || tr.starts_with("test ") {
+            continue
+        }
+        let (is_pub, rest) = strip_leading_sig_qualifiers(tr)
+        let kind_str = ""
+        let after = ""
+        if rest.starts_with("fn ") {
+            kind_str = "fn"
+            after = lsp_sub_str(rest, 3u64, rest.len()).trim()
+        } else if rest.starts_with("struct ") {
+            kind_str = "struct"
+            after = lsp_sub_str(rest, 7u64, rest.len()).trim()
+        } else if rest.starts_with("enum ") {
+            kind_str = "enum"
+            after = lsp_sub_str(rest, 5u64, rest.len()).trim()
+        } else if rest.starts_with("trait ") {
+            kind_str = "trait"
+            after = lsp_sub_str(rest, 6u64, rest.len()).trim()
+        } else if rest.starts_with("service ") {
+            kind_str = "service"
+            after = lsp_sub_str(rest, 8u64, rest.len()).trim()
+        } else if rest.starts_with("layer ") {
+            kind_str = "layer"
+            after = lsp_sub_str(rest, 6u64, rest.len()).trim()
+        } else if rest.starts_with("const ") {
+            kind_str = "const"
+            after = lsp_sub_str(rest, 6u64, rest.len()).trim()
+        } else if rest.starts_with("type ") {
+            kind_str = "type"
+            after = lsp_sub_str(rest, 5u64, rest.len()).trim()
+        } else {
+            continue
+        }
+        let (raw_name, _) = read_type_path_at(after, 0u64)
+        if raw_name.is_empty() { continue }
+        let (ns, container, short_name) = split_qualified_sym_name(raw_name, kind_str, cur_ns)
+        if short_name.is_empty() { continue }
+        let (ckind, lsp_kind) = map_kind_to_completion(kind_str, !container.is_empty())
+        let ret_ty = if kind_str == "fn" {
+            clean_map_sig_ret_type(tr)
+        } else if kind_str == "struct" || kind_str == "enum" || kind_str == "type" {
+            if ns.is_empty() { short_name.clone() } else { "$ns.$short_name" }
+        } else if kind_str == "const" {
+            if (try { after.find(":")? }) is .Ok(ci) {
+                lsp_sub_str(after, ci + 1u64, after.len()).trim()
+            } else {
+                ""
+            }
+        } else {
+            ""
+        }
+        out.push(moss.IndexedSym {
+            name: short_name
+            container
+            namespace_path: ns
+            detail: tr.clone()
+            doc: ""
+            kind: ckind
+            path: cur_file.clone()
+            line: 0u64
+            col: 0u64
+            end_line: 0u64
+            end_col: 0u64
+            is_pub
+            ret_type: ret_ty
+            sym_kind_lsp: lsp_kind
+        })
+    }
+    out
+}
+
+/// Parses `blood map --sig [--docs] --format=json` output into `IndexedSym` entries.
+pub fn parse_blood_map_json(json_text: str) -> Vec<moss.IndexedSym> {
+    let out: Vec<moss.IndexedSym> = []
+    if json_text.trim().is_empty() { return out }
+    let bytes = std.bytes.of_str(json_text)
+    let cur = std.json.Cursor.new(bytes.view_of())
+    let sigs_opt: Option<std.json.Cursor> = try { cur.get_field("sigs")? } catch { _ => .None }
+    let .Some(sigs_cur) = sigs_opt else { return out }
+    loop {
+        let elem_opt: Option<std.json.Cursor> = try { sigs_cur.next_elem()? } catch { _ => .None }
+        let .Some(el) = elem_opt else { break }
+        let vis = try { el.opt_str("visibility")? } catch { _ => .None } ?? ""
+        if vis != "pub" { continue }
+        let kind_str = try { el.opt_str("kind")? } catch { _ => .None } ?? ""
+        if kind_str == "impl" || kind_str == "test" || kind_str.is_empty() { continue }
+        let full_name = try { el.opt_str("name")? } catch { _ => .None } ?? ""
+        if full_name.is_empty() { continue }
+        let file = try { el.opt_str("file")? } catch { _ => .None } ?? ""
+        let sig = try { el.opt_str("sig")? } catch { _ => .None } ?? ""
+        let doc = try { el.opt_str("doc")? } catch { _ => .None } ?? ""
+        let (ns, container, short_name) = split_qualified_sym_name(full_name, kind_str, "")
+        if short_name.is_empty() { continue }
+        let (ckind, lsp_kind) = map_kind_to_completion(kind_str, !container.is_empty())
+        let ret_ty = if kind_str == "fn" {
+            clean_map_sig_ret_type(sig)
+        } else if kind_str == "struct" || kind_str == "enum" || kind_str == "type" || kind_str == "refined" {
+            full_name.clone()
+        } else if kind_str == "const" {
+            if (try { sig.find(":")? }) is .Ok(ci) {
+                lsp_sub_str(sig, ci + 1u64, sig.len()).trim()
+            } else {
+                ""
+            }
+        } else {
+            ""
+        }
+        out.push(moss.IndexedSym {
+            name: short_name
+            container
+            namespace_path: ns
+            detail: if sig.is_empty() { full_name.clone() } else { sig }
+            doc
+            kind: ckind
+            path: file
+            line: 0u64
+            col: 0u64
+            end_line: 0u64
+            end_col: 0u64
+            is_pub: true
+            ret_type: ret_ty
+            sym_kind_lsp: lsp_kind
+        })
+    }
+    out
+}
+
+priv fn escape_cache_field(s: str) -> str {
+    let r = s.replace("\\", "\\\\")
+    let r2 = r.replace("\t", "\\t")
+    let r3 = r2.replace("\r", "")
+    r3.replace("\n", "\\n")
+}
+
+priv fn unescape_cache_field(s: str) -> str {
+    if !s.contains("\\") { return s.clone() }
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0u64
+    let n = s.len()
+    while i < n {
+        let c = s.byte(i)
+        if c == '\\' && i + 1u64 < n {
+            let nx = s.byte(i + 1u64)
+            if nx == 'n' { out.push_byte('\n'); i += 2u64; continue }
+            if nx == 't' { out.push_byte('\t'); i += 2u64; continue }
+            if nx == '\\' { out.push_byte('\\'); i += 2u64; continue }
+        }
+        out.push_byte(c)
+        i += 1u64
+    }
+    out.into_str_lossy()
+}
+
+priv fn completion_kind_code(k: moss.CompletionKind) -> str {
+    match k {
+        .Function => "fn"
+        .Method => "method"
+        .Type => "struct"
+        .Enum => "enum"
+        .Trait => "trait"
+        .Constant => "const"
+        .Field => "field"
+        .Variant => "variant"
+        .Module => "mod"
+        _ => "fn"
+    }
+}
+
+/// Serializes hydrated `IndexedSym` list into a fast line-based disk cache format.
+pub fn serialize_sig_cache(syms: [moss.IndexedSym]) -> str {
+    let buf = std.bytes.Bytes.with_capacity(syms.len() * 96u64)
+    for i in 0..syms.len() {
+        let s = syms[i]
+        buf.push_str(escape_cache_field(s.namespace_path))
+        buf.push_byte('\t')
+        buf.push_str(escape_cache_field(s.container))
+        buf.push_byte('\t')
+        buf.push_str(escape_cache_field(s.name))
+        buf.push_byte('\t')
+        buf.push_str(completion_kind_code(s.kind))
+        buf.push_byte('\t')
+        buf.push_str(escape_cache_field(s.ret_type))
+        buf.push_byte('\t')
+        buf.push_str(escape_cache_field(s.path))
+        buf.push_byte('\t')
+        buf.push_str(escape_cache_field(s.detail))
+        buf.push_byte('\t')
+        buf.push_str(escape_cache_field(s.doc))
+        buf.push_byte('\n')
+    }
+    buf.into_str_lossy()
+}
+
+/// Parses a serialized disk signature cache back into `IndexedSym` entries.
+pub fn parse_sig_cache(text: str) -> Vec<moss.IndexedSym> {
+    let out: Vec<moss.IndexedSym> = []
+    let lines = text.lines()
+    for li in 0..lines.len() {
+        let line = lines[li]
+        if line.is_empty() { continue }
+        let parts = line.split("\t")
+        if parts.len() < 7u64 { continue }
+        let ns = unescape_cache_field(parts[0u64])
+        let container = unescape_cache_field(parts[1u64])
+        let name = unescape_cache_field(parts[2u64])
+        let kcode = parts[3u64]
+        let ret_ty = unescape_cache_field(parts[4u64])
+        let path = unescape_cache_field(parts[5u64])
+        let detail = unescape_cache_field(parts[6u64])
+        let doc = if parts.len() >= 8u64 { unescape_cache_field(parts[7u64]) } else { "" }
+        let (ckind, lsp_kind) = map_kind_to_completion(kcode, !container.is_empty())
+        out.push(moss.IndexedSym {
+            name
+            container
+            namespace_path: ns
+            detail
+            doc
+            kind: ckind
+            path
+            line: 0u64
+            col: 0u64
+            end_line: 0u64
+            end_col: 0u64
+            is_pub: true
+            ret_type: ret_ty
+            sym_kind_lsp: lsp_kind
+        })
+    }
+    out
+}
+
+priv fn push_map_sym(mut m: Map<str, Vec<moss.IndexedSym>>, key: str, sym: moss.IndexedSym) {
+    if key.is_empty() { return }
+    let list = m.lookup(key) ?? []
+    // Deduplicate by (name, container) within the bucket
+    for i in 0..list.len() {
+        if list[i].name == sym.name && list[i].container == sym.container {
+            return
+        }
+    }
+    list.push(sym.clone())
+    m.insert(key.clone(), move list)
+}
+
+priv fn first_param_is_str(sig: str) -> bool {
+    let .Ok(lp) = try { sig.find("(")? } else { return false }
+    let .Ok(rp) = try { sig.find_from(")", lp + 1u64)? } else { return false }
+    let inner = lsp_sub_str(sig, lp + 1u64, rp).trim()
+    if inner.is_empty() { return false }
+    let parts = split_top_level_commas(inner)
+    if parts.is_empty() { return false }
+    let p0 = parts[0u64].trim()
+    if (try { p0.find(":")? }) is .Ok(ci) {
+        let ty = strip_generic_and_modes(lsp_sub_str(p0, ci + 1u64, p0.len()))
+        return ty == "str"
+    }
+    false
+}
+
+/// Ingests parsed `std.*` / dependency symbols into `WorkspaceIndex` fast O(1) lookup maps.
+pub fn WorkspaceIndex.ingest_external_syms(mut idx: moss.WorkspaceIndex, syms: [moss.IndexedSym]) {
+    for i in 0..syms.len() {
+        let s = syms[i]
+        if !s.is_pub || s.name.is_empty() { continue }
+        if !s.namespace_path.is_empty() {
+            register_namespace(mut idx, s.namespace_path)
+            if s.namespace_path == "std.test" || s.namespace_path.starts_with("std.test.") {
+                let r_ns = s.namespace_path.replace("std.test", "std.r#test")
+                register_namespace(mut idx, r_ns)
+            }
+        }
+        if s.container.is_empty() {
+            if !s.namespace_path.is_empty() {
+                push_map_sym(mut idx.external_by_ns, s.namespace_path.clone(), s.clone())
+                // Register `std.text` free functions taking `str` as `str` dot-methods too!
+                if s.namespace_path == "std.text" && s.kind == moss.CompletionKind.Function && first_param_is_str(s.detail) {
+                    let ms = s.clone()
+                    ms.container = "str"
+                    ms.kind = moss.CompletionKind.Method
+                    ms.sym_kind_lsp = 6u64
+                    push_map_sym(mut idx.external_by_container, "str", ms)
+                }
+            }
+            if s.kind == moss.CompletionKind.Trait || s.detail.contains(" service ") || s.detail.contains(" layer ") {
+                let fq = if s.namespace_path.is_empty() { s.name.clone() } else { "${s.namespace_path}.${s.name}" }
+                let ef = s.clone()
+                ef.name = fq
+                idx.external_effects.push(move ef)
+            }
+            if (s.kind == moss.CompletionKind.Type || s.kind == moss.CompletionKind.Enum) &&
+               (s.name.ends_with("Error") || s.name.ends_with("Err") || s.name == "Bad" || s.name == "Malformed" || s.name == "NotFound" || s.name == "Overflow" || s.name == "Nonzero" || s.name == "Errno") {
+                let fq = if s.namespace_path.is_empty() { s.name.clone() } else { "${s.namespace_path}.${s.name}" }
+                let er = s.clone()
+                er.name = fq
+                idx.external_errors.push(move er)
+            }
+        } else {
+            let short_c = short_type_name(s.container)
+            push_map_sym(mut idx.external_by_container, short_c.clone(), s.clone())
+            if !s.namespace_path.is_empty() {
+                let full_c = "${s.namespace_path}.$short_c"
+                push_map_sym(mut idx.external_by_container, full_c, s.clone())
+            }
+        }
+    }
+}
+
+priv fn sanitize_version_tag(raw: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let tr = raw.trim()
+    for i in 0..tr.len() {
+        let c = tr.byte(i)
+        if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '-' || c == '_' {
+            out.push_byte(c)
+        } else if c == ' ' {
+            out.push_byte('-')
+        }
+    }
+    let s = out.into_str_lossy()
+    if s.len() > 48u64 { lsp_sub_str(s, 0u64, 48u64) } else { s }
+}
+
+priv fn run_cmd_capture(bin: str, args: Vec<str>, cwd: str, timeout_ns: u64) -> Option<str> needs { std.sys.Process } {
+    let cmd = std.sys.command(bin)
+    cmd.args = args.clone()
+    if !cwd.is_empty() { cmd.cwd = cwd.clone() }
+    cmd.stdout = std.sys.Stream.Capture
+    cmd.stderr = std.sys.Stream.Capture
+    cmd.timeout_ns = timeout_ns
+    let opts = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Null
+        stdout: std.sys.Stream.Capture
+        stderr: std.sys.Stream.Capture
+        own_group: false
+        reset_sigpipe: false
+        detached: false
+    }
+    let child = try { std.sys.spawn_io(cmd, opts)? } catch { _ => { return .None } }
+    let out = try { child.close()? } catch { _ => { return .None } }
+    if out.timed_out { return .None }
+    .Some(out.stdout)
+}
+
+/// Hydrates `std.*` authoritative signatures via disk cache (`~/.cache/moss/blood-sigs-<version>.txt`)
+/// or `blood map --sig --docs --format=json 'std.*'`. Safe no-op if `blood` is unavailable.
+pub fn WorkspaceIndex.hydrate_std(mut idx: moss.WorkspaceIndex) needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    if idx.std_hydrated { return }
+    idx.std_hydrated = true
+    let .Some(blood_bin) = moss.resolve_binary_on_path("blood", false) else { return }
+    let ver_raw = run_cmd_capture(blood_bin, ["--version"], "", 3_000_000_000u64) ?? "unknown"
+    let ver_tag = sanitize_version_tag(ver_raw)
+    if ver_tag.is_empty() { ver_tag = "default" }
+
+    let home = std.sys.Env.var("HOME") ?? ""
+    let cache_dir = if !home.is_empty() { std.path.join(home, ".cache/moss") } else { "" }
+    let cache_path = if !cache_dir.is_empty() { std.path.join(cache_dir, "blood-sigs-$ver_tag.txt") } else { "" }
+
+    if !cache_path.is_empty() {
+        let cached_opt: Option<str> = try { .Some(std.sys.Fs.read_text(cache_path)?) } catch { _ => .None }
+        if cached_opt is .Some(cached) && !cached.trim().is_empty() {
+            let syms = parse_sig_cache(cached)
+            if !syms.is_empty() {
+                idx.ingest_external_syms(syms.view_of())
+                return
+            }
+        }
+    }
+
+    let json_opt = run_cmd_capture(blood_bin, ["map", "--sig", "--docs", "--format=json", "std.*"], "", 12_000_000_000u64)
+    if json_opt is .Some(json_text) && !json_text.trim().is_empty() {
+        let syms = parse_blood_map_json(json_text)
+        if !syms.is_empty() {
+            idx.ingest_external_syms(syms.view_of())
+            if !cache_path.is_empty() {
+                let _ = try { std.sys.Fs.make_dir_all(cache_dir)?; true } catch { _ => false }
+                let _ = try { std.sys.write_text(cache_path, serialize_sig_cache(syms.view_of()))?; true } catch { _ => false }
+            }
+            return
+        }
+    }
+    // Fallback to plain `blood map --sig 'std.*'` text output
+    if run_cmd_capture(blood_bin, ["map", "--sig", "std.*"], "", 12_000_000_000u64) is .Some(txt) && !txt.trim().is_empty() {
+        let syms = parse_blood_map_sig_text(txt, "std")
+        idx.ingest_external_syms(syms.view_of())
+    }
+}
+
+/// Hydrates project dependencies from `package.blood`, `workspace.blood`, `package.lock`,
+/// `.blood/pkgs/`, and `blood map --sig --docs --format=json` for store-backed deps (e.g. `ui`, `fuzzy`).
+pub fn WorkspaceIndex.hydrate_deps(mut idx: moss.WorkspaceIndex, root: str) needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let raw = root.trim()
+    if raw.is_empty() { return }
+    let clean = std.path.normalize(raw)
+    if clean.is_empty() || clean == "/" { return }
+
+    idx.index_deps(clean)
+
+    // Collect dep names not yet hydrated via `.blood/pkgs/` or previous calls
+    let missing: Vec<str> = []
+    let dnames = idx.dep_names.items_view()
+    for i in 0..dnames.len() {
+        let dn = dnames[i]
+        if dn.is_empty() || idx.hydrated_deps.contains(dn) { continue }
+        // Check if we already have symbols in `idx.files` or `idx.external_by_ns` for this dep
+        let already_have = idx.external_by_ns.contains(dn)
+        if !already_have {
+            let keys = idx.files.keys_view()
+            for fi in 0..keys.len() {
+                let .Some(fsyms) = idx.files.get_view(keys[fi]) else { continue }
+                for si in 0..fsyms.len() {
+                    if fsyms[si].namespace_path == dn || fsyms[si].namespace_path.starts_with("$dn.") {
+                        already_have = true
+                        break
+                    }
+                }
+                if already_have { break }
+            }
+        }
+        let _ = idx.hydrated_deps.insert(dn.clone())
+        if !already_have {
+            missing.push(dn.clone())
+        }
+    }
+
+    if missing.is_empty() { return }
+    let .Some(blood_bin) = moss.resolve_binary_on_path("blood", false) else { return }
+    let args: Vec<str> = ["map", "--sig", "--docs", "--format=json"]
+    for i in 0..missing.len() {
+        args.push("${missing[i]}.*")
+    }
+    if run_cmd_capture(blood_bin, args, clean, 12_000_000_000u64) is .Some(json_text) && !json_text.trim().is_empty() {
+        let syms = parse_blood_map_json(json_text)
+        if !syms.is_empty() {
+            idx.ingest_external_syms(syms.view_of())
+        }
+    }
+}
+
+fn index_deps_walk(mut idx: moss.WorkspaceIndex, dir: str, depth: u64) needs { std.sys.Fs } {
+    if depth > 6u64 { return }
+    let entries = std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => { return } }
+    for i in 0..entries.len() {
+        let e = entries[i]
+        if e.name.starts_with(".") || e.name == "target" || e.name == "build" || e.name == "node_modules" || e.name == "vendor" {
+            continue
+        }
+        let full = std.path.join(dir, e.name)
+        match e.kind {
+            .Dir => index_deps_walk(mut idx, full, depth + 1u64)
+            .File => {
+                if e.name.ends_with(".blood") {
+                    let opt_text: Option<str> = try { std.sys.Fs.read_text(full)? }
+                    if opt_text is .Some(text) {
+                        idx.index_file(full, text)
+                    }
+                }
+            }
+            _ => ()
+        }
+    }
+}
+
+fn contains_ident_word(line: str, word: str) -> bool {
+    let from: u64 = 0u64
+    loop {
+        let .Ok(pos) = try { line.find_from(word, from)? } else { return false }
+        let before_ok = pos == 0u64 || !lsp_is_ident_byte(line.byte(pos - 1u64))
+        let after_pos = pos + word.len()
+        let after_ok = after_pos >= line.len() || !lsp_is_ident_byte(line.byte(after_pos))
+        if before_ok && after_ok { return true }
+        from = pos + word.len()
+    }
+    false
+}
+
+fn extract_quoted_field(line: str, field: str) -> Option<str> {
+    let needle_i: u64 = 0u64
+    loop {
+        let .Ok(pos) = try { line.find_from(field, needle_i)? } else { return .None }
+        if pos > 0u64 && lsp_is_ident_byte(line.byte(pos - 1u64)) {
+            needle_i = pos + field.len()
+            continue
+        }
+        let after = skip_ws_at(line, pos + field.len())
+        if after >= line.len() || line.byte(after) != ':' {
+            needle_i = pos + field.len()
+            continue
+        }
+        let q_start = skip_ws_at(line, after + 1u64)
+        if q_start >= line.len() || line.byte(q_start) != '"' {
+            needle_i = pos + field.len()
+            continue
+        }
+        let i = q_start + 1u64
+        let run_start = i
+        let out = ""
+        let esc = false
+        while i < line.len() {
+            let c = line.byte(i)
+            if esc {
+                esc = false
+                if c == 'n' { out.push("\n") }
+                else if c == 't' { out.push("\t") }
+                else { out.push(lsp_sub_str(line, i, i + 1u64)) }
+                i += 1u64
+                run_start = i
+                continue
+            }
+            if c == '\\' {
+                if i > run_start { out.push(lsp_sub_str(line, run_start, i)) }
+                esc = true
+                i += 1u64
+                continue
+            }
+            if c == '"' {
+                if i > run_start { out.push(lsp_sub_str(line, run_start, i)) }
+                return .Some(out)
+            }
+            i += 1u64
+        }
+        return .None
+    }
+    .None
+}
+
 fn index_dir_walk(mut idx: moss.WorkspaceIndex, dir: str, depth: u64) needs { std.sys.Fs } {
     if depth > 12u64 { return }
-    let entries = std.sys.Fs.list(dir) catch { _ => { return } }
+    let entries = std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => { return } }
     for i in 0..entries.len() {
         let e = entries[i]
         if e.name.starts_with(".") || e.name == "target" || e.name == "build" || e.name == "node_modules" || e.name == "vendor" {
@@ -353,11 +1286,29 @@ fn skip_ws_at(line: str, start: u64) -> u64 {
 // Symbol Extraction (`WorkspaceIndex`)
 // ============================================================================
 
+fn extract_namespaces(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let lines = text.lines()
+    for li in 0..lines.len() {
+        let (code, _) = split_code_and_comment(lines[li])
+        let tr = code.trim()
+        if tr.starts_with("namespace ") {
+            let after = lsp_sub_str(tr, 10u64, tr.len()).trim()
+            let (ns, _) = read_type_path_at(after, 0u64)
+            if !ns.is_empty() {
+                out.push(ns)
+            }
+        }
+    }
+    out
+}
+
 fn extract_symbols(path: str, text: str) -> Vec<moss.IndexedSym> {
     let out: Vec<moss.IndexedSym> = []
     let lines = text.lines()
     let pending_doc = ""
     let brace_depth: u64 = 0u64
+    let current_namespace = ""
     let current_container = ""
     let current_container_kind = "" // "struct", "enum", "trait"
     let container_depth: u64 = 0u64
@@ -405,7 +1356,14 @@ fn extract_symbols(path: str, text: str) -> Vec<moss.IndexedSym> {
                 rest = lsp_sub_str(rest, 7u64, rest.len()).trim()
             }
 
-            if rest.starts_with("fn ") {
+            if rest.starts_with("namespace ") {
+                let after = lsp_sub_str(rest, 10u64, rest.len()).trim()
+                let (ns, _) = read_type_path_at(after, 0u64)
+                if !ns.is_empty() {
+                    current_namespace = ns
+                }
+                pending_doc = ""
+            } else if rest.starts_with("fn ") {
                 let name_start = col + 3u64
                 let after_fn = lsp_sub_str(rest, 3u64, rest.len())
                 let (full_name, _) = read_type_path_at(after_fn, 0u64)
@@ -429,6 +1387,7 @@ fn extract_symbols(path: str, text: str) -> Vec<moss.IndexedSym> {
                     out.push(moss.IndexedSym {
                         name
                         container
+                        namespace_path: current_namespace.clone()
                         detail: sig
                         doc: pending_doc.clone()
                         kind
@@ -450,6 +1409,7 @@ fn extract_symbols(path: str, text: str) -> Vec<moss.IndexedSym> {
                     out.push(moss.IndexedSym {
                         name: name.clone()
                         container: ""
+                        namespace_path: current_namespace.clone()
                         detail: "struct $name"
                         doc: pending_doc.clone()
                         kind: moss.CompletionKind.Type
@@ -476,6 +1436,7 @@ fn extract_symbols(path: str, text: str) -> Vec<moss.IndexedSym> {
                     out.push(moss.IndexedSym {
                         name: name.clone()
                         container: ""
+                        namespace_path: current_namespace.clone()
                         detail: "enum $name"
                         doc: pending_doc.clone()
                         kind: moss.CompletionKind.Enum
@@ -502,6 +1463,7 @@ fn extract_symbols(path: str, text: str) -> Vec<moss.IndexedSym> {
                     out.push(moss.IndexedSym {
                         name: name.clone()
                         container: ""
+                        namespace_path: current_namespace.clone()
                         detail: "trait $name"
                         doc: pending_doc.clone()
                         kind: moss.CompletionKind.Trait
@@ -542,6 +1504,7 @@ fn extract_symbols(path: str, text: str) -> Vec<moss.IndexedSym> {
                     out.push(moss.IndexedSym {
                         name: name.clone()
                         container: ""
+                        namespace_path: current_namespace.clone()
                         detail
                         doc: pending_doc.clone()
                         kind: moss.CompletionKind.Constant
@@ -563,6 +1526,7 @@ fn extract_symbols(path: str, text: str) -> Vec<moss.IndexedSym> {
                     out.push(moss.IndexedSym {
                         name: name.clone()
                         container: ""
+                        namespace_path: current_namespace.clone()
                         detail: tcode.clone()
                         doc: pending_doc.clone()
                         kind: moss.CompletionKind.Type
@@ -584,6 +1548,7 @@ fn extract_symbols(path: str, text: str) -> Vec<moss.IndexedSym> {
                     out.push(moss.IndexedSym {
                         name: name.clone()
                         container: ""
+                        namespace_path: current_namespace.clone()
                         detail: tcode.clone()
                         doc: pending_doc.clone()
                         kind: moss.CompletionKind.Variable
@@ -618,6 +1583,7 @@ fn extract_symbols(path: str, text: str) -> Vec<moss.IndexedSym> {
                     out.push(moss.IndexedSym {
                         name: fname.clone()
                         container: current_container.clone()
+                        namespace_path: current_namespace.clone()
                         detail: fty.clone()
                         doc: pending_doc.clone()
                         kind: moss.CompletionKind.Field
@@ -639,6 +1605,7 @@ fn extract_symbols(path: str, text: str) -> Vec<moss.IndexedSym> {
                     out.push(moss.IndexedSym {
                         name: vname.clone()
                         container: current_container.clone()
+                        namespace_path: current_namespace.clone()
                         detail
                         doc: pending_doc.clone()
                         kind: moss.CompletionKind.Variant
@@ -661,6 +1628,7 @@ fn extract_symbols(path: str, text: str) -> Vec<moss.IndexedSym> {
                     out.push(moss.IndexedSym {
                         name: mname.clone()
                         container: current_container.clone()
+                        namespace_path: current_namespace.clone()
                         detail: sig.clone()
                         doc: pending_doc.clone()
                         kind: moss.CompletionKind.Method
@@ -740,6 +1708,155 @@ fn extract_fn_return_type(sig: str) -> str {
 // Local Variable & Parameter Binding Scanner
 // ============================================================================
 
+fn extract_generic_arg(ty: str, arg_idx: u64) -> str {
+    let t = ty.trim()
+    loop {
+        if t.starts_with("mut ") { t = lsp_sub_str(t, 4u64, t.len()).trim(); continue }
+        if t.starts_with("move ") { t = lsp_sub_str(t, 5u64, t.len()).trim(); continue }
+        if t.starts_with("view ") { t = lsp_sub_str(t, 5u64, t.len()).trim(); continue }
+        break
+    }
+    let .Ok(lt) = try { t.find("<")? } else { return "" }
+    let depth: i64 = 0i64
+    let gt: Option<u64> = .None
+    for i in lt..t.len() {
+        let c = t.byte(i)
+        if c == '<' { depth += 1i64 }
+        else if c == '>' {
+            depth -= 1i64
+            if depth == 0i64 { gt = .Some(i); break }
+        }
+    }
+    let .Some(close_gt) = gt else { return "" }
+    let inner = lsp_sub_str(t, lt + 1u64, close_gt)
+    let args = split_top_level_commas(inner)
+    if arg_idx < args.len() {
+        return args[arg_idx].trim()
+    }
+    ""
+}
+
+fn extract_iter_elem_type(ty: str) -> str {
+    let t = ty.trim()
+    loop {
+        if t.starts_with("mut ") { t = lsp_sub_str(t, 4u64, t.len()).trim(); continue }
+        if t.starts_with("move ") { t = lsp_sub_str(t, 5u64, t.len()).trim(); continue }
+        if t.starts_with("view ") { t = lsp_sub_str(t, 5u64, t.len()).trim(); continue }
+        break
+    }
+    if t.starts_with("[") && t.ends_with("]") && t.len() >= 2u64 {
+        return lsp_sub_str(t, 1u64, t.len() - 1u64).trim()
+    }
+    let base = short_type_name(t)
+    if base == "Vec" || base == "Set" {
+        return extract_generic_arg(t, 0u64)
+    }
+    ""
+}
+
+fn unwrap_variant_payload_type(variant: str, scrutinee_ty: str) -> str {
+    if variant == "Some" {
+        return extract_generic_arg(scrutinee_ty, 0u64)
+    }
+    if variant == "Ok" {
+        return extract_generic_arg(scrutinee_ty, 0u64)
+    }
+    if variant == "Err" {
+        return extract_generic_arg(scrutinee_ty, 1u64)
+    }
+    ""
+}
+
+fn extract_is_variant_bindings(
+    code: str,
+    li: u64,
+    locals: [moss.LocalBinding],
+    idx: moss.WorkspaceIndex,
+) -> Vec<moss.LocalBinding> {
+    let found: Vec<moss.LocalBinding> = []
+    let search_from: u64 = 0u64
+    loop {
+        let .Ok(is_pos) = try { code.find_from(" is .", search_from)? } else { break }
+        let after_dot = is_pos + 5u64
+        let (vname, after_v) = read_ident_at(code, after_dot)
+        if !vname.is_empty() && after_v < code.len() && code.byte(after_v) == '(' {
+            let .Ok(rp) = try { code.find_from(")", after_v + 1u64)? } else { break }
+            let inner = lsp_sub_str(code, after_v + 1u64, rp).trim()
+            if inner.starts_with("mut ") { inner = lsp_sub_str(inner, 4u64, inner.len()).trim() }
+            if inner.starts_with("move ") { inner = lsp_sub_str(inner, 5u64, inner.len()).trim() }
+            let (bname, bnext) = read_ident_at(inner, 0u64)
+            if !bname.is_empty() && bname != "_" && skip_ws_at(inner, bnext) >= inner.len() {
+                // Recover scrutinee expression preceding ` is .`
+                let left = lsp_sub_str(code, 0u64, is_pos).trim()
+                let scrut = left.clone()
+                let cut_kws = ["if ", "while ", "&& ", "|| ", "if(", "&&", "||"]
+                let best_cut: u64 = 0u64
+                for ki in 0..cut_kws.len() {
+                    let kw = cut_kws[ki]
+                    let kpos: u64 = 0u64
+                    loop {
+                        let .Ok(f) = try { left.find_from(kw, kpos)? } else { break }
+                        let end_k = f + kw.len()
+                        if end_k > best_cut { best_cut = end_k }
+                        kpos = end_k
+                    }
+                }
+                if best_cut > 0u64 {
+                    scrut = lsp_sub_str(left, best_cut, left.len()).trim()
+                }
+                // Strip leading `(` around scrutinee if unmatched
+                if scrut.starts_with("(") {
+                    scrut = lsp_sub_str(scrut, 1u64, scrut.len()).trim()
+                }
+                let scrut_ty = infer_expr_type(scrut, locals, idx)
+                let bty = unwrap_variant_payload_type(vname, scrut_ty)
+                let col = 0u64
+                if (try { code.find_from(bname, after_v + 1u64)? }) is .Ok(found_c) { col = found_c }
+                found.push(moss.LocalBinding {
+                    name: bname
+                    ty: bty
+                    line: li
+                    col
+                    is_param: false
+                })
+            }
+            search_from = rp + 1u64
+        } else {
+            search_from = after_dot
+        }
+    }
+    found
+}
+
+fn find_matching_closing_paren(s: str, open_idx: u64) -> Option<u64> {
+    let depth: i64 = 0i64
+    let in_str = false
+    let in_char = false
+    let esc = false
+    for i in open_idx..s.len() {
+        let c = s.byte(i)
+        if esc { esc = false; continue }
+        if in_str {
+            if c == '\\' { esc = true }
+            else if c == '"' { in_str = false }
+            continue
+        }
+        if in_char {
+            if c == '\\' { esc = true }
+            else if c == '\'' { in_char = false }
+            continue
+        }
+        if c == '"' { in_str = true; continue }
+        if c == '\'' { in_char = true; continue }
+        if c == '(' { depth += 1i64 }
+        else if c == ')' {
+            depth -= 1i64
+            if depth == 0i64 { return .Some(i) }
+        }
+    }
+    .None
+}
+
 fn extract_local_bindings(text: str, target_line: u64, idx: moss.WorkspaceIndex) -> Vec<moss.LocalBinding> {
     let out: Vec<moss.LocalBinding> = []
     let lines = text.lines()
@@ -757,10 +1874,36 @@ fn extract_local_bindings(text: str, target_line: u64, idx: moss.WorkspaceIndex)
     }
 
     if found_fn {
-        let header = lines[fn_start]
+        // Join multi-line `fn` signatures up to 8 lines after `fn_start` until closing `)` is found
+        let (first_code, _) = split_code_and_comment(lines[fn_start])
+        let header = first_code.clone()
+        let sig_end_line = if fn_start + 8u64 < lines.len() { fn_start + 8u64 } else { if lines.len() > 0u64 { lines.len() - 1u64 } else { 0u64 } }
+        if (try { header.find("(")? }) is .Ok(lp0) {
+            if find_matching_closing_paren(header, lp0).is_none() {
+                for sl in (fn_start + 1u64)..=sig_end_line {
+                    let (scode, _) = split_code_and_comment(lines[sl])
+                    header.push(" ")
+                    header.push(scode.trim())
+                    if find_matching_closing_paren(header, lp0).is_some() {
+                        break
+                    }
+                }
+            }
+        } else {
+            for sl in (fn_start + 1u64)..=sig_end_line {
+                let (scode, _) = split_code_and_comment(lines[sl])
+                header.push(" ")
+                header.push(scode.trim())
+                if (try { header.find("(")? }) is .Ok(lp_later) {
+                    if find_matching_closing_paren(header, lp_later).is_some() {
+                        break
+                    }
+                }
+            }
+        }
         if (try { header.find("(")? }) is .Ok(lp) {
             let rp = header.len()
-            if (try { header.find_from(")", lp + 1u64)? }) is .Ok(r) {
+            if find_matching_closing_paren(header, lp) is .Some(r) {
                 rp = r
             }
             let params_str = lsp_sub_str(header, lp + 1u64, rp)
@@ -790,8 +1933,177 @@ fn extract_local_bindings(text: str, target_line: u64, idx: moss.WorkspaceIndex)
     for li in scan_from..=max_line {
         let (code, _) = split_code_and_comment(lines[li])
         let tr = code.trim()
+        if tr.is_empty() { continue }
+
+        // Handle `if/while ... is .Some(v)` / `.Ok(v)` / `.Err(v)`
+        if tr.contains(" is .") {
+            let pat_bindings = extract_is_variant_bindings(code, li, out.view_of(), idx)
+            for bi in 0..pat_bindings.len() {
+                out.push(pat_bindings[bi].clone())
+            }
+        }
+
+        // Handle `loop (i: u64 = 0, s: str = "") {`
+        if tr.starts_with("loop ") || tr.starts_with("loop(") {
+            if (try { tr.find("(")? }) is .Ok(lp) {
+                if find_matching_closing_paren(tr, lp) is .Some(rp) {
+                    let inner = lsp_sub_str(tr, lp + 1u64, rp)
+                    let parts = split_top_level_commas(inner)
+                    for pi in 0..parts.len() {
+                        let p = parts[pi].trim()
+                        let (bname, bnext) = read_ident_at(p, 0u64)
+                        if bname.is_empty() || bname == "_" { continue }
+                        let bp = skip_ws_at(p, bnext)
+                        let bty = ""
+                        if bp < p.len() && p.byte(bp) == ':' {
+                            let rest_p = lsp_sub_str(p, bp + 1u64, p.len())
+                            if (try { rest_p.find("=")? }) is .Ok(eq_i) {
+                                bty = lsp_sub_str(rest_p, 0u64, eq_i).trim()
+                            } else {
+                                bty = rest_p.trim()
+                            }
+                        } else if bp < p.len() && p.byte(bp) == '=' {
+                            bty = infer_expr_type(lsp_sub_str(p, bp + 1u64, p.len()).trim(), out.view_of(), idx)
+                        }
+                        if !bty.is_empty() {
+                            let col = 0u64
+                            if (try { code.find(bname)? }) is .Ok(fc) { col = fc }
+                            out.push(moss.LocalBinding { name: bname, ty: bty, line: li, col, is_param: false })
+                        }
+                    }
+                }
+            }
+        }
+
+        // Handle `catch { E { .. } => ... }` or `match` arm `.Some(v) =>` / `.Ok(v) =>` / `.Err(e) =>`
+        if tr.contains("=>") {
+            let arrow_opt: Option<u64> = try { .Some(tr.find("=>")?) } catch { _ => .None }
+            if arrow_opt is .Some(arr) {
+                let pat = lsp_sub_str(tr, 0u64, arr).trim()
+                if (try { pat.find("catch {")? }) is .Ok(cp) {
+                    pat = lsp_sub_str(pat, cp + 7u64, pat.len()).trim()
+                }
+                if pat.starts_with(".Some(") || pat.starts_with(".Ok(") || pat.starts_with(".Err(") {
+                    let (vname, after_v) = read_ident_at(pat, 1u64)
+                    if after_v < pat.len() && pat.byte(after_v) == '(' {
+                        if (try { pat.find_from(")", after_v + 1u64)? }) is .Ok(rp) {
+                            let inner = lsp_sub_str(pat, after_v + 1u64, rp).trim()
+                            if inner.starts_with("mut ") { inner = lsp_sub_str(inner, 4u64, inner.len()).trim() }
+                            if inner.starts_with("move ") { inner = lsp_sub_str(inner, 5u64, inner.len()).trim() }
+                            let (bname, _) = read_ident_at(inner, 0u64)
+                            if !bname.is_empty() && bname != "_" {
+                                let scrut_ty = find_enclosing_match_scrutinee_type(lines.view_of(), li, out.view_of(), idx)
+                                let bty = unwrap_variant_payload_type(vname, scrut_ty)
+                                let col = 0u64
+                                if (try { code.find(bname)? }) is .Ok(fc) { col = fc }
+                                out.push(moss.LocalBinding { name: bname, ty: bty, line: li, col, is_param: false })
+                            }
+                        }
+                    }
+                } else if pat.contains("{") {
+                    // `ErrType { field, .. } =>`
+                    let (ety, enext) = read_type_path_at(pat, 0u64)
+                    let ep = skip_ws_at(pat, enext)
+                    if !ety.is_empty() && ep < pat.len() && pat.byte(ep) == '{' {
+                        let rest_f = lsp_sub_str(pat, ep + 1u64, pat.len())
+                        if (try { rest_f.find("}")? }) is .Ok(rb) {
+                            let fields_str = lsp_sub_str(rest_f, 0u64, rb)
+                            let fparts = split_top_level_commas(fields_str)
+                            for fi in 0..fparts.len() {
+                                let fp = fparts[fi].trim()
+                                if fp.is_empty() || fp == ".." { continue }
+                                let (fname, fnext) = read_ident_at(fp, 0u64)
+                                if fname.is_empty() || fname == "_" { continue }
+                                let fty = find_field_type(idx, ety, fname)
+                                let bname = fname.clone()
+                                let fsp = skip_ws_at(fp, fnext)
+                                if fsp < fp.len() && fp.byte(fsp) == ':' {
+                                    let (alias, _) = read_ident_at(lsp_sub_str(fp, fsp + 1u64, fp.len()).trim(), 0u64)
+                                    if !alias.is_empty() && alias != "_" { bname = alias }
+                                }
+                                let col = 0u64
+                                if (try { code.find(bname)? }) is .Ok(fc) { col = fc }
+                                out.push(moss.LocalBinding { name: bname, ty: fty, line: li, col, is_param: false })
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Handle `for x in ...`
+        if tr.starts_with("for ") {
+            let after_for = lsp_sub_str(tr, 4u64, tr.len()).trim()
+            let (vname, next_i) = read_ident_at(after_for, 0u64)
+            if !vname.is_empty() && vname != "_" {
+                let p = skip_ws_at(after_for, next_i)
+                let after_var = lsp_sub_str(after_for, p, after_for.len())
+                if after_var.starts_with("in ") {
+                    let iter_expr = lsp_sub_str(after_var, 3u64, after_var.len()).trim()
+                    if (try { iter_expr.find("{")? }) is .Ok(bi) {
+                        iter_expr = lsp_sub_str(iter_expr, 0u64, bi).trim()
+                    }
+                    let inferred = ""
+                    if iter_expr.contains("..") {
+                        inferred = "u64"
+                    } else if iter_expr.ends_with(".chars()") {
+                        inferred = "u32"
+                    } else {
+                        let iter_ty = infer_expr_type(iter_expr, out.view_of(), idx)
+                        inferred = extract_iter_elem_type(iter_ty)
+                    }
+                    let col = 0u64
+                    if (try { code.find(vname)? }) is .Ok(found_c) { col = found_c }
+                    out.push(moss.LocalBinding {
+                        name: vname
+                        ty: inferred
+                        line: li
+                        col
+                        is_param: false
+                    })
+                }
+            }
+            continue
+        }
+
         if !tr.starts_with("let ") { continue }
         let after = lsp_sub_str(tr, 4u64, tr.len()).trim()
+
+        // Handle `let .Some(v) = expr` / `let .Ok(v) = expr` / `let .Err(v) = expr`
+        if after.starts_with(".") {
+            let (var_name, after_v) = read_ident_at(after, 1u64)
+            if !var_name.is_empty() && after_v < after.len() && after.byte(after_v) == '(' {
+                if (try { after.find_from(")", after_v + 1u64)? }) is .Ok(rp) {
+                    let inner = lsp_sub_str(after, after_v + 1u64, rp).trim()
+                    if inner.starts_with("mut ") { inner = lsp_sub_str(inner, 4u64, inner.len()).trim() }
+                    if inner.starts_with("move ") { inner = lsp_sub_str(inner, 5u64, inner.len()).trim() }
+                    let (bname, _) = read_ident_at(inner, 0u64)
+                    if !bname.is_empty() && bname != "_" {
+                        let rhs_ty = ""
+                        let rest_after = lsp_sub_str(after, rp + 1u64, after.len())
+                        if (try { rest_after.find("=")? }) is .Ok(eq_i) {
+                            let rhs = lsp_sub_str(rest_after, eq_i + 1u64, rest_after.len()).trim()
+                            if (try { rhs.find(" else ")? }) is .Ok(el_i) {
+                                rhs = lsp_sub_str(rhs, 0u64, el_i).trim()
+                            }
+                            rhs_ty = infer_expr_type(rhs, out.view_of(), idx)
+                        }
+                        let bty = unwrap_variant_payload_type(var_name, rhs_ty)
+                        let col = 0u64
+                        if (try { code.find_from(bname, after_v + 1u64)? }) is .Ok(found_c) { col = found_c }
+                        out.push(moss.LocalBinding {
+                            name: bname
+                            ty: bty
+                            line: li
+                            col
+                            is_param: false
+                        })
+                    }
+                }
+            }
+            continue
+        }
+
         let (vname, next_i) = read_ident_at(after, 0u64)
         if vname.is_empty() { continue }
         let col = 0u64
@@ -807,7 +2119,7 @@ fn extract_local_bindings(text: str, target_line: u64, idx: moss.WorkspaceIndex)
             }
         } else if p < after.len() && after.byte(p) == '=' {
             let rhs = lsp_sub_str(after, p + 1u64, after.len()).trim()
-            inferred = infer_expr_type(rhs, out, idx)
+            inferred = infer_expr_type(rhs, out.view_of(), idx)
         }
         if !inferred.is_empty() {
             out.push(moss.LocalBinding {
@@ -844,12 +2156,258 @@ fn split_top_level_commas(s: str) -> Vec<str> {
     out
 }
 
+priv fn find_enclosing_match_scrutinee_type(
+    lines: [str],
+    cur_line: u64,
+    locals: [moss.LocalBinding],
+    idx: moss.WorkspaceIndex,
+) -> str {
+    let i = cur_line
+    let limit = if cur_line > 24u64 { cur_line - 24u64 } else { 0u64 }
+    loop {
+        if i <= limit { break }
+        i -= 1u64
+        let (code, _) = split_code_and_comment(lines[i])
+        let tr = code.trim()
+        if tr.starts_with("match ") {
+            let rest = lsp_sub_str(tr, 6u64, tr.len()).trim()
+            if rest.starts_with("move ") { rest = lsp_sub_str(rest, 5u64, rest.len()).trim() }
+            if (try { rest.find("{")? }) is .Ok(bi) {
+                rest = lsp_sub_str(rest, 0u64, bi).trim()
+            }
+            return infer_expr_type(rest, locals, idx)
+        }
+        if tr.starts_with("fn ") || tr.starts_with("pub fn ") || tr.starts_with("priv fn ") {
+            break
+        }
+    }
+    ""
+}
+
+priv fn find_top_level_op_right(s: str, op: str) -> Option<u64> {
+    let paren: i64 = 0i64
+    let brack: i64 = 0i64
+    let brace: i64 = 0i64
+    let in_str = false
+    let in_char = false
+    let esc = false
+    let last: Option<u64> = .None
+    let n = s.len()
+    let olen = op.len()
+    for i in 0..n {
+        let c = s.byte(i)
+        if esc { esc = false; continue }
+        if in_str {
+            if c == '\\' { esc = true }
+            else if c == '"' { in_str = false }
+            continue
+        }
+        if in_char {
+            if c == '\\' { esc = true }
+            else if c == '\'' { in_char = false }
+            continue
+        }
+        if c == '"' { in_str = true; continue }
+        if c == '\'' { in_char = true; continue }
+        if c == '(' { paren += 1i64; continue }
+        if c == ')' && paren > 0i64 { paren -= 1i64; continue }
+        if c == '[' { brack += 1i64; continue }
+        if c == ']' && brack > 0i64 { brack -= 1i64; continue }
+        if c == '{' { brace += 1i64; continue }
+        if c == '}' && brace > 0i64 { brace -= 1i64; continue }
+        if paren == 0i64 && brack == 0i64 && brace == 0i64 && i + olen <= n {
+            if lsp_sub_str(s, i, i + olen) == op {
+                last = .Some(i)
+            }
+        }
+    }
+    last
+}
+
+priv fn find_matching_open_delim(s: str, close_idx: u64, open_ch: u8, close_ch: u8) -> Option<u64> {
+    let depth: i64 = 0i64
+    let in_str = false
+    let in_char = false
+    let i = close_idx + 1u64
+    loop {
+        if i == 0u64 { break }
+        i -= 1u64
+        let c = s.byte(i)
+        let escaped = i > 0u64 && s.byte(i - 1u64) == '\\'
+        if in_str {
+            if c == '"' && !escaped { in_str = false }
+            continue
+        }
+        if in_char {
+            if c == '\'' && !escaped { in_char = false }
+            continue
+        }
+        if c == '"' && !escaped { in_str = true; continue }
+        if c == '\'' && !escaped { in_char = true; continue }
+        if c == close_ch { depth += 1i64 }
+        else if c == open_ch {
+            depth -= 1i64
+            if depth == 0i64 { return .Some(i) }
+        }
+    }
+    .None
+}
+
+priv fn find_field_type(idx: moss.WorkspaceIndex, type_name: str, field: str) -> str {
+    let base = short_type_name(type_name)
+    if base.is_empty() || field.is_empty() { return "" }
+    let keys = idx.files.keys_view()
+    for fi in 0..keys.len() {
+        let .Some(syms) = idx.files.get_view(keys[fi]) else { continue }
+        for si in 0..syms.len() {
+            let s = syms[si]
+            if s.kind == moss.CompletionKind.Field && s.name == field && short_type_name(s.container) == base {
+                return s.ret_type.clone()
+            }
+        }
+    }
+    ""
+}
+
+priv fn resolve_method_return_type(recv_ty: str, method: str, idx: moss.WorkspaceIndex) -> str {
+    let base = short_type_name(recv_ty)
+    if method == "clone" { return recv_ty.clone() }
+    if method == "len" || method == "to_u64" || method == "char_count" || method == "floor_char_boundary" { return "u64" }
+    if method == "to_i64" { return "i64" }
+    if method == "to_u32" { return "u32" }
+    if method == "to_i32" { return "i32" }
+    if method == "to_u8" || method == "byte" { return "u8" }
+    if method == "to_f64" { return "f64" }
+    if method == "to_f32" { return "f32" }
+    if method == "is_empty" || method == "contains" || method == "starts_with" || method == "ends_with" ||
+       method == "is_some" || method == "is_none" || method == "is_ok" || method == "is_err" ||
+       method == "is_char_boundary" {
+        return "bool"
+    }
+    if base == "str" {
+        if method == "trim" || method == "replace" || method == "to_owned" || method == "repeat" ||
+           method == "strip_prefix" || method == "strip_suffix" { return "str" }
+        if method == "split" || method == "lines" { return "Vec<str>" }
+        if method == "chars" { return "std.text.Chars" }
+        if method == "find" || method == "find_from" || method == "rfind" { return "u64" }
+    }
+    if base == "Vec" {
+        let elem = extract_generic_arg(recv_ty, 0u64)
+        if method == "get_cloned" { return if elem.is_empty() { "Option" } else { "Option<$elem>" } }
+        if method == "get_view" { return if elem.is_empty() { "Option" } else { "Option<view $elem>" } }
+        if method == "get" || method == "pop" { return elem }
+        if method == "pop_linear" { return if elem.is_empty() { "Option" } else { "Option<$elem>" } }
+        if method == "slice" { return if elem.is_empty() { "Vec" } else { "Vec<$elem>" } }
+        if method == "view_of" { return if elem.is_empty() { "Vec" } else { "[$elem]" } }
+    }
+    if base == "Map" || base == "OrderedMap" || base == "SecureMap" {
+        let kty = extract_generic_arg(recv_ty, 0u64)
+        let vty = extract_generic_arg(recv_ty, 1u64)
+        if method == "lookup" || method == "get_cloned" || method == "remove" || method == "shift_remove" {
+            return if vty.is_empty() { "Option" } else { "Option<$vty>" }
+        }
+        if method == "get_view" {
+            return if vty.is_empty() { "Option" } else { "Option<view $vty>" }
+        }
+        if method == "get" { return vty }
+        if method == "keys_view" { return if kty.is_empty() { "Vec" } else { "[$kty]" } }
+    }
+    if base == "Set" {
+        let ety = extract_generic_arg(recv_ty, 0u64)
+        if method == "items_view" { return if ety.is_empty() { "Vec" } else { "[$ety]" } }
+    }
+    if base == "Option" {
+        let inner = extract_generic_arg(recv_ty, 0u64)
+        if method == "unwrap_or" { return inner }
+    }
+    if base == "Result" {
+        let ok_t = extract_generic_arg(recv_ty, 0u64)
+        let err_t = extract_generic_arg(recv_ty, 1u64)
+        if method == "ok" { return if ok_t.is_empty() { "Option" } else { "Option<$ok_t>" } }
+        if method == "err" { return if err_t.is_empty() { "Option" } else { "Option<$err_t>" } }
+    }
+    if method == "to_str" || method == "to_str_range" || method == "into_str" || method == "into_str_lossy" || method == "finish" {
+        return "str"
+    }
+    let ret = find_sym_ret_type(idx, base, method)
+    if !ret.is_empty() { return ret }
+    let full_base = strip_generic_and_modes(recv_ty)
+    if full_base != base {
+        let ret2 = find_sym_ret_type(idx, full_base, method)
+        if !ret2.is_empty() { return ret2 }
+    }
+    ""
+}
+
 fn infer_expr_type(expr: str, locals: [moss.LocalBinding], idx: moss.WorkspaceIndex) -> str {
+    infer_expr_type_depth(expr, locals, idx, 0u64)
+}
+
+priv fn infer_expr_type_depth(expr: str, locals: [moss.LocalBinding], idx: moss.WorkspaceIndex, depth: u64) -> str {
+    if depth > 8u64 { return "" }
     let e = expr.trim()
     if e.is_empty() { return "" }
+
+    // Unwrap outer matching parentheses: `(expr)`
+    if e.starts_with("(") && e.ends_with(")") && e.len() >= 2u64 {
+        if find_matching_closing_paren(e, 0u64) == .Some(e.len() - 1u64) {
+            return infer_expr_type_depth(lsp_sub_str(e, 1u64, e.len() - 1u64), locals, idx, depth + 1u64)
+        }
+    }
+
+    // Handle `lhs ?? rhs` (unwrap Option<T> -> T or fall back to rhs type)
+    if find_top_level_op_right(e, "??") is .Some(qq) {
+        let lhs = lsp_sub_str(e, 0u64, qq).trim()
+        let rhs = lsp_sub_str(e, qq + 2u64, e.len()).trim()
+        let lty = infer_expr_type_depth(lhs, locals, idx, depth + 1u64)
+        if !lty.is_empty() {
+            if short_type_name(lty) == "Option" {
+                let inner = extract_generic_arg(lty, 0u64)
+                if !inner.is_empty() { return inner }
+            } else {
+                return lty
+            }
+        }
+        return infer_expr_type_depth(rhs, locals, idx, depth + 1u64)
+    }
+
+    // Handle trailing `?` propagation (unwraps Result<T, E> -> T; keeps T for Blood `fails`)
+    if e.ends_with("?") && !e.ends_with("??") {
+        let inner = lsp_sub_str(e, 0u64, e.len() - 1u64).trim()
+        let ity = infer_expr_type_depth(inner, locals, idx, depth + 1u64)
+        if short_type_name(ity) == "Result" {
+            let ok_t = extract_generic_arg(ity, 0u64)
+            if !ok_t.is_empty() { return ok_t }
+        }
+        return ity
+    }
+
+    // Strip leading `move ` / `mut `
+    if e.starts_with("move ") {
+        return infer_expr_type_depth(lsp_sub_str(e, 5u64, e.len()), locals, idx, depth + 1u64)
+    }
+    if e.starts_with("mut ") {
+        return infer_expr_type_depth(lsp_sub_str(e, 4u64, e.len()), locals, idx, depth + 1u64)
+    }
+
     if e.starts_with("\"") || e.starts_with("r\"") || e.starts_with("r#\"") { return "str" }
-    if e.starts_with("[") { return "Vec" }
+    if e.starts_with("'") && e.ends_with("'") { return "u8" }
     if e == "true" || e == "false" { return "bool" }
+
+    // Numeric literals (`42u64`, `0i64`, `3.14`, `100`)
+    if lsp_is_ascii_digit(e.byte(0u64)) {
+        if e.ends_with("u64") { return "u64" }
+        if e.ends_with("u32") { return "u32" }
+        if e.ends_with("u16") { return "u16" }
+        if e.ends_with("u8") { return "u8" }
+        if e.ends_with("i64") { return "i64" }
+        if e.ends_with("i32") { return "i32" }
+        if e.ends_with("f32") { return "f32" }
+        if e.ends_with("f64") || e.contains(".") { return "f64" }
+        return "u64"
+    }
+
+    if e.starts_with("[") && !e.contains("].") { return "Vec" }
     if e.starts_with("Vec.new") || e.starts_with("Vec.with_capacity") || e.starts_with("Vec.filled") { return "Vec" }
     if e.starts_with("Map.new") { return "Map" }
     if e.starts_with("Set.new") { return "Set" }
@@ -859,18 +2417,95 @@ fn infer_expr_type(expr: str, locals: [moss.LocalBinding], idx: moss.WorkspaceIn
     if e.starts_with("Writer.new") || e.starts_with("std.json.Writer.new") { return "std.json.Writer" }
     if e.starts_with("Value.parse") || e.starts_with("std.json.Value.parse") { return "std.json.Value" }
     if e.starts_with("std.sys.Fs.read_text") { return "str" }
-    if e.starts_with("std.sys.Fs.read(") { return "Vec" }
-    if e.starts_with("std.sys.Fs.list") { return "Vec" }
+    if e.starts_with("std.sys.Fs.read(") { return "Vec<u8>" }
+    if e.starts_with("std.sys.Fs.list") { return "Vec<std.sys.DirEntry>" }
     if e.starts_with("std.sys.Fs.exists") { return "bool" }
-    if e.starts_with("std.sys.Env.var") || e.starts_with("std.sys.Env.arg") { return "Option" }
+    if e.starts_with("std.sys.Env.var") || e.starts_with("std.sys.Env.arg") { return "Option<str>" }
     if e.starts_with("std.sys.spawn_io") { return "std.sys.IoChild" }
     if e.starts_with("std.sys.command") { return "std.sys.Command" }
-    if e.starts_with("std.os.args") { return "Vec" }
+    if e.starts_with("std.os.args") { return "Vec<str>" }
     if e.starts_with("std.text.join") || e.starts_with("std.text.show") || e.starts_with("std.path.join") || e.starts_with("std.path.parent") || e.starts_with("std.path.normalize") || e.starts_with("std.json.encode") { return "str" }
-    if e.starts_with("std.text.split") || e.starts_with("std.text.lines") { return "Vec" }
+    if e.starts_with("std.text.split") || e.starts_with("std.text.lines") { return "Vec<str>" }
     if e.starts_with(".Some") || e.starts_with(".None") { return "Option" }
     if e.starts_with(".Ok") || e.starts_with(".Err") { return "Result" }
-    if e.starts_with("try {") { return "" }
+
+    if e.starts_with("try {") {
+        let body = lsp_sub_str(e, 5u64, e.len()).trim()
+        let has_catch = false
+        if (try { body.find("catch")? }) is .Ok(ci) {
+            has_catch = true
+            body = lsp_sub_str(body, 0u64, ci).trim()
+        }
+        if body.ends_with("}") {
+            body = lsp_sub_str(body, 0u64, body.len() - 1u64).trim()
+        }
+        if body.ends_with("?") {
+            body = lsp_sub_str(body, 0u64, body.len() - 1u64).trim()
+        }
+        let inner_ty = infer_expr_type_depth(body, locals, idx, depth + 1u64)
+        if inner_ty.is_empty() { return "" }
+        if has_catch { return inner_ty }
+        return "Option<$inner_ty>"
+    }
+
+    // Handle indexing at the end of expression: `base[idx]` or `s[a..b]`
+    if e.ends_with("]") {
+        if find_matching_open_delim(e, e.len() - 1u64, '[', ']') is .Some(lb) && lb > 0u64 {
+            let base = lsp_sub_str(e, 0u64, lb).trim()
+            let inside = lsp_sub_str(e, lb + 1u64, e.len() - 1u64)
+            let base_ty = infer_expr_type_depth(base, locals, idx, depth + 1u64)
+            if !base_ty.is_empty() {
+                if inside.contains("..") {
+                    if short_type_name(base_ty) == "str" { return "str" }
+                    return base_ty
+                }
+                let elem = extract_iter_elem_type(base_ty)
+                if !elem.is_empty() { return elem }
+            }
+        }
+    }
+
+    // Handle chained `.member` or `.method(args)` by splitting at last top-level `.`
+    if find_top_level_op_right(e, ".") is .Some(dot_pos) && dot_pos > 0u64 {
+        let lhs = lsp_sub_str(e, 0u64, dot_pos).trim()
+        let rhs = lsp_sub_str(e, dot_pos + 1u64, e.len()).trim()
+        let (mname, mnext) = read_ident_at(rhs, 0u64)
+        let mp = skip_ws_at(rhs, mnext)
+        let is_call = mp < rhs.len() && rhs.byte(mp) == '('
+        // Check if `lhs` is a module or type constructor (e.g. `fuzzy.Matcher.new(...)`, `std.text.split(...)`, `MyType.new()`)
+        if is_call {
+            if mname == "new" || mname == "with_capacity" || mname == "filled" || mname == "new_empty" || mname == "zero" || mname == "from_str" {
+                let sname = short_type_name(lhs)
+                if !sname.is_empty() && sname.byte(0u64) >= 'A' && sname.byte(0u64) <= 'Z' {
+                    let exact_ret = find_sym_ret_type(idx, lhs, mname)
+                    if !exact_ret.is_empty() { return exact_ret }
+                    return lhs.clone()
+                }
+            }
+            // Check module-qualified function `ns.func(...)`
+            let ns_ret = find_ns_sym_ret_type(idx, lhs, mname)
+            if !ns_ret.is_empty() { return ns_ret }
+            // Check receiver expression type `recv.method(...)`
+            let recv_ty = infer_expr_type_depth(lhs, locals, idx, depth + 1u64)
+            if !recv_ty.is_empty() {
+                let mret = resolve_method_return_type(recv_ty, mname, idx)
+                if !mret.is_empty() { return mret }
+            }
+            // Check static `Type.method(...)`
+            let static_ret = find_sym_ret_type(idx, short_type_name(lhs), mname)
+            if !static_ret.is_empty() { return static_ret }
+        } else if !mname.is_empty() && mp >= rhs.len() {
+            // Field access `lhs.field`
+            let recv_ty = infer_expr_type_depth(lhs, locals, idx, depth + 1u64)
+            if !recv_ty.is_empty() {
+                let fty = find_field_type(idx, recv_ty, mname)
+                if !fty.is_empty() { return fty }
+            }
+            // Constant or type in namespace `ns.CONST`
+            let ns_ret = find_ns_sym_ret_type(idx, lhs, mname)
+            if !ns_ret.is_empty() { return ns_ret }
+        }
+    }
 
     // Struct literal: `Foo { ... }` or `moss.Foo { ... }`
     let (head, next_i) = read_type_path_at(e, 0u64)
@@ -878,41 +2513,14 @@ fn infer_expr_type(expr: str, locals: [moss.LocalBinding], idx: moss.WorkspaceIn
     if !head.is_empty() && p < e.len() && e.byte(p) == '{' {
         let sname = short_type_name(head)
         if !sname.is_empty() && sname.byte(0u64) >= 'A' && sname.byte(0u64) <= 'Z' {
-            return sname
+            return head.clone()
         }
     }
 
-    // Call expression `Foo.bar(...)` or `foo(...)`
+    // Unqualified function call `foo(...)`
     if !head.is_empty() && p < e.len() && e.byte(p) == '(' {
-        let last_dot: Option<u64> = .None
-        for di in 0..head.len() {
-            if head.byte(di) == '.' { last_dot = .Some(di) }
-        }
-        if last_dot is .Some(d) {
-            let recv = lsp_sub_str(head, 0u64, d)
-            let method = lsp_sub_str(head, d + 1u64, head.len())
-            if method == "trim" || method == "replace" || method == "to_str" || method == "into_str" || method == "into_str_lossy" || method == "clone" {
-                // Only assume str for string methods; keep check for clone
-                if method == "clone" {
-                    return lookup_binding_type(locals, recv)
-                }
-                return "str"
-            }
-            if method == "split" || method == "lines" || method == "slice" { return "Vec" }
-            if method == "len" || method == "to_u64" { return "u64" }
-            if method == "is_empty" || method == "contains" || method == "starts_with" || method == "ends_with" || method == "is_some" || method == "is_none" || method == "is_ok" || method == "is_err" { return "bool" }
-            if method == "new" && head.byte(0u64) >= 'A' && head.byte(0u64) <= 'Z' {
-                return short_type_name(recv)
-            }
-            // Workspace method lookup
-            let recv_ty = lookup_binding_type(locals, recv)
-            let lookup_c = if !recv_ty.is_empty() { short_type_name(recv_ty) } else { short_type_name(recv) }
-            let ret = find_sym_ret_type(idx, lookup_c, method)
-            if !ret.is_empty() { return ret }
-        } else {
-            let ret = find_sym_ret_type(idx, "", head)
-            if !ret.is_empty() { return ret }
-        }
+        let ret = find_sym_ret_type(idx, "", head)
+        if !ret.is_empty() { return ret }
     }
 
     // Bare local binding alias
@@ -933,7 +2541,30 @@ fn lookup_binding_type(locals: [moss.LocalBinding], name: str) -> str {
     ""
 }
 
+priv fn find_ns_sym_ret_type(idx: moss.WorkspaceIndex, ns: str, name: str) -> str {
+    let norm_ns = normalize_ns_key(ns)
+    if idx.external_by_ns.get_view(norm_ns) is .Some(syms) {
+        for i in 0..syms.len() {
+            if syms[i].name == name && !syms[i].ret_type.is_empty() {
+                return syms[i].ret_type.clone()
+            }
+        }
+    }
+    let keys = idx.files.keys_view()
+    for fi in 0..keys.len() {
+        let .Some(syms) = idx.files.get_view(keys[fi]) else { continue }
+        for si in 0..syms.len() {
+            let sym = syms[si]
+            if sym.name == name && sym.container.is_empty() && normalize_ns_key(sym.namespace_path) == norm_ns {
+                return sym.ret_type.clone()
+            }
+        }
+    }
+    ""
+}
+
 fn find_sym_ret_type(idx: moss.WorkspaceIndex, container: str, name: str) -> str {
+    let short_c = short_type_name(container)
     let keys = idx.files.keys_view()
     for fi in 0..keys.len() {
         let .Some(syms) = idx.files.get_view(keys[fi]) else { continue }
@@ -941,7 +2572,21 @@ fn find_sym_ret_type(idx: moss.WorkspaceIndex, container: str, name: str) -> str
             let sym = syms[si]
             if sym.name == name {
                 if container.is_empty() && sym.container.is_empty() { return sym.ret_type.clone() }
-                if !container.is_empty() && short_type_name(sym.container) == container { return sym.ret_type.clone() }
+                if !container.is_empty() && short_type_name(sym.container) == short_c { return sym.ret_type.clone() }
+            }
+        }
+    }
+    if !container.is_empty() {
+        if idx.external_by_container.get_view(container) is .Some(esyms) {
+            for i in 0..esyms.len() {
+                if esyms[i].name == name && !esyms[i].ret_type.is_empty() { return esyms[i].ret_type.clone() }
+            }
+        }
+        if short_c != container {
+            if idx.external_by_container.get_view(short_c) is .Some(esyms) {
+                for i in 0..esyms.len() {
+                    if esyms[i].name == name && !esyms[i].ret_type.is_empty() { return esyms[i].ret_type.clone() }
+                }
             }
         }
     }
@@ -953,19 +2598,27 @@ fn find_sym_ret_type(idx: moss.WorkspaceIndex, container: str, name: str) -> str
 // ============================================================================
 
 fn is_known_module_or_type(name: str, idx: moss.WorkspaceIndex) -> bool {
-    if name == "std" || name == "std.sys" || name == "std.sys.Fs" || name == "std.sys.Stdio" ||
-       name == "std.sys.Env" || name == "std.sys.Process" || name == "std.sys.Host" ||
-       name == "std.sys.IoChild" || name == "std.sys.IoKind" || name == "std.sys.StdinMode" ||
-       name == "std.sys.Stream" || name == "std.text" || name == "std.path" || name == "std.num" ||
-       name == "std.bytes" || name == "std.bytes.Bytes" || name == "std.json" ||
-       name == "std.json.Cursor" || name == "std.json.Writer" || name == "std.json.Value" ||
-       name == "std.mem" || name == "std.mem.Arena" || name == "std.os" ||
-       name == "std.u64" || name == "std.u32" || name == "std.i64" || name == "std.i32" ||
-       name == "Vec" || name == "Map" || name == "Set" || name == "OrderedMap" ||
-       name == "Option" || name == "Result" || name == "Ordering" ||
-       name == "Bytes" || name == "Cursor" || name == "Writer" || name == "Value" ||
-       name == "Fs" || name == "Stdio" || name == "Env" || name == "Process" ||
-       name == "IoChild" || name == "moss" || name == "ui" || name == "fuzzy" {
+    let norm = normalize_ns_key(name)
+    if norm == "std" || norm == "std.sys" || norm == "std.sys.Fs" || norm == "std.sys.Stdio" ||
+       norm == "std.sys.Env" || norm == "std.sys.Process" || norm == "std.sys.Host" ||
+       norm == "std.sys.IoChild" || norm == "std.sys.IoKind" || norm == "std.sys.StdinMode" ||
+       norm == "std.sys.Stream" || norm == "std.text" || norm == "std.path" || norm == "std.num" ||
+       norm == "std.bytes" || norm == "std.bytes.Bytes" || norm == "std.json" ||
+       norm == "std.json.Cursor" || norm == "std.json.Writer" || norm == "std.json.Value" ||
+       norm == "std.mem" || norm == "std.mem.Arena" || norm == "std.os" ||
+       norm == "std.time" || norm == "std.hash" || norm == "std.crypto" || norm == "std.test" ||
+       norm == "std.u64" || norm == "std.u32" || norm == "std.i64" || norm == "std.i32" ||
+       norm == "Vec" || norm == "Map" || norm == "Set" || norm == "OrderedMap" ||
+       norm == "Option" || norm == "Result" || norm == "Ordering" ||
+       norm == "Bytes" || norm == "Cursor" || norm == "Writer" || norm == "Value" ||
+       norm == "Fs" || norm == "Stdio" || norm == "Env" || norm == "Process" ||
+       norm == "IoChild" {
+        return true
+    }
+    if idx.namespaces.contains(name) || idx.namespaces.contains(norm) ||
+       idx.dep_names.contains(name) || idx.dep_names.contains(norm) ||
+       idx.external_by_ns.contains(norm) || idx.external_by_container.contains(norm) ||
+       idx.mod_children.contains(name) || idx.mod_children.contains(norm) {
         return true
     }
     let keys = idx.files.keys_view()
@@ -973,8 +2626,11 @@ fn is_known_module_or_type(name: str, idx: moss.WorkspaceIndex) -> bool {
         let .Some(syms) = idx.files.get_view(keys[fi]) else { continue }
         for si in 0..syms.len() {
             let s = syms[si]
-            if (s.kind == moss.CompletionKind.Type || s.kind == moss.CompletionKind.Enum || s.kind == moss.CompletionKind.Trait) && s.name == name {
-                return true
+            if s.kind == moss.CompletionKind.Type || s.kind == moss.CompletionKind.Enum || s.kind == moss.CompletionKind.Trait {
+                if s.name == name { return true }
+                if !s.namespace_path.is_empty() && "${s.namespace_path}.${s.name}" == name {
+                    return true
+                }
             }
         }
     }
@@ -985,8 +2641,13 @@ fn is_variant_dot_before(before_dot: str) -> bool {
     let t = before_dot.trim()
     if t.is_empty() { return true }
     let last = t.byte(t.len() - 1u64)
-    if last == '=' || last == '(' || last == ',' || last == '{' || last == '[' || last == ';' || last == ':' || last == '?' || last == '|' || last == '&' || last == '!' || last == '>' {
+    if last == '=' || last == '(' || last == ',' || last == '{' || last == '[' || last == ';' || last == ':' || last == '|' || last == '&' || last == '!' || last == '>' {
         return true
+    }
+    if last == '?' {
+        // `a ?? .` is variant dot, whereas `foo()?.` is method dot on propagated call!
+        if t.len() >= 2u64 && t.byte(t.len() - 2u64) == '?' { return true }
+        return false
     }
     // Preceding keyword
     let kw_start = t.len()
@@ -1000,6 +2661,55 @@ fn is_variant_dot_before(before_dot: str) -> bool {
     false
 }
 
+priv fn extract_receiver_chain_before_dot(before_dot: str) -> str {
+    let end = before_dot.len()
+    while end > 0u64 && (before_dot.byte(end - 1u64) == ' ' || before_dot.byte(end - 1u64) == '\t') {
+        end -= 1u64
+    }
+    if end == 0u64 { return "" }
+    let i = end
+    loop {
+        if i == 0u64 { break }
+        let c = before_dot.byte(i - 1u64)
+        if lsp_is_ident_byte(c) || c == '.' || c == '?' {
+            i -= 1u64
+            continue
+        }
+        if c == ')' {
+            if find_matching_open_delim(before_dot, i - 1u64, '(', ')') is .Some(op) {
+                i = op
+                continue
+            }
+            break
+        }
+        if c == ']' {
+            if find_matching_open_delim(before_dot, i - 1u64, '[', ']') is .Some(ob) {
+                i = ob
+                continue
+            }
+            break
+        }
+        break
+    }
+    lsp_sub_str(before_dot, i, end).trim()
+}
+
+priv fn detect_derive_attr_context(before: str) -> Option<(str, Vec<str>)> {
+    let .Ok(dp) = try { before.find("@derive(")? } else { return .None }
+    let after_open = lsp_sub_str(before, dp + 8u64, before.len())
+    if after_open.contains(")") { return .None }
+    let existing: Vec<str> = []
+    let parts = after_open.split(",")
+    for i in 0..parts.len() {
+        let p = parts[i].trim()
+        if i + 1u64 < parts.len() && !p.is_empty() {
+            existing.push(p)
+        }
+    }
+    let cur_prefix = if parts.len() > 0u64 { parts[parts.len() - 1u64].trim() } else { "" }
+    .Some((cur_prefix, existing))
+}
+
 pub fn analyze_completion_context(text: str, pos: moss.Pos) -> moss.CompletionCtx {
     let empty_idx = moss.WorkspaceIndex.new()
     analyze_completion_context_with_index(text, pos, empty_idx)
@@ -1009,6 +2719,11 @@ pub fn analyze_completion_context_with_index(text: str, pos: moss.Pos, idx: moss
     let line = line_at_pos(text, pos.line)
     let col = if pos.col < line.len() { line.floor_char_boundary(pos.col) } else { line.len() }
     let before = lsp_sub_str(line, 0u64, col)
+
+    // Inside `@derive(...)` attribute trait list
+    if detect_derive_attr_context(before) is .Some((d_prefix, _)) {
+        return moss.CompletionCtx.Attribute { prefix: d_prefix }
+    }
 
     // Walk back over identifier prefix
     let p_start = before.len()
@@ -1025,7 +2740,13 @@ pub fn analyze_completion_context_with_index(text: str, pos: moss.Pos, idx: moss
 
     // Check `needs { ... }` / `fails { ... }` context
     if detect_effect_context(before) is .Some(is_fails) {
-        return moss.CompletionCtx.EffectPos { prefix, is_fails }
+        // Preserve full dotted prefix inside `needs { std.sys.`
+        let ep = before.len()
+        while ep > 0u64 && (lsp_is_ident_byte(before.byte(ep - 1u64)) || before.byte(ep - 1u64) == '.') {
+            ep -= 1u64
+        }
+        let eff_prefix = lsp_sub_str(before, ep, before.len())
+        return moss.CompletionCtx.EffectPos { prefix: eff_prefix, is_fails }
     }
 
     // Dot access / variant dot / qualified path
@@ -1038,28 +2759,15 @@ pub fn analyze_completion_context_with_index(text: str, pos: moss.Pos, idx: moss
         if is_variant_dot_before(before_dot) {
             return moss.CompletionCtx.VariantDot { prefix }
         }
-        // Extract dotted receiver chain
-        let r_start = before_dot.len()
-        while r_start > 0u64 {
-            let c = before_dot.byte(r_start - 1u64)
-            if lsp_is_ident_byte(c) || c == '.' {
-                r_start -= 1u64
-            } else {
-                break
-            }
-        }
-        let receiver = lsp_sub_str(before_dot, r_start, before_dot.len())
+        let receiver = extract_receiver_chain_before_dot(before_dot)
         if receiver.is_empty() {
             return moss.CompletionCtx.VariantDot { prefix }
         }
-        if is_known_module_or_type(receiver, idx) {
+        if !receiver.contains("(") && !receiver.contains("[") && !receiver.contains("?") && is_known_module_or_type(receiver, idx) {
             return moss.CompletionCtx.QualifiedPath { mod_prefix: receiver, prefix }
         }
         return moss.CompletionCtx.DotAccess { receiver, prefix }
     }
-
-    // Effect position can also have dotted prefix like `needs { std.sys.`
-    // Already handled above by `detect_effect_context`!
 
     // Type position after `:` or `->`
     let htrim = head.trim()
@@ -1612,7 +3320,9 @@ fn push_candidate(
     let score: i64 = 0i64
     let final_bucket = bucket
     if !prefix.is_empty() {
-        if label.starts_with(prefix) {
+        if label == prefix {
+            score = 3000i64
+        } else if label.starts_with(prefix) {
             score = 2000i64 - label.len().to_i64()
         } else if lsp_starts_with_ci(label, prefix) {
             score = 1500i64 - label.len().to_i64()
@@ -1642,6 +3352,129 @@ fn push_candidate(
     })
 }
 
+priv fn infer_enclosing_fn_return_type(lines: [str], cur_line: u64) -> str {
+    let i = if cur_line < lines.len() { cur_line + 1u64 } else { lines.len() }
+    loop {
+        if i == 0u64 { break }
+        i -= 1u64
+        let tr = lines[i].trim()
+        if tr.starts_with("fn ") || tr.starts_with("pub fn ") || tr.starts_with("priv fn ") {
+            let header = tr.clone()
+            let lim = if i + 6u64 < lines.len() { i + 6u64 } else { lines.len() }
+            let j = i + 1u64
+            while j < lim && !header.contains("{") {
+                header.push(" ")
+                header.push(lines[j].trim())
+                j += 1u64
+            }
+            return extract_fn_return_type(extract_fn_sig(header))
+        }
+    }
+    ""
+}
+
+priv fn infer_expected_enum_type(
+    text: str,
+    pos: moss.Pos,
+    locals: [moss.LocalBinding],
+    idx: moss.WorkspaceIndex,
+) -> str {
+    let lines = text.lines()
+    let line = line_at_pos(text, pos.line)
+    let col = if pos.col < line.len() { line.floor_char_boundary(pos.col) } else { line.len() }
+    let before = lsp_sub_str(line, 0u64, col)
+    // Trim identifier prefix and leading `.`
+    let p = before.len()
+    while p > 0u64 && lsp_is_ident_byte(before.byte(p - 1u64)) { p -= 1u64 }
+    if p > 0u64 && before.byte(p - 1u64) == '.' { p -= 1u64 }
+    let lhs = lsp_sub_str(before, 0u64, p).trim()
+
+    // 1. `return .` -> enclosing fn return type
+    if lhs == "return" || lhs.ends_with(" return") {
+        return infer_enclosing_fn_return_type(lines.view_of(), pos.line)
+    }
+
+    // 2. `let x: MyEnum = .`
+    if lhs.starts_with("let ") && lhs.ends_with("=") {
+        let no_eq = lsp_sub_str(lhs, 4u64, lhs.len() - 1u64).trim()
+        if (try { no_eq.find(":")? }) is .Ok(ci) {
+            return lsp_sub_str(no_eq, ci + 1u64, no_eq.len()).trim()
+        }
+    }
+
+    // 3. `expr == .` / `expr != .` / `expr is .`
+    if lhs.ends_with("==") || lhs.ends_with("!=") {
+        let scrut = lsp_sub_str(lhs, 0u64, lhs.len() - 2u64).trim()
+        if scrut.starts_with("if ") { scrut = lsp_sub_str(scrut, 3u64, scrut.len()).trim() }
+        let sty = infer_expr_type(scrut, locals, idx)
+        if !sty.is_empty() { return sty }
+    }
+    if lhs.ends_with(" is") || lhs == "is" {
+        let scrut = if lhs.len() > 3u64 { lsp_sub_str(lhs, 0u64, lhs.len() - 3u64).trim() } else { "" }
+        if scrut.starts_with("if ") { scrut = lsp_sub_str(scrut, 3u64, scrut.len()).trim() }
+        if scrut.starts_with("while ") { scrut = lsp_sub_str(scrut, 6u64, scrut.len()).trim() }
+        let sty = infer_expr_type(scrut, locals, idx)
+        if !sty.is_empty() { return sty }
+    }
+
+    // 4. Struct field `field: .` inside `MyStruct { ... }`
+    if lhs.ends_with(":") {
+        let no_col = lsp_sub_str(lhs, 0u64, lhs.len() - 1u64).trim()
+        let (fname, _) = read_ident_at(no_col, if no_col.len() > 0u64 {
+            let s = no_col.len()
+            while s > 0u64 && lsp_is_ident_byte(no_col.byte(s - 1u64)) { s -= 1u64 }
+            s
+        } else { 0u64 })
+        if !fname.is_empty() {
+            // Walk up to find enclosing `MyStruct {`
+            let li = pos.line
+            let floor = if pos.line > 20u64 { pos.line - 20u64 } else { 0u64 }
+            loop {
+                let (c, _) = split_code_and_comment(lines[li])
+                if (try { c.find("{")? }) is .Ok(bi) {
+                    let pre = lsp_sub_str(c, 0u64, bi).trim()
+                    let ps = pre.len()
+                    while ps > 0u64 && (lsp_is_ident_byte(pre.byte(ps - 1u64)) || pre.byte(ps - 1u64) == '.') { ps -= 1u64 }
+                    let cand_ty = lsp_sub_str(pre, ps, pre.len())
+                    let short_c = short_type_name(cand_ty)
+                    if !short_c.is_empty() && short_c.byte(0u64) >= 'A' && short_c.byte(0u64) <= 'Z' {
+                        let fty = find_field_type(idx, short_c, fname)
+                        if !fty.is_empty() { return fty }
+                    }
+                }
+                if li <= floor { break }
+                li -= 1u64
+            }
+        }
+    }
+
+    // 5. Function call argument `foo(a, .` -> parameter type of `foo`
+    if compute_signature_help(idx, "", text, pos) is .Some(sh) {
+        if sh.active_param < sh.params.len() {
+            let param = sh.params[sh.active_param]
+            if (try { param.find(":")? }) is .Ok(ci) {
+                return lsp_sub_str(param, ci + 1u64, param.len()).trim()
+            }
+        }
+    }
+
+    // 6. Inside `match expr {` arm
+    if lhs.is_empty() {
+        let mty = find_enclosing_match_scrutinee_type(lines.view_of(), pos.line, locals, idx)
+        if !mty.is_empty() { return mty }
+    }
+
+    ""
+}
+
+priv fn sym_insert_text(s: moss.IndexedSym) -> str {
+    if s.kind == moss.CompletionKind.Method || s.kind == moss.CompletionKind.Function {
+        if s.detail.contains("()") { "${s.name}()" } else { "${s.name}(" }
+    } else {
+        s.name.clone()
+    }
+}
+
 pub fn complete(
     idx: moss.WorkspaceIndex,
     path: str,
@@ -1661,26 +3494,73 @@ pub fn complete(
 
     match ctx {
         .Attribute { prefix } => {
-            for i in 0..catalog.len() {
-                let e = catalog[i]
-                if e.owner == "@" {
-                    push_candidate(mut cands, mut seen, mut matcher, prefix, 0u64, e.name, e.detail, e.insert_text, e.kind, e.doc)
+            let line = line_at_pos(text, pos.line)
+            let col = if pos.col < line.len() { line.floor_char_boundary(pos.col) } else { line.len() }
+            let before = lsp_sub_str(line, 0u64, col)
+            if detect_derive_attr_context(before) is .Some((_, existing)) {
+                let derives = [
+                    ("Copy", "Implicitly copyable value type"),
+                    ("Eq", "Structural equality (`==` / `!=`)"),
+                    ("Hash", "Structural hashing for `Map`/`Set` keys"),
+                    ("Show", "Debug/display formatting (`std.text.show`)"),
+                    ("std.Json", "JSON serialization/deserialization (`std.json.encode`/`decode`)"),
+                    ("Ord", "Total ordering comparison"),
+                    ("Clone", "Explicit deep copy (`.clone()`)"),
+                    ("Default", "Default value construction"),
+                ]
+                for i in 0..derives.len() {
+                    let already = false
+                    for ei in 0..existing.len() {
+                        if existing[ei] == derives[i].0 { already = true; break }
+                    }
+                    if !already {
+                        push_candidate(mut cands, mut seen, mut matcher, prefix, 0u64, derives[i].0, "derive trait", derives[i].0, moss.CompletionKind.Trait, derives[i].1)
+                    }
+                }
+            } else {
+                for i in 0..catalog.len() {
+                    let e = catalog[i]
+                    if e.owner == "@" {
+                        push_candidate(mut cands, mut seen, mut matcher, prefix, 0u64, e.name, e.detail, e.insert_text, e.kind, e.doc)
+                    }
                 }
             }
         }
         .VariantDot { prefix } => {
-            // Built-in prelude variants first
+            let expected = short_type_name(infer_expected_enum_type(text, pos, locals.view_of(), idx))
+            // If expected enum type is known and defined in workspace, rank its variants in bucket 0!
+            if !expected.is_empty() {
+                let keys = idx.files.keys_view()
+                for fi in 0..keys.len() {
+                    let .Some(syms) = idx.files.get_view(keys[fi]) else { continue }
+                    for si in 0..syms.len() {
+                        let s = syms[si]
+                        if s.kind == moss.CompletionKind.Variant && short_type_name(s.container) == expected {
+                            let ins = if s.detail.contains("(") { "${s.name}(" } else { s.name.clone() }
+                            push_candidate(mut cands, mut seen, mut matcher, prefix, 0u64, s.name, s.detail, ins, s.kind, s.doc)
+                        }
+                    }
+                }
+            }
+            // Built-in prelude variants
             let builtins = [
-                ("Some", "Some(", "Option.Some(v)", "Present optional value."),
-                ("None", "None", "Option.None", "Absent optional value."),
-                ("Ok", "Ok(", "Result.Ok(v)", "Success result variant."),
-                ("Err", "Err(", "Result.Err(e)", "Error result variant."),
-                ("Less", "Less", "Ordering.Less", "Ordering less-than."),
-                ("Equal", "Equal", "Ordering.Equal", "Ordering equal."),
-                ("Greater", "Greater", "Ordering.Greater", "Ordering greater-than."),
+                ("Some", "Some(", "Option.Some(v)", "Present optional value.", "Option"),
+                ("None", "None", "Option.None", "Absent optional value.", "Option"),
+                ("Ok", "Ok(", "Result.Ok(v)", "Success result variant.", "Result"),
+                ("Err", "Err(", "Result.Err(e)", "Error result variant.", "Result"),
+                ("Less", "Less", "Ordering.Less", "Ordering less-than.", "Ordering"),
+                ("Equal", "Equal", "Ordering.Equal", "Ordering equal.", "Ordering"),
+                ("Greater", "Greater", "Ordering.Greater", "Ordering greater-than.", "Ordering"),
             ]
             for i in 0..builtins.len() {
-                push_candidate(mut cands, mut seen, mut matcher, prefix, 0u64, builtins[i].0, builtins[i].2, builtins[i].1, moss.CompletionKind.Variant, builtins[i].3)
+                let b = if !expected.is_empty() && expected == builtins[i].4 {
+                    0u64
+                } else if !expected.is_empty() {
+                    2u64
+                } else {
+                    0u64
+                }
+                push_candidate(mut cands, mut seen, mut matcher, prefix, b, builtins[i].0, builtins[i].2, builtins[i].1, moss.CompletionKind.Variant, builtins[i].3)
             }
             // Workspace enum variants
             let keys = idx.files.keys_view()
@@ -1689,7 +3569,7 @@ pub fn complete(
                 for si in 0..syms.len() {
                     let s = syms[si]
                     if s.kind == moss.CompletionKind.Variant {
-                        let b = if keys[fi] == path { 1u64 } else { 2u64 }
+                        let b = if keys[fi] == path { 1u64 } else { 3u64 }
                         push_candidate(mut cands, mut seen, mut matcher, prefix, b, s.name, s.detail, s.name, s.kind, s.doc)
                     }
                 }
@@ -1701,6 +3581,18 @@ pub fn complete(
                 let e = catalog[i]
                 if e.owner == want_owner {
                     push_candidate(mut cands, mut seen, mut matcher, prefix, 0u64, e.name, e.detail, e.insert_text, e.kind, e.doc)
+                }
+            }
+            // Hydrated std/dep effects & errors
+            if is_fails {
+                for i in 0..idx.external_errors.len() {
+                    let er = idx.external_errors[i]
+                    push_candidate(mut cands, mut seen, mut matcher, prefix, 1u64, er.name, er.detail, er.name, er.kind, er.doc)
+                }
+            } else {
+                for i in 0..idx.external_effects.len() {
+                    let ef = idx.external_effects[i]
+                    push_candidate(mut cands, mut seen, mut matcher, prefix, 1u64, ef.name, ef.detail, ef.name, ef.kind, ef.doc)
                 }
             }
             // Workspace error structs/enums or traits
@@ -1718,29 +3610,63 @@ pub fn complete(
             }
         }
         .QualifiedPath { mod_prefix, prefix } => {
-            // Match curated catalog entries for this module/type
-            for i in 0..catalog.len() {
-                let e = catalog[i]
-                if e.owner == mod_prefix || short_type_name(e.owner) == short_type_name(mod_prefix) {
-                    if e.owner == mod_prefix {
-                        push_candidate(mut cands, mut seen, mut matcher, prefix, 0u64, e.name, e.detail, e.insert_text, e.kind, e.doc)
+            let norm_mod = normalize_ns_key(mod_prefix)
+            // Child sub-namespaces under `mod_prefix`
+            if idx.mod_children.get_view(mod_prefix) is .Some(children) {
+                let citems = children.items_view()
+                for ci in 0..citems.len() {
+                    let cname = citems[ci]
+                    push_candidate(mut cands, mut seen, mut matcher, prefix, 0u64, cname, "namespace", cname, moss.CompletionKind.Module, "")
+                }
+            }
+            if norm_mod != mod_prefix {
+                if idx.mod_children.get_view(norm_mod) is .Some(children) {
+                    let citems = children.items_view()
+                    for ci in 0..citems.len() {
+                        let cname = citems[ci]
+                        push_candidate(mut cands, mut seen, mut matcher, prefix, 0u64, cname, "namespace", cname, moss.CompletionKind.Module, "")
                     }
                 }
             }
-            // Match workspace symbols belonging to `mod_prefix`
-            let short_m = short_type_name(mod_prefix)
+            // Hydrated authoritative `std.*` / dep symbols in this namespace or container (O(1) lookup!)
+            if idx.external_by_ns.get_view(norm_mod) is .Some(ns_syms) {
+                for si in 0..ns_syms.len() {
+                    let s = ns_syms[si]
+                    push_candidate(mut cands, mut seen, mut matcher, prefix, 1u64, s.name, s.detail, sym_insert_text(s), s.kind, s.doc)
+                }
+            }
+            if idx.external_by_container.get_view(norm_mod) is .Some(c_syms) {
+                for si in 0..c_syms.len() {
+                    let s = c_syms[si]
+                    push_candidate(mut cands, mut seen, mut matcher, prefix, 1u64, s.name, s.detail, sym_insert_text(s), s.kind, s.doc)
+                }
+            }
+            // Match curated catalog entries for this module/type
+            let short_m = short_type_name(norm_mod)
+            for i in 0..catalog.len() {
+                let e = catalog[i]
+                if e.owner == norm_mod || (!short_m.is_empty() && !norm_mod.contains(".") && short_type_name(e.owner) == short_m) {
+                    let b = if e.owner == norm_mod {
+                        if e.kind == moss.CompletionKind.Module { 0u64 } else { 1u64 }
+                    } else { 2u64 }
+                    push_candidate(mut cands, mut seen, mut matcher, prefix, b, e.name, e.detail, e.insert_text, e.kind, e.doc)
+                }
+            }
+            // Match workspace symbols belonging to `mod_prefix` (namespace or container)
             let keys = idx.files.keys_view()
             for fi in 0..keys.len() {
                 let .Some(syms) = idx.files.get_view(keys[fi]) else { continue }
                 for si in 0..syms.len() {
                     let s = syms[si]
-                    if s.container == mod_prefix || (!short_m.is_empty() && short_type_name(s.container) == short_m) {
-                        let ins = if s.kind == moss.CompletionKind.Method || s.kind == moss.CompletionKind.Function {
-                            if s.detail.contains("()") { "${s.name}()" } else { "${s.name}(" }
-                        } else {
-                            s.name.clone()
-                        }
-                        push_candidate(mut cands, mut seen, mut matcher, prefix, 1u64, s.name, s.detail, ins, s.kind, s.doc)
+                    let match_ns = normalize_ns_key(s.namespace_path) == norm_mod && s.container.is_empty() && (s.is_pub || keys[fi] == path)
+                    let match_container = !s.container.is_empty() && (
+                        s.container == norm_mod ||
+                        (!s.namespace_path.is_empty() && "${normalize_ns_key(s.namespace_path)}.${s.container}" == norm_mod) ||
+                        (!short_m.is_empty() && !norm_mod.contains(".") && short_type_name(s.container) == short_m)
+                    )
+                    if match_ns || match_container {
+                        let b = if keys[fi] == path { 1u64 } else { 2u64 }
+                        push_candidate(mut cands, mut seen, mut matcher, prefix, b, s.name, s.detail, sym_insert_text(s), s.kind, s.doc)
                     }
                 }
             }
@@ -1749,19 +3675,12 @@ pub fn complete(
             let resolved_ty = if receiver == "\"\"" {
                 "str"
             } else {
-                lookup_binding_type(locals, receiver)
+                infer_expr_type(receiver, locals.view_of(), idx)
             }
             let base_ty = short_type_name(resolved_ty)
             if !resolved_ty.is_empty() {
-                // Curated methods on resolved type
                 let full_ty = strip_generic_and_modes(resolved_ty)
-                for i in 0..catalog.len() {
-                    let e = catalog[i]
-                    if e.is_method && (e.owner == full_ty || e.owner == base_ty || short_type_name(e.owner) == base_ty) {
-                        push_candidate(mut cands, mut seen, mut matcher, prefix, 0u64, e.name, e.detail, e.insert_text, e.kind, e.doc)
-                    }
-                }
-                // Workspace fields & methods on resolved type
+                // 1. Workspace fields & methods on resolved type (exact fields first)
                 let keys = idx.files.keys_view()
                 for fi in 0..keys.len() {
                     let .Some(syms) = idx.files.get_view(keys[fi]) else { continue }
@@ -1769,31 +3688,42 @@ pub fn complete(
                         let s = syms[si]
                         if short_type_name(s.container) == base_ty && (s.kind == moss.CompletionKind.Field || s.kind == moss.CompletionKind.Method) {
                             let b = if s.kind == moss.CompletionKind.Field { 0u64 } else { 1u64 }
-                            let ins = if s.kind == moss.CompletionKind.Method {
-                                if s.detail.contains("()") { "${s.name}()" } else { "${s.name}(" }
-                            } else {
-                                s.name.clone()
-                            }
-                            push_candidate(mut cands, mut seen, mut matcher, prefix, b, s.name, s.detail, ins, s.kind, s.doc)
+                            push_candidate(mut cands, mut seen, mut matcher, prefix, b, s.name, s.detail, sym_insert_text(s), s.kind, s.doc)
                         }
                     }
                 }
-            }
-            // Also check fields on the current file if receiver type wasn't resolved
-            if cands.is_empty() {
-                for i in 0..catalog.len() {
-                    let e = catalog[i]
-                    if e.is_method {
-                        push_candidate(mut cands, mut seen, mut matcher, prefix, 3u64, e.name, e.detail, e.insert_text, e.kind, e.doc)
+                // 2. Hydrated external methods on resolved type (`std.*`, `ui.*`, `fuzzy.*`, etc.)
+                if idx.external_by_container.get_view(full_ty) is .Some(esyms) {
+                    for si in 0..esyms.len() {
+                        let s = esyms[si]
+                        push_candidate(mut cands, mut seen, mut matcher, prefix, 0u64, s.name, s.detail, sym_insert_text(s), s.kind, s.doc)
                     }
                 }
-                let keys = idx.files.keys_view()
-                for fi in 0..keys.len() {
-                    let .Some(syms) = idx.files.get_view(keys[fi]) else { continue }
-                    for si in 0..syms.len() {
-                        let s = syms[si]
+                if base_ty != full_ty {
+                    if idx.external_by_container.get_view(base_ty) is .Some(esyms) {
+                        for si in 0..esyms.len() {
+                            let s = esyms[si]
+                            push_candidate(mut cands, mut seen, mut matcher, prefix, 1u64, s.name, s.detail, sym_insert_text(s), s.kind, s.doc)
+                        }
+                    }
+                }
+                // 3. Curated built-in methods on resolved type
+                for i in 0..catalog.len() {
+                    let e = catalog[i]
+                    if e.is_method && (e.owner == full_ty || e.owner == base_ty || short_type_name(e.owner) == base_ty) {
+                        push_candidate(mut cands, mut seen, mut matcher, prefix, 0u64, e.name, e.detail, e.insert_text, e.kind, e.doc)
+                    }
+                }
+            }
+            // Prefer current-file fields/methods when receiver type wasn't resolved
+            // instead of flooding with unrelated methods from the entire workspace.
+            if cands.is_empty() {
+                if idx.files.get_view(path) is .Some(file_syms) {
+                    for si in 0..file_syms.len() {
+                        let s = file_syms[si]
                         if s.kind == moss.CompletionKind.Field || s.kind == moss.CompletionKind.Method {
-                            push_candidate(mut cands, mut seen, mut matcher, prefix, 4u64, s.name, s.detail, s.name, s.kind, s.doc)
+                            let b = if s.kind == moss.CompletionKind.Field { 2u64 } else { 3u64 }
+                            push_candidate(mut cands, mut seen, mut matcher, prefix, b, s.name, s.detail, sym_insert_text(s), s.kind, s.doc)
                         }
                     }
                 }
@@ -1841,6 +3771,20 @@ pub fn complete(
                 }
             }
             push_candidate(mut cands, mut seen, mut matcher, prefix, 2u64, "std", "namespace", "std", moss.CompletionKind.Module, "Blood standard library root.")
+            let ns_items = idx.namespaces.items_view()
+            for ni in 0..ns_items.len() {
+                let ns = ns_items[ni]
+                if !ns.contains(".") {
+                    push_candidate(mut cands, mut seen, mut matcher, prefix, 2u64, ns, "namespace", ns, moss.CompletionKind.Module, "")
+                }
+            }
+            let dep_items = idx.dep_names.items_view()
+            for di in 0..dep_items.len() {
+                let dn = dep_items[di]
+                if !dn.contains(".") {
+                    push_candidate(mut cands, mut seen, mut matcher, prefix, 2u64, dn, "dependency", dn, moss.CompletionKind.Module, "")
+                }
+            }
             // 4. Other workspace symbols
             let keys = idx.files.keys_view()
             for fi in 0..keys.len() {
@@ -1916,9 +3860,11 @@ pub fn fallback_goto_definition(
 ) -> Option<moss.Location> {
     let (word, qual) = word_and_qualified_at(text, pos)
     if word.is_empty() { return .None }
+    let locals = extract_local_bindings(text, pos.line, idx)
 
-    // 1. Check qualified `Type.method` lookup
+    // 1. Check qualified `Type.method` / `ns.sym` / `obj.method` / `obj.field` lookup
     let qual_container = ""
+    let qual_ns = ""
     if qual.contains(".") {
         let last_dot: Option<u64> = .None
         for i in 0..qual.len() {
@@ -1928,14 +3874,19 @@ pub fn fallback_goto_definition(
             let before = lsp_sub_str(qual, 0u64, d)
             let after = lsp_sub_str(qual, d + 1u64, qual.len())
             if after == word {
-                qual_container = before
+                let norm_b = normalize_ns_key(before)
+                if idx.namespaces.contains(before) || idx.namespaces.contains(norm_b) {
+                    qual_ns = norm_b
+                } else {
+                    let recv_ty = infer_expr_type(before, locals.view_of(), idx)
+                    qual_container = if !recv_ty.is_empty() { short_type_name(recv_ty) } else { before }
+                }
             }
         }
     }
 
     // 2. Check current file locals/params first for unqualified names
-    if qual_container.is_empty() {
-        let locals = extract_local_bindings(text, pos.line, idx)
+    if qual_container.is_empty() && qual_ns.is_empty() {
         for i in 0..locals.len() {
             let lb = locals[i]
             if lb.name == word && (lb.line != pos.line || lb.col != pos.col) {
@@ -1950,7 +3901,7 @@ pub fn fallback_goto_definition(
         }
     }
 
-    // 3. Search workspace symbols (same file first, exact container match preferred)
+    // 3. Search workspace & `.blood/pkgs/` symbols (same file first, exact container/ns preferred)
     let best: Option<moss.IndexedSym> = .None
     let best_rank: u64 = 99u64
     let keys = idx.files.keys_view()
@@ -1960,7 +3911,13 @@ pub fn fallback_goto_definition(
             let s = syms[si]
             if s.name != word { continue }
             let rank = 10u64
-            if !qual_container.is_empty() {
+            if !qual_ns.is_empty() {
+                if normalize_ns_key(s.namespace_path) == qual_ns && s.container.is_empty() {
+                    rank = if keys[fi] == path { 0u64 } else { 1u64 }
+                } else {
+                    rank = 8u64
+                }
+            } else if !qual_container.is_empty() {
                 if s.container == qual_container || short_type_name(s.container) == short_type_name(qual_container) {
                     rank = if keys[fi] == path { 0u64 } else { 1u64 }
                 } else {
@@ -1992,6 +3949,25 @@ pub fn fallback_goto_definition(
     .None
 }
 
+priv fn format_sym_hover_md(sym: moss.IndexedSym) -> str {
+    let md = "```blood\n${sym.detail}\n```"
+    if !sym.namespace_path.is_empty() || !sym.container.is_empty() {
+        let owner = if !sym.namespace_path.is_empty() && !sym.container.is_empty() {
+            "${sym.namespace_path}.${sym.container}"
+        } else if !sym.namespace_path.is_empty() {
+            sym.namespace_path.clone()
+        } else {
+            sym.container.clone()
+        }
+        md.push("\n\n*module* `$owner`")
+    }
+    if !sym.doc.is_empty() {
+        md.push("\n\n")
+        md.push(sym.doc)
+    }
+    md
+}
+
 pub fn fallback_hover(
     idx: moss.WorkspaceIndex,
     path: str,
@@ -2000,9 +3976,11 @@ pub fn fallback_hover(
 ) -> Option<str> {
     let (word, qual) = word_and_qualified_at(text, pos)
     if word.is_empty() { return .None }
+    let locals = extract_local_bindings(text, pos.line, idx)
 
-    // 1. Workspace symbol hover (prefer same file & exact container)
     let qual_container = ""
+    let qual_ns = ""
+    let recv_resolved = ""
     if qual.contains(".") {
         let last_dot: Option<u64> = .None
         for i in 0..qual.len() {
@@ -2010,10 +3988,24 @@ pub fn fallback_hover(
         }
         if last_dot is .Some(d) {
             let after = lsp_sub_str(qual, d + 1u64, qual.len())
-            if after == word { qual_container = lsp_sub_str(qual, 0u64, d) }
+            if after == word {
+                let before = lsp_sub_str(qual, 0u64, d)
+                let norm_b = normalize_ns_key(before)
+                if idx.external_by_ns.contains(norm_b) || idx.namespaces.contains(before) || idx.namespaces.contains(norm_b) {
+                    qual_ns = norm_b
+                }
+                let rty = infer_expr_type(before, locals.view_of(), idx)
+                if !rty.is_empty() {
+                    recv_resolved = strip_generic_and_modes(rty)
+                    qual_container = short_type_name(rty)
+                } else {
+                    qual_container = before
+                }
+            }
         }
     }
 
+    // 1. Workspace symbol hover (prefer same file & exact container/ns)
     let best: Option<moss.IndexedSym> = .None
     let best_rank: u64 = 99u64
     let keys = idx.files.keys_view()
@@ -2022,7 +4014,9 @@ pub fn fallback_hover(
         for si in 0..syms.len() {
             let s = syms[si]
             if s.name != word { continue }
-            let rank = if !qual_container.is_empty() && short_type_name(s.container) == short_type_name(qual_container) {
+            let rank = if !qual_ns.is_empty() && normalize_ns_key(s.namespace_path) == qual_ns && s.container.is_empty() {
+                0u64
+            } else if !qual_container.is_empty() && short_type_name(s.container) == short_type_name(qual_container) {
                 0u64
             } else if keys[fi] == path && s.container.is_empty() {
                 1u64
@@ -2039,25 +4033,72 @@ pub fn fallback_hover(
             }
         }
     }
-    if best is .Some(sym) {
-        let md = "```blood\n${sym.detail}\n```"
-        if !sym.doc.is_empty() {
-            md.push("\n\n")
-            md.push(sym.doc)
-        }
-        return .Some(md)
+    if best is .Some(sym) && (qual_ns.is_empty() || best_rank == 0u64) {
+        return .Some(format_sym_hover_md(sym))
     }
 
-    // 2. Curated Blood 0.0.25 stdlib catalog hover
+    // 2. Hydrated authoritative `std.*` / dep symbols
+    if !qual_ns.is_empty() {
+        if idx.external_by_ns.get_view(qual_ns) is .Some(ns_syms) {
+            for i in 0..ns_syms.len() {
+                if ns_syms[i].name == word {
+                    return .Some(format_sym_hover_md(ns_syms[i]))
+                }
+            }
+        }
+    }
+    if !recv_resolved.is_empty() {
+        if idx.external_by_container.get_view(recv_resolved) is .Some(csyms) {
+            for i in 0..csyms.len() {
+                if csyms[i].name == word {
+                    return .Some(format_sym_hover_md(csyms[i]))
+                }
+            }
+        }
+    }
+    if !qual_container.is_empty() {
+        let norm_c = normalize_ns_key(qual_container)
+        if idx.external_by_container.get_view(norm_c) is .Some(csyms) {
+            for i in 0..csyms.len() {
+                if csyms[i].name == word {
+                    return .Some(format_sym_hover_md(csyms[i]))
+                }
+            }
+        }
+        let sc = short_type_name(norm_c)
+        if idx.external_by_container.get_view(sc) is .Some(csyms) {
+            for i in 0..csyms.len() {
+                if csyms[i].name == word {
+                    return .Some(format_sym_hover_md(csyms[i]))
+                }
+            }
+        }
+    }
+
+    // 3. Curated Blood 0.0.25 stdlib catalog hover
     let catalog = build_blood_catalog()
     for i in 0..catalog.len() {
         let e = catalog[i]
-        if !qual_container.is_empty() && (e.owner == qual_container || short_type_name(e.owner) == short_type_name(qual_container)) && e.name == word {
+        let owner_match = (!qual_ns.is_empty() && e.owner == qual_ns) ||
+            (!qual_container.is_empty() && (e.owner == qual_container || short_type_name(e.owner) == short_type_name(qual_container)))
+        if owner_match && e.name == word {
             let md = "```blood\n${e.owner}.${e.name}${e.detail}\n```"
             if !e.doc.is_empty() { md.push("\n\n"); md.push(e.doc) }
             return .Some(md)
         }
     }
+
+    // 4. Local binding hover (prioritize over generic global catalog matches when unqualified)
+    if qual_container.is_empty() && qual_ns.is_empty() {
+        for i in 0..locals.len() {
+            if locals[i].name == word {
+                let kind_tag = if locals[i].is_param { "parameter" } else { "local" }
+                return .Some("```blood\n${locals[i].name}: ${locals[i].ty}\n```\n\n*$kind_tag*")
+            }
+        }
+    }
+
+    // 5. General catalog fallback
     for i in 0..catalog.len() {
         let e = catalog[i]
         if e.name == word && !e.detail.is_empty() {
@@ -2069,14 +4110,6 @@ pub fn fallback_hover(
             let md = "```blood\n$prefix ${e.detail}\n```"
             if !e.doc.is_empty() { md.push("\n\n"); md.push(e.doc) }
             return .Some(md)
-        }
-    }
-
-    // 3. Local binding hover
-    let locals = extract_local_bindings(text, pos.line, idx)
-    for i in 0..locals.len() {
-        if locals[i].name == word {
-            return .Some("```blood\n${locals[i].name}: ${locals[i].ty}\n```")
         }
     }
     .None
@@ -2136,5 +4169,1211 @@ pub fn compute_folding_ranges(text: str) -> Vec<(u64, u64)> {
             out.push((cs, lines.len() - 1u64))
         }
     }
+    out
+}
+
+
+// ============================================================================
+// References & Rename (Comment/String-Safe Workspace Scanner)
+// ============================================================================
+
+priv fn is_blood_keyword(w: str) -> bool {
+    w == "pub" || w == "priv" || w == "fn" || w == "struct" || w == "enum" ||
+    w == "trait" || w == "impl" || w == "let" || w == "const" || w == "type" ||
+    w == "namespace" || w == "linear" || w == "mut" || w == "move" || w == "view" ||
+    w == "if" || w == "else" || w == "match" || w == "for" || w == "in" ||
+    w == "while" || w == "loop" || w == "break" || w == "continue" || w == "return" ||
+    w == "is" || w == "needs" || w == "fails" || w == "fail" || w == "try" ||
+    w == "catch" || w == "provide" || w == "layer" || w == "defer" || w == "errdefer" ||
+    w == "requires" || w == "ensures" || w == "assert" || w == "true" || w == "false" ||
+    w == "fork" || w == "join" || w == "select" || w == "extern" || w == "test" ||
+    w == "service" || w == "shareable" || w == "where" || w == "from" || w == "as"
+}
+
+priv fn is_valid_blood_ident(w: str) -> bool {
+    if w.is_empty() || is_blood_keyword(w) { return false }
+    if !lsp_is_ident_start(w.byte(0u64)) { return false }
+    for i in 1..w.len() {
+        let c = w.byte(i)
+        if !(lsp_is_ascii_alpha(c) || lsp_is_ascii_digit(c) || c == '_') {
+            return false
+        }
+    }
+    true
+}
+
+priv fn find_enclosing_fn_range(lines: [str], cur_line: u64) -> Option<(u64, u64)> {
+    let fn_start: Option<u64> = .None
+    let lim = if cur_line < lines.len() { cur_line } else { if lines.len() > 0u64 { lines.len() - 1u64 } else { 0u64 } }
+    for li in 0..=lim {
+        let tr = lines[li].trim()
+        if tr.starts_with("fn ") || tr.starts_with("pub fn ") || tr.starts_with("priv fn ") {
+            fn_start = .Some(li)
+        }
+    }
+    let .Some(start) = fn_start else { return .None }
+    let depth: i64 = 0i64
+    let saw_open = false
+    for li in start..lines.len() {
+        let (code, _) = split_code_and_comment(lines[li])
+        let in_str = false
+        let in_char = false
+        let esc = false
+        for bi in 0..code.len() {
+            let c = code.byte(bi)
+            if esc { esc = false; continue }
+            if in_str {
+                if c == '\\' { esc = true }
+                else if c == '"' { in_str = false }
+                continue
+            }
+            if in_char {
+                if c == '\\' { esc = true }
+                else if c == '\'' { in_char = false }
+                continue
+            }
+            if c == '"' { in_str = true; continue }
+            if c == '\'' { in_char = true; continue }
+            if c == '{' { depth += 1i64; saw_open = true }
+            else if c == '}' && depth > 0i64 {
+                depth -= 1i64
+                if saw_open && depth == 0i64 {
+                    return .Some((start, li))
+                }
+            }
+        }
+    }
+    .Some((start, if lines.len() > 0u64 { lines.len() - 1u64 } else { start }))
+}
+
+priv fn scan_ident_occurrences_in_lines(
+    path: str,
+    lines: [str],
+    word: str,
+    start_line: u64,
+    end_line: u64,
+    require_dot_or_def: bool,
+    container_hint: str,
+    mut out: Vec<moss.Location>,
+) {
+    if word.is_empty() || lines.is_empty() { return }
+    let last_l = if end_line < lines.len() { end_line } else { lines.len() - 1u64 }
+    let wlen = word.len()
+    for li in start_line..=last_l {
+        let (code, _) = split_code_and_comment(lines[li])
+        let n = code.len()
+        let in_str = false
+        let in_char = false
+        let esc = false
+        let i: u64 = 0u64
+        while i < n {
+            let c = code.byte(i)
+            if esc { esc = false; i += 1u64; continue }
+            if in_str {
+                if c == '\\' { esc = true }
+                else if c == '"' { in_str = false }
+                i += 1u64
+                continue
+            }
+            if in_char {
+                if c == '\\' { esc = true }
+                else if c == '\'' { in_char = false }
+                i += 1u64
+                continue
+            }
+            if c == '"' { in_str = true; i += 1u64; continue }
+            if c == '\'' { in_char = true; i += 1u64; continue }
+            if lsp_is_ident_start(c) {
+                let s = i
+                while i < n && lsp_is_ident_byte(code.byte(i)) { i += 1u64 }
+                if i - s == wlen && lsp_sub_str(code, s, i) == word {
+                    let ok = true
+                    if require_dot_or_def {
+                        let preceded_by_dot = s > 0u64 && code.byte(s - 1u64) == '.'
+                        let after_p = skip_ws_at(code, i)
+                        let followed_by_colon = after_p < n && code.byte(after_p) == ':'
+                        let has_container_def = !container_hint.is_empty() && code.contains("${container_hint}.${word}")
+                        ok = preceded_by_dot || followed_by_colon || has_container_def
+                    }
+                    if ok {
+                        out.push(moss.Location {
+                            path: path.clone()
+                            range: moss.Range.new(moss.Pos.new(li, s), moss.Pos.new(li, i))
+                        })
+                    }
+                }
+                continue
+            }
+            i += 1u64
+        }
+    }
+}
+
+/// Finds workspace-wide references to the symbol at `pos` (skips strings & comments).
+pub fn find_references(
+    idx: moss.WorkspaceIndex,
+    path: str,
+    text: str,
+    pos: moss.Pos,
+    include_decl: bool,
+) -> Vec<moss.Location> {
+    let out: Vec<moss.Location> = []
+    let (word, qual) = word_and_qualified_at(text, pos)
+    if word.is_empty() || is_blood_keyword(word) { return out }
+
+    let locals = extract_local_bindings(text, pos.line, idx)
+    let is_qualified = qual.contains(".") && qual.ends_with(".$word")
+    let def_loc = fallback_goto_definition(idx, path, text, pos)
+
+    // Check if `word` is a local binding/param in the enclosing function
+    let is_local = false
+    if !is_qualified {
+        for i in 0..locals.len() {
+            if locals[i].name == word {
+                is_local = true
+                break
+            }
+        }
+    }
+
+    if is_local {
+        let lines = text.lines()
+        let (sl, el) = find_enclosing_fn_range(lines.view_of(), pos.line) ?? (0u64, if lines.len() > 0u64 { lines.len() - 1u64 } else { 0u64 })
+        let raw: Vec<moss.Location> = []
+        scan_ident_occurrences_in_lines(path, lines.view_of(), word, sl, el, false, "", mut raw)
+        for i in 0..raw.len() {
+            if !include_decl {
+                if def_loc is .Some(dl) && dl.path == raw[i].path && dl.range == raw[i].range {
+                    continue
+                }
+            }
+            out.push(raw[i].clone())
+        }
+        return out
+    }
+
+    // Determine if symbol is a field/method (member of a container)
+    let require_dot_or_def = false
+    let container_hint = ""
+    if is_qualified {
+        if (try { qual.find(".")? }) is .Ok(_) {
+            let last_dot: Option<u64> = .None
+            for i in 0..qual.len() {
+                if qual.byte(i) == '.' { last_dot = .Some(i) }
+            }
+            if last_dot is .Some(d) {
+                let before = lsp_sub_str(qual, 0u64, d)
+                if !idx.namespaces.contains(before) && !idx.namespaces.contains(normalize_ns_key(before)) {
+                    let rty = infer_expr_type(before, locals.view_of(), idx)
+                    container_hint = if !rty.is_empty() { short_type_name(rty) } else { short_type_name(before) }
+                    require_dot_or_def = true
+                }
+            }
+        }
+    } else if def_loc is .Some(dl) {
+        if idx.files.get_view(dl.path) is .Some(dsyms) {
+            for si in 0..dsyms.len() {
+                let s = dsyms[si]
+                if s.name == word && s.line == dl.range.start.line && !s.container.is_empty() {
+                    container_hint = short_type_name(s.container)
+                    require_dot_or_def = s.kind == moss.CompletionKind.Field || s.kind == moss.CompletionKind.Method
+                    break
+                }
+            }
+        }
+    }
+
+    let raw: Vec<moss.Location> = []
+    let scanned_active = false
+    let keys = idx.file_texts.keys_view()
+    for fi in 0..keys.len() {
+        let fpath = keys[fi]
+        let ftext = if fpath == path {
+            scanned_active = true
+            text.clone()
+        } else {
+            idx.file_texts.lookup(fpath) ?? ""
+        }
+        let flines = ftext.lines()
+        let end_l = if flines.len() > 0u64 { flines.len() - 1u64 } else { 0u64 }
+        scan_ident_occurrences_in_lines(fpath, flines.view_of(), word, 0u64, end_l, require_dot_or_def, container_hint, mut raw)
+    }
+    if !scanned_active && !text.is_empty() {
+        let flines = text.lines()
+        let end_l = if flines.len() > 0u64 { flines.len() - 1u64 } else { 0u64 }
+        scan_ident_occurrences_in_lines(path, flines.view_of(), word, 0u64, end_l, require_dot_or_def, container_hint, mut raw)
+    }
+
+    for i in 0..raw.len() {
+        if !include_decl {
+            if def_loc is .Some(dl) && dl.path == raw[i].path && dl.range == raw[i].range {
+                continue
+            }
+        }
+        out.push(raw[i].clone())
+    }
+    out
+}
+
+/// Validates rename target at `pos` and returns `(range, current_name)` if renameable.
+pub fn prepare_rename(
+    idx: moss.WorkspaceIndex,
+    path: str,
+    text: str,
+    pos: moss.Pos,
+) -> Option<(moss.Range, str)> {
+    let line = line_at_pos(text, pos.line)
+    if line.is_empty() { return .None }
+    let col = if pos.col < line.len() { line.floor_char_boundary(pos.col) } else { line.len() }
+    let probe = col
+    if probe >= line.len() || !lsp_is_ident_byte(line.byte(probe)) {
+        if probe > 0u64 && lsp_is_ident_byte(line.byte(probe - 1u64)) {
+            probe -= 1u64
+        } else {
+            return .None
+        }
+    }
+    let ws = probe
+    while ws > 0u64 && lsp_is_ident_byte(line.byte(ws - 1u64)) { ws -= 1u64 }
+    let we = probe
+    while we < line.len() && lsp_is_ident_byte(line.byte(we)) { we += 1u64 }
+    let word = lsp_sub_str(line, ws, we)
+    if !is_valid_blood_ident(word) { return .None }
+    // Disallow renaming built-in primitive types or `std`
+    if word == "std" || word == "str" || word == "bool" || word == "u8" || word == "u16" ||
+       word == "u32" || word == "u64" || word == "i8" || word == "i16" || word == "i32" ||
+       word == "i64" || word == "f32" || word == "f64" {
+        return .None
+    }
+    let _ = idx
+    let _ = path
+    .Some((moss.Range.new(moss.Pos.new(pos.line, ws), moss.Pos.new(pos.line, we)), word))
+}
+
+/// Computes a safe workspace-wide rename edit map (`path -> Vec<TextEdit>`).
+pub fn compute_rename(
+    idx: moss.WorkspaceIndex,
+    path: str,
+    text: str,
+    pos: moss.Pos,
+    new_name: str,
+) -> Map<str, Vec<moss.TextEdit>> {
+    let edits_by_file: Map<str, Vec<moss.TextEdit>> = Map.new()
+    if !is_valid_blood_ident(new_name) { return edits_by_file }
+    if prepare_rename(idx, path, text, pos).is_none() { return edits_by_file }
+
+    let refs = find_references(idx, path, text, pos, true)
+    for i in 0..refs.len() {
+        let loc = refs[i]
+        // Never mutate third-party cached packages under `.blood/pkgs/`
+        if loc.path.contains("/.blood/pkgs/") || loc.path.starts_with(".blood/pkgs/") {
+            continue
+        }
+        let list = edits_by_file.lookup(loc.path) ?? []
+        list.push(moss.TextEdit { range: loc.range, new_text: new_name.clone() })
+        edits_by_file.insert(loc.path.clone(), move list)
+    }
+    edits_by_file
+}
+
+// ============================================================================
+// Signature Help (`textDocument/signatureHelp`)
+// ============================================================================
+
+priv fn extract_sig_params(sig: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Ok(lp) = try { sig.find("(")? } else { return out }
+    let .Some(rp) = find_matching_closing_paren(sig, lp) else { return out }
+    let inner = lsp_sub_str(sig, lp + 1u64, rp).trim()
+    if inner.is_empty() { return out }
+    let parts = split_top_level_commas(inner)
+    for i in 0..parts.len() {
+        let p = parts[i].trim()
+        if !p.is_empty() { out.push(p) }
+    }
+    out
+}
+
+priv fn resolve_callee_signature(
+    idx: moss.WorkspaceIndex,
+    callee: str,
+    locals: [moss.LocalBinding],
+) -> Option<(str, str, bool)> {
+    let c = callee.trim()
+    if c.is_empty() { return .None }
+    let catalog = build_blood_catalog()
+
+    if find_top_level_op_right(c, ".") is .Some(dot_pos) && dot_pos > 0u64 {
+        let lhs = lsp_sub_str(c, 0u64, dot_pos).trim()
+        let mname = lsp_sub_str(c, dot_pos + 1u64, c.len()).trim()
+        let norm_lhs = normalize_ns_key(lhs)
+
+        // 1. Module-qualified function `std.text.find_from`, `fuzzy.fold_of`, `moss.complete`
+        if idx.external_by_ns.get_view(norm_lhs) is .Some(ns_syms) {
+            for i in 0..ns_syms.len() {
+                if ns_syms[i].name == mname {
+                    return .Some((ns_syms[i].detail.clone(), ns_syms[i].doc.clone(), false))
+                }
+            }
+        }
+        if idx.external_by_container.get_view(norm_lhs) is .Some(c_syms) {
+            for i in 0..c_syms.len() {
+                if c_syms[i].name == mname {
+                    return .Some((c_syms[i].detail.clone(), c_syms[i].doc.clone(), false))
+                }
+            }
+        }
+        let keys = idx.files.keys_view()
+        for fi in 0..keys.len() {
+            let .Some(syms) = idx.files.get_view(keys[fi]) else { continue }
+            for si in 0..syms.len() {
+                let s = syms[si]
+                if s.name == mname {
+                    if s.container.is_empty() && normalize_ns_key(s.namespace_path) == norm_lhs {
+                        return .Some((s.detail.clone(), s.doc.clone(), false))
+                    }
+                    if !s.container.is_empty() && (s.container == norm_lhs || (!s.namespace_path.is_empty() && "${normalize_ns_key(s.namespace_path)}.${s.container}" == norm_lhs)) {
+                        return .Some((s.detail.clone(), s.doc.clone(), false))
+                    }
+                }
+            }
+        }
+
+        // 2. Receiver instance method `obj.method(...)`
+        let recv_ty = infer_expr_type(lhs, locals, idx)
+        let is_instance = !recv_ty.is_empty()
+        let owner_full = if is_instance { strip_generic_and_modes(recv_ty) } else { norm_lhs.clone() }
+        let owner_short = short_type_name(owner_full)
+
+        // Workspace method on receiver type
+        for fi in 0..keys.len() {
+            let .Some(syms) = idx.files.get_view(keys[fi]) else { continue }
+            for si in 0..syms.len() {
+                let s = syms[si]
+                if s.name == mname && !s.container.is_empty() && short_type_name(s.container) == owner_short {
+                    return .Some((s.detail.clone(), s.doc.clone(), is_instance))
+                }
+            }
+        }
+        // Hydrated external method on receiver type
+        if idx.external_by_container.get_view(owner_full) is .Some(esyms) {
+            for i in 0..esyms.len() {
+                if esyms[i].name == mname {
+                    return .Some((esyms[i].detail.clone(), esyms[i].doc.clone(), is_instance))
+                }
+            }
+        }
+        if owner_short != owner_full {
+            if idx.external_by_container.get_view(owner_short) is .Some(esyms) {
+                for i in 0..esyms.len() {
+                    if esyms[i].name == mname {
+                        return .Some((esyms[i].detail.clone(), esyms[i].doc.clone(), is_instance))
+                    }
+                }
+            }
+        }
+        // Curated catalog (already omits receiver param in `detail`!)
+        for i in 0..catalog.len() {
+            let e = catalog[i]
+            if e.name == mname && (e.owner == owner_full || e.owner == owner_short || short_type_name(e.owner) == owner_short) {
+                return .Some(("${e.owner}.${e.name}${e.detail}", e.doc.clone(), false))
+            }
+        }
+        return .None
+    }
+
+    // Bare function `foo(...)`
+    let keys = idx.files.keys_view()
+    for fi in 0..keys.len() {
+        let .Some(syms) = idx.files.get_view(keys[fi]) else { continue }
+        for si in 0..syms.len() {
+            let s = syms[si]
+            if s.name == c && s.container.is_empty() && (s.kind == moss.CompletionKind.Function || s.kind == moss.CompletionKind.Method) {
+                return .Some((s.detail.clone(), s.doc.clone(), false))
+            }
+        }
+    }
+    for i in 0..catalog.len() {
+        let e = catalog[i]
+        if e.name == c && e.owner.is_empty() {
+            return .Some((e.detail.clone(), e.doc.clone(), false))
+        }
+    }
+    .None
+}
+
+/// Computes LSP signature help for the call expression enclosing `pos`.
+pub fn compute_signature_help(
+    idx: moss.WorkspaceIndex,
+    path: str,
+    text: str,
+    pos: moss.Pos,
+) -> Option<moss.SignatureHelpInfo> {
+    let _ = path
+    let lines = text.lines()
+    if pos.line >= lines.len() { return .None }
+    let start_line = if pos.line > 16u64 { pos.line - 16u64 } else { 0u64 }
+
+    // Build flattened snippet from `start_line` up to `pos` (stripping line comments)
+    let snippet = ""
+    for li in start_line..=pos.line {
+        let raw = if li == pos.line {
+            let l = lines[li]
+            let c = if pos.col < l.len() { l.floor_char_boundary(pos.col) } else { l.len() }
+            lsp_sub_str(l, 0u64, c)
+        } else {
+            lines[li].clone()
+        }
+        let (code, _) = split_code_and_comment(raw)
+        if li > start_line { snippet.push(" ") }
+        snippet.push(code)
+    }
+
+    // Walk backward to find innermost unclosed `(` and count top-level commas
+    let paren: i64 = 0i64
+    let brack: i64 = 0i64
+    let brace: i64 = 0i64
+    let commas: u64 = 0u64
+    let in_str = false
+    let in_char = false
+    let open_pos: Option<u64> = .None
+    let i = snippet.len()
+    loop {
+        if i == 0u64 { break }
+        i -= 1u64
+        let c = snippet.byte(i)
+        let escaped = i > 0u64 && snippet.byte(i - 1u64) == '\\'
+        if in_str {
+            if c == '"' && !escaped { in_str = false }
+            continue
+        }
+        if in_char {
+            if c == '\'' && !escaped { in_char = false }
+            continue
+        }
+        if c == '"' && !escaped { in_str = true; continue }
+        if c == '\'' && !escaped { in_char = true; continue }
+        if c == ')' { paren += 1i64; continue }
+        if c == ']' { brack += 1i64; continue }
+        if c == '}' { brace += 1i64; continue }
+        if c == '[' { if brack > 0i64 { brack -= 1i64 }; continue }
+        if c == '{' { if brace > 0i64 { brace -= 1i64 }; continue }
+        if c == '(' {
+            if paren == 0i64 {
+                open_pos = .Some(i)
+                break
+            }
+            paren -= 1i64
+            continue
+        }
+        if c == ',' && paren == 0i64 && brack == 0i64 && brace == 0i64 {
+            commas += 1u64
+        }
+    }
+    let .Some(op) = open_pos else { return .None }
+    let before_open = lsp_sub_str(snippet, 0u64, op)
+    let callee = extract_receiver_chain_before_dot(before_open)
+    if callee.is_empty() || is_blood_keyword(callee) { return .None }
+
+    let locals = extract_local_bindings(text, pos.line, idx)
+    let .Some((sig_label, doc, is_instance)) = resolve_callee_signature(idx, callee, locals.view_of()) else {
+        return .None
+    }
+
+    let raw_params = extract_sig_params(sig_label)
+    let params: Vec<str> = []
+    let skip_first = is_instance && raw_params.len() > 0u64 && (
+        sig_label.starts_with("fn ") || sig_label.starts_with("pub fn ") || sig_label.starts_with("priv fn ")
+    )
+    for pi in 0..raw_params.len() {
+        if skip_first && pi == 0u64 { continue }
+        params.push(raw_params[pi].clone())
+    }
+    let active = if params.is_empty() {
+        0u64
+    } else if commas >= params.len() {
+        params.len() - 1u64
+    } else {
+        commas
+    }
+    .Some(moss.SignatureHelpInfo {
+        label: sig_label
+        doc
+        params
+        active_param: active
+    })
+}
+
+// ============================================================================
+// Inlay Hints (`textDocument/inlayHint`: Types on `let` + Call Parameter Names)
+// ============================================================================
+
+priv fn param_name_from_decl(param_decl: str) -> str {
+    let p = param_decl.trim()
+    if p.starts_with("mut ") { p = lsp_sub_str(p, 4u64, p.len()).trim() }
+    if p.starts_with("move ") { p = lsp_sub_str(p, 5u64, p.len()).trim() }
+    if (try { p.find(":")? }) is .Ok(ci) {
+        return lsp_sub_str(p, 0u64, ci).trim()
+    }
+    ""
+}
+
+priv fn is_obvious_rhs_for_type_hint(rhs: str) -> bool {
+    let r = rhs.trim()
+    if r.is_empty() || r == "true" || r == "false" || r == "[]" { return true }
+    if r.starts_with("\"") || r.starts_with("r\"") || r.starts_with("'") { return true }
+    if lsp_is_ascii_digit(r.byte(0u64)) { return true }
+    // Obvious struct literal `Foo { ... }`
+    let (h, ni) = read_type_path_at(r, 0u64)
+    let sp = skip_ws_at(r, ni)
+    if !h.is_empty() && sp < r.len() && r.byte(sp) == '{' {
+        let sn = short_type_name(h)
+        if !sn.is_empty() && sn.byte(0u64) >= 'A' && sn.byte(0u64) <= 'Z' { return true }
+    }
+    false
+}
+
+priv fn split_call_arg_spans(code: str, open_paren: u64, close_paren: u64) -> Vec<(u64, str)> {
+    let out: Vec<(u64, str)> = []
+    let start = open_paren + 1u64
+    let paren: i64 = 0i64
+    let brack: i64 = 0i64
+    let brace: i64 = 0i64
+    let in_str = false
+    let in_char = false
+    let esc = false
+    for i in (open_paren + 1u64)..close_paren {
+        let c = code.byte(i)
+        if esc { esc = false; continue }
+        if in_str {
+            if c == '\\' { esc = true }
+            else if c == '"' { in_str = false }
+            continue
+        }
+        if in_char {
+            if c == '\\' { esc = true }
+            else if c == '\'' { in_char = false }
+            continue
+        }
+        if c == '"' { in_str = true; continue }
+        if c == '\'' { in_char = true; continue }
+        if c == '(' { paren += 1i64; continue }
+        if c == ')' && paren > 0i64 { paren -= 1i64; continue }
+        if c == '[' { brack += 1i64; continue }
+        if c == ']' && brack > 0i64 { brack -= 1i64; continue }
+        if c == '{' { brace += 1i64; continue }
+        if c == '}' && brace > 0i64 { brace -= 1i64; continue }
+        if c == ',' && paren == 0i64 && brack == 0i64 && brace == 0i64 {
+            let trimmed_start = skip_ws_at(code, start)
+            let arg_text = lsp_sub_str(code, trimmed_start, i).trim()
+            if !arg_text.is_empty() {
+                out.push((trimmed_start, arg_text))
+            }
+            start = i + 1u64
+        }
+    }
+    let last_start = skip_ws_at(code, start)
+    if last_start < close_paren {
+        let arg_text = lsp_sub_str(code, last_start, close_paren).trim()
+        if !arg_text.is_empty() {
+            out.push((last_start, arg_text))
+        }
+    }
+    out
+}
+
+priv fn arg_matches_param_name(arg_text: str, pname: str) -> bool {
+    let a = arg_text.trim()
+    if a.starts_with("mut ") { a = lsp_sub_str(a, 4u64, a.len()).trim() }
+    if a.starts_with("move ") { a = lsp_sub_str(a, 5u64, a.len()).trim() }
+    if a == pname { return true }
+    if a.ends_with(".$pname") || a.ends_with(".$pname.clone()") || a == "$pname.clone()" { return true }
+    false
+}
+
+/// Computes Blood inlay hints (inferred types on untyped `let` + parameter names on calls).
+pub fn compute_inlay_hints(
+    idx: moss.WorkspaceIndex,
+    path: str,
+    text: str,
+    start_line: u64,
+    end_line: u64,
+) -> Vec<moss.InlayHint> {
+    let _ = path
+    let out: Vec<moss.InlayHint> = []
+    let lines = text.lines()
+    if lines.is_empty() { return out }
+    let max_l = if end_line < lines.len() { end_line } else { lines.len() - 1u64 }
+    if start_line > max_l { return out }
+
+    let locals_cache: Vec<moss.LocalBinding> = []
+    let cached_fn_start: u64 = 999999999u64
+
+    for li in start_line..=max_l {
+        let raw = lines[li]
+        let (code, _) = split_code_and_comment(raw)
+        let tr = code.trim()
+        if tr.is_empty() || tr.starts_with("@") || tr.starts_with("namespace ") { continue }
+
+        // Skip declaration headers themselves for call parameter hints
+        let is_decl = tr.starts_with("fn ") || tr.starts_with("pub fn ") || tr.starts_with("priv fn ") ||
+            tr.starts_with("struct ") || tr.starts_with("pub struct ") || tr.starts_with("enum ") ||
+            tr.starts_with("pub enum ") || tr.starts_with("trait ") || tr.starts_with("pub trait ")
+        if is_decl { continue }
+
+        // Refresh locals lazily per line when inside a function
+        let locals = extract_local_bindings(text, li, idx)
+        let _ = locals_cache
+        let _ = cached_fn_start
+
+        // 1. Inferred type hint on untyped `let name = expr`
+        if tr.starts_with("let ") {
+            let after = lsp_sub_str(tr, 4u64, tr.len()).trim()
+            if !after.starts_with(".") && !after.starts_with("(") {
+                let (vname, next_i) = read_ident_at(after, 0u64)
+                if !vname.is_empty() && vname != "_" && !vname.starts_with("_") {
+                    let sp = skip_ws_at(after, next_i)
+                    if sp < after.len() && after.byte(sp) == '=' {
+                        let rhs = lsp_sub_str(after, sp + 1u64, after.len()).trim()
+                        if !is_obvious_rhs_for_type_hint(rhs) {
+                            let inferred = infer_expr_type(rhs, locals.view_of(), idx)
+                            if !inferred.is_empty() && inferred != "Vec" && inferred != "Map" && inferred != "Option" && inferred != "Result" {
+                                if (try { code.find("let ")? }) is .Ok(let_pos) {
+                                    let name_col = skip_ws_at(code, let_pos + 4u64)
+                                    out.push(moss.InlayHint {
+                                        line: li
+                                        col: name_col + vname.len()
+                                        label: ": $inferred"
+                                        kind: moss.InlayHintKind.Type
+                                        padding_left: false
+                                        padding_right: false
+                                    })
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. Parameter name hints on calls `callee(arg0, arg1, ...)`
+        let in_str = false
+        let in_char = false
+        let esc = false
+        let i: u64 = 0u64
+        let n = code.len()
+        while i < n {
+            let c = code.byte(i)
+            if esc { esc = false; i += 1u64; continue }
+            if in_str {
+                if c == '\\' { esc = true }
+                else if c == '"' { in_str = false }
+                i += 1u64
+                continue
+            }
+            if in_char {
+                if c == '\\' { esc = true }
+                else if c == '\'' { in_char = false }
+                i += 1u64
+                continue
+            }
+            if c == '"' { in_str = true; i += 1u64; continue }
+            if c == '\'' { in_char = true; i += 1u64; continue }
+            if c == '(' && i > 0u64 {
+                if find_matching_closing_paren(code, i) is .Some(rp) {
+                    let before_p = lsp_sub_str(code, 0u64, i)
+                    let callee = extract_receiver_chain_before_dot(before_p)
+                    if !callee.is_empty() && !is_blood_keyword(callee) && callee != "dbg" && callee != "assert" {
+                        let args = split_call_arg_spans(code, i, rp)
+                        if args.len() >= 1u64 {
+                            if resolve_callee_signature(idx, callee, locals.view_of()) is .Some((sig_label, _, is_instance)) {
+                                let raw_params = extract_sig_params(sig_label)
+                                let pnames: Vec<str> = []
+                                let skip_first = is_instance && raw_params.len() > 0u64 && (
+                                    sig_label.starts_with("fn ") || sig_label.starts_with("pub fn ") || sig_label.starts_with("priv fn ")
+                                )
+                                for pi in 0..raw_params.len() {
+                                    if skip_first && pi == 0u64 { continue }
+                                    pnames.push(param_name_from_decl(raw_params[pi]))
+                                }
+                                for ai in 0..args.len() {
+                                    if ai >= pnames.len() { break }
+                                    let pn = pnames[ai]
+                                    if pn.is_empty() || pn.len() <= 1u64 { continue }
+                                    let (arg_col, arg_text) = args[ai]
+                                    // Show for multi-arg calls OR literal single-arg calls
+                                    let is_lit = arg_text == "true" || arg_text == "false" ||
+                                        arg_text.starts_with("\"") || lsp_is_ascii_digit(arg_text.byte(0u64))
+                                    if args.len() == 1u64 && !is_lit { continue }
+                                    if arg_matches_param_name(arg_text, pn) { continue }
+                                    out.push(moss.InlayHint {
+                                        line: li
+                                        col: arg_col
+                                        label: "${pn}:"
+                                        kind: moss.InlayHintKind.Parameter
+                                        padding_left: false
+                                        padding_right: true
+                                    })
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            i += 1u64
+        }
+    }
+    out
+}
+
+// ============================================================================
+// Live `blood check --format=json` Diagnostics Parser & Runner
+// ============================================================================
+
+priv fn parse_file_line_col_token(tok: str) -> Option<(str, u64, u64)> {
+    let t = tok.trim()
+    if t.is_empty() { return .None }
+    // Strip trailing punctuation/parenthetical like ` (expr 2)`
+    if (try { t.find(" ")? }) is .Ok(sp) {
+        t = lsp_sub_str(t, 0u64, sp).trim()
+    }
+    // Find last two colons: `path:line:col`
+    let last_c: Option<u64> = .None
+    let prev_c: Option<u64> = .None
+    for i in 0..t.len() {
+        if t.byte(i) == ':' {
+            prev_c = last_c
+            last_c = .Some(i)
+        }
+    }
+    let .Some(c2) = last_c else { return .None }
+    let .Some(c1) = prev_c else { return .None }
+    let fpath = lsp_sub_str(t, 0u64, c1).trim()
+    let line_s = lsp_sub_str(t, c1 + 1u64, c2).trim()
+    let col_s = lsp_sub_str(t, c2 + 1u64, t.len()).trim()
+    let line_1 = try { std.num.parse_u64(line_s)? } catch { _ => { return .None } }
+    let col_1 = try { std.num.parse_u64(col_s)? } catch { _ => 1u64 }
+    let line_0 = if line_1 > 0u64 { line_1 - 1u64 } else { 0u64 }
+    let col_0 = if col_1 > 0u64 { col_1 - 1u64 } else { 0u64 }
+    .Some((fpath, line_0, col_0))
+}
+
+priv fn resolve_diag_path(rel_or_abs: str, workspace_root: str) -> str {
+    let p = rel_or_abs.trim()
+    if p.is_empty() { return "" }
+    if p.starts_with("/") || workspace_root.trim().is_empty() {
+        return std.path.normalize(p)
+    }
+    std.path.normalize(std.path.join(workspace_root, p))
+}
+
+priv fn parse_blood_check_diag_string(raw: str, workspace_root: str) -> Option<moss.BloodCheckDiag> {
+    let lines = raw.lines()
+    if lines.is_empty() { return .None }
+    let first = lines[0u64].trim()
+    if first.is_empty() { return .None }
+
+    let severity = if first.contains("warning") || first.contains("Warning") {
+        moss.DiagSeverity.Warning
+    } else {
+        moss.DiagSeverity.Error
+    }
+
+    let code = "blood"
+    let msg = first.clone()
+    if (try { first.find("rejected ")? }) is .Ok(rp) {
+        let after_rej = lsp_sub_str(first, rp + 9u64, first.len())
+        if (try { after_rej.find(":")? }) is .Ok(ci) {
+            code = lsp_sub_str(after_rej, 0u64, ci).trim()
+            msg = lsp_sub_str(after_rej, ci + 1u64, after_rej.len()).trim()
+        }
+    } else if (try { first.find("warning ")? }) is .Ok(wp) {
+        let after_w = lsp_sub_str(first, wp + 8u64, first.len())
+        if (try { after_w.find(":")? }) is .Ok(ci) {
+            code = lsp_sub_str(after_w, 0u64, ci).trim()
+            msg = lsp_sub_str(after_w, ci + 1u64, after_w.len()).trim()
+        }
+    }
+
+    // Extract location from ` --> path:line:col` line (preferred), or ` at path:line:col` in line 0
+    let file_path = ""
+    let line_0: u64 = 0u64
+    let col_0: u64 = 0u64
+    let found_loc = false
+    let hint = ""
+
+    for li in 1..lines.len() {
+        let l = lines[li]
+        let tr = l.trim()
+        if !found_loc && tr.starts_with("--> ") {
+            if parse_file_line_col_token(lsp_sub_str(tr, 4u64, tr.len())) is .Some((fp, ln, cn)) {
+                file_path = resolve_diag_path(fp, workspace_root)
+                line_0 = ln
+                col_0 = cn
+                found_loc = true
+            }
+        } else if tr.starts_with("hint:") {
+            let h = lsp_sub_str(tr, 5u64, tr.len()).trim()
+            if !hint.is_empty() { hint.push("\n") }
+            hint.push(h)
+        }
+    }
+
+    if !found_loc {
+        if (try { first.find(" at ")? }) is .Ok(ap) {
+            let after_at = lsp_sub_str(first, ap + 4u64, first.len())
+            if parse_file_line_col_token(after_at) is .Some((fp, ln, cn)) {
+                file_path = resolve_diag_path(fp, workspace_root)
+                line_0 = ln
+                col_0 = cn
+                found_loc = true
+            }
+        }
+    }
+
+    // Trim trailing ` at path:line:col...` from `msg` for cleaner editor display
+    if (try { msg.find(" at ")? }) is .Ok(ap) {
+        let candidate = lsp_sub_str(msg, ap + 4u64, msg.len())
+        if parse_file_line_col_token(candidate).is_some() {
+            msg = lsp_sub_str(msg, 0u64, ap).trim()
+        }
+    }
+
+    if !hint.is_empty() {
+        msg.push("\nhint: ")
+        msg.push(hint)
+    }
+
+    let end_col = col_0 + 1u64
+    .Some(moss.BloodCheckDiag {
+        path: file_path
+        diag: moss.Diagnostic {
+            range: moss.Range.new(moss.Pos.new(line_0, col_0), moss.Pos.new(line_0, end_col))
+            severity
+            code
+            message: msg
+            source: "blood"
+        }
+        hint
+    })
+}
+
+/// Parses `blood check --format=json` output into per-file `BloodCheckDiag` entries.
+pub fn parse_blood_check_json(json_text: str, workspace_root: str) -> Vec<moss.BloodCheckDiag> {
+    let out: Vec<moss.BloodCheckDiag> = []
+    let trimmed = json_text.trim()
+    if trimmed.is_empty() { return out }
+    // `blood check` may emit a single JSON line or multiple lines; find the JSON object line
+    let json_line = trimmed.clone()
+    let raw_lines = trimmed.lines()
+    for li in 0..raw_lines.len() {
+        let l = raw_lines[li].trim()
+        if l.starts_with("{") && l.contains("\"diagnostics\"") {
+            json_line = l
+            break
+        }
+    }
+    let root = try { std.json.Value.parse(json_line)? } catch { _ => { return out } }
+    let .Some(diags_val) = root.get_view("diagnostics") else { return out }
+    let idx_i: u64 = 0u64
+    loop {
+        let .Some(item) = diags_val.at_view(idx_i) else { break }
+        idx_i += 1u64
+        if item.as_str() is .Some(s) {
+            if parse_blood_check_diag_string(s, workspace_root) is .Some(d) {
+                out.push(move d)
+            }
+        } else {
+            // Forward-compatible structured object format `{file, line, col, code, severity, message, hint}`
+            let msg = if item.get_view("message") is .Some(mv) { mv.as_str() ?? "" } else { "" }
+            if msg.is_empty() { continue }
+            let file_s = if item.get_view("file") is .Some(fv) { fv.as_str() ?? "" } else { "" }
+            let line_1 = if item.get_view("line") is .Some(lv) { lv.as_u64() ?? 1u64 } else { 1u64 }
+            let col_1 = if item.get_view("col") is .Some(cv) { cv.as_u64() ?? 1u64 } else { 1u64 }
+            let code = if item.get_view("code") is .Some(kv) { kv.as_str() ?? "blood" } else { "blood" }
+            let sev_s = if item.get_view("severity") is .Some(sv) { sv.as_str() ?? "error" } else { "error" }
+            let hint = if item.get_view("hint") is .Some(hv) { hv.as_str() ?? "" } else { "" }
+            let sev = if sev_s == "warning" { moss.DiagSeverity.Warning }
+                else if sev_s == "info" { moss.DiagSeverity.Info }
+                else if sev_s == "hint" { moss.DiagSeverity.Hint }
+                else { moss.DiagSeverity.Error }
+            let l0 = if line_1 > 0u64 { line_1 - 1u64 } else { 0u64 }
+            let c0 = if col_1 > 0u64 { col_1 - 1u64 } else { 0u64 }
+            let full_msg = if hint.is_empty() { msg } else { "$msg\nhint: $hint" }
+            out.push(moss.BloodCheckDiag {
+                path: resolve_diag_path(file_s, workspace_root)
+                diag: moss.Diagnostic {
+                    range: moss.Range.new(moss.Pos.new(l0, c0), moss.Pos.new(l0, c0 + 1u64))
+                    severity: sev
+                    code
+                    message: full_msg
+                    source: "blood"
+                }
+                hint
+            })
+        }
+    }
+    out
+}
+
+/// Runs `blood check --format=json --all-errors` for a Blood package and returns parsed diagnostics.
+/// Gracefully returns empty outside a Blood package or when `blood` is not on PATH.
+pub fn run_blood_check(
+    workspace_root: str,
+    target_path: str,
+) -> Vec<moss.BloodCheckDiag> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let probe = if !target_path.trim().is_empty() { target_path } else { workspace_root }
+    let root_opt = moss.find_blood_root(probe)
+    let pkg_root = match root_opt {
+        .Some(r) => r
+        .None => {
+            if !workspace_root.trim().is_empty() {
+                let p_blood = std.path.join(workspace_root, "package.blood")
+                let w_blood = std.path.join(workspace_root, "workspace.blood")
+                let ok1 = std.sys.Fs.exists(p_blood) catch { _ => false }
+                let ok2 = std.sys.Fs.exists(w_blood) catch { _ => false }
+                if ok1 || ok2 { std.path.normalize(workspace_root) } else { return [] }
+            } else {
+                return []
+            }
+        }
+    }
+    let .Some(blood_bin) = moss.resolve_binary_on_path("blood", false) else { return [] }
+    let args: Vec<str> = ["check", "--format=json", "--all-errors"]
+    let out_opt = run_cmd_capture(blood_bin, args, pkg_root.clone(), 8_000_000_000u64)
+    let .Some(stdout) = out_opt else { return [] }
+    parse_blood_check_json(stdout, pkg_root)
+}
+
+// ============================================================================
+// Code Actions (`textDocument/codeAction`: Quick Fixes from Blood Diagnostics)
+// ============================================================================
+
+priv fn extract_backticked_after(text: str, marker: str) -> Option<str> {
+    let .Ok(mp) = try { text.find(marker)? } else { return .None }
+    let after = lsp_sub_str(text, mp + marker.len(), text.len())
+    let .Ok(q1) = try { after.find("`")? } else { return .None }
+    let .Ok(q2) = try { after.find_from("`", q1 + 1u64)? } else { return .None }
+    let inner = lsp_sub_str(after, q1 + 1u64, q2).trim()
+    if inner.is_empty() { return .None }
+    .Some(inner)
+}
+
+priv fn build_add_clause_edit(lines: [str], cur_line: u64, clause: str, item: str) -> Option<moss.TextEdit> {
+    if item.is_empty() || lines.is_empty() { return .None }
+    // Find enclosing `fn` header line
+    let lim = if cur_line < lines.len() { cur_line } else { lines.len() - 1u64 }
+    let fn_line: Option<u64> = .None
+    for li in 0..=lim {
+        let tr = lines[li].trim()
+        if tr.starts_with("fn ") || tr.starts_with("pub fn ") || tr.starts_with("priv fn ") {
+            fn_line = .Some(li)
+        }
+    }
+    let .Some(fl) = fn_line else { return .None }
+    // Scan forward from `fl` up to 8 lines for the opening `{` of the fn body
+    let end_scan = if fl + 8u64 < lines.len() { fl + 8u64 } else { lines.len() - 1u64 }
+    for li in fl..=end_scan {
+        let line = lines[li]
+        let (code, _) = split_code_and_comment(line)
+        // If clause already exists on this line (`needs { ... }` or `fails { ... }`), append `, item` inside `}`
+        let needle = "$clause {"
+        if (try { code.find(needle)? }) is .Ok(cp) {
+            if (try { code.find_from("}", cp + needle.len())? }) is .Ok(rb) {
+                let inside = lsp_sub_str(code, cp + needle.len(), rb).trim()
+                if inside.contains(item) { return .None }
+                let ins_col = rb
+                while ins_col > cp + needle.len() && code.byte(ins_col - 1u64) == ' ' {
+                    ins_col -= 1u64
+                }
+                let prefix = if inside.is_empty() { " " } else { ", " }
+                return .Some(moss.TextEdit {
+                    range: moss.Range.empty(moss.Pos.new(li, ins_col))
+                    new_text: "${prefix}${item}"
+                })
+            }
+        }
+        // Otherwise locate the opening `{` of the fn body (last `{` outside needs/fails)
+        let body_brace: Option<u64> = .None
+        let depth: i64 = 0i64
+        for bi in 0..code.len() {
+            let c = code.byte(bi)
+            if c == '{' {
+                if depth == 0i64 { body_brace = .Some(bi) }
+                depth += 1i64
+            } else if c == '}' && depth > 0i64 {
+                depth -= 1i64
+            }
+        }
+        if body_brace is .Some(bb) && depth > 0i64 {
+            let ins_col = bb
+            while ins_col > 0u64 && code.byte(ins_col - 1u64) == ' ' {
+                ins_col -= 1u64
+            }
+            return .Some(moss.TextEdit {
+                range: moss.Range.empty(moss.Pos.new(li, ins_col))
+                new_text: " ${clause} { ${item} }"
+            })
+        }
+    }
+    .None
+}
+
+/// Computes Blood quick-fix code actions for diagnostics overlapping `range`.
+pub fn compute_code_actions(
+    path: str,
+    text: str,
+    range: moss.Range,
+    diags: [moss.Diagnostic],
+) -> Vec<moss.BloodCodeAction> {
+    let _ = path
+    let out: Vec<moss.BloodCodeAction> = []
+    let lines = text.lines()
+    if lines.is_empty() { return out }
+    let seen_titles: Set<str> = Set.new()
+
+    for di in 0..diags.len() {
+        let d = diags[di]
+        if d.range.end.line < range.start.line || d.range.start.line > range.end.line {
+            continue
+        }
+        let dline = d.range.start.line
+        if dline >= lines.len() { continue }
+        let line_text = lines[dline]
+
+        // 1. Missing `needs { X }`
+        if d.code == "service_wiring" || d.message.contains("this call needs `") || d.message.contains("needs { ") {
+            let eff_opt = extract_backticked_after(d.message, "this call needs ")
+            if eff_opt is .Some(eff) {
+                if build_add_clause_edit(lines.view_of(), dline, "needs", eff) is .Some(ed) {
+                    let title = "Add `needs { $eff }` to enclosing function"
+                    if !seen_titles.contains(title) {
+                        let _ = seen_titles.insert(title.clone())
+                        out.push(moss.BloodCodeAction { title, kind: "quickfix", edits: [ed] })
+                    }
+                }
+            }
+        }
+
+        // 2. Missing `fails { E }`
+        if d.code == "unhandled_failure" || d.message.contains("is not handled here") {
+            let err_opt = extract_backticked_after(d.message, "add ")
+            let err_ty = match err_opt {
+                .Some(e) => if e.starts_with("fails {") {
+                    extract_backticked_after(d.message, "") ?? ""
+                } else { e }
+                .None => extract_backticked_after(d.message, "") ?? ""
+            }
+            if !err_ty.is_empty() && !err_ty.contains(" ") {
+                if build_add_clause_edit(lines.view_of(), dline, "fails", err_ty) is .Some(ed) {
+                    let title = "Add `fails { $err_ty }` to enclosing function"
+                    if !seen_titles.contains(title) {
+                        let _ = seen_titles.insert(title.clone())
+                        out.push(moss.BloodCodeAction { title, kind: "quickfix", edits: [ed] })
+                    }
+                }
+            }
+        }
+
+        // 3. `let mut ` -> `let `
+        if d.code == "old_syntax" || d.code == "legacy-let-mut" || d.message.contains("let mut") {
+            if (try { line_text.find("let mut ")? }) is .Ok(mp) {
+                let title = "Replace `let mut` with `let`"
+                if !seen_titles.contains(title) {
+                    let _ = seen_titles.insert(title.clone())
+                    out.push(moss.BloodCodeAction {
+                        title
+                        kind: "quickfix"
+                        edits: [moss.TextEdit {
+                            range: moss.Range.new(moss.Pos.new(dline, mp), moss.Pos.new(dline, mp + 8u64))
+                            new_text: "let "
+                        }]
+                    })
+                }
+            }
+        }
+
+        // 4. `region {` -> `provide { std.mem.Arena } {`
+        if d.code == "legacy-region" || d.message.contains("legacy `region`") {
+            if (try { line_text.find("region")? }) is .Ok(rp) {
+                let title = "Replace `region` with `provide { std.mem.Arena }`"
+                if !seen_titles.contains(title) {
+                    let _ = seen_titles.insert(title.clone())
+                    out.push(moss.BloodCodeAction {
+                        title
+                        kind: "quickfix"
+                        edits: [moss.TextEdit {
+                            range: moss.Range.new(moss.Pos.new(dline, rp), moss.Pos.new(dline, rp + 6u64))
+                            new_text: "provide { std.mem.Arena }"
+                        }]
+                    })
+                }
+            }
+        }
+
+        // 5. Block comment `/* ... */` -> `//`
+        if d.code == "no-block-comment" {
+            if (try { line_text.find("/*")? }) is .Ok(cp) {
+                let end_c = line_text.len()
+                let inner = lsp_sub_str(line_text, cp + 2u64, end_c)
+                if (try { inner.find("*/")? }) is .Ok(ce) {
+                    inner = lsp_sub_str(inner, 0u64, ce).trim()
+                    end_c = cp + 2u64 + ce + 2u64
+                } else {
+                    inner = inner.trim()
+                }
+                let title = "Convert block comment to `//`"
+                if !seen_titles.contains(title) {
+                    let _ = seen_titles.insert(title.clone())
+                    out.push(moss.BloodCodeAction {
+                        title
+                        kind: "quickfix"
+                        edits: [moss.TextEdit {
+                            range: moss.Range.new(moss.Pos.new(dline, cp), moss.Pos.new(dline, end_c))
+                            new_text: "// $inner"
+                        }]
+                    })
+                }
+            }
+        }
+    }
+
+    // Also offer trailing `;` removal and `let mut` fix directly on the cursor line even without diagnostics
+    let cl = if range.start.line < lines.len() { range.start.line } else { lines.len() - 1u64 }
+    let (code, _) = split_code_and_comment(lines[cl])
+    let ctrim = code.trim()
+    if ctrim.ends_with(";") {
+        let semi_col = code.len()
+        while semi_col > 0u64 && lsp_is_ws(code.byte(semi_col - 1u64)) { semi_col -= 1u64 }
+        if semi_col > 0u64 && code.byte(semi_col - 1u64) == ';' {
+            let title = "Remove trailing semicolon"
+            if !seen_titles.contains(title) {
+                let _ = seen_titles.insert(title.clone())
+                out.push(moss.BloodCodeAction {
+                    title
+                    kind: "quickfix"
+                    edits: [moss.TextEdit {
+                        range: moss.Range.new(moss.Pos.new(cl, semi_col - 1u64), moss.Pos.new(cl, semi_col))
+                        new_text: ""
+                    }]
+                })
+            }
+        }
+    }
+    if (try { code.find("let mut ")? }) is .Ok(mp) {
+        let title = "Replace `let mut` with `let`"
+        if !seen_titles.contains(title) {
+            let _ = seen_titles.insert(title.clone())
+            out.push(moss.BloodCodeAction {
+                title
+                kind: "quickfix"
+                edits: [moss.TextEdit {
+                    range: moss.Range.new(moss.Pos.new(cl, mp), moss.Pos.new(cl, mp + 8u64))
+                    new_text: "let "
+                }]
+            })
+        }
+    }
+
     out
 }
