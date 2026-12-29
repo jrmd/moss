@@ -130,3 +130,9 @@ Inspect or validate the design files with the `elyx` CLI (`elyx diagnostics` ins
 - `src/terminal.blood` & `native/ghostty_bridge.{h,c}` — `libghostty-vt 1.1.0` FFI bindings, PTY management, xterm/Ghostty key encoding
 - `src/config.blood`, `src/project.blood`, `src/cli.blood`, `src/ipc.blood` — config merging, workspace tree, fuzzy finder/grep, CLI parsing, single-instance IPC
 - `src/render.blood`, `src/app.blood`, `src/main.blood` — Metal/CoreText draw-list renderer, full editor event loop, entry point
+
+---
+
+## License
+
+The icons in the `design/icons/` folder are from Lunicons (https://lunicons.app) and are not covered by this project's license. You may use them as part of this project and its forks. To use them anywhere else, get a license at https://lunicons.app/license.
