@@ -509,3 +509,244 @@ test "plugin_install: init, pack, install, checksum fail, tar safety, remove, re
         assert recs[0u64].sha256 == "abc"
     }
 }
+
+test "plugins v2: manifest, permissions, net SSRF guard, and task template validation" {
+    let v2_json = """
+{
+  "id": "v2-test",
+  "name": "V2 Test",
+  "version": "2.0.0",
+  "moss_api_version": "2",
+  "entry": "init.lua",
+  "permissions": ["syntax", "decorations", "diagnostics", "intellisense", "storage", "fs_read", "fs_write", "tasks", "agent", "net:api.wordpress.org"],
+  "themes": ["themes/custom.json"],
+  "snippets": ["snippets/php.json"],
+  "skills": ["skills"],
+  "tasks": [{"id": "build", "title": "Build", "binary": "echo", "args": ["ok"], "timeout_ms": 5000}]
+}
+"""
+    let .Ok(m) = moss.parse_plugin_manifest(v2_json) else { assert false }
+    assert m.moss_api_version == "2"
+    assert m.themes.len() == 1u64
+    assert m.snippets.len() == 1u64
+    assert m.skills.len() == 1u64
+    assert m.tasks.len() == 1u64
+    assert m.tasks[0u64].id == "build"
+
+    // Permission validation
+    assert moss.is_valid_permission("syntax")
+    assert moss.is_valid_permission("storage")
+    assert moss.is_valid_permission("agent")
+    assert moss.is_valid_permission("net:api.wordpress.org")
+    assert !moss.is_valid_permission("net:localhost")
+    assert !moss.is_valid_permission("net:127.0.0.1")
+    assert !moss.is_valid_permission("net:10.0.0.5")
+    assert !moss.is_valid_permission("net:192.168.1.1")
+    assert !moss.is_valid_permission("net:169.254.169.254")
+    assert !moss.is_valid_permission("net:172.16.0.1")
+    assert !moss.is_valid_permission("net:foo.local")
+
+    // HTTP / SSRF guards
+    let perms: [str] = ["net:api.wordpress.org"]
+    assert moss.check_http_permission("https://api.wordpress.org/core/version-check/1.7/", perms).is_ok()
+    assert moss.check_http_permission("http://api.wordpress.org/", perms).is_err()
+    assert moss.check_http_permission("https://evil.com/", perms).is_err()
+    assert moss.check_http_permission("https://user@api.wordpress.org/", perms).is_err()
+    assert moss.check_http_permission("https://127.0.0.1/secret", perms).is_err()
+    assert moss.check_http_permission("https://[::1]/secret", perms).is_err()
+    assert moss.check_http_permission("https://localhost/secret", perms).is_err()
+
+    // Task template validation
+    assert moss.validate_task_template(moss.PluginTaskContrib { id: "ok", binary: "cargo", args: ["check"] }).is_ok()
+    assert moss.validate_task_template(moss.PluginTaskContrib { id: "bad1", binary: "sh", args: ["-c", "ls"] }).is_err()
+    assert moss.validate_task_template(moss.PluginTaskContrib { id: "bad2", binary: "/bin/bash", args: ["-c", "ls"] }).is_err()
+    assert moss.validate_task_template(moss.PluginTaskContrib { id: "bad3", binary: "echo;rm", args: [] }).is_err()
+    assert moss.validate_task_template(moss.PluginTaskContrib { id: "bad4", binary: "", args: [] }).is_err()
+}
+
+test "plugins v2: kv store persistence and workspace-jailed fs secret denylist" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("moss-pv2-cap-")?
+        defer td.close()?
+        let data_dir = std.path.join(td.path(), "plugin-data")
+        let ws_dir = std.path.join(td.path(), "ws")
+        std.sys.Fs.make_dir_all(ws_dir)?
+
+        // KV store round-trip
+        assert moss.plugin_store_set_in(data_dir, "demo", "count", "42").is_ok()
+        assert moss.plugin_store_set_in(data_dir, "demo", "name", "\"moss\"").is_ok()
+        assert moss.plugin_store_get_in(data_dir, "demo", "count") == .Ok(.Some("42"))
+        assert moss.plugin_store_keys_in(data_dir, "demo") == .Ok(["count", "name"])
+        assert moss.plugin_store_delete_in(data_dir, "demo", "count") == .Ok(true)
+        assert moss.plugin_store_get_in(data_dir, "demo", "count") == .Ok(.None)
+        assert moss.plugin_store_set_in(data_dir, "../bad", "k", "1").is_err()
+
+        // Workspace-jailed FS + secret denylist
+        assert moss.plugin_fs_write_in(ws_dir, "notes/todo.txt", "buy milk").is_ok()
+        assert moss.plugin_fs_read_in(ws_dir, "notes/todo.txt") == .Ok("buy milk")
+        assert moss.plugin_fs_exists_in(ws_dir, "notes/todo.txt") == .Ok(true)
+
+        // Secret files always denied
+        assert moss.is_secret_path(".env")
+        assert moss.is_secret_path(".env.production")
+        assert moss.is_secret_path(".ssh/id_rsa")
+        assert moss.is_secret_path(".git/config")
+        assert moss.is_secret_path("certs/server.pem")
+        assert moss.is_secret_path("tls/priv.key")
+        assert moss.is_secret_path("credentials.json")
+        assert moss.is_secret_path(".npmrc")
+        assert moss.plugin_fs_write_in(ws_dir, ".env", "SECRET=1").is_err()
+        assert moss.plugin_fs_read_in(ws_dir, ".env").is_err()
+        assert moss.plugin_fs_read_in(ws_dir, "../outside.txt").is_err()
+        assert moss.plugin_fs_read_in(ws_dir, "/etc/passwd").is_err()
+
+        // Symlink escape rejected
+        let outside = std.path.join(td.path(), "outside.txt")
+        std.sys.write_text(outside, "top secret")?
+        let link = std.path.join(ws_dir, "escape.txt")
+        let _ = std.sys.Process.run(std.sys.Command {
+            program: "ln",
+            args: ["-s", outside, link],
+            cwd: "",
+            stdout: .Capture,
+            stderr: .Capture,
+            timeout_ns: 5_000_000_000u64,
+        })?
+        assert moss.plugin_fs_read_in(ws_dir, "escape.txt").is_err()
+    }
+}
+
+test "plugins v2: lang, overlays, decorations, diagnostics, intellisense, ui v2, store, fs, tasks, http, agent" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("moss-pv2-lua-")?
+        defer td.close()?
+        let pdir = std.path.join(td.path(), "fullv2")
+        let data_dir = std.path.join(td.path(), "plugin-data")
+        moss.pt_write(pdir, "plugin.json", """
+{
+  "id": "fullv2",
+  "name": "Full V2",
+  "version": "2.0.0",
+  "moss_api_version": "2",
+  "entry": "init.lua",
+  "permissions": ["syntax", "decorations", "diagnostics", "intellisense", "ui", "storage", "fs_read", "fs_write", "tasks", "agent", "net:api.wordpress.org"],
+  "tasks": [{"id": "say", "title": "Say", "binary": "echo", "args": ["hi"]}]
+}
+""")?
+        moss.pt_write(pdir, "init.lua", """
+moss.lang.register({
+    id = "nix",
+    name = "Nix",
+    extensions = { ".nix" },
+    filenames = { "flake.nix" },
+    line_comments = { "#" },
+    keywords = { "let", "in", "with" },
+})
+moss.syntax.overlay("a.nix", { { line = 0, start = 0, ["end"] = 3, kind = "keyword" } })
+moss.decorations.set("gutter", "a.nix", { { line = 1, glyph = "●", color = "#7fb069" } })
+moss.decorations.set("virtual_text", "a.nix", { { line = 1, text = "1 todo" } })
+moss.diagnostics.set("a.nix", { { line = 1, col = 0, severity = "warning", message = "fix me" } })
+moss.complete.register("nix", function(req)
+    return { { label = "nixpkgs", detail = "input" } }
+end)
+moss.hover.register("nix", function(req)
+    return { text = "Nix expression" }
+end)
+moss.code_action.register("nix", function(req)
+    return { { title = "Wrap with let", kind = "refactor" } }
+end)
+moss.ui.panel.register("todos", { title = "TODO Lens", items = { { id = "1", label = "Fix bug" } } })
+moss.ui.panel.update("todos", { { id = "1", label = "Fix bug" }, { id = "2", label = "Add test" } })
+moss.ui.open_virtual({ id = "report", title = "Report", lang = "markdown", content = "# Hi" })
+moss.ui.progress("Indexing", "50%")
+moss.store.set("hits", 7)
+assert(moss.store.get("hits") == 7)
+assert(moss.fs.read("README.md") == "hello")
+local ok_env = pcall(moss.fs.read, ".env")
+assert(not ok_env, "secret .env must be denied")
+assert(moss.fs.write("out.txt", "world"))
+moss.task.run("say", function(_) end)
+local ok_bad_http = pcall(moss.http.request, { url = "https://evil.com/" }, function(_) end)
+assert(not ok_bad_http, "non-allowlisted host must be denied")
+local ok_priv_http = pcall(moss.http.request, { url = "https://127.0.0.1/" }, function(_) end)
+assert(not ok_priv_http, "private IP must be denied")
+assert(moss.http.request({ method = "GET", url = "https://api.wordpress.org/core/version-check/1.7/" }, function(_) end))
+moss.agent.tool.register({ name = "ping", description = "Ping tool", schema = {} }, function(args)
+    return { pong = args.msg }
+end)
+""")?
+
+        let ws_files = std.Map.new<str, str>()
+        ws_files.insert("README.md", "hello")
+        ws_files.insert(".env", "SECRET=nope")
+        let ctx = moss.PluginHostCtx { workspace_root: td.path(), workspace_files: ws_files }
+        let pm = moss.PluginManager.new()
+        assert pm.load_plugin_dir(pdir, "global", "", [], ctx).is_ok()
+
+        assert pm.langs.len() == 1u64
+        assert pm.langs[0u64].id == "nix"
+        assert pm.overlays.len() == 1u64
+        assert pm.decorations.len() == 2u64
+        assert pm.diagnostics.len() == 1u64
+        assert pm.panels.len() == 1u64
+        assert pm.panels[0u64].items_json.contains("Add test")
+        assert pm.agent_tools.len() == 1u64
+
+        // Save/load KV store
+        assert pm.save_stores(data_dir).is_ok()
+        assert moss.plugin_store_get_in(data_dir, "fullv2", "hits") == .Ok(.Some("7"))
+
+        // Dispatch intellisense & agent tool callbacks
+        let comps = pm.dispatch_completions("nix", "{}", ctx)
+        assert comps.len() == 1u64 && comps[0u64].contains("nixpkgs")
+        let .Some(hov) = pm.dispatch_hover("nix", "{}", ctx) else { assert false }
+        assert hov.contains("Nix expression")
+        let acts = pm.dispatch_code_actions("nix", "{}", ctx)
+        assert acts.len() == 1u64 && acts[0u64].contains("Wrap with let")
+        let tool_res = pm.dispatch_agent_tool("fullv2", "ping", "{\"msg\":\"ok\"}", ctx)
+        assert tool_res is .Ok(tj) && tj.contains("\"pong\":\"ok\"")
+
+        // Verify queued effects
+        let effects = pm.take_effects()
+        let saw_virt = false
+        let saw_prog = false
+        let saw_fsw = false
+        let saw_task = false
+        let saw_http = false
+        for eff in effects {
+            match eff {
+                .UiOpenVirtual { .. } => saw_virt = true,
+                .UiProgress { .. } => saw_prog = true,
+                .FsWrite { .. } => saw_fsw = true,
+                .TaskRun { .. } => saw_task = true,
+                .HttpRequest { .. } => saw_http = true,
+                _ => (),
+            }
+        }
+        assert saw_virt && saw_prog && saw_fsw && saw_task && saw_http
+    }
+}
+
+test "plugins v2: plugin_run_tests_in executes isolated tests" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("moss-pv2-tr-")?
+        defer td.close()?
+        let pdir = std.path.join(td.path(), "tested")
+        moss.pt_write(pdir, "plugin.json", moss.pt_manifest("tested", "[]"))?
+        moss.pt_write(pdir, "init.lua", "return true\n")?
+        moss.pt_write(pdir, "tests/pass_test.lua", "moss.store.set('a', 1); assert(moss.store.get('a') == 1)\n")?
+        moss.pt_write(pdir, "tests/fail_test.lua", "error('boom in test')\n")?
+
+        let .Ok(sum) = moss.plugin_run_tests_in(pdir) else { assert false }
+        assert sum.passed == 1u64
+        assert sum.failed == 1u64
+        assert sum.errors.len() == 1u64
+        assert sum.errors[0u64].contains("boom in test")
+
+        // Verify direct task runner executes validated template without a shell.
+        let tr = moss.plugin_task_run_in(moss.PluginTaskContrib { id: "echo", binary: "echo", args: ["hello-v2"] }, td.path())
+        let .Ok((code, stdout, _)) = tr else { assert false }
+        assert code == 0i32
+        assert stdout.trim() == "hello-v2"
+    }
+}

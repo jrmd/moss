@@ -1,0 +1,827 @@
+/// Pure-Blood host capability implementations for Moss Plugin API v2 (MOSS-96, MOSS-98, MOSS-99).
+///
+/// Security invariants:
+/// - KV store (`moss.store.*`): validated `plugin_id`, XDG-aware `<config>/plugin-data/<id>.json`,
+///   2 MiB per-plugin size cap, atomic write.
+/// - Workspace-jailed FS (`moss.fs.*`): canonical trailing-`/` root boundary, rejects `..`,
+///   backslashes, NUL bytes, symlink escapes, and hard-denied secret files (`.env`, `.ssh/**`,
+///   `.git/config`, `*.pem`, `*.key`, `id_rsa*`, `id_ed25519*`, `.npmrc`, `.netrc`, `credentials.json`).
+/// - Task templates (`moss.task.*`): declared verbatim in `plugin.json`, run via `std.sys.Process`
+///   arg arrays only (zero shell interpolation), shell meta-wrappers rejected, bounded timeout
+///   and 256 KiB output cap.
+/// - Allowlisted HTTPS (`moss.http.*`): HTTPS only, exact `net:<hostname>` permission match,
+///   userinfo/SSRF/private-IP/IP-literal rejection, `curl --proto =https --proto-redir =https --max-redirs 0`.
+/// - Test runner (`plugin_run_tests_in`): runs `tests/*_test.lua` in isolated VMs with strict `Limits`.
+namespace moss
+
+pub const PLUGIN_STORE_MAX_BYTES: u64 = 2_097_152u64
+pub const PLUGIN_FS_MAX_BYTES: u64 = 1_048_576u64
+pub const PLUGIN_TASK_MAX_OUTPUT_BYTES: u64 = 262_144u64
+pub const PLUGIN_TASK_DEFAULT_TIMEOUT_MS: u64 = 10_000u64
+pub const PLUGIN_TASK_MAX_TIMEOUT_MS: u64 = 60_000u64
+pub const PLUGIN_HTTP_MAX_BYTES: u64 = 1_048_576u64
+pub const PLUGIN_HTTP_MAX_TIMEOUT_SEC: u64 = 10u64
+
+@derive(Eq, Show)
+pub struct PluginTaskContrib {
+    id: str = ""
+    title: str = ""
+    binary: str = ""
+    args: Vec<str> = []
+    cwd: str = ""
+    timeout_ms: u64 = 10_000u64
+}
+
+@derive(Eq, Show)
+pub struct PluginTestSummary {
+    passed: u64 = 0u64
+    failed: u64 = 0u64
+    errors: Vec<str> = []
+}
+
+// ---------------------------------------------------------------------------
+// Internal helpers
+// ---------------------------------------------------------------------------
+
+priv fn pc_parent_opt(p: str) -> Option<str> {
+    try { .Some(std.path.parent(p)?) } catch { NotFound { .. } => .None }
+}
+
+priv fn pc_path_inside_root(root_real: str, candidate_real: str) -> bool {
+    if root_real.is_empty() || candidate_real.is_empty() { return false }
+    let r = if root_real.len() > 1u64 && root_real.ends_with("/") {
+        root_real[0u64..(root_real.len() - 1u64)].clone()
+    } else {
+        root_real.clone()
+    }
+    if candidate_real == r { return true }
+    if r == "/" { return candidate_real.starts_with("/") }
+    let prefix = r.clone()
+    prefix.push("/")
+    candidate_real.starts_with(prefix)
+}
+
+priv fn pc_config_root() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("XDG_CONFIG_HOME") is .Some(xdg) {
+        if !xdg.trim().is_empty() {
+            return std.path.join(xdg, "moss")
+        }
+    }
+    if std.sys.Env.var("HOME") is .Some(home) {
+        if !home.trim().is_empty() {
+            return std.path.join(home, ".config/moss")
+        }
+    }
+    ".config/moss"
+}
+
+priv fn pc_truncate_bytes(s: str, max_bytes: u64) -> str {
+    if s.len() <= max_bytes { return s.clone() }
+    let cut = s.floor_char_boundary(max_bytes)
+    s[0u64..cut].clone()
+}
+
+priv fn pc_is_ascii_digit(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+priv fn pc_is_host_char(b: u8) -> bool {
+    (b >= 97u8 && b <= 122u8)
+        || (b >= 65u8 && b <= 90u8)
+        || (b >= 48u8 && b <= 57u8)
+        || b == 45u8
+        || b == 46u8
+}
+
+priv fn pc_is_ipv4_literal(host: str) -> bool {
+    let parts = host.split(".")
+    if parts.len() != 4u64 { return false }
+    for p in parts {
+        if p.is_empty() || p.len() > 3u64 { return false }
+        for i in 0u64..p.len() {
+            if !moss.pc_is_ascii_digit(p.byte(i)) { return false }
+        }
+        let n = try { std.num.parse_u64(p)? } catch { _ => 999u64 }
+        if n > 255u64 { return false }
+    }
+    true
+}
+
+priv fn pc_is_private_ipv4(host: str) -> bool {
+    let parts = host.split(".")
+    if parts.len() != 4u64 { return false }
+    let a = try { std.num.parse_u64(parts[0u64])? } catch { _ => { return false } }
+    let b = try { std.num.parse_u64(parts[1u64])? } catch { _ => { return false } }
+    a == 0u64
+        || a == 10u64
+        || a == 127u64
+        || (a == 169u64 && b == 254u64)
+        || (a == 172u64 && b >= 16u64 && b <= 31u64)
+        || (a == 192u64 && b == 168u64)
+}
+
+// ---------------------------------------------------------------------------
+// MOSS-96: Per-plugin KV Store (`moss.store.*`)
+// ---------------------------------------------------------------------------
+
+pub fn plugin_data_dir() -> str needs { std.sys.Env } {
+    std.path.join(moss.pc_config_root(), "plugin-data")
+}
+
+pub fn plugin_store_path_in(data_dir: str, plugin_id: str) -> Result<str, str> {
+    if !moss.validate_plugin_id(plugin_id) {
+        return .Err("invalid plugin id '$plugin_id'")
+    }
+    .Ok(std.path.join(data_dir, "$plugin_id.json"))
+}
+
+pub fn plugin_store_load_in(data_dir: str, plugin_id: str) -> Result<std.Map<str, str>, str> needs { std.sys.Fs } {
+    let path = moss.plugin_store_path_in(data_dir, plugin_id)?
+    let out = std.Map.new<str, str>()
+    let exists = std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false }
+    if !exists { return .Ok(out) }
+    let bytes = std.sys.Fs.read_regular_bounded(path, moss.PLUGIN_STORE_MAX_BYTES) catch {
+        std.sys.IoError { .. } => { return .Err("failed to read plugin store '$plugin_id' (or exceeds 2 MiB cap)") }
+    }
+    let text = bytes.to_str() catch {
+        std.Malformed { .. } => { return .Err("plugin store '$plugin_id' is not valid UTF-8") }
+    }
+    if text.trim().is_empty() { return .Ok(out) }
+    let raw_bytes = std.bytes.of_str(text)
+    let cur = std.json.Cursor.new(raw_bytes.view_of())
+    let kind = try { cur.kind()? } catch {
+        std.json.Bad { .. } => { return .Err("plugin store '$plugin_id' is not valid JSON") }
+    }
+    if kind != .Object {
+        return .Err("plugin store '$plugin_id' root must be an object")
+    }
+    loop {
+        let next = try { cur.next_field()? } catch {
+            std.json.Bad { .. } => { return .Err("malformed entry in plugin store '$plugin_id'") }
+        }
+        let .Some(f) = next else { break }
+        let k = std.text.from_utf8_slice(f.key_raw) catch { std.Malformed { .. } => continue }
+        let rv = try { f.value.raw()? } catch { std.json.Bad { .. } => continue }
+        let vs = std.text.from_utf8_slice(rv) catch { std.Malformed { .. } => continue }
+        out.insert(k, vs)
+    }
+    .Ok(out)
+}
+
+pub fn plugin_store_encode_json(store: std.Map<str, str>) -> Result<str, str> {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(123u8)
+    let keys = store.keys_view()
+    let sorted: Vec<str> = []
+    for k in keys { sorted.push(k.clone()) }
+    sorted.sort()
+    for i in 0u64..sorted.len() {
+        let k = sorted[i]
+        let v = store.lookup(k) ?? "null"
+        if i > 0u64 { out.push_byte(44u8) }
+        std.json.push_str(mut out, k)
+        out.push_byte(58u8)
+        out.push_str(v)
+        if out.len() > moss.PLUGIN_STORE_MAX_BYTES {
+            return .Err("plugin store exceeds 2 MiB quota")
+        }
+    }
+    out.push_byte(125u8)
+    if out.len() > moss.PLUGIN_STORE_MAX_BYTES {
+        return .Err("plugin store exceeds 2 MiB quota")
+    }
+    let s = out.to_str() catch { std.Malformed { .. } => { return .Err("invalid UTF-8 in plugin store") } }
+    .Ok(s)
+}
+
+pub fn plugin_store_save_in(data_dir: str, plugin_id: str, store: std.Map<str, str>) -> Result<(), str> needs { std.sys.Fs } {
+    let path = moss.plugin_store_path_in(data_dir, plugin_id)?
+    let encoded = moss.plugin_store_encode_json(store)?
+    if moss.pc_parent_opt(path) is .Some(parent) {
+        if !parent.is_empty() {
+            std.sys.Fs.make_dir_all(parent) catch {
+                std.sys.IoError { .. } => { return .Err("failed to create plugin data dir") }
+            }
+        }
+    }
+    std.sys.Fs.write_atomic(path, std.bytes.of_str(encoded).view_of()) catch {
+        std.sys.IoError { .. } => { return .Err("failed to write plugin store '$plugin_id'") }
+    }
+    .Ok(())
+}
+
+pub fn plugin_store_get_in(data_dir: str, plugin_id: str, key: str) -> Result<Option<str>, str> needs { std.sys.Fs } {
+    let store = moss.plugin_store_load_in(data_dir, plugin_id)?
+    .Ok(store.lookup(key))
+}
+
+pub fn plugin_store_set_in(data_dir: str, plugin_id: str, key: str, value_json: str) -> Result<(), str> needs { std.sys.Fs } {
+    if key.is_empty() || key.len() > 256u64 {
+        return .Err("store key must be 1..256 bytes")
+    }
+    let raw_bytes = std.bytes.of_str(value_json)
+    let cur = std.json.Cursor.new(raw_bytes.view_of())
+    let valid_json = try {
+        cur.skip_value()?
+        cur.at_end()
+    } catch {
+        std.json.Bad { .. } => false
+    }
+    if !valid_json {
+        return .Err("store value is not valid JSON")
+    }
+    let store = moss.plugin_store_load_in(data_dir, plugin_id)?
+    store.insert(key.clone(), value_json.clone())
+    moss.plugin_store_save_in(data_dir, plugin_id, store)
+}
+
+pub fn plugin_store_delete_in(data_dir: str, plugin_id: str, key: str) -> Result<bool, str> needs { std.sys.Fs } {
+    let store = moss.plugin_store_load_in(data_dir, plugin_id)?
+    let existed = store.remove(key).is_some()
+    if existed {
+        moss.plugin_store_save_in(data_dir, plugin_id, store)?
+    }
+    .Ok(existed)
+}
+
+pub fn plugin_store_keys_in(data_dir: str, plugin_id: str) -> Result<Vec<str>, str> needs { std.sys.Fs } {
+    let store = moss.plugin_store_load_in(data_dir, plugin_id)?
+    let out: Vec<str> = []
+    for k in store.keys_view() { out.push(k.clone()) }
+    out.sort()
+    .Ok(out)
+}
+
+// ---------------------------------------------------------------------------
+// MOSS-96: Workspace-Jailed FS (`moss.fs.*`) with hard secret denylist
+// ---------------------------------------------------------------------------
+
+/// Case-insensitive hard denylist for secrets that plugins may never read or write.
+pub fn is_secret_path(rel_path: str) -> bool {
+    let norm = std.text.ascii_lower_str(rel_path.replace("\\", "/"))
+    let parts = norm.split("/")
+    for i in 0u64..parts.len() {
+        let seg = parts[i]
+        if seg == ".ssh" || seg == ".git" { return true }
+    }
+    let base = if parts.len() > 0u64 { parts[parts.len() - 1u64].clone() } else { norm.clone() }
+    if base == ".env" || base.starts_with(".env.") { return true }
+    if base == ".npmrc" || base == ".netrc" || base == "credentials.json" { return true }
+    if base.starts_with("id_rsa") || base.starts_with("id_ed25519") { return true }
+    if base.ends_with(".pem") || base.ends_with(".key") { return true }
+    false
+}
+
+priv fn pc_is_safe_workspace_rel(rel_path: str) -> bool {
+    if rel_path.is_empty() { return false }
+    if rel_path.byte(0u64) == 47u8 { return false }
+    for i in 0u64..rel_path.len() {
+        let b = rel_path.byte(i)
+        if b == 0u8 || b == 92u8 { return false }
+    }
+    let parts = rel_path.split("/")
+    for seg in parts {
+        if seg.is_empty() || seg == ".." { return false }
+    }
+    true
+}
+
+/// Validates and resolves `rel_path` strictly inside `workspace_root`, rejecting traversal,
+/// symlink escapes, and secret files.
+pub fn resolve_jailed_path(workspace_root: str, rel_path: str) -> Result<str, str> needs { std.sys.Fs } {
+    if workspace_root.trim().is_empty() {
+        return .Err("no workspace open")
+    }
+    if !moss.pc_is_safe_workspace_rel(rel_path) {
+        return .Err("unsafe workspace path '$rel_path'")
+    }
+    if moss.is_secret_path(rel_path) {
+        return .Err("access denied: secret path '$rel_path' is protected")
+    }
+    let root_real = std.sys.Fs.resolve(workspace_root) catch {
+        std.sys.IoError { .. } => { return .Err("workspace root not found") }
+    }
+    let joined = std.path.join(root_real, rel_path)
+    // If target exists (including as a symlink), resolve it directly and verify boundary + secret denylist.
+    let target_lstat: Option<std.sys.Stat> = try { .Some(std.sys.Fs.lstat(joined)?) } catch { std.sys.IoError { .. } => .None }
+    if target_lstat is .Some(_) {
+        let resolved = std.sys.Fs.resolve(joined) catch {
+            std.sys.IoError { .. } => { return .Err("broken symlink or unreadable path '$rel_path'") }
+        }
+        if !moss.pc_path_inside_root(root_real, resolved) {
+            return .Err("path escape rejected: '$rel_path' resolves outside workspace")
+        }
+        let r_norm = if root_real.len() > 1u64 && root_real.ends_with("/") {
+            root_real[0u64..(root_real.len() - 1u64)].clone()
+        } else {
+            root_real.clone()
+        }
+        let prefix = if r_norm == "/" { "/".clone() } else { "$r_norm/" }
+        if resolved.starts_with(prefix) {
+            let resolved_rel = resolved[prefix.len()..resolved.len()].clone()
+            if moss.is_secret_path(resolved_rel) {
+                return .Err("access denied: '$rel_path' resolves to protected secret file")
+            }
+        }
+        return .Ok(resolved)
+    }
+    // Target does not yet exist: resolve the nearest existing ancestor directory and verify confinement.
+    let probe = joined.clone()
+    let suffix_parts: Vec<str> = []
+    loop {
+        if moss.pc_parent_opt(probe) is .Some(parent) {
+            let base = probe[(parent.len() + (if parent.ends_with("/") { 0u64 } else { 1u64 }))..probe.len()].clone()
+            suffix_parts.push(base)
+            let p_exists = std.sys.Fs.exists(parent) catch { std.sys.IoError { .. } => false }
+            if p_exists {
+                let p_real = std.sys.Fs.resolve(parent) catch {
+                    std.sys.IoError { .. } => { return .Err("failed to resolve parent directory") }
+                }
+                if !moss.pc_path_inside_root(root_real, p_real) {
+                    return .Err("path escape rejected: parent resolves outside workspace")
+                }
+                let final_path = p_real
+                let idx = suffix_parts.len()
+                while idx > 0u64 {
+                    idx -= 1u64
+                    final_path = std.path.join(final_path, suffix_parts[idx])
+                }
+                if !moss.pc_path_inside_root(root_real, final_path) {
+                    return .Err("path escape rejected for '$rel_path'")
+                }
+                let r_norm = if root_real.len() > 1u64 && root_real.ends_with("/") {
+                    root_real[0u64..(root_real.len() - 1u64)].clone()
+                } else {
+                    root_real.clone()
+                }
+                let prefix = if r_norm == "/" { "/".clone() } else { "$r_norm/" }
+                if final_path.starts_with(prefix) {
+                    let resolved_rel = final_path[prefix.len()..final_path.len()].clone()
+                    if moss.is_secret_path(resolved_rel) {
+                        return .Err("access denied: '$rel_path' resolves to protected secret path")
+                    }
+                }
+                return .Ok(final_path)
+            }
+            probe = parent
+        } else {
+            return .Err("unable to confine path '$rel_path' inside workspace")
+        }
+    }
+}
+
+pub fn plugin_fs_read_in(workspace_root: str, rel_path: str) -> Result<str, str> needs { std.sys.Fs } {
+    let resolved = moss.resolve_jailed_path(workspace_root, rel_path)?
+    let bytes = std.sys.Fs.read_regular_bounded(resolved, moss.PLUGIN_FS_MAX_BYTES) catch {
+        std.sys.IoError { .. } => { return .Err("failed to read '$rel_path' (missing or exceeds 1 MiB cap)") }
+    }
+    let s = bytes.to_str() catch { std.Malformed { .. } => { return .Err("file '$rel_path' is not valid UTF-8") } }
+    .Ok(s)
+}
+
+pub fn plugin_fs_write_in(workspace_root: str, rel_path: str, content: str) -> Result<(), str> needs { std.sys.Fs } {
+    if content.len() > moss.PLUGIN_FS_MAX_BYTES {
+        return .Err("write exceeds 1 MiB limit")
+    }
+    let resolved = moss.resolve_jailed_path(workspace_root, rel_path)?
+    if moss.pc_parent_opt(resolved) is .Some(parent) {
+        if !parent.is_empty() {
+            std.sys.Fs.make_dir_all(parent) catch {
+                std.sys.IoError { .. } => { return .Err("failed to create parent directory") }
+            }
+        }
+    }
+    std.sys.Fs.write_atomic(resolved, std.bytes.of_str(content).view_of()) catch {
+        std.sys.IoError { .. } => { return .Err("failed to write '$rel_path'") }
+    }
+    .Ok(())
+}
+
+pub fn plugin_fs_list_in(workspace_root: str, rel_path: str) -> Result<Vec<str>, str> needs { std.sys.Fs } {
+    let dir = if rel_path.is_empty() || rel_path == "." {
+        std.sys.Fs.resolve(workspace_root) catch {
+            std.sys.IoError { .. } => { return .Err("workspace root not found") }
+        }
+    } else {
+        moss.resolve_jailed_path(workspace_root, rel_path)?
+    }
+    let entries = std.sys.Fs.list(dir) catch {
+        std.sys.IoError { .. } => { return .Err("failed to list '$rel_path'") }
+    }
+    let out: Vec<str> = []
+    for e in entries {
+        let entry_rel = if rel_path.is_empty() || rel_path == "." { e.name.clone() } else { "$rel_path/${e.name}" }
+        if moss.is_secret_path(entry_rel) { continue }
+        out.push(e.name.clone())
+    }
+    .Ok(out)
+}
+
+pub fn plugin_fs_exists_in(workspace_root: str, rel_path: str) -> Result<bool, str> needs { std.sys.Fs } {
+    let resolved = moss.resolve_jailed_path(workspace_root, rel_path)?
+    let ok = std.sys.Fs.exists(resolved) catch { std.sys.IoError { .. } => false }
+    .Ok(ok)
+}
+
+// ---------------------------------------------------------------------------
+// MOSS-99: Audited Task Templates (`moss.task.*`)
+// ---------------------------------------------------------------------------
+
+pub fn validate_task_template(spec: moss.PluginTaskContrib) -> Result<(), str> {
+    if spec.id.trim().is_empty() {
+        return .Err("task id must not be empty")
+    }
+    let bin = spec.binary.trim()
+    if bin.is_empty() {
+        return .Err("task binary must not be empty")
+    }
+    // Reject shell meta characters inside binary path.
+    for i in 0u64..bin.len() {
+        let b = bin.byte(i)
+        if b == 59u8 || b == 124u8 || b == 38u8 || b == 96u8 || b == 36u8 || b == 10u8 || b == 13u8 || b == 0u8 {
+            return .Err("task binary contains disallowed shell character")
+        }
+    }
+    // Reject bare shell interpreter wrappers.
+    let low = std.text.ascii_lower_str(bin)
+    let base_parts = low.split("/")
+    let base = if base_parts.len() > 0u64 { base_parts[base_parts.len() - 1u64].clone() } else { low.clone() }
+    if base == "sh" || base == "bash" || base == "zsh" || base == "dash" || base == "fish"
+        || base == "cmd" || base == "cmd.exe" || base == "powershell" || base == "pwsh" {
+        return .Err("task binary '$bin' is a disallowed shell wrapper; declare the target executable directly")
+    }
+    .Ok(())
+}
+
+/// Executes a validated manifest task template with `std.sys.Process` arg arrays (no shell).
+pub fn plugin_task_run_in(
+    spec: moss.PluginTaskContrib,
+    workspace_root: str,
+) -> Result<(i32, str, str), str> needs { std.sys.Fs, std.sys.Process } {
+    moss.validate_task_template(spec)?
+    let cwd = if spec.cwd.trim().is_empty() {
+        workspace_root.clone()
+    } else {
+        moss.resolve_jailed_path(workspace_root, spec.cwd)?
+    }
+    let raw_ms = if spec.timeout_ms == 0u64 { moss.PLUGIN_TASK_DEFAULT_TIMEOUT_MS } else { spec.timeout_ms }
+    let clamped_ms = if raw_ms > moss.PLUGIN_TASK_MAX_TIMEOUT_MS { moss.PLUGIN_TASK_MAX_TIMEOUT_MS } else { raw_ms }
+    let cmd = std.sys.Command {
+        program: spec.binary.clone(),
+        args: spec.args.clone(),
+        cwd,
+        stdout: .Capture,
+        stderr: .Capture,
+        timeout_ns: clamped_ms * 1_000_000u64,
+    }
+    let res: Result<(i32, str, str), str> = try {
+        let out = std.sys.Process.run(cmd)?
+        .Ok((
+            0i32,
+            moss.pc_truncate_bytes(out.stdout, moss.PLUGIN_TASK_MAX_OUTPUT_BYTES),
+            moss.pc_truncate_bytes(out.stderr, moss.PLUGIN_TASK_MAX_OUTPUT_BYTES),
+        ))
+    } catch {
+        std.sys.Nonzero { output } => {
+            .Ok((
+                1i32,
+                moss.pc_truncate_bytes(output.stdout, moss.PLUGIN_TASK_MAX_OUTPUT_BYTES),
+                moss.pc_truncate_bytes(output.stderr, moss.PLUGIN_TASK_MAX_OUTPUT_BYTES),
+            ))
+        }
+        std.sys.IoError { kind, path } => {
+            .Err("task failed to start '$path' ($kind)")
+        }
+    }
+    res
+}
+
+// ---------------------------------------------------------------------------
+// MOSS-99: Host-Allowlisted HTTPS (`moss.http.*`)
+// ---------------------------------------------------------------------------
+
+/// Parses an `https://` URL and returns its lowercased hostname (rejecting userinfo, HTTP, control chars).
+pub fn parse_https_url_host(url: str) -> Result<str, str> {
+    if url.is_empty() || url.len() > 2048u64 {
+        return .Err("invalid URL length")
+    }
+    for i in 0u64..url.len() {
+        let b = url.byte(i)
+        if b <= 32u8 || b == 127u8 {
+            return .Err("URL contains whitespace or control character")
+        }
+    }
+    if !url.starts_with("https://") {
+        return .Err("only https:// URLs are permitted")
+    }
+    let rest = url[8u64..url.len()].clone()
+    let auth_end = rest.len()
+    for i in 0u64..rest.len() {
+        let b = rest.byte(i)
+        if b == 47u8 || b == 63u8 || b == 35u8 {
+            auth_end = i
+            break
+        }
+    }
+    let authority = rest[0u64..auth_end].clone()
+    if authority.is_empty() {
+        return .Err("URL is missing hostname")
+    }
+    if authority.contains("@") {
+        return .Err("URL userinfo (@) is not permitted")
+    }
+    if authority.contains("[") || authority.contains("]") {
+        return .Err("IPv6 literal hosts are not permitted")
+    }
+    let host_raw = authority.clone()
+    if authority.contains(":") {
+        let parts = authority.split(":")
+        if parts.len() != 2u64 {
+            return .Err("invalid host:port in URL")
+        }
+        host_raw = parts[0u64].clone()
+        let port_s = parts[1u64]
+        if port_s.is_empty() { return .Err("empty port in URL") }
+        for i in 0u64..port_s.len() {
+            if !moss.pc_is_ascii_digit(port_s.byte(i)) {
+                return .Err("invalid port in URL")
+            }
+        }
+    }
+    if host_raw.is_empty() || host_raw.starts_with(".") || host_raw.ends_with(".") {
+        return .Err("invalid hostname '$host_raw'")
+    }
+    for i in 0u64..host_raw.len() {
+        if !moss.pc_is_host_char(host_raw.byte(i)) {
+            return .Err("invalid character in hostname '$host_raw'")
+        }
+    }
+    .Ok(std.text.ascii_lower_str(host_raw))
+}
+
+priv fn pc_is_numeric_or_hex_ip(host: str) -> bool {
+    let parts = host.split(".")
+    if parts.is_empty() || parts.len() > 4u64 { return false }
+    let all_numeric = true
+    for p in parts {
+        if p.is_empty() { return false }
+        let is_hex = p.starts_with("0x") && p.len() > 2u64
+        if is_hex {
+            for i in 2u64..p.len() {
+                let b = p.byte(i)
+                let ok = moss.pc_is_ascii_digit(b) || (b >= 97u8 && b <= 102u8) || (b >= 65u8 && b <= 70u8)
+                if !ok { all_numeric = false; break }
+            }
+        } else {
+            for i in 0u64..p.len() {
+                if !moss.pc_is_ascii_digit(p.byte(i)) { all_numeric = false; break }
+            }
+        }
+        if !all_numeric { return false }
+    }
+    true
+}
+
+/// SSRF guard: rejects `localhost`, `*.local`, IPv6 literals, private/loopback/link-local ranges,
+/// and all raw IPv4 literals (including short/decimal/octal/hex forms).
+pub fn is_private_or_disallowed_host(host: str) -> bool {
+    let h = std.text.ascii_lower_str(host.trim())
+    if h.is_empty() { return true }
+    if h == "localhost" || h.ends_with(".localhost") || h.ends_with(".local") { return true }
+    if h.contains(":") || h.contains("[") || h.contains("]") { return true }
+    if moss.pc_is_private_ipv4(h) { return true }
+    if moss.pc_is_ipv4_literal(h) { return true }
+    if moss.pc_is_numeric_or_hex_ip(h) { return true }
+    false
+}
+
+/// Verifies URL scheme, SSRF/IP rules, and exact `net:<hostname>` permission grant.
+pub fn check_http_permission(url: str, permissions: [str]) -> Result<str, str> {
+    let host = moss.parse_https_url_host(url)?
+    if moss.is_private_or_disallowed_host(host) {
+        return .Err("access denied: host '$host' is blocked by SSRF/private-IP guard")
+    }
+    let want = "net:$host"
+    for p in permissions {
+        if std.text.ascii_lower_str(p) == want {
+            return .Ok(host)
+        }
+    }
+    .Err("permission denied: missing '$want' permission")
+}
+
+/// Performs an allowlisted HTTPS request via `curl` arg array (no redirects, no shell, 1 MiB / 10s caps).
+pub fn plugin_http_request_in(
+    method: str,
+    url: str,
+    body: str,
+    permissions: [str],
+) -> Result<str, str> needs { std.sys.Process } {
+    let _ = moss.check_http_permission(url, permissions)?
+    let m = std.text.ascii_upper_str(method.trim())
+    let valid_m = m == "GET" || m == "POST" || m == "PUT" || m == "PATCH" || m == "DELETE" || m == "HEAD"
+    if !valid_m {
+        return .Err("disallowed HTTP method '$method'")
+    }
+    let args: Vec<str> = [
+        "-fsS",
+        "--proto", "=https",
+        "--proto-redir", "=https",
+        "--max-redirs", "0",
+        "--max-filesize", "1048576",
+        "--max-time", "10",
+        "-X", m,
+    ]
+    if !body.is_empty() {
+        args.push("--data-raw")
+        args.push(body.clone())
+    }
+    args.push("--")
+    args.push(url.clone())
+    let cmd = std.sys.Command {
+        program: "curl",
+        args,
+        cwd: "",
+        stdout: .Capture,
+        stderr: .Capture,
+        timeout_ns: (moss.PLUGIN_HTTP_MAX_TIMEOUT_SEC + 2u64) * 1_000_000_000u64,
+    }
+    let res: Result<str, str> = try {
+        let out = std.sys.Process.run(cmd)?
+        .Ok(moss.pc_truncate_bytes(out.stdout, moss.PLUGIN_HTTP_MAX_BYTES))
+    } catch {
+        std.sys.Nonzero { output } => {
+            let msg = output.stderr.trim()
+            if msg.is_empty() { msg = "HTTP request failed" }
+            .Err(msg)
+        }
+        std.sys.IoError { kind, path } => .Err("failed to execute '$path' ($kind)")
+    }
+    res
+}
+
+// ---------------------------------------------------------------------------
+// MOSS-98: Plugin Test Runner (`<plugin_dir>/tests/*_test.lua`)
+// ---------------------------------------------------------------------------
+
+priv const PLUGIN_MOCK_TEST_PRELUDE: str = """
+__moss_test_logs = {}
+__moss_test_notifications = {}
+moss = {
+    command = { register = function() return true end, run = function() return true end },
+    keymap = { set = function() return true end },
+    notify = function(msg, level) __moss_test_notifications[#__moss_test_notifications + 1] = { message = tostring(msg or ""), level = level or "info" }; return true end,
+    log = function(msg) __moss_test_logs[#__moss_test_logs + 1] = tostring(msg or ""); return true end,
+    config = { get = function() return nil end },
+    buffer = {
+        current = function() return { path = "test.txt", name = "test.txt", lang = "plain", line_count = 0, dirty = false, cursor_line = 0, cursor_col = 0 } end,
+        get_text = function() return "" end,
+        get_line = function() return nil end,
+        replace_range = function() return true end,
+        insert_at_cursor = function() return true end,
+    },
+    filetype = { hook = function() return true end },
+    on = function() return true end,
+    events = { emit = function() return true end },
+    api = { expose = function() return true end, call = function() return true end },
+    lsp = { register = function() return true end },
+    formatter = { register = function() return true end },
+    stubs = { register = function() return true end },
+    lang = { register = function() return true end },
+    syntax = { overlay = function() return true end },
+    decorations = { set = function() return true end, clear = function() return true end },
+    diagnostics = { set = function() return true end, clear = function() return true end },
+    complete = { register = function() return true end },
+    hover = { register = function() return true end },
+    code_action = { register = function() return true end },
+    store = {
+        _data = {},
+        get = function(k) return moss.store._data[k] end,
+        set = function(k, v) moss.store._data[k] = v; return true end,
+        delete = function(k) local ex = moss.store._data[k] ~= nil; moss.store._data[k] = nil; return ex end,
+        keys = function() local ks = {}; for k, _ in pairs(moss.store._data) do ks[#ks + 1] = k end; return ks end,
+    },
+    fs = { read = function() return nil end, write = function() return true end, list = function() return {} end, exists = function() return false end },
+    task = { run = function() return true end },
+    http = { request = function() return true end },
+    agent = { tool = { register = function() return true end } },
+    ui = {
+        status_item = function() return true end,
+        pick = function() return true end,
+        input = function() return true end,
+        confirm = function() return true end,
+        popup = function() return true end,
+        open_virtual = function() return true end,
+        progress = function() return true end,
+        panel = { register = function() return true end, update = function() return true end },
+    },
+}
+"""
+
+/// Runs `<plugin_dir>/tests/*_test.lua` files in isolated VMs with strict `Limits` and a mock `moss.*` host.
+pub fn plugin_run_tests_in(
+    plugin_dir: str,
+    limits: lua.Limits = moss.default_plugin_limits(),
+) -> Result<moss.PluginTestSummary, str> needs { std.sys.Fs, std.sys.Random } {
+    let summary = moss.PluginTestSummary {}
+    let root_real = std.sys.Fs.resolve(plugin_dir) catch {
+        std.sys.IoError { .. } => { return .Err("plugin directory not found: '$plugin_dir'") }
+    }
+    let tests_dir = std.path.join(root_real, "tests")
+    let has_tests = std.sys.Fs.exists(tests_dir) catch { std.sys.IoError { .. } => false }
+    if !has_tests {
+        return .Ok(summary)
+    }
+    let tests_real = std.sys.Fs.resolve(tests_dir) catch {
+        std.sys.IoError { .. } => { return .Err("failed to resolve tests directory") }
+    }
+    if !moss.pc_path_inside_root(root_real, tests_real) {
+        return .Err("tests directory escapes plugin root")
+    }
+    let entries = std.sys.Fs.list(tests_real) catch {
+        std.sys.IoError { .. } => { return .Err("failed to list tests directory") }
+    }
+    let test_files: Vec<str> = []
+    for e in entries {
+        if e.name.ends_with("_test.lua") && !e.name.starts_with(".") {
+            test_files.push(e.name.clone())
+        }
+    }
+    test_files.sort()
+
+    for fname in test_files {
+        let full = std.path.join(tests_real, fname)
+        let resolved = std.sys.Fs.resolve(full) catch {
+            std.sys.IoError { .. } => {
+                summary.failed += 1u64
+                summary.errors.push("$fname: failed to resolve")
+                continue
+            }
+        }
+        if !moss.pc_path_inside_root(root_real, resolved) {
+            summary.failed += 1u64
+            summary.errors.push("$fname: symlink escape rejected")
+            continue
+        }
+        let bytes = std.sys.Fs.read_regular_bounded(resolved, moss.PLUGIN_FS_MAX_BYTES) catch {
+            std.sys.IoError { .. } => {
+                summary.failed += 1u64
+                summary.errors.push("$fname: failed to read")
+                continue
+            }
+        }
+        let src = bytes.to_str() catch {
+            std.Malformed { .. } => {
+                summary.failed += 1u64
+                summary.errors.push("$fname: invalid UTF-8")
+                continue
+            }
+        }
+        let key = std.crypto.SipKey.random() catch {
+            std.os.Errno { .. } => std.crypto.SipKey.from_bytes([1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8, 16u8])
+        }
+        let vm = lua.Vm.with_hash_key(key, moss.default_plugin_limits()) catch {
+            e => {
+                summary.failed += 1u64
+                summary.errors.push("$fname: VM init failed: ${e.message}")
+                continue
+            }
+        }
+        let prelude = lua.compile(std.bytes.of_str(moss.PLUGIN_MOCK_TEST_PRELUDE).view_of(), moss.default_plugin_limits()) catch {
+            e => {
+                summary.failed += 1u64
+                summary.errors.push("$fname: mock prelude failed: ${e.message}")
+                continue
+            }
+        }
+        let _ = vm.run(prelude) catch {
+            e => {
+                summary.failed += 1u64
+                summary.errors.push("$fname: mock prelude run failed: ${e.message}")
+                continue
+            }
+        }
+        vm.set_limits(limits)
+        let chunk = lua.compile(std.bytes.of_str(src).view_of(), limits) catch {
+            e => {
+                summary.failed += 1u64
+                summary.errors.push("$fname: syntax error: ${e.message}")
+                continue
+            }
+        }
+        let run_ok = try {
+            let _ = vm.run(chunk)?
+            true
+        } catch {
+            e => {
+                summary.failed += 1u64
+                summary.errors.push("$fname: ${e.kind}: ${e.message}")
+                false
+            }
+        }
+        if run_ok {
+            summary.passed += 1u64
+        }
+    }
+    .Ok(summary)
+}
