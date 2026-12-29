@@ -27,11 +27,13 @@ int moss_pick_folder(const char *prompt, const char *default_dir, char *out_buf,
     if (out_buf == NULL || out_cap <= 1) return 0;
 
     @autoreleasepool {
-        if (NSApp == nil || ![NSApp isRunning]) return 0;
+        // pkg/ui pumps AppKit with nextEventMatchingMask: instead of [NSApp run],
+        // so [NSApp isRunning] is NO even while the app UI is live.
+        if (NSApp == nil) return 0;
 
         __block int written = 0;
         void (^showPanel)(void) = ^{
-            if (NSApp == nil || ![NSApp isRunning]) return;
+            if (NSApp == nil) return;
 
             NSOpenPanel *panel = [NSOpenPanel openPanel];
             if (!panel) return;
