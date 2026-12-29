@@ -32,6 +32,11 @@ fi
 if [[ -f "$NERD_LICENSE" ]]; then
   cp "$NERD_LICENSE" "$RESOURCES/SymbolsNerdFont-LICENSE"
 fi
+if [[ -d "$ROOT/design/icons" ]]; then
+  rm -rf "$RESOURCES/icons"
+  mkdir -p "$RESOURCES/icons"
+  cp "$ROOT/design/icons/"*.svg "$RESOURCES/icons/"
+fi
 
 cat > "$CONTENTS/Info.plist" << 'EOF'
 <?xml version="1.0" encoding="UTF-8"?>

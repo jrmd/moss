@@ -21,6 +21,23 @@ void moss_set_dock_icon(const char *path);
  */
 int moss_load_icon_rgba(const char *path, int size, unsigned char *out_rgba);
 
+/*
+ * Rasterizes the bundled monochrome SVG icon set (`icons_dir/<name>.svg`)
+ * into a single straight-alpha pure-white (255,255,255,A) RGBA8 sprite atlas
+ * sized `(cols * cell_size) x (rows * cell_size)` inside `out_rgba`.
+ * Each loaded slot `i` sets bit `i` in `*out_mask` (if non-NULL).
+ * Falls back to `Resources/icons`, `<exe_dir>/design/icons`, and `./design/icons`
+ * when `icons_dir` is NULL/empty or missing. Returns the count of loaded icons.
+ */
+int moss_load_svg_atlas_rgba(
+    const char *icons_dir,
+    int cell_size,
+    int cols,
+    int rows,
+    unsigned char *out_rgba,
+    unsigned long long *out_mask
+);
+
 #ifdef __cplusplus
 }
 #endif

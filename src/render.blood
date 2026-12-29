@@ -407,6 +407,10 @@ pub fn compute_layout(m: moss.LayoutMetrics, show_cmd: bool, line_count: u64) ->
 // DrawList Builder (Quads, SF Symbol Icons, and TextRuns)
 // ============================================================================
 
+pub const ICON_ATLAS_CELL: i32 = 64i32
+pub const ICON_ATLAS_COLS: i32 = 8i32
+pub const ICON_ATLAS_ROWS: i32 = 5i32
+
 /// Packed GPU draw frame ready to submit to `ui.WindowHost.present_frame`.
 pub struct DrawList {
     quads: Vec<ui.engine.QuadInst> = []
@@ -414,6 +418,8 @@ pub struct DrawList {
     runs: Vec<ui.engine.TextRun> = []
     text: std.bytes.Bytes = std.bytes.Bytes.new()
     images: Vec<ui.engine.ImageInst> = []
+    icon_atlas_id: u32 = 0u32
+    icon_atlas_mask: u64 = 0u64
 }
 
 pub fn DrawList.new() -> moss.DrawList {
@@ -423,6 +429,8 @@ pub fn DrawList.new() -> moss.DrawList {
         runs: []
         text: std.bytes.Bytes.new()
         images: []
+        icon_atlas_id: 0u32
+        icon_atlas_mask: 0u64
     }
 }
 
@@ -529,7 +537,103 @@ priv fn rect_ov(mut dl: moss.DrawList, r: moss.Rect, fill_rgba: u32, clip: moss.
     quad_emit(mut dl, r, fill_rgba, 0u32, 0.0, 0.0, 0.0, 0.0, 0.0, clip, ui.engine.QUAD_OVERLAY)
 }
 
-/// Emits a crisp native macOS SF Symbol icon run (`weight`: 0=Regular, 1=Medium, 2=Semibold).
+priv fn srgb_u8_to_lin(v: u8) -> f32 {
+    let c = v.to_f32() / 255.0
+    if c <= 0.04045 { c / 12.92 } else { c * (c * (c * 0.305306011 + 0.682171111) + 0.012522878) }
+}
+
+/// Maps SF Symbol names and `brand.*` IDs to slots in `kMossAtlasIcons` (`native/moss_icon.m`).
+/// Returns `-1` for unmapped symbols so they fall back cleanly to native SF Symbols.
+priv fn icon_atlas_slot(symbol: str) -> i32 {
+    if symbol == "magnifyingglass" { 0i32 }
+    else if symbol == "gearshape" { 1i32 }
+    else if symbol == "sidebar.left" { 2i32 }
+    else if symbol == "bubble.left" { 3i32 }
+    else if symbol == "xmark" { 4i32 }
+    else if symbol == "plus" { 5i32 }
+    else if symbol == "minus" { 6i32 }
+    else if symbol == "checkmark" { 7i32 }
+    else if symbol == "chevron.right" { 8i32 }
+    else if symbol == "chevron.down" { 9i32 }
+    else if symbol == "chevron.up.chevron.down" { 10i32 }
+    else if symbol == "arrow.up" { 11i32 }
+    else if symbol == "arrow.down" { 12i32 }
+    else if symbol == "arrow.uturn.backward" { 13i32 }
+    else if symbol == "arrow.triangle.branch" { 14i32 }
+    else if symbol == "arrow.up.left.and.arrow.down.right" { 15i32 }
+    else if symbol == "folder" { 16i32 }
+    else if symbol == "folder.fill" { 17i32 }
+    else if symbol == "drop" { 18i32 }
+    else if symbol == "doc.text" { 19i32 }
+    else if symbol == "chevron.left.forwardslash.chevron.right" { 20i32 }
+    else if symbol == "terminal" { 21i32 }
+    else if symbol == "paintpalette" { 22i32 }
+    else if symbol == "slider.horizontal.3" { 23i32 }
+    else if symbol == "keyboard" { 24i32 }
+    else if symbol == "sparkles" { 25i32 }
+    else if symbol == "cable.connector" { 26i32 }
+    else if symbol == "clock.arrow.circlepath" { 27i32 }
+    else if symbol == "exclamationmark.triangle" { 28i32 }
+    else if symbol == "paperclip" { 29i32 }
+    else if symbol == "trash" { 30i32 }
+    else if symbol == "play" || symbol == "play.fill" { 31i32 }
+    else if symbol == "stop" || symbol == "stop.fill" { 32i32 }
+    else if symbol == "doc.on.doc" { 33i32 }
+    else if symbol == "brand.claude" { 34i32 }
+    else if symbol == "brand.openai" { 35i32 }
+    else if symbol == "brand.gemini" { 36i32 }
+    else if symbol == "brand.mistral" { 37i32 }
+    else { -1i32 }
+}
+
+/// Maps ACP provider ids or display names to Lunicons brand icon keys (falls back to `sparkles`).
+priv fn provider_brand_icon(id_or_name: str) -> str {
+    if id_or_name == "claude" || id_or_name == "Claude Code" { "brand.claude" }
+    else if id_or_name == "codex" || id_or_name == "Codex" { "brand.openai" }
+    else if id_or_name == "agy" || id_or_name == "Antigravity" || id_or_name == "Antigravity (agy)" { "brand.gemini" }
+    else if id_or_name == "vibe" || id_or_name == "Mistral Vibe" { "brand.mistral" }
+    else { "sparkles" }
+}
+
+priv fn emit_atlas_icon(
+    mut dl: moss.DrawList,
+    r: moss.Rect,
+    clip: moss.Rect,
+    slot: u32,
+    rgba: u32,
+    overlay: bool,
+) {
+    let cols = ICON_ATLAS_COLS.to_f32()
+    let rows = ICON_ATLAS_ROWS.to_f32()
+    let cell = ICON_ATLAS_CELL.to_f32()
+    let col = (slot % ICON_ATLAS_COLS.to_u32()).to_f32()
+    let row = (slot / ICON_ATLAS_COLS.to_u32()).to_f32()
+    let atlas_w = cols * cell
+    let atlas_h = rows * cell
+    let u0 = (col * cell + 0.5) / atlas_w
+    let v0 = (row * cell + 0.5) / atlas_h
+    let u1 = ((col + 1.0) * cell - 0.5) / atlas_w
+    let v1 = ((row + 1.0) * cell - 0.5) / atlas_h
+    let a = moss.color_a(rgba).to_f32() / 255.0
+    let rl = srgb_u8_to_lin(moss.color_r(rgba)) * a
+    let gl = srgb_u8_to_lin(moss.color_g(rgba)) * a
+    let bl = srgb_u8_to_lin(moss.color_b(rgba)) * a
+    let sz = min_f32(r.w, r.h)
+    let dr = moss.Rect.new(r.x + (r.w - sz) * 0.5, r.y + (r.h - sz) * 0.5, sz, sz)
+    let flags = if overlay { ui.engine.QUAD_OVERLAY } else { 0u32 }
+    let img = ui.engine.ImageInst {
+        rect: std.simd.f32x4.from_array([dr.x, dr.y, dr.w, dr.h])
+        clip: std.simd.f32x4.from_array([clip.x, clip.y, clip.w, clip.h])
+        uv: std.simd.f32x4.from_array([u0, v0, u1, v1])
+        tint: std.simd.f16x4.from_array([rl.to_f16(), gl.to_f16(), bl.to_f16(), a.to_f16()])
+        image: dl.icon_atlas_id
+        flags
+    }
+    dl.images.push(img)
+}
+
+/// Emits a Lunicons SVG sprite from the GPU icon atlas when loaded, falling back to
+/// a native macOS SF Symbol (`weight`: 0=Regular, 1=Medium, 2=Semibold) otherwise.
 pub fn DrawList.icon(
     mut dl: moss.DrawList,
     r: moss.Rect,
@@ -541,6 +645,13 @@ pub fn DrawList.icon(
     overlay: bool,
 ) {
     if symbol.len() == 0u64 || r.w <= 0.0 || r.h <= 0.0 || !(size_pt > 0.0) { return }
+    if dl.icon_atlas_id != 0u32 {
+        let slot = icon_atlas_slot(symbol)
+        if slot >= 0i32 && (dl.icon_atlas_mask & (1u64 << slot.to_u64())) != 0u64 {
+            emit_atlas_icon(mut dl, r, clip, slot.to_u32(), rgba, overlay)
+            return
+        }
+    }
     let off = dl.text.len().to_u32()
     dl.text.push_str(symbol)
     let len = dl.text.len().to_u32() - off
@@ -1105,6 +1216,8 @@ pub struct RenderScene {
     drag_hover_remove: bool = false
     show_welcome: bool = false
     logo_image_id: u32 = 0u32
+    icon_atlas_id: u32 = 0u32
+    icon_atlas_mask: u64 = 0u64
     editor_panes: Vec<moss.EditorPaneView> = []
     editor_dividers: Vec<moss.DividerView> = []
     term_tabs: Vec<moss.TermTabView> = []
@@ -6279,6 +6392,8 @@ pub fn build_frame(
 ) -> moss.DrawList {
     let px = derive_palette(theme)
     let dl = moss.DrawList.new()
+    dl.icon_atlas_id = scene.icon_atlas_id
+    dl.icon_atlas_mask = scene.icon_atlas_mask
     draw_tab_bar(mut dl, layout, m, theme, px, scene, ui_face)
     if scene.settings is .Some(sv) {
         draw_settings(mut dl, layout, theme, px, sv, code_face)
@@ -6615,7 +6730,12 @@ priv fn draw_acp_drawer(
 
     let hdr = moss.Rect.new(p.x, p.y, p.w, ACP_HDR_H)
     dl.rect(moss.Rect.new(hdr.x, hdr.bottom() - 1.0, hdr.w, 1.0), theme.border, hdr)
-    dl.icon(moss.Rect.new(hdr.x + 12.0, hdr.y + 11.5, 13.0, 13.0), hdr, "bubble.left", 11.0, 1u8, theme.accent, false)
+    let hdr_ico = if av.sub_view == moss.AcpSubView.Chat {
+        if active_opt is .Some(th) { provider_brand_icon(th.provider_id) } else { "sparkles" }
+    } else {
+        "bubble.left"
+    }
+    dl.icon(moss.Rect.new(hdr.x + 12.0, hdr.y + 11.5, 13.0, 13.0), hdr, hdr_ico, 11.0, 1u8, theme.accent, false)
 
     let right = hdr.right() - 8.0
     let icons_left = right - 6.0 * 24.0
@@ -7671,8 +7791,16 @@ priv fn draw_acp_model_picker(
                 dl.quad_overlay(rr, theme.bg_cursor_line, 0u32, 0.0, 5.0, 0.0, 0.0, 0.0, pr)
             }
             let dcol = if !p.acp_error.is_empty() { theme.diag_error } else if p.acp_loaded { theme.accent } else { theme.fg_gutter }
-            dl.quad_overlay(moss.Rect.new(rr.x + 8.0, rr.y + 11.0, 5.0, 5.0), dcol, 0u32, 0.0, 2.5, 0.0, 0.0, 0.0, rr)
-            dl.text_run_overlay(moss.Rect.new(rr.x + 19.0, rr.y, max_f32(rr.w - 34.0, 0.0), rr.h), rr, p.name, 11.0, if is_sel { moss.FACE_UI_MEDIUM } else { moss.FACE_UI_REGULAR }, if is_sel { theme.fg } else { theme.fg_muted })
+            let brand_ico = provider_brand_icon(p.id)
+            let ico_col = if is_sel { theme.fg } else { theme.fg_muted }
+            if brand_ico != "sparkles" {
+                dl.icon(moss.Rect.new(rr.x + 7.0, rr.y + 7.5, 12.0, 12.0), rr, brand_ico, 11.0, 1u8, ico_col, true)
+                dl.text_run_overlay(moss.Rect.new(rr.x + 24.0, rr.y, max_f32(rr.w - 48.0, 0.0), rr.h), rr, p.name, 11.0, if is_sel { moss.FACE_UI_MEDIUM } else { moss.FACE_UI_REGULAR }, ico_col)
+                dl.quad_overlay(moss.Rect.new(rr.right() - 24.0, rr.y + 11.0, 5.0, 5.0), dcol, 0u32, 0.0, 2.5, 0.0, 0.0, 0.0, rr)
+            } else {
+                dl.quad_overlay(moss.Rect.new(rr.x + 8.0, rr.y + 11.0, 5.0, 5.0), dcol, 0u32, 0.0, 2.5, 0.0, 0.0, 0.0, rr)
+                dl.text_run_overlay(moss.Rect.new(rr.x + 19.0, rr.y, max_f32(rr.w - 34.0, 0.0), rr.h), rr, p.name, 11.0, if is_sel { moss.FACE_UI_MEDIUM } else { moss.FACE_UI_REGULAR }, ico_col)
+            }
             if is_sel {
                 dl.icon(moss.Rect.new(rr.right() - 14.0, rr.y + 9.0, 9.0, 9.0), rr, "chevron.right", 8.0, 1u8, theme.fg_muted, true)
             }
@@ -8087,7 +8215,8 @@ priv fn draw_acp_history_view(
         dl.text_run(moss.Rect.new(rr.x + 14.0, rr.y + 7.0, rr.w - 60.0, 17.0), rr, h.title, 11.5, moss.FACE_UI_MEDIUM, theme.fg)
         dl.text_run(moss.Rect.new(rr.right() - 46.0, rr.y + 8.0, 34.0, 15.0), rr, h.updated_label, 10.0, moss.FACE_UI_REGULAR, theme.fg_gutter)
         let meta = if h.files_changed > 0u64 { "${h.provider_name} · ${h.files_changed} files +${h.added} -${h.removed}" } else { h.provider_name }
-        dl.text_run(moss.Rect.new(rr.x + 14.0, rr.y + 26.0, rr.w - 44.0, 15.0), rr, meta, 10.0, code_face, theme.fg_muted)
+        dl.icon(moss.Rect.new(rr.x + 14.0, rr.y + 28.0, 10.5, 10.5), rr, provider_brand_icon(h.provider_name), 9.5, 1u8, theme.fg_muted, false)
+        dl.text_run(moss.Rect.new(rr.x + 29.0, rr.y + 26.0, rr.w - 59.0, 15.0), rr, meta, 10.0, code_face, theme.fg_muted)
         dl.icon(moss.Rect.new(rr.right() - 26.0, rr.y + 26.0, 11.0, 11.0), rr, "trash", 9.5, 1u8, theme.fg_gutter, false)
         y += 48.0
     }
@@ -8107,7 +8236,7 @@ priv fn draw_acp_popout_tab(
     dl.rect(pane, theme.bg, pane)
     let hdr = moss.Rect.new(pane.x, pane.y, pane.w, 36.0)
     dl.rect(moss.Rect.new(hdr.x, hdr.bottom() - 1.0, hdr.w, 1.0), theme.border, hdr)
-    dl.icon(moss.Rect.new(hdr.x + 20.0, hdr.y + 11.5, 13.0, 13.0), hdr, "bubble.left", 11.0, 1u8, theme.accent, false)
+    dl.icon(moss.Rect.new(hdr.x + 20.0, hdr.y + 11.5, 13.0, 13.0), hdr, provider_brand_icon(th.provider_id), 11.0, 1u8, theme.accent, false)
     dl.text_run(moss.Rect.new(hdr.x + 39.0, hdr.y, 260.0, hdr.h), hdr, th.title, 12.5, moss.FACE_UI_SEMIBOLD, theme.fg)
     let dock = moss.Rect.new(hdr.right() - 104.0, hdr.y + 6.0, 86.0, 24.0)
     dl.quad(dock, px.bg_pill, theme.border, 1.0, 5.0, hdr)
@@ -8198,10 +8327,13 @@ priv fn draw_settings_agents(mut dl: moss.DrawList, col: moss.Rect, area: moss.R
         let p = providers[i].clone()
         let rr = moss.Rect.new(col.x, y, col.w, 48.0)
         dl.rect(moss.Rect.new(rr.x, rr.bottom() - 1.0, rr.w, 1.0), theme.border, clip)
-        dl.text_run(moss.Rect.new(rr.x, rr.y + 6.0, max_f32(rr.w - 130.0, 40.0), 18.0), clip, p.name, 12.0, moss.FACE_UI_MEDIUM, theme.fg)
+        let pico = provider_brand_icon(p.id)
+        let pico_col = if pico == "sparkles" { theme.fg_muted } else { theme.fg }
+        dl.icon(moss.Rect.new(rr.x, rr.y + 16.5, 15.0, 15.0), clip, pico, 13.0, 1u8, pico_col, false)
+        dl.text_run(moss.Rect.new(rr.x + 25.0, rr.y + 6.0, max_f32(rr.w - 155.0, 40.0), 18.0), clip, p.name, 12.0, moss.FACE_UI_MEDIUM, theme.fg)
         let st_lbl = if p.installed { "${p.binary}  ·  installed" } else { "${p.binary}  ·  ${p.install_cmd}" }
         let st_col = if p.installed { theme.fg_muted } else { theme.fg_gutter }
-        dl.text_run(moss.Rect.new(rr.x, rr.y + 25.0, max_f32(rr.w - 60.0, 40.0), 16.0), clip, st_lbl, 10.5, code_face, st_col)
+        dl.text_run(moss.Rect.new(rr.x + 25.0, rr.y + 25.0, max_f32(rr.w - 85.0, 40.0), 16.0), clip, st_lbl, 10.5, code_face, st_col)
         draw_mini_toggle(mut dl, rr.right() - 36.0, rr.y + 15.0, p.enabled, theme, px, clip)
         y += 48.0
     }
