@@ -415,6 +415,8 @@ pub fn parse_mcp_config_json(json_text: str, disabled_mcps: [str]) -> Vec<moss.A
             let cmd = ""
             let url = ""
             let provider_only = ""
+            let mcp_args: Vec<str> = []
+            let mcp_env: Vec<moss.AcpEnvPair> = []
             let cfg_ok = try { sfield.value.kind()? == .Object } catch { _ => false }
             if cfg_ok {
                 let c_iter = sfield.value
@@ -429,6 +431,31 @@ pub fn parse_mcp_config_json(json_text: str, disabled_mcps: [str]) -> Vec<moss.A
                         url = try { cfield.value.as_str()? } catch { _ => "" }
                     } else if ck == "provider" {
                         provider_only = try { cfield.value.as_str()? } catch { _ => "" }
+                    } else if ck == "args" {
+                        let a_ok = try { cfield.value.kind()? == .Array } catch { _ => false }
+                        if a_ok {
+                            let a_iter = cfield.value
+                            loop {
+                                let av_opt: Option<Option<std.json.Cursor>> = try { .Some(a_iter.next_elem()?) } catch { _ => .None }
+                                let .Some(mav) = av_opt else { break }
+                                let .Some(acur) = mav else { break }
+                                let aval = try { acur.as_str()? } catch { _ => "" }
+                                if !aval.is_empty() { mcp_args.push(aval) }
+                            }
+                        }
+                    } else if ck == "env" {
+                        let e_ok = try { cfield.value.kind()? == .Object } catch { _ => false }
+                        if e_ok {
+                            let e_iter = cfield.value
+                            loop {
+                                let ef_opt: Option<Option<std.json.Field>> = try { .Some(e_iter.next_field()?) } catch { _ => .None }
+                                let .Some(mef) = ef_opt else { break }
+                                let .Some(efield) = mef else { break }
+                                let ek = try { std.text.from_utf8_slice(efield.key_raw)? } catch { _ => "" }
+                                let ev = try { efield.value.as_str()? } catch { _ => "" }
+                                if !ek.is_empty() { mcp_env.push(moss.AcpEnvPair { name: ek, value: ev }) }
+                            }
+                        }
                     }
                 }
             }
@@ -439,6 +466,8 @@ pub fn parse_mcp_config_json(json_text: str, disabled_mcps: [str]) -> Vec<moss.A
             out.push(moss.AcpMcpServer {
                 name: name.clone()
                 command: display_cmd
+                args: move mcp_args
+                env: move mcp_env
                 transport
                 scope
                 tool_count: 0u64
@@ -498,7 +527,46 @@ pub fn build_acp_initialize_req(id: u64) -> str {
     w.finish()
 }
 
-pub fn build_acp_session_new_req(id: u64, cwd: str) -> str {
+priv fn write_acp_mcp_servers(mut w: std.json.Writer, mcps: [moss.AcpMcpServer], provider_id: str) {
+    w.key("mcpServers")
+    w.begin_array()
+    for i in 0u64..mcps.len() {
+        let s = mcps[i].clone()
+        if !s.enabled || s.command.trim().is_empty() { continue }
+        if !s.provider_only.is_empty() && !provider_id.is_empty() && s.provider_only != provider_id { continue }
+        w.begin_object()
+        w.field_str("name", s.name)
+        if s.transport == "http" {
+            w.field_str("type", "http")
+            w.field_str("url", s.command)
+            w.key("headers")
+            w.begin_array()
+            w.end_array()
+        } else {
+            w.field_str("command", s.command)
+            w.key("args")
+            w.begin_array()
+            for ai in 0u64..s.args.len() {
+                w.str(s.args[ai])
+            }
+            w.end_array()
+            w.key("env")
+            w.begin_array()
+            for ei in 0u64..s.env.len() {
+                let ep = s.env[ei].clone()
+                w.begin_object()
+                w.field_str("name", ep.name)
+                w.field_str("value", ep.value)
+                w.end_object()
+            }
+            w.end_array()
+        }
+        w.end_object()
+    }
+    w.end_array()
+}
+
+pub fn build_acp_session_new_req_with_mcps(id: u64, cwd: str, mcps: [moss.AcpMcpServer], provider_id: str) -> str {
     let w = std.json.Writer.new()
     w.begin_object()
     w.field_str("jsonrpc", "2.0")
@@ -507,16 +575,18 @@ pub fn build_acp_session_new_req(id: u64, cwd: str) -> str {
     w.key("params")
     w.begin_object()
     w.field_str("cwd", cwd)
-    w.key("mcpServers")
-    w.begin_array()
-    w.end_array()
+    write_acp_mcp_servers(mut w, mcps, provider_id)
     w.end_object()
     w.end_object()
     w.finish()
 }
 
+pub fn build_acp_session_new_req(id: u64, cwd: str) -> str {
+    moss.build_acp_session_new_req_with_mcps(id, cwd, [], "")
+}
+
 /// Builds a `session/load` JSON-RPC request for agents advertising `agentCapabilities.loadSession`.
-pub fn build_acp_session_load_req(id: u64, session_id: str, cwd: str) -> str {
+pub fn build_acp_session_load_req_with_mcps(id: u64, session_id: str, cwd: str, mcps: [moss.AcpMcpServer], provider_id: str) -> str {
     let w = std.json.Writer.new()
     w.begin_object()
     w.field_str("jsonrpc", "2.0")
@@ -526,12 +596,14 @@ pub fn build_acp_session_load_req(id: u64, session_id: str, cwd: str) -> str {
     w.begin_object()
     w.field_str("sessionId", session_id)
     w.field_str("cwd", cwd)
-    w.key("mcpServers")
-    w.begin_array()
-    w.end_array()
+    write_acp_mcp_servers(mut w, mcps, provider_id)
     w.end_object()
     w.end_object()
     w.finish()
+}
+
+pub fn build_acp_session_load_req(id: u64, session_id: str, cwd: str) -> str {
+    moss.build_acp_session_load_req_with_mcps(id, session_id, cwd, [], "")
 }
 
 /// Builds a `session/prompt` request preserving exact inline order of text, image, `$skill`, and context parts.
@@ -665,8 +737,10 @@ pub enum AcpEvent {
     SessionCreated(str)
     SessionConfig(moss.AcpSessionConfig)
     CurrentMode(str)
+    UserText(str)
     AgentText(str)
     AgentThought(str)
+    PlanUpdate(Vec<moss.AcpPlanItem>)
     ToolStart(str, str, str, str, str, moss.AcpTaskStatus)
     ToolUpdate(str, str, moss.AcpTaskStatus, u64, bool)
     SubagentStart(str, str, str)
@@ -677,11 +751,27 @@ pub enum AcpEvent {
     Error(str, str)
 }
 
-/// Incoming ACP event paired with its JSON-RPC `session_id` and `id` for per-thread routing.
+/// Incoming ACP event paired with its JSON-RPC `session_id`, `id`, and optional diff items for per-thread routing.
 pub struct AcpParsedEvent {
     session_id: str = ""
     req_id: u64 = 0u64
     event: moss.AcpEvent = moss.AcpEvent.None
+    diffs: Vec<moss.AcpDiffItem> = []
+}
+
+/// Heuristic detector for authentication/login errors from ACP agents or stderr.
+pub fn acp_is_auth_error(text: str) -> bool {
+    let lo = std.text.ascii_lower_str(text)
+    lo.contains("not logged in")
+        || lo.contains("unauthorized")
+        || lo.contains("authentication")
+        || lo.contains("auth login")
+        || lo.contains("invalid api key")
+        || lo.contains("missing api key")
+        || lo.contains("api_key")
+        || lo.contains("sign in")
+        || lo.contains("token expired")
+        || lo.contains("401 ")
 }
 
 /// Returns the session ID embedded directly inside an `AcpEvent` (if any).
@@ -1343,9 +1433,26 @@ pub fn parse_acp_event(json_text: str, provider_id: str) -> moss.AcpParsedEvent 
         if tag == "agent_message_chunk" {
             let txt = if upd.get_view("content") is .Some(c) { acp_json_str(c, "text") ?? "" } else { "" }
             if !txt.is_empty() { return moss.AcpParsedEvent { session_id, req_id, event: moss.AcpEvent.AgentText(txt) } }
+        } else if tag == "user_message_chunk" {
+            let txt = if upd.get_view("content") is .Some(c) { acp_json_str(c, "text") ?? "" } else { "" }
+            if !txt.is_empty() { return moss.AcpParsedEvent { session_id, req_id, event: moss.AcpEvent.UserText(txt) } }
         } else if tag == "agent_thought_chunk" {
             let txt = if upd.get_view("content") is .Some(c) { acp_json_str(c, "text") ?? "" } else { "" }
             if !txt.is_empty() { return moss.AcpParsedEvent { session_id, req_id, event: moss.AcpEvent.AgentThought(txt) } }
+        } else if tag == "plan" {
+            let entries: Vec<moss.AcpPlanItem> = []
+            if upd.get_view("entries") is .Some(earr) {
+                if earr.is_array() {
+                    for i in 0u64..earr.len() {
+                        let .Some(it) = earr.at_view(i) else { continue }
+                        let content = (acp_json_str(it, "content") ?? "").trim()
+                        if content.is_empty() { continue }
+                        let st_raw = acp_json_str(it, "status") ?? "pending"
+                        entries.push(moss.AcpPlanItem { content, status: moss.parse_task_status(st_raw) })
+                    }
+                }
+            }
+            return moss.AcpParsedEvent { session_id, req_id, event: moss.AcpEvent.PlanUpdate(move entries) }
         } else if tag == "subagent_start" || tag == "task_started" {
             let sid = acp_json_str(upd, "subagentId") ?? (acp_json_str(upd, "toolCallId") ?? "")
             let name = acp_json_str(upd, "name") ?? (acp_json_str(upd, "title") ?? "Subagent")
@@ -1385,17 +1492,50 @@ pub fn parse_acp_event(json_text: str, provider_id: str) -> moss.AcpParsedEvent 
             let st_raw = acp_json_str(upd, "status") ?? "completed"
             let st = moss.parse_task_status(st_raw)
             let out_txt = acp_json_str(upd, "rawOutput") ?? (acp_json_str(upd, "output") ?? "")
-            if out_txt.is_empty() {
-                if upd.get_view("content") is .Some(c) {
+            let diffs: Vec<moss.AcpDiffItem> = []
+            if upd.get_view("content") is .Some(c) {
+                if c.is_array() {
+                    for ci in 0u64..c.len() {
+                        let .Some(cit) = c.at_view(ci) else { continue }
+                        let ctype = std.text.ascii_lower_str(acp_json_str(cit, "type") ?? "")
+                        if ctype == "diff" {
+                            let dpath = (acp_json_str(cit, "path") ?? "").trim()
+                            let old_t = acp_json_str(cit, "oldText") ?? (acp_json_str(cit, "old_string") ?? "")
+                            let new_t = acp_json_str(cit, "newText") ?? (acp_json_str(cit, "new_string") ?? "")
+                            let old_lines = if old_t.is_empty() { [] } else { old_t.lines() }
+                            let new_lines = if new_t.is_empty() { [] } else { new_t.lines() }
+                            let added = new_lines.len()
+                            let removed = old_lines.len()
+                            if !dpath.is_empty() {
+                                diffs.push(moss.AcpDiffItem {
+                                    path: dpath
+                                    added
+                                    removed
+                                    old_lines
+                                    new_lines
+                                    accepted: false
+                                    rejected: false
+                                })
+                            }
+                        } else if out_txt.is_empty() && (ctype == "text" || ctype == "content") {
+                            let ct = acp_json_str(cit, "text") ?? ""
+                            if !ct.is_empty() {
+                                out_txt = ct
+                            } else if cit.get_view("content") is .Some(inner) {
+                                if acp_json_str(inner, "text") is .Some(ict) { out_txt = ict }
+                            }
+                        }
+                    }
+                } else if out_txt.is_empty() {
                     if acp_json_str(c, "text") is .Some(ct) { out_txt = ct }
                 }
             }
             let elapsed_ms = acp_json_u64(upd, "elapsedMs") ?? (acp_json_u64(upd, "durationMs") ?? 0u64)
             let ok = st != moss.AcpTaskStatus.Failed && st != moss.AcpTaskStatus.Canceled
             if moss.normalize_tool_kind(raw_kind, "") == "Subagent" {
-                return moss.AcpParsedEvent { session_id, req_id, event: moss.AcpEvent.SubagentUpdate(tid, st, out_txt, elapsed_ms / 1000u64) }
+                return moss.AcpParsedEvent { session_id, req_id, event: moss.AcpEvent.SubagentUpdate(tid, st, out_txt, elapsed_ms / 1000u64), diffs: move diffs }
             }
-            return moss.AcpParsedEvent { session_id, req_id, event: moss.AcpEvent.ToolUpdate(tid, out_txt, st, elapsed_ms, ok) }
+            return moss.AcpParsedEvent { session_id, req_id, event: moss.AcpEvent.ToolUpdate(tid, out_txt, st, elapsed_ms, ok), diffs: move diffs }
         } else if tag == "config_option_update" {
             let cfg = moss.parse_acp_session_config(upd)
             if cfg.session_id.is_empty() && !session_id.is_empty() { cfg.session_id = session_id.clone() }
@@ -1692,6 +1832,205 @@ pub fn acp_comp_move_right(parts: [moss.AcpPromptPart], mut seg: u64, mut off: u
         seg += 2u64
         off = 0u64
     }
+}
+
+/// Forward-deletes the character or inline chip immediately after `(seg, off)`.
+pub fn acp_comp_delete_forward(mut parts: Vec<moss.AcpPromptPart>, mut seg: u64, mut off: u64) {
+    moss.acp_comp_ensure_valid(mut parts, mut seg, mut off)
+    let t = parts[seg].text.clone()
+    let n = t.len()
+    if off < n {
+        let next = off + 1u64
+        while next < n && !t.is_char_boundary(next) { next += 1u64 }
+        let out = t[0..off].clone()
+        out.push(t[next..n])
+        parts[seg].text = out
+    } else if seg + 1u64 < parts.len() {
+        moss.acp_comp_remove_chip(mut parts, mut seg, mut off, seg + 1u64)
+    }
+}
+
+priv fn acp_is_word_char(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+}
+
+/// Moves cursor one word left (`Opt+Left`).
+pub fn acp_comp_move_word_left(parts: [moss.AcpPromptPart], mut seg: u64, mut off: u64) {
+    if seg >= parts.len() { return }
+    if off == 0u64 {
+        if seg >= 2u64 {
+            seg -= 2u64
+            off = parts[seg].text.len()
+        }
+        return
+    }
+    let t = parts[seg].text
+    let i = off
+    while i > 0u64 && !acp_is_word_char(t.byte(i - 1u64)) { i -= 1u64 }
+    while i > 0u64 && acp_is_word_char(t.byte(i - 1u64)) { i -= 1u64 }
+    off = t.floor_char_boundary(i)
+}
+
+/// Moves cursor one word right (`Opt+Right`).
+pub fn acp_comp_move_word_right(parts: [moss.AcpPromptPart], mut seg: u64, mut off: u64) {
+    if seg >= parts.len() { return }
+    let t = parts[seg].text
+    let n = t.len()
+    if off >= n {
+        if seg + 2u64 < parts.len() {
+            seg += 2u64
+            off = 0u64
+        }
+        return
+    }
+    let i = off
+    while i < n && !acp_is_word_char(t.byte(i)) { i += 1u64 }
+    while i < n && acp_is_word_char(t.byte(i)) { i += 1u64 }
+    while i < n && !t.is_char_boundary(i) { i += 1u64 }
+    off = i
+}
+
+/// Deletes one word backward (`Opt+Backspace`).
+pub fn acp_comp_backspace_word(mut parts: Vec<moss.AcpPromptPart>, mut seg: u64, mut off: u64) {
+    moss.acp_comp_ensure_valid(mut parts, mut seg, mut off)
+    if off == 0u64 {
+        if seg >= 2u64 {
+            moss.acp_comp_remove_chip(mut parts, mut seg, mut off, seg - 1u64)
+        }
+        return
+    }
+    let start_off = off
+    moss.acp_comp_move_word_left(parts.view_of(), mut seg, mut off)
+    let t = parts[seg].text.clone()
+    let next = t[0..off].clone()
+    next.push(t[start_off..t.len()])
+    parts[seg].text = next
+}
+
+/// Deletes from cursor back to start of current line (`Cmd+Backspace`).
+pub fn acp_comp_backspace_to_line_start(mut parts: Vec<moss.AcpPromptPart>, mut seg: u64, mut off: u64) {
+    moss.acp_comp_ensure_valid(mut parts, mut seg, mut off)
+    let t = parts[seg].text.clone()
+    let line_start: u64 = 0u64
+    let i = off
+    while i > 0u64 {
+        if t.byte(i - 1u64) == '\n' {
+            line_start = i
+            break
+        }
+        i -= 1u64
+    }
+    if line_start < off {
+        let next = t[0..line_start].clone()
+        next.push(t[off..t.len()])
+        parts[seg].text = next
+        off = line_start
+    } else if off == 0u64 && seg >= 2u64 {
+        moss.acp_comp_remove_chip(mut parts, mut seg, mut off, seg - 1u64)
+    }
+}
+
+/// Moves cursor to start of current logical line (`Cmd+Left`).
+pub fn acp_comp_move_line_start(parts: [moss.AcpPromptPart], mut seg: u64, mut off: u64) {
+    if seg >= parts.len() { return }
+    let t = parts[seg].text
+    let i = off
+    while i > 0u64 {
+        if t.byte(i - 1u64) == '\n' {
+            off = i
+            return
+        }
+        i -= 1u64
+    }
+    off = 0u64
+}
+
+/// Moves cursor to end of current logical line (`Cmd+Right`).
+pub fn acp_comp_move_line_end(parts: [moss.AcpPromptPart], mut seg: u64, mut off: u64) {
+    if seg >= parts.len() { return }
+    let t = parts[seg].text
+    let n = t.len()
+    let i = off
+    while i < n {
+        if t.byte(i) == '\n' {
+            off = i
+            return
+        }
+        i += 1u64
+    }
+    off = n
+}
+
+/// Moves cursor up one logical line within the current `.Text` segment (returns `true` if moved).
+pub fn acp_comp_move_up(parts: [moss.AcpPromptPart], seg: u64, mut off: u64) -> bool {
+    if seg >= parts.len() { return false }
+    let t = parts[seg].text
+    let line_start: u64 = 0u64
+    let i = off
+    while i > 0u64 {
+        if t.byte(i - 1u64) == '\n' {
+            line_start = i
+            break
+        }
+        i -= 1u64
+    }
+    if line_start == 0u64 { return false }
+    let col = off - line_start
+    let prev_end = line_start - 1u64
+    let prev_start: u64 = 0u64
+    let j = prev_end
+    while j > 0u64 {
+        if t.byte(j - 1u64) == '\n' {
+            prev_start = j
+            break
+        }
+        j -= 1u64
+    }
+    let prev_len = prev_end - prev_start
+    let target = prev_start + (if col < prev_len { col } else { prev_len })
+    off = t.floor_char_boundary(target)
+    true
+}
+
+/// Moves cursor down one logical line within the current `.Text` segment (returns `true` if moved).
+pub fn acp_comp_move_down(parts: [moss.AcpPromptPart], seg: u64, mut off: u64) -> bool {
+    if seg >= parts.len() { return false }
+    let t = parts[seg].text
+    let n = t.len()
+    let line_start: u64 = 0u64
+    let i = off
+    while i > 0u64 {
+        if t.byte(i - 1u64) == '\n' {
+            line_start = i
+            break
+        }
+        i -= 1u64
+    }
+    let col = off - line_start
+    let line_end = n
+    let k = off
+    while k < n {
+        if t.byte(k) == '\n' {
+            line_end = k
+            break
+        }
+        k += 1u64
+    }
+    if line_end >= n { return false }
+    let next_start = line_end + 1u64
+    let next_end = n
+    let m = next_start
+    while m < n {
+        if t.byte(m) == '\n' {
+            next_end = m
+            break
+        }
+        m += 1u64
+    }
+    let next_len = next_end - next_start
+    let target = next_start + (if col < next_len { col } else { next_len })
+    off = t.floor_char_boundary(target)
+    true
 }
 
 /// Returns `(active_text, cursor_off)` for trigger matching inside the current inline `.Text` segment.
@@ -2054,7 +2393,93 @@ pub fn acp_dequeue_prompt(mut thread: moss.AcpThread) -> Option<str> {
         rest.push(thread.queued[i].clone())
     }
     thread.queued = rest
+    if thread.queued_parts.len() > 0u64 {
+        let prest: Vec<Vec<moss.AcpPromptPart>> = []
+        for i in 1u64..thread.queued_parts.len() {
+            prest.push(thread.queued_parts[i].clone())
+        }
+        thread.queued_parts = prest
+    }
     .Some(move first)
+}
+
+/// Pops the next queued follow-up prompt preserving its rich `AcpPromptPart` list (images, skills, context).
+pub fn acp_dequeue_prompt_parts(mut thread: moss.AcpThread) -> Option<Vec<moss.AcpPromptPart>> {
+    if thread.queued.len() == 0u64 { return .None }
+    let has_parts = thread.queued_parts.len() > 0u64 && thread.queued_parts[0].len() > 0u64
+    let parts: Vec<moss.AcpPromptPart> = if has_parts {
+        thread.queued_parts[0].clone()
+    } else {
+        [moss.AcpPromptPart { kind: moss.AcpPromptPartKind.Text, text: thread.queued[0].clone(), path: "", mime: "" }]
+    }
+    let _ = moss.acp_dequeue_prompt(mut thread)
+    .Some(move parts)
+}
+
+/// Restores a single rejected `AcpDiffItem` on disk using its `old_lines` (or removes if newly created).
+pub fn acp_revert_diff_item(project_root: str, d: moss.AcpDiffItem) -> bool needs { std.sys.Fs } {
+    if d.path.trim().is_empty() { return false }
+    let full = if d.path.starts_with("/") || project_root.is_empty() {
+        d.path.clone()
+    } else {
+        std.path.join(project_root, d.path)
+    }
+    if d.old_lines.len() == 0u64 && d.new_lines.len() > 0u64 {
+        return try { std.sys.Fs.remove(full)?; true } catch { _ => false }
+    }
+    if d.old_lines.len() == 0u64 { return false }
+    let old_txt = std.text.join(d.old_lines.clone(), "\n")
+    let new_txt = std.text.join(d.new_lines.clone(), "\n")
+    let cur_opt: Option<str> = try { .Some(std.sys.Fs.read_text(full)?) } catch { _ => .None }
+    if cur_opt is .Some(cur) {
+        if !new_txt.is_empty() && cur.contains(new_txt) {
+            let patched = cur.replace(new_txt, old_txt)
+            return try { std.sys.write_text(full, patched)?; true } catch { _ => false }
+        }
+    }
+    try { std.sys.write_text(full, old_txt)?; true } catch { _ => false }
+}
+
+/// Parses a `"path/to/file.ext:120"` or `"path/to/file.ext"` reference into `(path, zero_based_line)`.
+pub fn acp_parse_file_line_ref(raw: str) -> Option<(str, u64)> {
+    let t = raw.trim()
+    if t.is_empty() { return .None }
+    // Strip surrounding backticks, quotes, or trailing punctuation.
+    let s = t.clone()
+    while s.len() > 0u64 && (s.starts_with("`") || s.starts_with("\"") || s.starts_with("'") || s.starts_with("(") || s.starts_with("[")) {
+        s = s[1u64..s.len()].clone()
+    }
+    while s.len() > 0u64 && (s.ends_with("`") || s.ends_with("\"") || s.ends_with("'") || s.ends_with(")") || s.ends_with("]") || s.ends_with(",") || s.ends_with(".") || s.ends_with(";")) {
+        s = s[0u64..(s.len() - 1u64)].clone()
+    }
+    if s.is_empty() { return .None }
+    // Split trailing `:line` (and optional `:col`)
+    let colon_idx: i64 = -1i64
+    let i = s.len()
+    while i > 0u64 {
+        if s.byte(i - 1u64) == ':' {
+            colon_idx = (i - 1u64).to_i64()
+            break
+        }
+        i -= 1u64
+    }
+    let path_part = s.clone()
+    let line_zero: u64 = 0u64
+    if colon_idx > 0i64 {
+        let ci = colon_idx.to_u64()
+        let suf = s[(ci + 1u64)..s.len()].clone()
+        let num_str = if suf.starts_with("L") || suf.starts_with("l") { suf[1u64..suf.len()].clone() } else { suf }
+        let dash = num_str.find("-") catch { std.NotFound { .. } => num_str.len() }
+        let first_num = num_str[0u64..dash].clone()
+        let parsed_opt: Option<u64> = try { .Some(std.num.parse_u64(first_num)?) } catch { _ => .None }
+        if parsed_opt is .Some(ln) {
+            path_part = s[0u64..ci].clone()
+            line_zero = if ln > 0u64 { ln - 1u64 } else { 0u64 }
+        }
+    }
+    if !path_part.contains(".") && !path_part.contains("/") { return .None }
+    if path_part.starts_with("http://") || path_part.starts_with("https://") { return .None }
+    .Some((path_part, line_zero))
 }
 
 // ============================================================================
@@ -2261,7 +2686,8 @@ pub fn AcpProcess.send_json(mut p: moss.AcpProcess, json_body: str) fails { std.
     p.child.write_all(line.view_of())?
 }
 
-/// Non-blocking poll draining stdout lines and stderr buffer.
+/// Non-blocking poll draining stdout lines (supporting both newline-delimited JSON and
+/// `Content-Length` framing) and buffering stderr.
 pub fn AcpProcess.poll_lines(mut p: moss.AcpProcess) -> Vec<str> fails { std.sys.IoError } {
     let chunk = std.bytes.Bytes.with_capacity(4096u64)
     loop {
@@ -2278,28 +2704,99 @@ pub fn AcpProcess.poll_lines(mut p: moss.AcpProcess) -> Vec<str> fails { std.sys
         }
     }
     let _ = try { p.child.read_stderr_within(mut p.stderr_buf, 0u64)? } catch { _ => 0u64 }
-    if p.stderr_buf.len() > 65536u64 { p.stderr_buf.clear() }
+    if p.stderr_buf.len() > 65536u64 {
+        let keep = p.stderr_buf.view_of()[(p.stderr_buf.len() - 8192u64)..p.stderr_buf.len()]
+        let tail: Vec<u8> = []
+        for i in 0u64..keep.len() { tail.push(keep[i]) }
+        p.stderr_buf.clear()
+        p.stderr_buf.push_bytes(tail.view_of())
+    }
 
     let out: Vec<str> = []
     let raw = p.line_buf.view_of()
-    let start: u64 = 0u64
-    for i in 0u64..raw.len() {
-        if raw[i] == '\n' {
-            let line = try { std.text.from_utf8_slice(raw[start..i])? } catch { _ => "" }
-            let trimmed = line.trim()
-            if !trimmed.is_empty() {
-                out.push(trimmed)
+    let pos: u64 = 0u64
+    let n = raw.len()
+    while pos < n {
+        // Skip leading whitespace/CR/LF between frames
+        while pos < n && (raw[pos] == '\n' || raw[pos] == '\r') {
+            pos += 1u64
+        }
+        if pos >= n { break }
+        // Check for LSP-style `Content-Length:` framing
+        let is_cl = (pos + 15u64 <= n) && {
+            let hdr_pfx = try { std.text.from_utf8_slice(raw[pos..(pos + 15u64)])? } catch { _ => "" }
+            std.text.ascii_lower_str(hdr_pfx) == "content-length:"
+        }
+        if is_cl {
+            // Find `\r\n\r\n` or `\n\n` header terminator
+            let sep_end: u64 = 0u64
+            let j = pos
+            while j + 1u64 < n {
+                if j + 3u64 < n && raw[j] == '\r' && raw[j + 1u64] == '\n' && raw[j + 2u64] == '\r' && raw[j + 3u64] == '\n' {
+                    sep_end = j + 4u64
+                    break
+                }
+                if raw[j] == '\n' && raw[j + 1u64] == '\n' {
+                    sep_end = j + 2u64
+                    break
+                }
+                j += 1u64
             }
-            start = i + 1u64
+            if sep_end == 0u64 { break }
+            let hdr_txt = try { std.text.from_utf8_slice(raw[pos..sep_end])? } catch { _ => "" }
+            let cl_len: u64 = 0u64
+            let hlines = hdr_txt.lines()
+            for hi in 0u64..hlines.len() {
+                let hl = hlines[hi].trim()
+                if std.text.ascii_lower_str(hl).starts_with("content-length:") {
+                    let v = hl[15u64..hl.len()].trim()
+                    cl_len = try { std.num.parse_u64(v)? } catch { _ => 0u64 }
+                    break
+                }
+            }
+            if sep_end + cl_len > n { break }
+            let body = try { std.text.from_utf8_slice(raw[sep_end..(sep_end + cl_len)])? } catch { _ => "" }
+            let trimmed = body.trim()
+            if !trimmed.is_empty() { out.push(trimmed) }
+            pos = sep_end + cl_len
+        } else {
+            let nl: u64 = n
+            for j in pos..n {
+                if raw[j] == '\n' { nl = j; break }
+            }
+            if nl >= n { break }
+            let line = try { std.text.from_utf8_slice(raw[pos..nl])? } catch { _ => "" }
+            let trimmed = line.trim()
+            if !trimmed.is_empty() { out.push(trimmed) }
+            pos = nl + 1u64
         }
     }
-    if start > 0u64 {
+    if pos > 0u64 {
         let rem: Vec<u8> = []
-        for i in start..raw.len() { rem.push(raw[i]) }
+        for i in pos..n { rem.push(raw[i]) }
         p.line_buf.clear()
         p.line_buf.push_bytes(rem.view_of())
     }
     move out
+}
+
+/// Returns the trimmed tail of captured stderr (up to 400 bytes) for error diagnostics.
+pub fn AcpProcess.stderr_tail(p: moss.AcpProcess) -> str {
+    let raw = p.stderr_buf.view_of()
+    if raw.len() == 0u64 { return "" }
+    let start = if raw.len() > 400u64 { raw.len() - 400u64 } else { 0u64 }
+    let txt = try { std.text.from_utf8_slice(raw[start..raw.len()])? } catch { _ => "" }
+    let lines = txt.lines()
+    let non_empty: Vec<str> = []
+    for i in 0u64..lines.len() {
+        let t = lines[i].trim()
+        if !t.is_empty() { non_empty.push(t) }
+    }
+    if non_empty.len() == 0u64 { return "" }
+    let take_from = if non_empty.len() > 3u64 { non_empty.len() - 3u64 } else { 0u64 }
+    let tail_lines: Vec<str> = []
+    for i in take_from..non_empty.len() { tail_lines.push(non_empty[i].clone()) }
+    std.text.join(tail_lines, " | ")
 }
 
 pub fn AcpProcess.is_running(mut p: moss.AcpProcess) -> bool {

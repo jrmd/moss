@@ -619,3 +619,107 @@ test "acp permission preserves string json-rpc id (agy) and numeric id" {
     assert init_req.contains("\"writeTextFile\":false")
     assert init_req.contains("\"terminal\":false")
 }
+
+test "acp mcp parses args and env and serializes enabled provider-matching servers" {
+    let raw = r#"{"mcpServers":{"tern":{"command":"npx","args":["-y","@tern/mcp"],"env":{"API_KEY":"secret"}},"claude-only":{"command":"cb","provider":"claude"},"disabled-srv":{"command":"off"},"http-srv":{"url":"http://localhost:8080"}}}"#
+    let list = moss.parse_mcp_config_json(raw, ["disabled-srv"])
+    assert list.len() == 4u64
+    assert list[0].args.len() == 2u64
+    assert list[0].args[1] == "@tern/mcp"
+    assert list[0].env.len() == 1u64
+    assert list[0].env[0].name == "API_KEY"
+    assert list[0].env[0].value == "secret"
+
+    let req_codex = moss.build_acp_session_new_req_with_mcps(3u64, "/tmp/proj", list.view_of(), "codex")
+    assert req_codex.contains("\"name\":\"tern\"")
+    assert req_codex.contains("\"@tern/mcp\"")
+    assert req_codex.contains("\"name\":\"API_KEY\"")
+    assert req_codex.contains("\"type\":\"http\"")
+    assert !req_codex.contains("claude-only")
+    assert !req_codex.contains("disabled-srv")
+
+    let req_claude = moss.build_acp_session_new_req_with_mcps(4u64, "/tmp/proj", list.view_of(), "claude")
+    assert req_claude.contains("\"name\":\"claude-only\"")
+}
+
+test "acp parses plan updates, user_message_chunk, tool_call_update diffs, and auth errors" {
+    let plan_line = r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"plan","entries":[{"content":"Audit ACP","status":"completed"},{"content":"Wire diffs","status":"in_progress"}]}}}"#
+    match moss.parse_acp_line(plan_line, "claude") {
+        .PlanUpdate(entries) => {
+            assert entries.len() == 2u64
+            assert entries[0].content == "Audit ACP"
+            assert entries[0].status == moss.AcpTaskStatus.Done
+            assert entries[1].status == moss.AcpTaskStatus.Running
+        }
+        _ => assert false
+    }
+
+    let user_line = r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"user_message_chunk","content":{"type":"text","text":"Hi agent"}}}}"#
+    match moss.parse_acp_line(user_line, "claude") {
+        .UserText(t) => assert t == "Hi agent"
+        _ => assert false
+    }
+
+    let diff_line = r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"tool_call_update","toolCallId":"t1","status":"completed","content":[{"type":"diff","path":"src/app.blood","oldText":"let a = 1","newText":"let a = 2\nlet b = 3"}]}}}"#
+    let pe = moss.parse_acp_event(diff_line, "claude")
+    assert pe.diffs.len() == 1u64
+    assert pe.diffs[0].path == "src/app.blood"
+    assert pe.diffs[0].added == 2u64
+    assert pe.diffs[0].removed == 1u64
+
+    assert moss.acp_is_auth_error("Error: 401 Unauthorized - please run claude auth login")
+    assert moss.acp_is_auth_error("User is not logged in")
+    assert !moss.acp_is_auth_error("syntax error on line 42")
+}
+
+test "acp composer word, line, forward delete, and multiline navigation" {
+    let parts: Vec<moss.AcpPromptPart> = [moss.AcpPromptPart { kind: moss.AcpPromptPartKind.Text, text: "hello world\nsecond line" }]
+    let seg: u64 = 0u64
+    let off: u64 = parts[0].text.len()
+
+    moss.acp_comp_move_word_left(parts.view_of(), mut seg, mut off)
+    assert off == 19u64 // before "line"
+    moss.acp_comp_move_line_start(parts.view_of(), mut seg, mut off)
+    assert off == 12u64 // start of "second line"
+    assert moss.acp_comp_move_up(parts.view_of(), seg, mut off)
+    assert off == 0u64 // start of "hello world"
+    assert !moss.acp_comp_move_up(parts.view_of(), seg, mut off)
+    assert moss.acp_comp_move_down(parts.view_of(), seg, mut off)
+    assert off == 12u64
+    moss.acp_comp_move_line_end(parts.view_of(), mut seg, mut off)
+    assert off == 23u64
+    moss.acp_comp_backspace_word(mut parts, mut seg, mut off)
+    assert parts[0].text == "hello world\nsecond "
+    moss.acp_comp_backspace_to_line_start(mut parts, mut seg, mut off)
+    assert parts[0].text == "hello world\n"
+    off = 0u64
+    moss.acp_comp_delete_forward(mut parts, mut seg, mut off)
+    assert parts[0].text == "ello world\n"
+}
+
+test "acp file:line ref parsing and diff revert on disk" {
+    assert moss.acp_parse_file_line_ref("src/app.blood:120") == .Some(("src/app.blood", 119u64))
+    assert moss.acp_parse_file_line_ref("`src/acp.blood:L10-L20`") == .Some(("src/acp.blood", 9u64))
+    assert moss.acp_parse_file_line_ref("https://example.com/foo.rs:10") == .None
+    assert moss.acp_parse_file_line_ref("plainword") == .None
+
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("moss-acp-diff-")?
+        let dir = td.path().clone()
+        let fp = std.path.join(dir, "demo.txt")
+        let w_ok = try { std.sys.write_text(fp, "alpha\nNEW_LINE\nomega\n")?; true } catch { _ => false }
+        let d = moss.AcpDiffItem {
+            path: "demo.txt"
+            added: 1u64
+            removed: 1u64
+            old_lines: ["OLD_LINE"]
+            new_lines: ["NEW_LINE"]
+        }
+        let rev_ok = moss.acp_revert_diff_item(dir, d)
+        let after = try { std.sys.Fs.read_text(fp)? } catch { _ => "" }
+        std.r#test.TempDir.close(move td)?
+        assert w_ok
+        assert rev_ok
+        assert after == "alpha\nOLD_LINE\nomega\n"
+    }
+}

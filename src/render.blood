@@ -7200,14 +7200,21 @@ pub enum AcpTranscriptHit {
     None
     Thinking(u64)
     Tool(u64, u64)
+    ToolToggleFull(u64, u64)
     CopyTool(u64, u64)
     CopyCode(u64, u64)
+    InsertCode(u64, u64)
+    CopyTurn(u64)
     Subagent(u64, u64)
     SubagentStop(u64, u64)
     SubagentTool(u64, u64, u64)
+    DiffOpen(u64, u64)
     DiffAccept(u64, u64)
     DiffReject(u64, u64)
     Approval(u64, u64)
+    ApprovalLoc(u64)
+    ErrorRetry(u64)
+    ErrorCopy(u64)
     RevertOpen(u64)
     RevertConfirm(u64)
     RevertCancel(u64)
@@ -8079,11 +8086,31 @@ priv fn draw_acp_auth_card(mut dl: moss.DrawList, body: moss.Rect, theme: moss.T
     dl.text_run(moss.Rect.new(card.x + 106.0, card.y + 54.0, 72.0, 18.0), cclip, "Reconnect", 10.5, moss.FACE_UI_REGULAR, theme.fg_muted)
 }
 
+pub fn hit_acp_missing_card(body: moss.Rect, x: f32, y: f32) -> str {
+    let card = moss.Rect.new(body.x + 14.0, body.y + 18.0, max_f32(body.w - 28.0, 40.0), 146.0)
+    if !card.contains(x, y) { return "" }
+    let btn1 = moss.Rect.new(card.x + 14.0, card.y + 111.0, 114.0, 24.0)
+    if btn1.contains(x, y) { return "install" }
+    let btn2 = moss.Rect.new(btn1.right() + 8.0, card.y + 111.0, 96.0, 24.0)
+    if btn2.contains(x, y) { return "custom" }
+    ""
+}
+
+pub fn hit_acp_auth_card(body: moss.Rect, x: f32, y: f32) -> str {
+    let card = moss.Rect.new(body.x + 14.0, body.y + 18.0, max_f32(body.w - 28.0, 40.0), 84.0)
+    if !card.contains(x, y) { return "" }
+    let btn1 = moss.Rect.new(card.x + 12.0, card.y + 52.0, 88.0, 22.0)
+    if btn1.contains(x, y) { return "terminal" }
+    let btn2 = moss.Rect.new(card.x + 104.0, card.y + 52.0, 76.0, 22.0)
+    if btn2.contains(x, y) { return "reconnect" }
+    ""
+}
+
 priv fn acp_tool_output_lines(tc: moss.AcpToolCall, w: f32) -> (Vec<str>, u64) {
     if tc.output.is_empty() { return ([], 0u64) }
     let inner_w = max_f32(w - 16.0, 24.0)
     let wrapped = wrap_text_lines(tc.output, inner_w, 9.5, true)
-    let max_l: u64 = 5u64
+    let max_l: u64 = if tc.show_full_output { 40u64 } else { 5u64 }
     let shown: Vec<str> = []
     let take_n = if wrapped.len() < max_l { wrapped.len() } else { max_l }
     for i in 0u64..take_n {
@@ -8107,7 +8134,7 @@ priv fn acp_tool_expanded_height_for(tc: moss.AcpToolCall, w: f32) -> f32 {
     if has_out {
         let (lines, extra) = acp_tool_output_lines(tc, w)
         h += max_f32(lines.len().to_f32() * 13.5, 16.0)
-        if extra > 0u64 { h += 13.0 }
+        if extra > 0u64 || tc.show_full_output { h += 13.0 }
     }
     h + 18.0
 }
@@ -8185,7 +8212,9 @@ priv fn draw_acp_tool_row(
                 iy += 13.5
             }
             if extra > 0u64 {
-                dl.text_run(moss.Rect.new(out_r.x + 8.0, iy, max_f32(out_r.w - 16.0, 0.0), 13.0), oclip, "+${extra} more lines", 9.0, moss.FACE_UI_REGULAR, theme.fg_gutter)
+                dl.text_run(moss.Rect.new(out_r.x + 8.0, iy, max_f32(out_r.w - 16.0, 0.0), 13.0), oclip, "+${extra} more lines (click to expand)", 9.0, moss.FACE_UI_REGULAR, theme.accent)
+            } else if tc.show_full_output {
+                dl.text_run(moss.Rect.new(out_r.x + 8.0, iy, max_f32(out_r.w - 16.0, 0.0), 13.0), oclip, "Show less", 9.0, moss.FACE_UI_REGULAR, theme.accent)
             }
         }
         let act_lbl = if tc.status == moss.AcpTaskStatus.Running { "running…" } else { moss.acp_task_status_label(tc.status) }
@@ -8528,6 +8557,7 @@ priv enum AcpMdKind {
     Paragraph
     Heading
     Bullet
+    Quote
     Code
 }
 
@@ -8535,6 +8565,11 @@ priv struct AcpMdBlock {
     kind: moss.AcpMdKind = moss.AcpMdKind.Paragraph
     lang: str = ""
     lines: Vec<str> = []
+}
+
+priv fn acp_strip_inline_md(s: str) -> str {
+    // Strip markdown bold/italic markers (`**`) cleanly for crisp UI rendering
+    s.replace("**", "")
 }
 
 priv fn acp_parse_md_blocks(text: str, max_w: f32) -> Vec<moss.AcpMdBlock> {
@@ -8572,21 +8607,26 @@ priv fn acp_parse_md_blocks(text: str, max_w: f32) -> Vec<moss.AcpMdBlock> {
             continue
         }
         if tr.is_empty() { continue }
-        if tr.starts_with("# ") || tr.starts_with("## ") || tr.starts_with("### ") {
-            let skip: u64 = if tr.starts_with("### ") { 4u64 } else if tr.starts_with("## ") { 3u64 } else { 2u64 }
-            let htxt = own_slice(tr, skip, tr.len()).trim()
+        if tr.starts_with("# ") || tr.starts_with("## ") || tr.starts_with("### ") || tr.starts_with("#### ") {
+            let skip: u64 = if tr.starts_with("#### ") { 5u64 } else if tr.starts_with("### ") { 4u64 } else if tr.starts_with("## ") { 3u64 } else { 2u64 }
+            let htxt = acp_strip_inline_md(own_slice(tr, skip, tr.len()).trim())
             let wlines = wrap_text_lines(htxt, max_w, 12.5, false)
             blocks.push(moss.AcpMdBlock { kind: moss.AcpMdKind.Heading, lang: "", lines: move wlines })
+        } else if tr.starts_with("> ") || tr == ">" {
+            let qtxt = if tr.len() > 2u64 { acp_strip_inline_md(own_slice(tr, 2u64, tr.len()).trim()) } else { "" }
+            let wlines = wrap_text_lines(qtxt, max_f32(max_w - 16.0, 24.0), 11.0, false)
+            blocks.push(moss.AcpMdBlock { kind: moss.AcpMdKind.Quote, lang: "", lines: move wlines })
         } else if tr.starts_with("- ") || tr.starts_with("* ") {
-            let btxt = own_slice(tr, 2u64, tr.len()).trim()
+            let btxt = acp_strip_inline_md(own_slice(tr, 2u64, tr.len()).trim())
             let wlines = wrap_text_lines(btxt, max_f32(max_w - 14.0, 24.0), 11.5, false)
             blocks.push(moss.AcpMdBlock { kind: moss.AcpMdKind.Bullet, lang: "", lines: move wlines })
         } else if tr.starts_with("• ") {
-            let btxt = own_slice(tr, 4u64, tr.len()).trim()
+            let btxt = acp_strip_inline_md(own_slice(tr, 4u64, tr.len()).trim())
             let wlines = wrap_text_lines(btxt, max_f32(max_w - 14.0, 24.0), 11.5, false)
             blocks.push(moss.AcpMdBlock { kind: moss.AcpMdKind.Bullet, lang: "", lines: move wlines })
         } else {
-            let wlines = wrap_text_lines(tr, max_w, 11.5, false)
+            let ptxt = acp_strip_inline_md(tr)
+            let wlines = wrap_text_lines(ptxt, max_w, 11.5, false)
             blocks.push(moss.AcpMdBlock { kind: moss.AcpMdKind.Paragraph, lang: "", lines: move wlines })
         }
     }
@@ -8603,6 +8643,7 @@ priv fn acp_md_blocks_height(blocks: [moss.AcpMdBlock]) -> f32 {
         match b.kind {
             .Heading => { h += b.lines.len().to_f32() * 18.0 + 6.0 }
             .Bullet => { h += b.lines.len().to_f32() * 16.5 + 3.0 }
+            .Quote => { h += max_f32(b.lines.len().to_f32() * 15.5, 15.5) + 6.0 }
             .Paragraph => { h += b.lines.len().to_f32() * 16.5 + 6.0 }
             .Code => {
                 let lc = if b.lines.len() > 0u64 { b.lines.len().to_f32() } else { 1.0 }
@@ -8643,6 +8684,15 @@ priv fn draw_acp_md_response(
                 }
                 y += 3.0
             }
+            .Quote => {
+                let qh = max_f32(b.lines.len().to_f32() * 15.5, 15.5)
+                dl.rect(moss.Rect.new(x + 2.0, y + 2.0, 2.0, max_f32(qh - 4.0, 8.0)), color_with_alpha(theme.accent, 140u8), clip)
+                for li in 0u64..b.lines.len() {
+                    dl.text_run(moss.Rect.new(x + 12.0, y, max_f32(w - 12.0, 20.0), 15.5), clip, b.lines[li], 11.0, moss.FACE_UI_REGULAR, theme.fg_gutter)
+                    y += 15.5
+                }
+                y += 6.0
+            }
             .Paragraph => {
                 for li in 0u64..b.lines.len() {
                     dl.text_run(moss.Rect.new(x, y, max_f32(w, 20.0), 16.5), clip, b.lines[li], 11.5, moss.FACE_UI_REGULAR, theme.fg_muted)
@@ -8658,12 +8708,45 @@ priv fn draw_acp_md_response(
                 dl.quad(br, theme.bg_status, theme.border, 1.0, 6.0, clip)
                 dl.rect(moss.Rect.new(br.x + 1.0, br.y + 24.0, max_f32(br.w - 2.0, 0.0), 1.0), theme.border, bclip)
                 let lang = if !b.lang.is_empty() { b.lang } else { "code" }
-                dl.text_run(moss.Rect.new(br.x + 10.0, br.y, max_f32(br.w - 64.0, 0.0), 24.0), bclip, lang, 9.5, code_face, theme.fg_gutter)
+                dl.text_run(moss.Rect.new(br.x + 10.0, br.y, max_f32(br.w - 110.0, 0.0), 24.0), bclip, lang, 9.5, code_face, theme.fg_gutter)
+                dl.text_run(moss.Rect.new(br.right() - 92.0, br.y, 38.0, 24.0), bclip, "Insert", 9.5, moss.FACE_UI_MEDIUM, theme.accent)
                 dl.icon(moss.Rect.new(br.right() - 48.0, br.y + 6.5, 11.0, 11.0), bclip, "doc.on.doc", 9.5, 1u8, theme.fg_gutter, false)
                 dl.text_run(moss.Rect.new(br.right() - 34.0, br.y, 28.0, 24.0), bclip, "Copy", 9.5, moss.FACE_UI_MEDIUM, theme.fg_muted)
                 let cy = br.y + 29.0
+                let syn_lang = moss.lang_from_name(b.lang)
+                let tok_lines: Vec<Vec<moss.SyntaxToken>> = if syn_lang is .Some(sl) {
+                    moss.lex_lines(sl, b.lines.view_of())
+                } else {
+                    []
+                }
+                let char_w: f32 = 6.05
                 for li in 0u64..b.lines.len() {
-                    dl.text_run(moss.Rect.new(br.x + 10.0, cy, max_f32(br.w - 20.0, 0.0), 14.5), bclip, b.lines[li], 10.0, code_face, theme.fg)
+                    let line_s = b.lines[li]
+                    if li < tok_lines.len() && tok_lines[li].len() > 0u64 {
+                        let toks = tok_lines[li]
+                        let prev: u64 = 0u64
+                        let slen = line_s.len()
+                        for ti in 0u64..toks.len() {
+                            let tk = toks[ti]
+                            let ts = if tk.start > slen { slen } else { tk.start }
+                            let te = if tk.end > slen { slen } else { tk.end }
+                            if ts > prev {
+                                let gap = own_slice(line_s, prev, ts)
+                                dl.text_run(moss.Rect.new(br.x + 10.0 + prev.to_f32() * char_w, cy, max_f32(br.w - 20.0, 0.0), 14.5), bclip, gap, 10.0, code_face, theme.fg)
+                            }
+                            if te > ts {
+                                let seg = own_slice(line_s, ts, te)
+                                dl.text_run(moss.Rect.new(br.x + 10.0 + ts.to_f32() * char_w, cy, max_f32(br.w - 20.0, 0.0), 14.5), bclip, seg, 10.0, code_face, theme.token_color(tk.kind))
+                            }
+                            if te > prev { prev = te }
+                        }
+                        if prev < slen {
+                            let tail = own_slice(line_s, prev, slen)
+                            dl.text_run(moss.Rect.new(br.x + 10.0 + prev.to_f32() * char_w, cy, max_f32(br.w - 20.0, 0.0), 14.5), bclip, tail, 10.0, code_face, theme.fg)
+                        }
+                    } else {
+                        dl.text_run(moss.Rect.new(br.x + 10.0, cy, max_f32(br.w - 20.0, 0.0), 14.5), bclip, line_s, 10.0, code_face, theme.fg)
+                    }
                     cy += 14.5
                 }
                 y = br.bottom() + 8.0
@@ -8673,9 +8756,19 @@ priv fn draw_acp_md_response(
     y
 }
 
+priv fn acp_turn_has_header_bar(turn: moss.AcpTurn) -> bool {
+    turn.refs.len() > 0u64 || turn.checkpoints.len() > 0u64 || turn.diffs.len() > 0u64
+}
+
+priv fn acp_plan_box_height(plan: [moss.AcpPlanItem]) -> f32 {
+    if plan.len() == 0u64 { return 0.0 }
+    let shown = if plan.len() < 8u64 { plan.len() } else { 8u64 }
+    24.0 + shown.to_f32() * 17.0 + 6.0
+}
+
 priv fn acp_turn_parts_end_y(body: moss.Rect, turn: moss.AcpTurn, y_start: f32) -> f32 {
     let uy = y_start + 10.0
-    if turn.refs.len() > 0u64 { uy += 22.0 }
+    if acp_turn_has_header_bar(turn.clone()) { uy += 22.0 }
     let pad_x = body.x + 14.0
     let max_x = body.right() - 14.0
     let inner_w = max_f32(max_x - pad_x, 40.0)
@@ -8764,6 +8857,9 @@ pub fn acp_transcript_content_h(av: moss.AcpDrawerView, col_w: f32) -> f32 {
         if turn.thinking.len() > 0u64 || turn.thinking_secs > 0u64 {
             cur_y += 20.0 + acp_thinking_height(turn, fake_body.w)
         }
+        if turn.plan.len() > 0u64 {
+            cur_y += acp_plan_box_height(turn.plan.view_of()) + 6.0
+        }
         for si in 0u64..turn.subagents.len() {
             cur_y += acp_subagent_box_height_for(turn.subagents[si].clone(), card_w) + 6.0
         }
@@ -8775,6 +8871,8 @@ pub fn acp_transcript_content_h(av: moss.AcpDrawerView, col_w: f32) -> f32 {
         if turn.response.len() > 0u64 {
             let blocks = acp_parse_md_blocks(turn.response, card_w)
             cur_y += acp_md_blocks_height(blocks.view_of()) + 8.0
+        } else if th.status == moss.AcpThreadStatus.Streaming && ti + 1u64 == th.turns.len() && turn.tools.len() == 0u64 && turn.subagents.len() == 0u64 && turn.thinking.is_empty() {
+            cur_y += 24.0
         }
         for _di in 0u64..turn.diffs.len() {
             cur_y += 38.0
@@ -8807,14 +8905,29 @@ pub fn hit_acp_transcript(body: moss.Rect, th: moss.AcpThread, scroll_y: f32, x:
                 cur_y = rc.bottom() + 8.0
             }
         }
-        if turn.refs.len() > 0u64 {
-            let rv = moss.Rect.new(body.right() - 56.0, cur_y + 10.0, 42.0, 16.0)
-            if rv.contains(x, y) { return moss.AcpTranscriptHit.RevertOpen(ti) }
+        if acp_turn_has_header_bar(turn.clone()) {
+            let has_revert = turn.checkpoints.len() > 0u64 || turn.diffs.len() > 0u64
+            let has_copy = !turn.response.is_empty()
+            if has_revert {
+                let rv = moss.Rect.new(body.right() - 56.0, cur_y + 10.0, 44.0, 16.0)
+                if rv.contains(x, y) { return moss.AcpTranscriptHit.RevertOpen(ti) }
+            }
+            if has_copy {
+                let cx0 = if has_revert { body.right() - 98.0 } else { body.right() - 50.0 }
+                let cp = moss.Rect.new(cx0, cur_y + 10.0, 38.0, 16.0)
+                if cp.contains(x, y) { return moss.AcpTranscriptHit.CopyTurn(ti) }
+            }
+        } else if !turn.response.is_empty() {
+            let cp = moss.Rect.new(body.right() - 50.0, cur_y + 10.0, 38.0, 16.0)
+            if cp.contains(x, y) { return moss.AcpTranscriptHit.CopyTurn(ti) }
         }
         cur_y = acp_turn_parts_end_y(body, turn, cur_y)
         if turn.thinking.len() > 0u64 || turn.thinking_secs > 0u64 {
             if y >= cur_y && y < cur_y + 20.0 { return moss.AcpTranscriptHit.Thinking(ti) }
             cur_y += 20.0 + acp_thinking_height(turn, body.w)
+        }
+        if turn.plan.len() > 0u64 {
+            cur_y += acp_plan_box_height(turn.plan.view_of()) + 6.0
         }
         for si in 0u64..turn.subagents.len() {
             let sa = turn.subagents[si].clone()
@@ -8852,8 +8965,14 @@ pub fn hit_acp_transcript(body: moss.Rect, th: moss.AcpThread, scroll_y: f32, x:
             let eh = acp_tool_expanded_height_for(tc, card_w)
             if eh > 0.0 {
                 let out_r = moss.Rect.new(body.x + 14.0, cur_y + 2.0, card_w, eh)
-                if out_r.contains(x, y) && y >= out_r.bottom() - 18.0 && x >= out_r.right() - 48.0 {
-                    return moss.AcpTranscriptHit.CopyTool(ti, tci)
+                if out_r.contains(x, y) {
+                    if y >= out_r.bottom() - 18.0 && x >= out_r.right() - 48.0 {
+                        return moss.AcpTranscriptHit.CopyTool(ti, tci)
+                    }
+                    let (_, extra) = acp_tool_output_lines(tc, card_w)
+                    if (extra > 0u64 || tc.show_full_output) && y >= out_r.bottom() - 34.0 && y < out_r.bottom() - 16.0 {
+                        return moss.AcpTranscriptHit.ToolToggleFull(ti, tci)
+                    }
                 }
                 cur_y = out_r.bottom() + 6.0
             }
@@ -8868,6 +8987,7 @@ pub fn hit_acp_transcript(body: moss.Rect, th: moss.AcpThread, scroll_y: f32, x:
                 match b.kind {
                     .Heading => { my += b.lines.len().to_f32() * 18.0 + 6.0 }
                     .Bullet => { my += b.lines.len().to_f32() * 16.5 + 3.0 }
+                    .Quote => { my += max_f32(b.lines.len().to_f32() * 15.5, 15.5) + 6.0 }
                     .Paragraph => { my += b.lines.len().to_f32() * 16.5 + 6.0 }
                     .Code => {
                         let lc = if b.lines.len() > 0u64 { b.lines.len().to_f32() } else { 1.0 }
@@ -8876,24 +8996,36 @@ pub fn hit_acp_transcript(body: moss.Rect, th: moss.AcpThread, scroll_y: f32, x:
                         if copy_r.contains(x, y) {
                             return moss.AcpTranscriptHit.CopyCode(ti, code_idx)
                         }
+                        let ins_r = moss.Rect.new(rx + max_f32(card_w, 40.0) - 96.0, my, 42.0, 24.0)
+                        if ins_r.contains(x, y) {
+                            return moss.AcpTranscriptHit.InsertCode(ti, code_idx)
+                        }
                         code_idx += 1u64
                         my += bh + 8.0
                     }
                 }
             }
             cur_y = my + 6.0
+        } else if th.status == moss.AcpThreadStatus.Streaming && ti + 1u64 == th.turns.len() && turn.tools.len() == 0u64 && turn.subagents.len() == 0u64 && turn.thinking.is_empty() {
+            cur_y += 24.0
         }
         for di in 0u64..turn.diffs.len() {
             let d = turn.diffs[di].clone()
             let dc = moss.Rect.new(body.x + 14.0, cur_y, card_w, 30.0)
-            if dc.contains(x, y) && !d.accepted && !d.rejected {
-                if x >= dc.right() - 44.0 { return moss.AcpTranscriptHit.DiffReject(ti, di) }
-                if x >= dc.right() - 92.0 { return moss.AcpTranscriptHit.DiffAccept(ti, di) }
+            if dc.contains(x, y) {
+                if !d.accepted && !d.rejected {
+                    if x >= dc.right() - 44.0 { return moss.AcpTranscriptHit.DiffReject(ti, di) }
+                    if x >= dc.right() - 92.0 { return moss.AcpTranscriptHit.DiffAccept(ti, di) }
+                }
+                return moss.AcpTranscriptHit.DiffOpen(ti, di)
             }
             cur_y = dc.bottom() + 8.0
         }
         if turn.approval is .Some(ap) {
             let al = moss.acp_approval_layout(body.x + 14.0, cur_y, card_w, ap)
+            if al.has_loc && y >= al.loc_y && y < al.loc_y + 18.0 && x >= al.card.x + 12.0 && x <= al.card.right() - 12.0 {
+                return moss.AcpTranscriptHit.ApprovalLoc(ti)
+            }
             for bi in 0u64..al.buttons.len() {
                 if al.buttons[bi].rect.contains(x, y) {
                     return moss.AcpTranscriptHit.Approval(ti, al.buttons[bi].option_idx)
@@ -8902,6 +9034,11 @@ pub fn hit_acp_transcript(body: moss.Rect, th: moss.AcpThread, scroll_y: f32, x:
             cur_y = al.card.bottom() + 8.0
         }
         if turn.error_title.len() > 0u64 {
+            let ec = moss.Rect.new(body.x + 14.0, cur_y, card_w, 66.0)
+            if ec.contains(x, y) && y >= ec.y + 40.0 {
+                if x >= ec.x + 8.0 && x < ec.x + 54.0 { return moss.AcpTranscriptHit.ErrorRetry(ti) }
+                if x >= ec.x + 54.0 && x < ec.x + 132.0 { return moss.AcpTranscriptHit.ErrorCopy(ti) }
+            }
             cur_y += 74.0
         }
     }
@@ -8938,7 +9075,7 @@ priv fn draw_acp_transcript(
         }
 
         let uy = y + 10.0
-        if turn.refs.len() > 0u64 {
+        if acp_turn_has_header_bar(turn.clone()) {
             let rx = body.x + 14.0
             for ri in 0u64..turn.refs.len() {
                 let rtxt = turn.refs[ri]
@@ -8949,8 +9086,18 @@ priv fn draw_acp_transcript(
                 dl.text_run(moss.Rect.new(rr.x + 5.0, rr.y, rw - 8.0, rr.h), rrclip, rtxt, 10.0, code_face, theme.fg_muted)
                 rx += rw + 5.0
             }
-            dl.text_run(moss.Rect.new(body.right() - 56.0, uy, 42.0, 16.0), body, "Revert", 9.5, moss.FACE_UI_REGULAR, theme.fg_gutter)
+            let has_revert = turn.checkpoints.len() > 0u64 || turn.diffs.len() > 0u64
+            let has_copy = !turn.response.is_empty()
+            if has_copy {
+                let cx0 = if has_revert { body.right() - 96.0 } else { body.right() - 48.0 }
+                dl.text_run(moss.Rect.new(cx0, uy, 36.0, 16.0), body, "Copy", 9.5, moss.FACE_UI_REGULAR, theme.fg_gutter)
+            }
+            if has_revert {
+                dl.text_run(moss.Rect.new(body.right() - 54.0, uy, 42.0, 16.0), body, "Revert", 9.5, moss.FACE_UI_REGULAR, theme.fg_gutter)
+            }
             uy += 22.0
+        } else if !turn.response.is_empty() {
+            dl.text_run(moss.Rect.new(body.right() - 48.0, uy, 36.0, 16.0), body, "Copy", 9.5, moss.FACE_UI_REGULAR, theme.fg_gutter)
         }
 
         let pad_x = body.x + 14.0
@@ -9050,6 +9197,29 @@ priv fn draw_acp_transcript(
             }
         }
 
+        if turn.plan.len() > 0u64 {
+            let ph = acp_plan_box_height(turn.plan.view_of())
+            let pr = moss.Rect.new(body.x + 14.0, y, card_w, ph)
+            let pclip = intersect_rect(pr, body)
+            dl.quad(pr, theme.bg_status, theme.border, 1.0, 6.0, body)
+            dl.text_run(moss.Rect.new(pr.x + 10.0, pr.y + 4.0, max_f32(pr.w - 20.0, 20.0), 16.0), pclip, "Plan", 9.5, moss.FACE_UI_SEMIBOLD, theme.fg_gutter)
+            let py = pr.y + 22.0
+            let shown = if turn.plan.len() < 8u64 { turn.plan.len() } else { 8u64 }
+            for pi in 0u64..shown {
+                let it = turn.plan[pi].clone()
+                let scol = acp_task_status_color(theme, it.status)
+                if it.status == moss.AcpTaskStatus.Done {
+                    dl.icon(moss.Rect.new(pr.x + 10.0, py + 3.5, 9.5, 9.5), pclip, "checkmark", 8.0, 1u8, theme.accent, false)
+                } else {
+                    dl.quad(moss.Rect.new(pr.x + 12.0, py + 5.5, 5.0, 5.0), scol, 0u32, 0.0, 2.5, pclip)
+                }
+                let tcol = if it.status == moss.AcpTaskStatus.Running { theme.fg } else if it.status == moss.AcpTaskStatus.Done { theme.fg_gutter } else { theme.fg_muted }
+                dl.text_run(moss.Rect.new(pr.x + 24.0, py, max_f32(pr.w - 34.0, 20.0), 16.0), pclip, it.content, 10.5, moss.FACE_UI_REGULAR, tcol)
+                py += 17.0
+            }
+            y = pr.bottom() + 6.0
+        }
+
         for si in 0u64..turn.subagents.len() {
             y = draw_acp_subagent_card(mut dl, body, body.x + 14.0, card_w, y, theme, px, turn.subagents[si].clone(), code_face)
         }
@@ -9060,6 +9230,10 @@ priv fn draw_acp_transcript(
 
         if turn.response.len() > 0u64 {
             y = draw_acp_md_response(mut dl, body, body.x + 14.0, card_w, y, theme, turn.response, code_face) + 6.0
+        } else if th.status == moss.AcpThreadStatus.Streaming && ti + 1u64 == th.turns.len() && turn.tools.len() == 0u64 && turn.subagents.len() == 0u64 && turn.thinking.is_empty() {
+            dl.quad(moss.Rect.new(body.x + 16.0, y + 7.0, 5.5, 5.5), theme.accent, 0u32, 0.0, 2.75, body)
+            dl.text_run(moss.Rect.new(body.x + 28.0, y + 1.0, max_f32(card_w - 24.0, 40.0), 18.0), body, "Working…", 11.0, moss.FACE_UI_REGULAR, theme.fg_muted)
+            y += 24.0
         }
 
         for di in 0u64..turn.diffs.len() {
@@ -10021,10 +10195,13 @@ priv fn draw_acp_model_picker(
             let md = models[mi].clone()
             let mr = moss.Rect.new(pl.right_x + 6.0, list_top + row_i.to_f32() * 29.0, max_f32(pl.right_w - 13.0, 20.0), 27.0)
             let is_cur = md.id == active_model_id
+            let is_kbd = mi == av.pop_selected_idx
             if is_cur {
                 dl.quad_overlay(mr, px.accent_dim, 0u32, 0.0, 5.0, 0.0, 0.0, 0.0, pr)
+            } else if is_kbd {
+                dl.quad_overlay(mr, theme.bg_cursor_line, 0u32, 0.0, 5.0, 0.0, 0.0, 0.0, pr)
             }
-            dl.text_run_overlay(moss.Rect.new(mr.x + 9.0, mr.y, max_f32(mr.w - 28.0, 0.0), mr.h), mr, md.label, 11.0, if is_cur { moss.FACE_UI_MEDIUM } else { moss.FACE_UI_REGULAR }, if is_cur { theme.fg } else { theme.fg_muted })
+            dl.text_run_overlay(moss.Rect.new(mr.x + 9.0, mr.y, max_f32(mr.w - 28.0, 0.0), mr.h), mr, md.label, 11.0, if is_cur || is_kbd { moss.FACE_UI_MEDIUM } else { moss.FACE_UI_REGULAR }, if is_cur || is_kbd { theme.fg } else { theme.fg_muted })
             if is_cur {
                 dl.icon(moss.Rect.new(mr.right() - 16.0, mr.y + 8.5, 10.0, 10.0), mr, "checkmark", 9.0, 2u8, theme.accent, true)
             }
@@ -10113,10 +10290,13 @@ priv fn draw_acp_mode_picker(
         let md = modes[i].clone()
         let rr = moss.Rect.new(pr.x + 5.0, pr.y + 6.0 + i.to_f32() * 37.0, pr.w - 10.0, 35.0)
         let is_cur = md.value == cur_id
+        let is_kbd = i == av.pop_selected_idx
         if is_cur {
             dl.quad_overlay(rr, px.accent_dim, 0u32, 0.0, 5.0, 0.0, 0.0, 0.0, pr)
+        } else if is_kbd {
+            dl.quad_overlay(rr, theme.bg_cursor_line, 0u32, 0.0, 5.0, 0.0, 0.0, 0.0, pr)
         }
-        dl.text_run_overlay(moss.Rect.new(rr.x + 9.0, rr.y + 3.0, rr.w - 18.0, 16.0), rr, md.label, 11.0, moss.FACE_UI_MEDIUM, if is_cur { theme.fg } else { theme.fg_muted })
+        dl.text_run_overlay(moss.Rect.new(rr.x + 9.0, rr.y + 3.0, rr.w - 18.0, 16.0), rr, md.label, 11.0, moss.FACE_UI_MEDIUM, if is_cur || is_kbd { theme.fg } else { theme.fg_muted })
         dl.text_run_overlay(moss.Rect.new(rr.x + 9.0, rr.y + 18.0, rr.w - 18.0, 14.0), rr, md.description, 10.0, moss.FACE_UI_REGULAR, theme.fg_gutter)
     }
 }
