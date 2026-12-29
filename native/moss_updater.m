@@ -329,6 +329,7 @@ int moss_updater_init(const char *channel, int auto_check, const char *feed_url_
                 if (NSApp == nil) {
                     pthread_mutex_lock(&g_state_lock);
                     g_status = MOSS_UPDATER_UNAVAILABLE;
+                    record_error_locked("Updater initialized before NSApp was ready");
                     pthread_mutex_unlock(&g_state_lock);
                     return;
                 }
