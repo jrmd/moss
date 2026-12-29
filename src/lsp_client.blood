@@ -3497,14 +3497,70 @@ pub linear struct BloodLspProcess {
     next_id: u64
 }
 
-pub fn BloodLspProcess.start(
+/// Builds child environment entries for an LSP server, prepending the resolved binary's
+/// directory (and real `node` directory if found) to `PATH` so `#!/usr/bin/env node` LSPs
+/// like `typescript-language-server` work even when Moss is launched as a macOS `.app` bundle.
+pub fn build_lsp_child_env(program: str) -> Vec<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let path_parts: Vec<str> = []
+    let prog_dir = try { std.path.parent(program)? } catch { std.NotFound { .. } => "" }
+    if !prog_dir.trim().is_empty() && !path_parts.contains(prog_dir) {
+        path_parts.push(prog_dir)
+    }
+    let existing_path = std.sys.Env.var("PATH") ?? ""
+    if !existing_path.is_empty() {
+        let segs = existing_path.split(":")
+        for i in 0u64..segs.len() {
+            let d = segs[i].trim()
+            if !d.is_empty() && !path_parts.contains(d) {
+                path_parts.push(d)
+            }
+        }
+    }
+    if resolve_binary_on_path("node", false) is .Some(node_bin) {
+        let node_dir = try { std.path.parent(node_bin)? } catch { std.NotFound { .. } => "" }
+        if !node_dir.trim().is_empty() && !path_parts.contains(node_dir) {
+            path_parts.push(node_dir)
+        }
+    }
+    let fallback_dirs: [str; 2] = ["/opt/homebrew/bin", "/usr/local/bin"]
+    for i in 0u64..2u64 {
+        if !path_parts.contains(fallback_dirs[i]) {
+            path_parts.push(fallback_dirs[i].clone())
+        }
+    }
+    let new_path = std.text.join(path_parts, ":")
+
+    let out: Vec<str> = []
+    let vars = std.sys.Env.vars()
+    let saw_path = false
+    for i in 0u64..vars.len() {
+        let (k, v) = vars[i].clone()
+        if k.is_empty() || k == "BLOOD_PROFILE_STATS_FD" || k == "BLOOD_PROFILE_ALLOC_SITES" || k == "BLOOD_PROFILE_STATS_PPID" {
+            continue
+        }
+        if k == "PATH" {
+            out.push("PATH=${new_path}")
+            saw_path = true
+        } else {
+            out.push("${k}=${v}")
+        }
+    }
+    if !saw_path {
+        out.push("PATH=${new_path}")
+    }
+    move out
+}
+
+pub fn BloodLspProcess.start_with_env(
     program: str,
     args: Vec<str>,
     cwd: str,
+    env: Option<Vec<str>>,
 ) -> moss.BloodLspProcess needs { std.sys.Process } fails { std.sys.IoError } {
     let cmd = std.sys.command(program)
     cmd.args = args.clone()
     cmd.cwd = cwd.clone()
+    cmd.env = env.clone()
     cmd.stdout = std.sys.Stream.Capture
     cmd.stderr = std.sys.Stream.Capture
     let opts = std.sys.SpawnOptions {
@@ -3522,6 +3578,31 @@ pub fn BloodLspProcess.start(
         stderr_buf: std.bytes.Bytes.new()
         next_id: 1u64
     }
+}
+
+pub fn BloodLspProcess.start(
+    program: str,
+    args: Vec<str>,
+    cwd: str,
+) -> moss.BloodLspProcess needs { std.sys.Process } fails { std.sys.IoError } {
+    moss.BloodLspProcess.start_with_env(program, args, cwd, .None)?
+}
+
+/// Returns the last non-empty trimmed line captured on stderr (capped at 200 bytes) for error reporting.
+pub fn BloodLspProcess.stderr_tail(p: moss.BloodLspProcess) -> str {
+    let raw = try { std.text.from_utf8_slice(p.stderr_buf.view_of())? } catch { std.Malformed { .. } => "" }
+    if raw.trim().is_empty() { return "" }
+    let lines = raw.lines()
+    let last = ""
+    for i in 0u64..lines.len() {
+        let t = lines[i].trim()
+        if !t.is_empty() { last = t }
+    }
+    if last.len() <= 200u64 { return last }
+    let cut = last.floor_char_boundary(200u64)
+    let out = ""
+    out.push(last[0..cut])
+    out
 }
 
 pub fn BloodLspProcess.alloc_id(mut p: moss.BloodLspProcess) -> u64 {

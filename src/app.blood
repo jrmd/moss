@@ -9755,8 +9755,9 @@ priv fn try_start_lsp(
         app.dirty_frame = true
         return .None
     }
+    let child_env = moss.build_lsp_child_env(resolved_bin)
     let proc = try {
-        moss.BloodLspProcess.start(resolved_bin, spec.args, root)?
+        moss.BloodLspProcess.start_with_env(resolved_bin, spec.args, root, .Some(move child_env))?
     } catch {
         e => {
             bridge.failed = true
@@ -9936,19 +9937,33 @@ priv fn poll_single_lsp_slot(
 
     let msgs = try { proc.poll_messages()? } catch {
         std.sys.IoError { .. } => {
+            bridge.failed = true
+            let err_tail = proc.stderr_tail()
+            let err_msg = if !err_tail.is_empty() { err_tail } else { "I/O error" }
             proc.stop()
+            if is_active {
+                app.lsp_status = "${bridge.server_id} (failed)"
+            }
+            app.status_msg = "${bridge.server_id}: ${err_msg}"
             app_upsert_server_info(mut app, moss.LspServerInfo {
                 lang: bridge.lang.clone(), server_id: bridge.server_id.clone(), root: bridge.root.clone(),
-                state: moss.LspStatus.Failed, message: "I/O error"
+                state: moss.LspStatus.Failed, message: err_msg
             })
             app.dirty_frame = true
             return .None
         }
         std.Malformed { .. } => {
+            bridge.failed = true
+            let err_tail = proc.stderr_tail()
+            let err_msg = if !err_tail.is_empty() { err_tail } else { "malformed frame" }
             proc.stop()
+            if is_active {
+                app.lsp_status = "${bridge.server_id} (failed)"
+            }
+            app.status_msg = "${bridge.server_id}: ${err_msg}"
             app_upsert_server_info(mut app, moss.LspServerInfo {
                 lang: bridge.lang.clone(), server_id: bridge.server_id.clone(), root: bridge.root.clone(),
-                state: moss.LspStatus.Failed, message: "malformed frame"
+                state: moss.LspStatus.Failed, message: err_msg
             })
             app.dirty_frame = true
             return .None
@@ -13149,14 +13164,20 @@ pub fn run_gui(args: moss.CliArgs) -> u8 needs { std.sys.Host, std.os.Libc, ui.W
                 let proc = lsp_procs.pop_linear()?
                 let b_opt: Option<moss.LspBridge> = try { .Some(lsp_bridges.pop()?) } catch { _ => .None }
                 if b_opt is .Some(br) {
-                    let is_active = br.lang == cur_lk
+                    let br_lang = br.lang.clone()
+                    let is_active = br_lang == cur_lk
                     let polled = poll_single_lsp_slot(mut app, move proc, mut br, is_active)
                     match move polled {
                         .Some(alive_p) => {
                             next_procs.push_linear(move alive_p)
                             next_bridges.push(move br)
                         }
-                        .None => ()
+                        .None => {
+                            // Remember failed/crashed language so the main loop does not respawn it every tick.
+                            if !br_lang.is_empty() && !lsp_skipped_langs.contains(br_lang) {
+                                lsp_skipped_langs.push(br_lang)
+                            }
+                        }
                     }
                 } else {
                     proc.stop()
