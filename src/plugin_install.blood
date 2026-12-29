@@ -1,0 +1,988 @@
+/// Tarball-first plugin installer, packer, lockfile manager, and workspace recommendation loader.
+///
+/// Design invariants:
+/// - No `git` CLI required, no remote `index.json` catalog yet, no post-install script execution.
+/// - All external tools (`tar`, `curl`, `ln`) are invoked via `std.sys.Process.run` arg arrays
+///   (never through a shell).
+/// - Tarballs are validated both before extraction (`tar -tvzf` + `tar -tzf`: reject absolute
+///   paths, `..` traversal, backslashes, symlinks, hardlinks, devices, FIFOs, oversized entry
+///   counts) and after extraction into an isolated temp staging dir (`lstat` walk rejecting any
+///   symlink/special file and enforcing total extracted byte cap).
+/// - Existing installs are swapped atomically via backup + rename with rollback on failure.
+namespace moss
+
+pub const PLUGIN_ARCHIVE_MAX_BYTES: u64 = 16_777_216u64
+pub const PLUGIN_EXTRACTED_MAX_BYTES: u64 = 33_554_432u64
+pub const PLUGIN_EXTRACTED_MAX_FILES: u64 = 1024u64
+pub const PLUGIN_TOOL_TIMEOUT_NS: u64 = 60_000_000_000u64
+
+@derive(Eq, Show)
+pub struct PluginLockEntry {
+    id: str = ""
+    source: str = ""
+    version: str = ""
+    sha256: str = ""
+    installed_at: str = ""
+}
+
+@derive(Eq, Show)
+pub struct PluginRecommendation {
+    id: str = ""
+    name: str = ""
+    source: str = ""
+    version: str = ""
+    sha256: str = ""
+}
+
+@derive(Eq, Show)
+pub struct PluginInstallInfo {
+    id: str = ""
+    name: str = ""
+    version: str = ""
+    description: str = ""
+    dir: str = ""
+    source: str = ""
+    sha256: str = ""
+    enabled: bool = true
+    is_symlink: bool = false
+}
+
+// ---------------------------------------------------------------------------
+// Config / XDG path helpers
+// ---------------------------------------------------------------------------
+
+priv fn pi_config_root() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("XDG_CONFIG_HOME") is .Some(xdg) {
+        if !xdg.trim().is_empty() {
+            return std.path.join(xdg, "moss")
+        }
+    }
+    if std.sys.Env.var("HOME") is .Some(home) {
+        if !home.trim().is_empty() {
+            return std.path.join(home, ".config/moss")
+        }
+    }
+    ".config/moss"
+}
+
+pub fn plugins_lock_path() -> str needs { std.sys.Env } {
+    std.path.join(moss.pi_config_root(), "plugins.lock.json")
+}
+
+pub fn plugins_trust_path() -> str needs { std.sys.Env } {
+    std.path.join(moss.pi_config_root(), "trusted_plugins.json")
+}
+
+priv fn pi_default_plugins_dir() -> str needs { std.sys.Env } {
+    std.path.join(moss.pi_config_root(), "plugins")
+}
+
+priv fn pi_default_config_path() -> str needs { std.sys.Env } {
+    std.path.join(moss.pi_config_root(), "config.json")
+}
+
+priv fn pi_now_rfc3339() -> str needs { std.sys.Clock } {
+    let ts = std.sys.Clock.wall()
+    std.time.format_rfc3339(ts)
+}
+
+priv fn pi_parent_opt(p: str) -> Option<str> {
+    try { .Some(std.path.parent(p)?) } catch { NotFound { .. } => .None }
+}
+
+priv fn pi_cursor_opt_str(item: std.json.Cursor) -> Option<str> {
+    try { .Some(item.as_str()?) } catch { std.json.Bad { .. } => .None }
+}
+
+priv fn pi_has_str(xs: [str], needle: str) -> bool {
+    for x in xs {
+        if x == needle { return true }
+    }
+    false
+}
+
+priv fn pi_lower_hex(s: str) -> str {
+    std.text.ascii_lower_str(s.trim())
+}
+
+// ---------------------------------------------------------------------------
+// SHA-256 & process helpers
+// ---------------------------------------------------------------------------
+
+/// Computes lowercase SHA-256 hex digest of a file using pure-Blood `std.crypto.Sha256`.
+pub fn compute_file_sha256(path: str) -> Result<str, str> needs { std.sys.Fs } {
+    let data = std.sys.Fs.read_regular_bounded(path, moss.PLUGIN_ARCHIVE_MAX_BYTES) catch {
+        std.sys.IoError { .. } => { return .Err("failed to read file '$path' (missing or exceeds size limit)") }
+    }
+    let digest = std.crypto.sha256(data.view_of())
+    .Ok(std.enc.hex_32(digest))
+}
+
+priv fn pi_run_cmd(program: str, args: Vec<str>, cwd: str) -> Result<std.sys.Output, str> needs { std.sys.Process } {
+    let cmd = std.sys.Command {
+        program: program.clone(),
+        args: args.clone(),
+        cwd: cwd.clone(),
+        stdout: .Capture,
+        stderr: .Capture,
+        timeout_ns: moss.PLUGIN_TOOL_TIMEOUT_NS,
+    }
+    let out = std.sys.Process.run(cmd) catch {
+        std.sys.IoError { kind, path } => { return .Err("failed to run '$path' ($kind)") }
+        std.sys.Nonzero { output } => {
+            let msg = output.stderr.trim()
+            if msg.is_empty() { msg = output.stdout.trim() }
+            if msg.is_empty() { msg = "non-zero exit status" }
+            return .Err(msg)
+        }
+    }
+    .Ok(out)
+}
+
+// ---------------------------------------------------------------------------
+// Lockfile (`~/.config/moss/plugins.lock.json`)
+// ---------------------------------------------------------------------------
+
+pub fn load_plugin_lock(path: str) -> Vec<moss.PluginLockEntry> needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => { return [] }
+        std.Malformed { .. } => { return [] }
+    }
+    if text.trim().is_empty() { return [] }
+    let bytes = std.bytes.of_str(text)
+    let cur = std.json.Cursor.new(bytes.view_of())
+    let out: Vec<moss.PluginLockEntry> = []
+    loop {
+        let next = try { cur.next_elem()? } catch { std.json.Bad { .. } => { break } }
+        let .Some(el) = next else { break }
+        let id = try { el.str_or("id", "")? } catch { std.json.Bad { .. } => "" }
+        let source = try { el.str_or("source", "")? } catch { std.json.Bad { .. } => "" }
+        let version = try { el.str_or("version", "")? } catch { std.json.Bad { .. } => "" }
+        let sha256 = try { el.str_or("sha256", "")? } catch { std.json.Bad { .. } => "" }
+        let installed_at = try { el.str_or("installed_at", "")? } catch { std.json.Bad { .. } => "" }
+        if !id.is_empty() {
+            out.push(moss.PluginLockEntry { id, source, version, sha256, installed_at })
+        }
+    }
+    out
+}
+
+pub fn save_plugin_lock(path: str, entries: [moss.PluginLockEntry]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if moss.pi_parent_opt(path) is .Some(parent) {
+        if !parent.is_empty() {
+            std.sys.Fs.make_dir_all(parent)?
+        }
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str("[\n")
+    for i in 0u64..entries.len() {
+        let e = entries[i]
+        if i > 0u64 { out.push_str(",\n") }
+        out.push_str("  {\"id\": ")
+        std.json.push_str(mut out, e.id)
+        out.push_str(", \"source\": ")
+        std.json.push_str(mut out, e.source)
+        out.push_str(", \"version\": ")
+        std.json.push_str(mut out, e.version)
+        out.push_str(", \"sha256\": ")
+        std.json.push_str(mut out, e.sha256)
+        out.push_str(", \"installed_at\": ")
+        std.json.push_str(mut out, e.installed_at)
+        out.push_byte(125u8)
+    }
+    out.push_str("\n]\n")
+    std.sys.Fs.write_atomic(path, out.view_of())?
+}
+
+priv fn pi_upsert_lock(mut entries: Vec<moss.PluginLockEntry>, move entry: moss.PluginLockEntry) {
+    for i in 0u64..entries.len() {
+        if entries[i].id == entry.id {
+            entries[i] = entry
+            return
+        }
+    }
+    entries.push(move entry)
+}
+
+priv fn pi_remove_lock(mut entries: Vec<moss.PluginLockEntry>, id: str) {
+    let old = std.mem.replace(mut entries, [])
+    for e in old {
+        if e.id != id { entries.push(e.clone()) }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Workspace recommendations (`<project>/.moss/plugins.json`)
+// ---------------------------------------------------------------------------
+
+/// Parses `<project>/.moss/plugins.json` supporting either a JSON array of recommendation objects
+/// or an object `{ "plugins": [ ... ] }` / `{ "recommendations": [ ... ] }`.
+pub fn parse_workspace_recommendations(json_text: str) -> Result<Vec<moss.PluginRecommendation>, str> {
+    if json_text.trim().is_empty() { return .Ok([]) }
+    let bytes = std.bytes.of_str(json_text)
+    let cur = std.json.Cursor.new(bytes.view_of())
+    let kind = try { cur.kind()? } catch {
+        std.json.Bad { .. } => { return .Err("invalid JSON in .moss/plugins.json") }
+    }
+    let arr_cur = if kind == .Array {
+        cur
+    } else if kind == .Object {
+        if (try { cur.opt_field("plugins")? } catch { std.json.Bad { .. } => .None }) is .Some(pc) {
+            pc
+        } else if (try { cur.opt_field("recommendations")? } catch { std.json.Bad { .. } => .None }) is .Some(rc) {
+            rc
+        } else {
+            return .Ok([])
+        }
+    } else {
+        return .Err(".moss/plugins.json must be an array or object")
+    }
+    let out: Vec<moss.PluginRecommendation> = []
+    loop {
+        let next = try { arr_cur.next_elem()? } catch {
+            std.json.Bad { .. } => { return .Err("malformed entry in .moss/plugins.json") }
+        }
+        let .Some(el) = next else { break }
+        let ek = try { el.kind()? } catch { std.json.Bad { .. } => continue }
+        if ek == .Str {
+            let id = try { el.as_str()? } catch { std.json.Bad { .. } => "" }
+            if !id.is_empty() {
+                out.push(moss.PluginRecommendation { id: id.clone(), name: id })
+            }
+        } else if ek == .Object {
+            let id = try { el.str_or("id", "")? } catch { std.json.Bad { .. } => "" }
+            let name = try { el.str_or("name", id)? } catch { std.json.Bad { .. } => id.clone() }
+            let source = try { el.str_or("source", "")? } catch { std.json.Bad { .. } => "" }
+            let version = try { el.str_or("version", "")? } catch { std.json.Bad { .. } => "" }
+            let sha256 = try { el.str_or("sha256", "")? } catch { std.json.Bad { .. } => "" }
+            if !id.is_empty() || !source.is_empty() {
+                out.push(moss.PluginRecommendation { id, name, source, version, sha256 })
+            }
+        }
+    }
+    .Ok(out)
+}
+
+pub fn load_workspace_recommendations(project_root: str) -> Result<Vec<moss.PluginRecommendation>, str> needs { std.sys.Fs } {
+    if project_root.is_empty() { return .Ok([]) }
+    let path = std.path.join(project_root, ".moss/plugins.json")
+    let exists = std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false }
+    if !exists { return .Ok([]) }
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => { return .Err("failed to read .moss/plugins.json") }
+        std.Malformed { .. } => { return .Err(".moss/plugins.json is not valid UTF-8") }
+    }
+    moss.parse_workspace_recommendations(text)
+}
+
+// ---------------------------------------------------------------------------
+// Tarball safety validation
+// ---------------------------------------------------------------------------
+
+/// Validates raw archive member paths (from `tar -tzf`), rejecting absolute paths, `..` traversal,
+/// backslashes, NUL bytes, and excessive member counts.
+pub fn validate_tar_listing(listing: str) -> Result<Vec<str>, str> {
+    let entries: Vec<str> = []
+    let lines = listing.split("\n")
+    for raw_line in lines {
+        let line = if raw_line.ends_with("\r") {
+            raw_line[0u64..(raw_line.len() - 1u64)].clone()
+        } else {
+            raw_line.clone()
+        }
+        if line.is_empty() { continue }
+        if entries.len() >= moss.PLUGIN_EXTRACTED_MAX_FILES {
+            return .Err("archive exceeds maximum file count (${moss.PLUGIN_EXTRACTED_MAX_FILES})")
+        }
+        // Reject leading slash (absolute path) or drive/backslash or NUL.
+        if line.byte(0u64) == 47u8 {
+            return .Err("archive contains absolute path '$line'")
+        }
+        for i in 0u64..line.len() {
+            let b = line.byte(i)
+            if b == 0u8 || b == 92u8 {
+                return .Err("archive contains unsafe path '$line'")
+            }
+        }
+        let parts = line.split("/")
+        for p in parts {
+            if p == ".." {
+                return .Err("archive contains path traversal '$line'")
+            }
+        }
+        entries.push(line)
+    }
+    if entries.is_empty() {
+        return .Err("archive is empty")
+    }
+    .Ok(entries)
+}
+
+priv fn pi_path_inside_root(root_real: str, candidate_real: str) -> bool {
+    if root_real.is_empty() || candidate_real.is_empty() { return false }
+    let r = if root_real.len() > 1u64 && root_real.ends_with("/") {
+        root_real[0u64..(root_real.len() - 1u64)].clone()
+    } else {
+        root_real.clone()
+    }
+    if candidate_real == r { return true }
+    if r == "/" { return candidate_real.starts_with("/") }
+    let prefix = r.clone()
+    prefix.push("/")
+    candidate_real.starts_with(prefix)
+}
+
+priv fn pi_escape_lua_comment_line(s: str) -> str {
+    s.replace("\n", " ").replace("\r", " ")
+}
+
+priv fn pi_escape_lua_str(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 2u64)
+    out.push_byte(34u8)
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b == 34u8 { out.push_str("\\\"") }
+        else if b == 92u8 { out.push_str("\\\\") }
+        else if b == 10u8 { out.push_str("\\n") }
+        else if b == 13u8 { out.push_str("\\r") }
+        else if b == 9u8 { out.push_str("\\t") }
+        else if b == 0u8 { out.push_str("\\0") }
+        else { out.push_byte(b) }
+    }
+    out.push_byte(34u8)
+    out.to_str() catch { std.Malformed { .. } => "\"\"" }
+}
+
+/// Validates verbose listing output (from `tar -tvzf`), permitting only regular files (`-`)
+/// and directories (`d`) and pre-checking declared uncompressed size against `PLUGIN_EXTRACTED_MAX_BYTES`.
+pub fn validate_tar_verbose_modes(verbose_listing: str) -> Result<(), str> {
+    let total_size: u64 = 0u64
+    let lines = verbose_listing.split("\n")
+    for raw_line in lines {
+        let line = raw_line.trim()
+        if line.is_empty() { continue }
+        let kind = line.byte(0u64)
+        if kind != 45u8 && kind != 100u8 {
+            return .Err("archive contains disallowed entry type (only regular files and directories allowed): '$line'")
+        }
+        // Extract numeric size field from bsdtar (`mode nlink user group size ...`) or GNU tar (`mode user/group size ...`).
+        let toks = line.split(" ")
+        let non_empty: Vec<str> = []
+        for t in toks {
+            if !t.is_empty() { non_empty.push(t.clone()) }
+        }
+        let sz_opt: Option<u64> = if non_empty.len() >= 5u64 {
+            try { .Some(std.num.parse_u64(non_empty[4u64])?) } catch { _ => .None }
+        } else {
+            .None
+        }
+        if sz_opt is .None && non_empty.len() >= 3u64 {
+            sz_opt = try { .Some(std.num.parse_u64(non_empty[2u64])?) } catch { _ => .None }
+        }
+        if sz_opt is .Some(sz) {
+            if sz > moss.PLUGIN_EXTRACTED_MAX_BYTES || total_size > moss.PLUGIN_EXTRACTED_MAX_BYTES - sz {
+                return .Err("archive exceeds maximum extracted size cap (${moss.PLUGIN_EXTRACTED_MAX_BYTES} bytes)")
+            }
+            total_size += sz
+        }
+    }
+    .Ok(())
+}
+
+priv fn pi_verify_extracted_tree(
+    dir: str,
+    depth: u64,
+    mut total_bytes: u64,
+    mut file_count: u64,
+) -> Result<(), str> needs { std.sys.Fs } {
+    if depth > 12u64 {
+        return .Err("extracted plugin directory nesting exceeds limit")
+    }
+    let entries = std.sys.Fs.list(dir) catch {
+        std.sys.IoError { .. } => { return .Err("failed to inspect extracted dir '$dir'") }
+    }
+    for e in entries {
+        file_count += 1u64
+        if file_count > moss.PLUGIN_EXTRACTED_MAX_FILES {
+            return .Err("extracted plugin exceeds maximum file count")
+        }
+        let full = std.path.join(dir, e.name)
+        let st = std.sys.Fs.lstat(full) catch {
+            std.sys.IoError { .. } => { return .Err("failed to stat extracted entry '$full'") }
+        }
+        if st.kind == .Symlink || st.kind == .Other {
+            return .Err("extracted plugin contains disallowed symlink or special file '${e.name}'")
+        }
+        if st.kind == .Dir {
+            moss.pi_verify_extracted_tree(full, depth + 1u64, mut total_bytes, mut file_count)?
+        } else if st.kind == .File {
+            let sz = st.len
+            if sz > moss.PLUGIN_EXTRACTED_MAX_BYTES || total_bytes > moss.PLUGIN_EXTRACTED_MAX_BYTES - sz {
+                return .Err("extracted plugin exceeds maximum size cap (${moss.PLUGIN_EXTRACTED_MAX_BYTES} bytes)")
+            }
+            total_bytes += sz
+        }
+    }
+    .Ok(())
+}
+
+priv fn pi_find_extracted_root(staging_dir: str) -> Result<str, str> needs { std.sys.Fs } {
+    let direct_manifest = std.path.join(staging_dir, "plugin.json")
+    if std.sys.Fs.exists(direct_manifest) catch { std.sys.IoError { .. } => false } {
+        return .Ok(staging_dir.clone())
+    }
+    // Support a single wrapper directory (e.g. `my-plugin-1.0.0/plugin.json`).
+    let entries = std.sys.Fs.list(staging_dir) catch {
+        std.sys.IoError { .. } => { return .Err("failed to read staging directory") }
+    }
+    let non_dot: Vec<std.sys.DirEntry> = []
+    for e in entries {
+        if !e.name.starts_with(".") {
+            non_dot.push(e.clone())
+        }
+    }
+    if non_dot.len() == 1u64 && non_dot[0u64].kind == .Dir {
+        let sub = std.path.join(staging_dir, non_dot[0u64].name)
+        let sub_manifest = std.path.join(sub, "plugin.json")
+        if std.sys.Fs.exists(sub_manifest) catch { std.sys.IoError { .. } => false } {
+            return .Ok(sub)
+        }
+    }
+    .Err("archive does not contain plugin.json at root or single top-level directory")
+}
+
+priv fn pi_validate_plugin_dir(plugin_dir: str) -> Result<moss.PluginManifest, str> needs { std.sys.Fs } {
+    let manifest_path = std.path.join(plugin_dir, "plugin.json")
+    let text = std.sys.Fs.read_text(manifest_path) catch {
+        std.sys.IoError { .. } => { return .Err("missing plugin.json") }
+        std.Malformed { .. } => { return .Err("plugin.json is not valid UTF-8") }
+    }
+    let m = moss.parse_plugin_manifest(text)?
+    let entry_path = std.path.join(plugin_dir, m.entry)
+    let entry_exists = std.sys.Fs.exists(entry_path) catch { std.sys.IoError { .. } => false }
+    if !entry_exists {
+        return .Err("entry file '${m.entry}' declared in plugin.json does not exist")
+    }
+    let root_real = std.sys.Fs.resolve(plugin_dir) catch {
+        std.sys.IoError { .. } => { return .Err("failed to resolve plugin dir") }
+    }
+    let entry_real = std.sys.Fs.resolve(entry_path) catch {
+        std.sys.IoError { .. } => { return .Err("failed to resolve entry file '${m.entry}'") }
+    }
+    if !moss.pi_path_inside_root(root_real, entry_real) {
+        return .Err("entry file '${m.entry}' escapes plugin directory")
+    }
+    .Ok(m)
+}
+
+priv fn pi_copy_tree(src: str, dst: str) -> Result<(), str> needs { std.sys.Fs } {
+    std.sys.Fs.make_dir_all(dst) catch {
+        std.sys.IoError { .. } => { return .Err("failed to create directory '$dst'") }
+    }
+    let entries = std.sys.Fs.list(src) catch {
+        std.sys.IoError { .. } => { return .Err("failed to list directory '$src'") }
+    }
+    for e in entries {
+        if e.name == ".git" || e.name == ".DS_Store" { continue }
+        let sp = std.path.join(src, e.name)
+        let dp = std.path.join(dst, e.name)
+        let st = std.sys.Fs.lstat(sp) catch {
+            std.sys.IoError { .. } => { return .Err("failed to stat '$sp'") }
+        }
+        if st.kind == .Dir {
+            moss.pi_copy_tree(sp, dp)?
+        } else if st.kind == .File {
+            let _ = std.sys.Fs.copy_file(sp, dp) catch {
+                std.sys.IoError { .. } => { return .Err("failed to copy '$sp' to '$dp'") }
+            }
+        }
+    }
+    .Ok(())
+}
+
+priv fn pi_lstat_exists(path: str) -> bool needs { std.sys.Fs } {
+    let ok = try {
+        let _ = std.sys.Fs.lstat(path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    ok
+}
+
+priv fn pi_atomic_swap(staging_plugin_root: str, target_dir: str, plugins_dir: str, plugin_id: str) -> Result<(), str> needs { std.sys.Fs } {
+    let backup_dir = std.path.join(plugins_dir, ".backup-$plugin_id")
+    let _ = std.sys.Fs.remove_tree(backup_dir) catch { std.sys.IoError { .. } => () }
+    let had_existing = moss.pi_lstat_exists(target_dir)
+    if had_existing {
+        std.sys.Fs.rename(target_dir, backup_dir) catch {
+            std.sys.IoError { .. } => { return .Err("failed to move existing plugin to backup") }
+        }
+    }
+    let swap_ok = try {
+        std.sys.Fs.rename(staging_plugin_root, target_dir)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !swap_ok {
+        if had_existing {
+            let _ = std.sys.Fs.rename(backup_dir, target_dir) catch { std.sys.IoError { .. } => () }
+        }
+        return .Err("failed to activate staged plugin into '$target_dir'")
+    }
+    if had_existing {
+        let _ = std.sys.Fs.remove_tree(backup_dir) catch { std.sys.IoError { .. } => () }
+    }
+    .Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Core operations (explicit paths for testing + default XDG wrappers)
+// ---------------------------------------------------------------------------
+
+/// Lists installed global plugins with lockfile metadata and enabled status.
+pub fn plugin_list_in(
+    plugins_dir: str,
+    lock_path: str,
+    disabled: [str],
+) -> Vec<moss.PluginInstallInfo> needs { std.sys.Fs } {
+    let out: Vec<moss.PluginInstallInfo> = []
+    let exists = std.sys.Fs.exists(plugins_dir) catch { std.sys.IoError { .. } => false }
+    if !exists { return out }
+    let locks = moss.load_plugin_lock(lock_path)
+    let entries = std.sys.Fs.list(plugins_dir) catch { std.sys.IoError { .. } => { return out } }
+    for e in entries {
+        if e.name.starts_with(".") { continue }
+        let pdir = std.path.join(plugins_dir, e.name)
+        let st = std.sys.Fs.lstat(pdir) catch { std.sys.IoError { .. } => continue }
+        let is_symlink = st.kind == .Symlink
+        let mpath = std.path.join(pdir, "plugin.json")
+        let raw = std.sys.Fs.read_text(mpath) catch {
+            std.sys.IoError { .. } => continue
+            std.Malformed { .. } => continue
+        }
+        let .Ok(m) = moss.parse_plugin_manifest(raw) else { continue }
+        let src: str = ""
+        let sha: str = ""
+        for le in locks {
+            if le.id == m.id {
+                src = le.source.clone()
+                sha = le.sha256.clone()
+                break
+            }
+        }
+        out.push(moss.PluginInstallInfo {
+            id: m.id.clone(),
+            name: m.name,
+            version: m.version,
+            description: m.description,
+            dir: pdir,
+            source: src,
+            sha256: sha,
+            enabled: !moss.pl_has_str_local(disabled, m.id),
+            is_symlink,
+        })
+    }
+    out
+}
+
+priv fn pl_has_str_local(xs: [str], needle: str) -> bool {
+    moss.pi_has_str(xs, needle)
+}
+
+/// Scaffolds a minimal valid starter plugin (`plugin.json`, `init.lua`, `README.md`).
+pub fn plugin_init_in(target_dir: str, id: str, name: str = "") -> Result<str, str> needs { std.sys.Fs } {
+    if !moss.validate_plugin_id(id) {
+        return .Err("invalid plugin id '$id'")
+    }
+    let display_name = if name.trim().is_empty() { id.clone() } else { name.trim().clone() }
+    std.sys.Fs.make_dir_all(target_dir) catch {
+        std.sys.IoError { .. } => { return .Err("failed to create plugin directory '$target_dir'") }
+    }
+    let manifest_path = std.path.join(target_dir, "plugin.json")
+    if std.sys.Fs.exists(manifest_path) catch { std.sys.IoError { .. } => false } {
+        return .Err("plugin.json already exists in '$target_dir'")
+    }
+    let mb = std.bytes.Bytes.new()
+    mb.push_str("{\n")
+    mb.push_str("  \"id\": ")
+    std.json.push_str(mut mb, id)
+    mb.push_str(",\n  \"name\": ")
+    std.json.push_str(mut mb, display_name)
+    mb.push_str(",\n  \"version\": \"0.1.0\",\n")
+    mb.push_str("  \"description\": \"A Moss Lua plugin.\",\n")
+    mb.push_str("  \"moss_api_version\": \"1\",\n")
+    mb.push_str("  \"entry\": \"init.lua\",\n")
+    mb.push_str("  \"dependencies\": [],\n")
+    mb.push_str("  \"activation\": [\"startup\"],\n")
+    mb.push_str("  \"permissions\": [\"commands\", \"ui\"],\n")
+    mb.push_str("  \"contributes\": {\n")
+    mb.push_str("    \"commands\": [{\"id\": \"hello\", \"title\": \"Hello from plugin\"}]\n")
+    mb.push_str("  }\n}\n")
+    let manifest_text = mb.to_str() catch { std.Malformed { .. } => { return .Err("UTF-8 error") } }
+
+    let safe_comment = moss.pi_escape_lua_comment_line(display_name)
+    let safe_title = moss.pi_escape_lua_str("Hello from $display_name")
+    let safe_msg = moss.pi_escape_lua_str("Hello from $display_name!")
+    let init_lua = """
+-- Starter Moss plugin: $safe_comment
+moss.command.register("hello", { title = $safe_title }, function()
+    moss.notify($safe_msg, "info")
+end)
+"""
+    let readme = """
+# $display_name
+
+A starter plugin for Moss (`moss_api_version: "1"`).
+
+## Files
+- `plugin.json` — manifest and declared permissions
+- `init.lua` — plugin entry point
+"""
+    std.sys.write_text(manifest_path, manifest_text) catch {
+        std.sys.IoError { .. } => { return .Err("failed to write plugin.json") }
+    }
+    std.sys.write_text(std.path.join(target_dir, "init.lua"), init_lua) catch {
+        std.sys.IoError { .. } => { return .Err("failed to write init.lua") }
+    }
+    std.sys.write_text(std.path.join(target_dir, "README.md"), readme) catch {
+        std.sys.IoError { .. } => { return .Err("failed to write README.md") }
+    }
+    .Ok(target_dir.clone())
+}
+
+/// Validates a plugin directory, creates a clean `.tar.gz` archive, and returns its SHA-256 hex.
+pub fn plugin_pack_in(plugin_dir: str, out_path: str) -> Result<str, str> needs { std.sys.Fs, std.sys.Process } {
+    let _ = moss.pi_validate_plugin_dir(plugin_dir)?
+    let entries = std.sys.Fs.list(plugin_dir) catch {
+        std.sys.IoError { .. } => { return .Err("failed to list plugin directory '$plugin_dir'") }
+    }
+    let tar_args: Vec<str> = ["-czf", out_path.clone(), "-C", plugin_dir.clone(), "--"]
+    let count: u64 = 0u64
+    for e in entries {
+        if e.name.starts_with(".") { continue }
+        tar_args.push(e.name.clone())
+        count += 1u64
+    }
+    if count == 0u64 {
+        return .Err("plugin directory is empty")
+    }
+    if moss.pi_parent_opt(out_path) is .Some(parent) {
+        if !parent.is_empty() {
+            std.sys.Fs.make_dir_all(parent) catch {
+                std.sys.IoError { .. } => { return .Err("failed to create output dir '$parent'") }
+            }
+        }
+    }
+    let _ = moss.pi_run_cmd("tar", tar_args, "")?
+    moss.compute_file_sha256(out_path)
+}
+
+/// Verifies, safely extracts into a staging dir, validates, and atomically installs a `.tar.gz` plugin.
+pub fn plugin_install_from_tarball_in(
+    tarball_path: str,
+    source_label: str,
+    expected_sha256: str,
+    plugins_dir: str,
+    lock_path: str,
+    installed_at: str,
+) -> Result<moss.PluginLockEntry, str> needs { std.sys.Fs, std.sys.Process } {
+    let st = std.sys.Fs.lstat(tarball_path) catch {
+        std.sys.IoError { .. } => { return .Err("tarball not found: '$tarball_path'") }
+    }
+    if st.len > moss.PLUGIN_ARCHIVE_MAX_BYTES {
+        return .Err("tarball exceeds maximum compressed size (${moss.PLUGIN_ARCHIVE_MAX_BYTES} bytes)")
+    }
+    let actual_sha = moss.compute_file_sha256(tarball_path)?
+    let want_sha = moss.pi_lower_hex(expected_sha256)
+    if !want_sha.is_empty() && actual_sha != want_sha {
+        return .Err("SHA-256 mismatch: expected $want_sha, got $actual_sha")
+    }
+
+    // 1. Inspect archive member names and entry types BEFORE extraction.
+    let list_out = moss.pi_run_cmd("tar", ["-tzf", tarball_path.clone()], "")?
+    let _ = moss.validate_tar_listing(list_out.stdout)?
+    let verbose_out = moss.pi_run_cmd("tar", ["-tvzf", tarball_path.clone()], "")?
+    moss.validate_tar_verbose_modes(verbose_out.stdout)?
+
+    // 2. Extract into isolated temp staging directory inside plugins_dir.
+    std.sys.Fs.make_dir_all(plugins_dir) catch {
+        std.sys.IoError { .. } => { return .Err("failed to create plugins dir '$plugins_dir'") }
+    }
+    let staging_dir = std.path.join(plugins_dir, ".staging-install")
+    let _ = std.sys.Fs.remove_tree(staging_dir) catch { std.sys.IoError { .. } => () }
+    std.sys.Fs.create_dir_mode(staging_dir, 448u32) catch {
+        std.sys.IoError { .. } => { return .Err("failed to create staging dir") }
+    }
+    defer {
+        let _ = std.sys.Fs.remove_tree(staging_dir) catch { std.sys.IoError { .. } => () }
+    }
+
+    let _ = moss.pi_run_cmd("tar", ["-xzf", tarball_path.clone(), "-C", staging_dir.clone()], "")?
+
+    // 3. Re-verify extracted tree (no symlinks/special files, bounded total size).
+    let total_bytes: u64 = 0u64
+    let file_count: u64 = 0u64
+    moss.pi_verify_extracted_tree(staging_dir, 0u64, mut total_bytes, mut file_count)?
+
+    // 4. Validate plugin.json, moss_api_version, and entry existence.
+    let extracted_root = moss.pi_find_extracted_root(staging_dir)?
+    let manifest = moss.pi_validate_plugin_dir(extracted_root)?
+
+    // 5. Atomic swap into <plugins_dir>/<id> with backup/rollback.
+    let target_dir = std.path.join(plugins_dir, manifest.id)
+    moss.pi_atomic_swap(extracted_root, target_dir, plugins_dir, manifest.id)?
+
+    // 6. Update plugins.lock.json.
+    let entry = moss.PluginLockEntry {
+        id: manifest.id,
+        source: source_label.clone(),
+        version: manifest.version,
+        sha256: actual_sha,
+        installed_at: installed_at.clone(),
+    }
+    let locks = moss.load_plugin_lock(lock_path)
+    moss.pi_upsert_lock(mut locks, entry.clone())
+    moss.save_plugin_lock(lock_path, locks.view_of()) catch {
+        std.sys.IoError { .. } => { return .Err("plugin installed, but failed to update plugins.lock.json") }
+    }
+    .Ok(entry)
+}
+
+/// Installs a plugin from a local directory (copy or dev symlink), local `.tar.gz`, or HTTPS `.tar.gz`.
+pub fn plugin_install_in(
+    source: str,
+    expected_sha256: str,
+    dev_symlink: bool,
+    plugins_dir: str,
+    lock_path: str,
+    installed_at: str,
+) -> Result<moss.PluginLockEntry, str> needs { std.sys.Fs, std.sys.Process } {
+    if source.starts_with("https://") {
+        std.sys.Fs.make_dir_all(plugins_dir) catch {
+            std.sys.IoError { .. } => { return .Err("failed to create plugins dir '$plugins_dir'") }
+        }
+        let tmp_tar = std.path.join(plugins_dir, ".download.tar.gz")
+        let _ = std.sys.Fs.remove_tree(tmp_tar) catch { std.sys.IoError { .. } => () }
+        defer {
+            let _ = std.sys.Fs.remove_tree(tmp_tar) catch { std.sys.IoError { .. } => () }
+        }
+        let _ = moss.pi_run_cmd(
+            "curl",
+            [
+                "-fsSL",
+                "--proto",
+                "=https",
+                "--proto-redir",
+                "=https",
+                "--max-filesize",
+                "16777216",
+                "-o",
+                tmp_tar.clone(),
+                source.clone(),
+            ],
+            "",
+        )?
+        return moss.plugin_install_from_tarball_in(tmp_tar, source, expected_sha256, plugins_dir, lock_path, installed_at)
+    }
+    if source.starts_with("http://") {
+        return .Err("refusing insecure http:// plugin URL; use https://")
+    }
+    if source.ends_with(".tar.gz") || source.ends_with(".tgz") {
+        return moss.plugin_install_from_tarball_in(source, source, expected_sha256, plugins_dir, lock_path, installed_at)
+    }
+    // Local directory mode (copy or dev symlink).
+    let src_real = std.sys.Fs.resolve(source) catch {
+        std.sys.IoError { .. } => { return .Err("local plugin path not found: '$source'") }
+    }
+    let manifest = moss.pi_validate_plugin_dir(src_real)?
+    let hash = moss.compute_plugin_content_hash(src_real)?
+    std.sys.Fs.make_dir_all(plugins_dir) catch {
+        std.sys.IoError { .. } => { return .Err("failed to create plugins dir '$plugins_dir'") }
+    }
+    let target_dir = std.path.join(plugins_dir, manifest.id)
+    if dev_symlink {
+        let _ = std.sys.Fs.remove_tree(target_dir) catch { std.sys.IoError { .. } => () }
+        let _ = moss.pi_run_cmd("ln", ["-s", src_real.clone(), target_dir], "")?
+    } else {
+        let staging_dir = std.path.join(plugins_dir, ".staging-dir")
+        let _ = std.sys.Fs.remove_tree(staging_dir) catch { std.sys.IoError { .. } => () }
+        defer {
+            let _ = std.sys.Fs.remove_tree(staging_dir) catch { std.sys.IoError { .. } => () }
+        }
+        moss.pi_copy_tree(src_real, staging_dir)?
+        moss.pi_atomic_swap(staging_dir, target_dir, plugins_dir, manifest.id)?
+    }
+    let entry = moss.PluginLockEntry {
+        id: manifest.id,
+        source: src_real,
+        version: manifest.version,
+        sha256: hash,
+        installed_at: installed_at.clone(),
+    }
+    let locks = moss.load_plugin_lock(lock_path)
+    moss.pi_upsert_lock(mut locks, entry.clone())
+    moss.save_plugin_lock(lock_path, locks.view_of()) catch {
+        std.sys.IoError { .. } => { return .Err("plugin installed, but failed to update plugins.lock.json") }
+    }
+    .Ok(entry)
+}
+
+/// Re-installs a locked plugin from its recorded source URL or path.
+pub fn plugin_update_in(
+    id: str,
+    plugins_dir: str,
+    lock_path: str,
+    installed_at: str,
+) -> Result<moss.PluginLockEntry, str> needs { std.sys.Fs, std.sys.Process } {
+    let locks = moss.load_plugin_lock(lock_path)
+    let source: str = ""
+    for e in locks {
+        if e.id == id {
+            source = e.source.clone()
+            break
+        }
+    }
+    if source.is_empty() {
+        return .Err("plugin '$id' not found in lockfile")
+    }
+    moss.plugin_install_in(source, "", false, plugins_dir, lock_path, installed_at)
+}
+
+/// Removes an installed global plugin directory and its lockfile entry.
+pub fn plugin_remove_in(id: str, plugins_dir: str, lock_path: str) -> Result<(), str> needs { std.sys.Fs } {
+    if !moss.validate_plugin_id(id) {
+        return .Err("invalid plugin id '$id'")
+    }
+    let target_dir = std.path.join(plugins_dir, id)
+    std.sys.Fs.remove_tree(target_dir) catch {
+        std.sys.IoError { .. } => { return .Err("failed to remove plugin '$id'") }
+    }
+    let locks = moss.load_plugin_lock(lock_path)
+    moss.pi_remove_lock(mut locks, id)
+    moss.save_plugin_lock(lock_path, locks.view_of()) catch {
+        std.sys.IoError { .. } => { return .Err("plugin removed, but failed to update plugins.lock.json") }
+    }
+    .Ok(())
+}
+
+/// Toggles `disabled_plugins` inside `config.json` without clobbering unrelated config keys.
+pub fn plugin_set_enabled_in(id: str, enabled: bool, config_path: str) -> Result<(), str> needs { std.sys.Fs } {
+    if !moss.validate_plugin_id(id) {
+        return .Err("invalid plugin id '$id'")
+    }
+    let raw = std.sys.Fs.read_text(config_path) catch {
+        std.sys.IoError { .. } => "{}"
+        std.Malformed { .. } => "{}"
+    }
+    let trimmed = raw.trim()
+    let base_text = if trimmed.is_empty() { "{}" } else { trimmed }
+    let bytes = std.bytes.of_str(base_text)
+    let cur = std.json.Cursor.new(bytes.view_of())
+    let kind = try { cur.kind()? } catch {
+        std.json.Bad { .. } => { return .Err("config.json is not valid JSON") }
+    }
+    if kind != .Object {
+        return .Err("config.json root must be an object")
+    }
+    let disabled: Vec<str> = []
+    let kept_fields_k: Vec<str> = []
+    let kept_fields_raw: Vec<str> = []
+    loop {
+        let next = try { cur.next_field()? } catch {
+            std.json.Bad { .. } => { return .Err("malformed config.json") }
+        }
+        let .Some(f) = next else { break }
+        let k = std.text.from_utf8_slice(f.key_raw) catch { std.Malformed { .. } => continue }
+        if k == "disabled_plugins" {
+            let ac = f.value
+            loop {
+                let en = try { ac.next_elem()? } catch { std.json.Bad { .. } => { break } }
+                let .Some(item) = en else { break }
+                if moss.pi_cursor_opt_str(item) is .Some(s) {
+                    if !moss.pi_has_str(disabled.view_of(), s) {
+                        disabled.push(s)
+                    }
+                }
+            }
+        } else {
+            let raw_val = try { f.value.raw()? } catch { std.json.Bad { .. } => { continue } }
+            let val_s = std.text.from_utf8_slice(raw_val) catch { std.Malformed { .. } => continue }
+            kept_fields_k.push(k)
+            kept_fields_raw.push(val_s)
+        }
+    }
+    let next_disabled: Vec<str> = []
+    for d in disabled {
+        if d != id { next_disabled.push(d.clone()) }
+    }
+    if !enabled {
+        next_disabled.push(id.clone())
+    }
+    if moss.pi_parent_opt(config_path) is .Some(parent) {
+        if !parent.is_empty() {
+            std.sys.Fs.make_dir_all(parent) catch {
+                std.sys.IoError { .. } => { return .Err("failed to create config dir") }
+            }
+        }
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\n")
+    let wrote: u64 = 0u64
+    for i in 0u64..kept_fields_k.len() {
+        if wrote > 0u64 { out.push_str(",\n") }
+        out.push_str("  ")
+        std.json.push_str(mut out, kept_fields_k[i])
+        out.push_str(": ")
+        out.push_str(kept_fields_raw[i])
+        wrote += 1u64
+    }
+    if wrote > 0u64 { out.push_str(",\n") }
+    out.push_str("  \"disabled_plugins\": [")
+    for i in 0u64..next_disabled.len() {
+        if i > 0u64 { out.push_str(", ") }
+        std.json.push_str(mut out, next_disabled[i])
+    }
+    out.push_str("]\n}\n")
+    std.sys.Fs.write_atomic(config_path, out.view_of()) catch {
+        std.sys.IoError { .. } => { return .Err("failed to write config.json") }
+    }
+    .Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Default XDG convenience wrappers (for CLI `moss plugin ...` & GUI)
+// ---------------------------------------------------------------------------
+
+pub fn plugin_list(disabled: [str]) -> Vec<moss.PluginInstallInfo> needs { std.sys.Env, std.sys.Fs } {
+    moss.plugin_list_in(moss.pi_default_plugins_dir(), moss.plugins_lock_path(), disabled)
+}
+
+pub fn plugin_install(source: str, expected_sha256: str = "", dev_symlink: bool = false) -> Result<moss.PluginLockEntry, str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    moss.plugin_install_in(source, expected_sha256, dev_symlink, moss.pi_default_plugins_dir(), moss.plugins_lock_path(), moss.pi_now_rfc3339())
+}
+
+pub fn plugin_pack(plugin_dir: str, out_path: str) -> Result<str, str> needs { std.sys.Fs, std.sys.Process } {
+    moss.plugin_pack_in(plugin_dir, out_path)
+}
+
+pub fn plugin_update(id: str) -> Result<moss.PluginLockEntry, str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    moss.plugin_update_in(id, moss.pi_default_plugins_dir(), moss.plugins_lock_path(), moss.pi_now_rfc3339())
+}
+
+pub fn plugin_remove(id: str) -> Result<(), str> needs { std.sys.Env, std.sys.Fs } {
+    moss.plugin_remove_in(id, moss.pi_default_plugins_dir(), moss.plugins_lock_path())
+}
+
+pub fn plugin_enable(id: str) -> Result<(), str> needs { std.sys.Env, std.sys.Fs } {
+    moss.plugin_set_enabled_in(id, true, moss.pi_default_config_path())
+}
+
+pub fn plugin_disable(id: str) -> Result<(), str> needs { std.sys.Env, std.sys.Fs } {
+    moss.plugin_set_enabled_in(id, false, moss.pi_default_config_path())
+}
+
+pub fn plugin_init(target_dir: str, id: str, name: str = "") -> Result<str, str> needs { std.sys.Fs } {
+    moss.plugin_init_in(target_dir, id, name)
+}

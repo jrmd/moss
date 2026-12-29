@@ -1,0 +1,511 @@
+/// Comprehensive tests for the pure-Blood Lua plugin runtime (`src/plugins.blood`)
+/// and tarball-first installer (`src/plugin_install.blood`).
+namespace moss
+
+priv fn pt_parent_opt(p: str) -> Option<str> {
+    try { .Some(std.path.parent(p)?) } catch { NotFound { .. } => .None }
+}
+
+priv fn pt_write(dir: str, rel: str, content: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let full = std.path.join(dir, rel)
+    if moss.pt_parent_opt(full) is .Some(parent) {
+        std.sys.Fs.make_dir_all(parent)?
+    }
+    std.sys.write_text(full, content)?
+}
+
+priv fn pt_manifest(id: str, perms_json: str, extra_json: str = "") -> str {
+    let s = "{\n  \"id\": \"$id\",\n  \"name\": \"$id\",\n  \"version\": \"1.0.0\",\n  \"moss_api_version\": \"1\",\n  \"entry\": \"init.lua\",\n  \"permissions\": $perms_json"
+    if !extra_json.is_empty() {
+        s.push(",\n  ")
+        s.push(extra_json)
+    }
+    s.push("\n}\n")
+    s
+}
+
+test "plugins: sandbox step limit catches infinite loop and auto-disables" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("moss-pl-loop-")?
+        defer td.close()?
+        let pdir = std.path.join(td.path(), "looper")
+        moss.pt_write(pdir, "plugin.json", moss.pt_manifest("looper", "[\"commands\"]"))?
+        moss.pt_write(pdir, "init.lua", "while true do end\n")?
+
+        let pm = moss.PluginManager.with_limits(lua.Limits {
+            max_steps: 5_000u64,
+            max_depth: 32u64,
+            max_tables: 512u64,
+            max_mem_bytes: 2_097_152u64,
+        })
+        let res = pm.load_plugin_dir(pdir, "global", "", [], moss.PluginHostCtx {})
+        assert res.is_err()
+        let .Some(p) = pm.find_plugin("looper") else { assert false }
+        assert p.status == .Error
+        assert p.error.contains("Limit")
+    }
+}
+
+test "plugins: sandbox memory cap aborts runaway allocation" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("moss-pl-mem-")?
+        defer td.close()?
+        let pdir = std.path.join(td.path(), "memhog")
+        moss.pt_write(pdir, "plugin.json", moss.pt_manifest("memhog", "[]"))?
+        moss.pt_write(pdir, "init.lua", "local s = 'x'; for i = 1, 30 do s = s .. s end\n")?
+
+        let pm = moss.PluginManager.with_limits(lua.Limits {
+            max_steps: 100_000u64,
+            max_depth: 32u64,
+            max_tables: 512u64,
+            max_mem_bytes: 262_144u64,
+        })
+        let res = pm.load_plugin_dir(pdir, "global", "", [], moss.PluginHostCtx {})
+        assert res.is_err()
+        let .Some(p) = pm.find_plugin("memhog") else { assert false }
+        assert p.status == .Error
+    }
+}
+
+test "plugins: unsafe lua globals omitted" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("moss-pl-globals-")?
+        defer td.close()?
+        let pdir = std.path.join(td.path(), "probe")
+        moss.pt_write(pdir, "plugin.json", moss.pt_manifest("probe", "[\"commands\"]"))?
+        moss.pt_write(pdir, "init.lua", """
+local forbidden = { "os", "io", "debug", "package", "loadstring", "dofile", "loadfile", "load" }
+for _, k in ipairs(forbidden) do
+    if _G[k] ~= nil then
+        error("unexpected global: " .. k)
+    end
+end
+moss.command.register("check", { title = "Check" }, function()
+    return "sandbox_ok"
+end)
+""")?
+        let pm = moss.PluginManager.new()
+        let r = pm.load_plugin_dir(pdir, "global", "", [], moss.PluginHostCtx {})
+        assert r.is_ok()
+        let out = pm.run_command("probe.check", "null", moss.PluginHostCtx {})
+        assert out == .Ok("\"sandbox_ok\"")
+    }
+}
+
+test "plugins: require memoization, cycle detection, and path traversal rejection" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("moss-pl-req-")?
+        defer td.close()?
+
+        // 1. Memoized multi-file require
+        let pdir = std.path.join(td.path(), "multifile")
+        moss.pt_write(pdir, "plugin.json", moss.pt_manifest("multifile", "[\"commands\"]"))?
+        moss.pt_write(pdir, "lua/counter.lua", """
+_G.__loads = (_G.__loads or 0) + 1
+return { tag = "ok", loads = _G.__loads }
+""")?
+        moss.pt_write(pdir, "init.lua", """
+local a = require("counter")
+local b = require("counter")
+assert(a == b, "require must memoize")
+assert(a.loads == 1, "module must execute once")
+moss.command.register("info", function()
+    return a.loads
+end)
+""")?
+        let pm = moss.PluginManager.new()
+        assert pm.load_plugin_dir(pdir, "global", "", [], moss.PluginHostCtx {}).is_ok()
+        assert pm.run_command("multifile.info", "null", moss.PluginHostCtx {}) == .Ok("1")
+
+        // 2. Cycle detection
+        let cdir = std.path.join(td.path(), "cyclic")
+        moss.pt_write(cdir, "plugin.json", moss.pt_manifest("cyclic", "[]"))?
+        moss.pt_write(cdir, "lua/a.lua", "return require('b')\n")?
+        moss.pt_write(cdir, "lua/b.lua", "return require('a')\n")?
+        moss.pt_write(cdir, "init.lua", "require('a')\n")?
+        let pm2 = moss.PluginManager.new()
+        let cr = pm2.load_plugin_dir(cdir, "global", "", [], moss.PluginHostCtx {})
+        assert cr.is_err()
+        let .Some(cp) = pm2.find_plugin("cyclic") else { assert false }
+        assert cp.error.contains("circular")
+
+        // 3. Direct traversal rejected
+        assert moss.normalize_lua_modname("../secret").is_err()
+        assert moss.normalize_lua_modname("foo/../bar").is_err()
+        assert moss.is_safe_relative_path("../etc/passwd") == false
+        assert moss.is_safe_relative_path("/etc/passwd") == false
+
+        // 4. Symlink escape rejected by scan_plugin_lua_modules
+        let outside = std.path.join(td.path(), "outside.lua")
+        std.sys.write_text(outside, "return 'escaped'")?
+        let sdir = std.path.join(td.path(), "symescape")
+        moss.pt_write(sdir, "plugin.json", moss.pt_manifest("symescape", "[]"))?
+        moss.pt_write(sdir, "init.lua", "return true\n")?
+        std.sys.Fs.make_dir_all(std.path.join(sdir, "lua"))?
+        let link_path = std.path.join(sdir, "lua/evil.lua")
+        let _ = std.sys.Process.run(std.sys.Command {
+            program: "ln",
+            args: ["-s", outside, link_path],
+            cwd: "",
+            stdout: .Capture,
+            stderr: .Capture,
+            timeout_ns: 5_000_000_000u64,
+        })?
+        let scan_res = moss.scan_plugin_lua_modules(sdir)
+        assert scan_res.is_err()
+    }
+}
+
+test "plugins: permission gating returns catchable host error" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("moss-pl-perm-")?
+        defer td.close()?
+        let pdir = std.path.join(td.path(), "noperm")
+        moss.pt_write(pdir, "plugin.json", moss.pt_manifest("noperm", "[\"commands\"]"))?
+        moss.pt_write(pdir, "init.lua", """
+moss.command.register("probe", function()
+    local ok_cfg, err_cfg = pcall(moss.config.get, "tab_width")
+    local ok_buf, err_buf = pcall(moss.buffer.get_text)
+    local ok_ui, err_ui = pcall(moss.ui.popup, { "hi" }, {})
+    return {
+        cfg = ok_cfg,
+        buf = ok_buf,
+        ui = ok_ui,
+        msg = err_cfg,
+    }
+end)
+""")?
+        let pm = moss.PluginManager.new()
+        assert pm.load_plugin_dir(pdir, "global", "", [], moss.PluginHostCtx { config_json: "{\"tab_width\":4}" }).is_ok()
+        let out = pm.run_command("noperm.probe", "null", moss.PluginHostCtx { config_json: "{\"tab_width\":4}" })
+        let .Ok(j) = out else { assert false }
+        assert j.contains("\"cfg\":false")
+        assert j.contains("\"buf\":false")
+        assert j.contains("\"ui\":false")
+        assert j.contains("permission denied")
+    }
+}
+
+test "plugins: dependency topo sort and dependent suspension" {
+    provide { std.sys.Host } {
+        let a = moss.PluginManifest { id: "alpha", dependencies: ["beta"] }
+        let b = moss.PluginManifest { id: "beta", dependencies: [] }
+        let c = moss.PluginManifest { id: "gamma", dependencies: ["missing_dep"] }
+        let topo = moss.topo_sort_plugins([a, b, c])
+        assert topo.missing.len() == 1u64
+        assert topo.missing[0u64] == "gamma:missing_dep"
+        // beta must appear before alpha
+        let idx_b: u64 = 99u64
+        let idx_a: u64 = 99u64
+        for i in 0u64..topo.order.len() {
+            if topo.order[i] == "beta" { idx_b = i }
+            if topo.order[i] == "alpha" { idx_a = i }
+        }
+        assert idx_b < idx_a
+
+        // Cycle detection
+        let x = moss.PluginManifest { id: "x", dependencies: ["y"] }
+        let y = moss.PluginManifest { id: "y", dependencies: ["x"] }
+        let cyc = moss.topo_sort_plugins([x, y])
+        assert !cyc.cycles.is_empty()
+
+        // Dependent suspension when dependency is disabled
+        let td = std.r#test.TempDir.with_prefix("moss-pl-dep-")?
+        defer td.close()?
+        let gdir = std.path.join(td.path(), "global")
+        moss.pt_write(std.path.join(gdir, "base"), "plugin.json", moss.pt_manifest("base", "[]"))?
+        moss.pt_write(std.path.join(gdir, "base"), "init.lua", "return true\n")?
+        moss.pt_write(std.path.join(gdir, "child"), "plugin.json", moss.pt_manifest("child", "[]", "\"dependencies\": [\"base\"]"))?
+        moss.pt_write(std.path.join(gdir, "child"), "init.lua", "return true\n")?
+
+        let pm = moss.PluginManager.new()
+        pm.discover_and_load(gdir, "", "", ["base"], moss.PluginHostCtx {})
+        let .Some(bp) = pm.find_plugin("base") else { assert false }
+        let .Some(cp) = pm.find_plugin("child") else { assert false }
+        assert bp.status == .Disabled
+        assert cp.status == .Suspended
+    }
+}
+
+test "plugins: project trust gate default-untrusted and 1-byte invalidation" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("moss-pl-trust-")?
+        defer td.close()?
+        let gdir = std.path.join(td.path(), "global")
+        let proj = std.path.join(td.path(), "proj")
+        let pdir = std.path.join(proj, ".moss/plugins/local-p")
+        let trust_path = std.path.join(td.path(), "trusted_plugins.json")
+        moss.pt_write(pdir, "plugin.json", moss.pt_manifest("local-p", "[\"commands\"]"))?
+        moss.pt_write(pdir, "init.lua", "moss.command.register('hi', function() return 'ok' end)\n")?
+
+        // Default untrusted
+        let pm = moss.PluginManager.new()
+        pm.discover_and_load(gdir, proj, trust_path, [], moss.PluginHostCtx {})
+        let .Some(p0) = pm.find_plugin("local-p") else { assert false }
+        assert p0.status == .Untrusted
+        assert pm.commands.is_empty()
+
+        // Approve & persist
+        assert pm.approve_plugin("local-p", "2026-12-29T16:00:00Z", trust_path, moss.PluginHostCtx {}).is_ok()
+        let .Some(p1) = pm.find_plugin("local-p") else { assert false }
+        assert p1.status == .Enabled
+        assert pm.commands.len() == 1u64
+
+        // Revoke removes trust and unloads VM
+        assert pm.revoke_plugin("local-p", trust_path).is_ok()
+        let .Some(pr) = pm.find_plugin("local-p") else { assert false }
+        assert pr.status == .Untrusted
+        assert pm.commands.is_empty()
+
+        // Re-approve then 1-byte edit invalidates trust -> modified
+        assert pm.approve_plugin("local-p", "2026-12-29T16:00:01Z", trust_path, moss.PluginHostCtx {}).is_ok()
+        moss.pt_write(pdir, "init.lua", "moss.command.register('hi', function() return 'ok' end) \n")?
+        let pm2 = moss.PluginManager.new()
+        pm2.discover_and_load(gdir, proj, trust_path, [], moss.PluginHostCtx {})
+        let .Some(p2) = pm2.find_plugin("local-p") else { assert false }
+        assert p2.status == .Modified
+        assert pm2.trust_for("local-p") == "modified"
+        assert pm2.commands.is_empty()
+    }
+}
+
+test "plugins: inter-plugin events, RPC bus, cycle guard, and error isolation" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("moss-pl-bus-")?
+        defer td.close()?
+        let gdir = std.path.join(td.path(), "global")
+        moss.pt_write(std.path.join(gdir, "provider"), "plugin.json", moss.pt_manifest("provider", "[\"api_expose\",\"events\",\"commands\"]"))?
+        moss.pt_write(std.path.join(gdir, "provider"), "init.lua", """
+moss.api.expose("double", function(payload)
+    return payload.n * 2
+end)
+moss.api.expose("boom", function(_)
+    error("callee exploded")
+end)
+moss.on("test.ping", function(p)
+    moss.log("got:" .. tostring(p.msg))
+end)
+""")?
+        moss.pt_write(std.path.join(gdir, "caller"), "plugin.json", moss.pt_manifest("caller", "[\"events\",\"commands\"]"))?
+        moss.pt_write(std.path.join(gdir, "caller"), "init.lua", """
+moss.command.register("send", function()
+    moss.events.emit("test.ping", { msg = "hello" })
+    return "sent"
+end)
+""")?
+
+        let pm = moss.PluginManager.new()
+        pm.discover_and_load(gdir, "", "", [], moss.PluginHostCtx {})
+
+        // RPC happy path
+        let rpc_ok = pm.call_api("caller", "provider", "double", "{\"n\":21}", moss.PluginHostCtx {})
+        assert rpc_ok == .Ok("42")
+
+        // RPC error isolation: callee fails cleanly without killing caller
+        let rpc_err = pm.call_api("caller", "provider", "boom", "null", moss.PluginHostCtx {})
+        assert rpc_err.is_err()
+        let .Some(cal) = pm.find_plugin("caller") else { assert false }
+        assert cal.status == .Enabled
+
+        // Event emission via command
+        assert pm.run_command("caller.send", "null", moss.PluginHostCtx {}) == .Ok("\"sent\"")
+        let logs = pm.get_plugin_logs("provider")
+        assert logs.contains("got:hello")
+
+        // Keymap conflict detection
+        let k1 = std.path.join(gdir, "km1")
+        let k2 = std.path.join(gdir, "km2")
+        moss.pt_write(k1, "plugin.json", moss.pt_manifest("km1", "[\"keymaps\"]"))?
+        moss.pt_write(k1, "init.lua", "moss.keymap.set('n', '<leader>z', 'km1.a', {})\n")?
+        moss.pt_write(k2, "plugin.json", moss.pt_manifest("km2", "[\"keymaps\"]"))?
+        moss.pt_write(k2, "init.lua", "moss.keymap.set('n', '<leader>z', 'km2.b', {})\n")?
+        assert pm.load_plugin_dir(k1, "global", "", [], moss.PluginHostCtx {}).is_ok()
+        assert pm.load_plugin_dir(k2, "global", "", [], moss.PluginHostCtx {}).is_ok()
+        let .Some(kp1) = pm.find_plugin("km1") else { assert false }
+        let .Some(kp2) = pm.find_plugin("km2") else { assert false }
+        assert kp1.keymap_conflicts.contains("n:<leader>z")
+        assert kp2.keymap_conflicts.contains("n:<leader>z")
+
+        // RPC cycle guard: A -> B -> A fails cleanly with cycle error
+        let cyc_a = std.path.join(gdir, "rpca")
+        let cyc_b = std.path.join(gdir, "rpcb")
+        moss.pt_write(cyc_a, "plugin.json", moss.pt_manifest("rpca", "[\"api_expose\"]"))?
+        moss.pt_write(cyc_a, "init.lua", "moss.api.expose('ping', function() moss.api.call('rpcb', 'pong', {}) end)\n")?
+        moss.pt_write(cyc_b, "plugin.json", moss.pt_manifest("rpcb", "[\"api_expose\"]"))?
+        moss.pt_write(cyc_b, "init.lua", "moss.api.expose('pong', function() moss.api.call('rpca', 'ping', {}) end)\n")?
+        assert pm.load_plugin_dir(cyc_a, "global", "", [], moss.PluginHostCtx {}).is_ok()
+        assert pm.load_plugin_dir(cyc_b, "global", "", [], moss.PluginHostCtx {}).is_ok()
+        let cyc_res = pm.call_api("test", "rpca", "ping", "{}", moss.PluginHostCtx {})
+        assert cyc_res.is_ok() // queued non-reentrantly and guarded cleanly on host bus
+        let logs_a = pm.get_plugin_logs("rpca")
+        assert logs_a.len() == 0u64 // cycle stopped before infinite recursion
+        let .Some(pa) = pm.find_plugin("rpca") else { assert false }
+        assert pa.status == .Enabled
+    }
+}
+
+test "plugins: declarative UI effects, buffer ops, config read, and multi-pack stubs" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("moss-pl-ui-")?
+        defer td.close()?
+        let pdir = std.path.join(td.path(), "uip")
+        moss.pt_write(pdir, "plugin.json", moss.pt_manifest("uip", "[\"commands\",\"ui\",\"buffer_read\",\"buffer_write\",\"config_read\",\"stubs\",\"lsp\",\"formatters\",\"keymaps\"]"))?
+        moss.pt_write(pdir, "init.lua", """
+local tw = moss.config.get("tab_width")
+local cur = moss.buffer.current()
+moss.ui.status_item({ id = "mode", text = cur.name .. ":" .. cur.lang .. ":" .. tostring(cur.line_count) .. ":" .. tostring(tw), command = "uip.run", side = "right", priority = 10 })
+moss.ui.pick({ { label = "One", detail = "first", value = 1 }, "two" }, { title = "Pick" }, function(choice)
+    local lbl = type(choice) == "table" and choice.label or tostring(choice)
+    moss.notify("picked " .. lbl, "info")
+end)
+moss.ui.input({ title = "Input", prompt = ">", default = "abc" }, function(_) end)
+moss.ui.confirm({ title = "Confirm", message = "Sure?" }, function(_) end)
+moss.ui.popup({ "line 1", "line 2" }, { title = "Help" })
+moss.buffer.insert_at_cursor("// hi")
+moss.stubs.register({ id = "woo", lang = "php", path = "/stubs/woo", detect = { "woocommerce" } })
+moss.stubs.register({ id = "acf", lang = "php", path = "/stubs/acf", detect = { "advanced-custom-fields" } })
+moss.lsp.register({ lang = "php", command = "intelephense", args = { "--stdio" } })
+moss.formatter.register({ lang = "php", command = "php-cs-fixer", args = { "fix" } })
+moss.keymap.set("n", "<leader>w", "uip.run", { desc = "Run" })
+""")?
+        let ctx = moss.PluginHostCtx {
+            config_json: "{\"tab_width\":4}",
+            buffer: moss.PluginBufferSnapshot {
+                path: "/tmp/test.php",
+                lang: "php",
+                text: "<?php\necho 1;\n",
+                cursor_line: 1u64,
+                cursor_col: 0u64,
+            },
+        }
+        let pm = moss.PluginManager.new()
+        assert pm.load_plugin_dir(pdir, "global", "", [], ctx).is_ok()
+        assert pm.status_items.len() == 1u64
+        assert pm.status_items[0u64].text == "test.php:php:3:4"
+        assert pm.status_items[0u64].command == "uip.run"
+        assert pm.stubs_all().len() == 2u64
+        assert pm.lsps_for_source(false).len() == 1u64
+        assert pm.formatters_for_source(false).len() == 1u64
+        assert pm.keymaps.len() == 1u64
+
+        let effects = pm.take_effects()
+        let saw_pick = false
+        let saw_input = false
+        let saw_confirm = false
+        let saw_popup = false
+        let saw_insert = false
+        for eff in effects {
+            match eff {
+                .UiPick { items, details, payloads_json, .. } => {
+                    assert items.len() == 2u64
+                    assert items[0u64] == "One"
+                    assert items[1u64] == "two"
+                    assert details[0u64] == "first"
+                    assert payloads_json[0u64].contains("\"value\":1")
+                    saw_pick = true
+                },
+                .UiInput { .. } => saw_input = true,
+                .UiConfirm { .. } => saw_confirm = true,
+                .UiPopup { .. } => saw_popup = true,
+                .BufferInsertAtCursor { .. } => saw_insert = true,
+                _ => (),
+            }
+        }
+        assert saw_pick && saw_input && saw_confirm && saw_popup && saw_insert
+    }
+}
+
+test "plugins: live disable, reload, and unload" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("moss-pl-life-")?
+        defer td.close()?
+        let pdir = std.path.join(td.path(), "life")
+        moss.pt_write(pdir, "plugin.json", moss.pt_manifest("life", "[\"commands\"]"))?
+        moss.pt_write(pdir, "init.lua", "moss.command.register('v', function() return 1 end)\n")?
+
+        let pm = moss.PluginManager.new()
+        assert pm.load_plugin_dir(pdir, "global", "", [], moss.PluginHostCtx {}).is_ok()
+        assert pm.run_command("life.v", "null", moss.PluginHostCtx {}) == .Ok("1")
+
+        assert pm.disable_plugin("life").is_ok()
+        assert pm.commands.is_empty()
+
+        assert pm.enable_plugin("life", moss.PluginHostCtx {}).is_ok()
+        assert pm.run_command("life.v", "null", moss.PluginHostCtx {}) == .Ok("1")
+
+        moss.pt_write(pdir, "init.lua", "moss.command.register('v', function() return 2 end)\n")?
+        assert pm.reload_plugin("life", moss.PluginHostCtx {}).is_ok()
+        assert pm.run_command("life.v", "null", moss.PluginHostCtx {}) == .Ok("2")
+
+        assert pm.unload_plugin("life")
+        assert pm.find_plugin("life").is_none()
+        assert pm.commands.is_empty()
+    }
+}
+
+test "plugin_install: init, pack, install, checksum fail, tar safety, remove, recommendations" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("moss-pi-")?
+        defer td.close()?
+        let src_dir = std.path.join(td.path(), "my-starter")
+        let tar_path = std.path.join(td.path(), "my-starter-0.1.0.tar.gz")
+        let plugins_dir = std.path.join(td.path(), "plugins")
+        let lock_path = std.path.join(td.path(), "plugins.lock.json")
+        let cfg_path = std.path.join(td.path(), "config.json")
+
+        // 1. Scaffold & pack
+        assert moss.plugin_init_in(src_dir, "my-starter", "My Starter").is_ok()
+        let .Ok(sha) = moss.plugin_pack_in(src_dir, tar_path) else { assert false }
+        assert sha.len() == 64u64
+
+        // 2. Checksum mismatch rejected without installing
+        let bad_sha = "0000000000000000000000000000000000000000000000000000000000000000"
+        assert moss.plugin_install_from_tarball_in(tar_path, tar_path, bad_sha, plugins_dir, lock_path, "2026-12-29T16:00:00Z").is_err()
+        assert moss.plugin_list_in(plugins_dir, lock_path, []).is_empty()
+
+        // 3. Valid tarball install + lockfile
+        let ok_entry = moss.plugin_install_from_tarball_in(tar_path, tar_path, sha, plugins_dir, lock_path, "2026-12-29T16:00:00Z")
+        assert ok_entry.is_ok()
+        let listed = moss.plugin_list_in(plugins_dir, lock_path, [])
+        assert listed.len() == 1u64
+        assert listed[0u64].id == "my-starter"
+        assert listed[0u64].sha256 == sha
+
+        // 4. Enable/disable preserves unrelated config keys
+        std.sys.write_text(cfg_path, "{\"tab_width\": 2, \"theme\": \"night-canopy\"}\n")?
+        assert moss.plugin_set_enabled_in("my-starter", false, cfg_path).is_ok()
+        let cfg_after = std.sys.Fs.read_text(cfg_path)?
+        assert cfg_after.contains("\"tab_width\": 2")
+        assert cfg_after.contains("\"my-starter\"")
+        assert moss.plugin_set_enabled_in("my-starter", true, cfg_path).is_ok()
+        let cfg_enabled = std.sys.Fs.read_text(cfg_path)?
+        assert !cfg_enabled.contains("\"my-starter\"")
+
+        // 5. Remove cleans directory and lockfile
+        assert moss.plugin_remove_in("my-starter", plugins_dir, lock_path).is_ok()
+        assert moss.plugin_list_in(plugins_dir, lock_path, []).is_empty()
+        assert moss.load_plugin_lock(lock_path).is_empty()
+
+        // 6. Tar safety validators
+        assert moss.validate_tar_listing("/etc/passwd\n").is_err()
+        assert moss.validate_tar_listing("pkg/../../evil\n").is_err()
+        assert moss.validate_tar_listing("pkg\\evil.lua\n").is_err()
+        assert moss.validate_tar_verbose_modes("lrwxr-xr-x 0 a b 0 Dec 29 16:00 evil -> /etc/passwd\n").is_err()
+        assert moss.validate_tar_verbose_modes("hrw-r--r-- 0 a b 0 Dec 29 16:00 hard\n").is_err()
+        assert moss.validate_tar_verbose_modes("-rw-r--r-- 0 a b 10 Dec 29 16:00 init.lua\n").is_ok()
+
+        // 7. Workspace recommendations `.moss/plugins.json`
+        let proj = std.path.join(td.path(), "proj")
+        moss.pt_write(proj, ".moss/plugins.json", """
+{
+  "plugins": [
+    {"id": "wp-stubs", "name": "WP Stubs", "source": "https://example.com/wp-stubs-1.0.0.tar.gz", "version": "1.0.0", "sha256": "abc"}
+  ]
+}
+""")?
+        let .Ok(recs) = moss.load_workspace_recommendations(proj) else { assert false }
+        assert recs.len() == 1u64
+        assert recs[0u64].id == "wp-stubs"
+        assert recs[0u64].sha256 == "abc"
+    }
+}
