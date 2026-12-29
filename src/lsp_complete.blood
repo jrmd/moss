@@ -1857,23 +1857,29 @@ fn find_matching_closing_paren(s: str, open_idx: u64) -> Option<u64> {
     .None
 }
 
-fn extract_local_bindings(text: str, target_line: u64, idx: moss.WorkspaceIndex) -> Vec<moss.LocalBinding> {
-    let out: Vec<moss.LocalBinding> = []
-    let lines = text.lines()
-    let max_line = if target_line < lines.len() { target_line } else { if lines.len() > 0u64 { lines.len() - 1u64 } else { 0u64 } }
+fn is_fn_decl_trimmed(tr: str) -> bool {
+    tr.starts_with("fn ") || tr.starts_with("pub fn ") || tr.starts_with("priv fn ")
+}
 
-    // Find enclosing fn start (last top-level fn before or at target_line)
-    let fn_start: u64 = 0u64
-    let found_fn = false
-    for li in 0..=max_line {
-        let tr = lines[li].trim()
-        if tr.starts_with("fn ") || tr.starts_with("pub fn ") || tr.starts_with("priv fn ") {
-            fn_start = li
-            found_fn = true
+fn find_enclosing_fn_start(lines: [str], max_line: u64) -> Option<u64> {
+    if lines.is_empty() { return .None }
+    let rev = max_line
+    loop {
+        if is_fn_decl_trimmed(lines[rev].trim()) {
+            return .Some(rev)
         }
+        if rev == 0u64 { break }
+        rev -= 1u64
     }
+    .None
+}
 
-    if found_fn {
+fn extract_local_bindings(text: str, target_line: u64, idx: moss.WorkspaceIndex) -> Vec<moss.LocalBinding> {
+    let lines = text.lines()
+    extract_local_bindings_from_lines(lines.view_of(), target_line, idx, .None)
+}
+
+fn append_fn_param_bindings(lines: [str], fn_start: u64, mut out: Vec<moss.LocalBinding>) {
         // Join multi-line `fn` signatures up to 8 lines after `fn_start` until closing `)` is found
         let (first_code, _) = split_code_and_comment(lines[fn_start])
         let header = first_code.clone()
@@ -1927,13 +1933,42 @@ fn extract_local_bindings(text: str, target_line: u64, idx: moss.WorkspaceIndex)
                 }
             }
         }
+}
+
+fn extract_local_bindings_from_lines(
+    lines: [str],
+    target_line: u64,
+    idx: moss.WorkspaceIndex,
+    fn_start_hint: Option<u64>,
+) -> Vec<moss.LocalBinding> {
+    let out: Vec<moss.LocalBinding> = []
+    if lines.is_empty() { return out }
+    let max_line = if target_line < lines.len() { target_line } else { lines.len() - 1u64 }
+
+    // Find enclosing fn start (last top-level fn before or at target_line).
+    let fn_opt = if fn_start_hint.is_some() { fn_start_hint } else { find_enclosing_fn_start(lines, max_line) }
+    let found_fn = fn_opt.is_some()
+    let fn_start: u64 = fn_opt ?? 0u64
+    if found_fn {
+        append_fn_param_bindings(lines, fn_start, mut out)
     }
 
     let scan_from = if found_fn { fn_start } else { 0u64 }
     for li in scan_from..=max_line {
+        append_line_local_bindings(lines, li, mut out, idx)
+    }
+    out
+}
+
+fn append_line_local_bindings(
+    lines: [str],
+    li: u64,
+    mut out: Vec<moss.LocalBinding>,
+    idx: moss.WorkspaceIndex,
+) {
         let (code, _) = split_code_and_comment(lines[li])
         let tr = code.trim()
-        if tr.is_empty() { continue }
+        if tr.is_empty() { return }
 
         // Handle `if/while ... is .Some(v)` / `.Ok(v)` / `.Err(v)`
         if tr.contains(" is .") {
@@ -1992,7 +2027,7 @@ fn extract_local_bindings(text: str, target_line: u64, idx: moss.WorkspaceIndex)
                             if inner.starts_with("move ") { inner = lsp_sub_str(inner, 5u64, inner.len()).trim() }
                             let (bname, _) = read_ident_at(inner, 0u64)
                             if !bname.is_empty() && bname != "_" {
-                                let scrut_ty = find_enclosing_match_scrutinee_type(lines.view_of(), li, out.view_of(), idx)
+                                let scrut_ty = find_enclosing_match_scrutinee_type(lines, li, out.view_of(), idx)
                                 let bty = unwrap_variant_payload_type(vname, scrut_ty)
                                 let col = 0u64
                                 if (try { code.find(bname)? }) is .Ok(fc) { col = fc }
@@ -2063,10 +2098,10 @@ fn extract_local_bindings(text: str, target_line: u64, idx: moss.WorkspaceIndex)
                     })
                 }
             }
-            continue
+            return
         }
 
-        if !tr.starts_with("let ") { continue }
+        if !tr.starts_with("let ") { return }
         let after = lsp_sub_str(tr, 4u64, tr.len()).trim()
 
         // Handle `let .Some(v) = expr` / `let .Ok(v) = expr` / `let .Err(v) = expr`
@@ -2101,11 +2136,11 @@ fn extract_local_bindings(text: str, target_line: u64, idx: moss.WorkspaceIndex)
                     }
                 }
             }
-            continue
+            return
         }
 
         let (vname, next_i) = read_ident_at(after, 0u64)
-        if vname.is_empty() { continue }
+        if vname.is_empty() { return }
         let col = 0u64
         if (try { code.find(vname)? }) is .Ok(found_c) { col = found_c }
         let p = skip_ws_at(after, next_i)
@@ -2130,8 +2165,6 @@ fn extract_local_bindings(text: str, target_line: u64, idx: moss.WorkspaceIndex)
                 is_param: false
             })
         }
-    }
-    out
 }
 
 fn split_top_level_commas(s: str) -> Vec<str> {
@@ -4806,25 +4839,37 @@ pub fn compute_inlay_hints(
     let max_l = if end_line < lines.len() { end_line } else { lines.len() - 1u64 }
     if start_line > max_l { return out }
 
-    let locals_cache: Vec<moss.LocalBinding> = []
-    let cached_fn_start: u64 = 999999999u64
+    let locals: Vec<moss.LocalBinding> = if start_line > 0u64 {
+        let prev_fn = find_enclosing_fn_start(lines.view_of(), start_line - 1u64)
+        extract_local_bindings_from_lines(lines.view_of(), start_line - 1u64, idx, prev_fn)
+    } else {
+        []
+    }
 
     for li in start_line..=max_l {
         let raw = lines[li]
+        let raw_tr = raw.trim()
+        if is_fn_decl_trimmed(raw_tr) {
+            locals.clear()
+            append_fn_param_bindings(lines.view_of(), li, mut locals)
+            continue
+        }
         let (code, _) = split_code_and_comment(raw)
         let tr = code.trim()
         if tr.is_empty() || tr.starts_with("@") || tr.starts_with("namespace ") { continue }
 
         // Skip declaration headers themselves for call parameter hints
-        let is_decl = tr.starts_with("fn ") || tr.starts_with("pub fn ") || tr.starts_with("priv fn ") ||
+        let is_decl = is_fn_decl_trimmed(tr) ||
             tr.starts_with("struct ") || tr.starts_with("pub struct ") || tr.starts_with("enum ") ||
             tr.starts_with("pub enum ") || tr.starts_with("trait ") || tr.starts_with("pub trait ")
         if is_decl { continue }
 
-        // Refresh locals lazily per line when inside a function
-        let locals = extract_local_bindings(text, li, idx)
-        let _ = locals_cache
-        let _ = cached_fn_start
+        // Incrementally track local bindings once per line (true O(N) across the file).
+        append_line_local_bindings(lines.view_of(), li, mut locals, idx)
+
+        let need_let = tr.starts_with("let ")
+        let need_call = tr.contains("(")
+        if !need_let && !need_call { continue }
 
         // 1. Inferred type hint on untyped `let name = expr`
         if tr.starts_with("let ") {
