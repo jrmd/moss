@@ -2532,3 +2532,94 @@ test "app drag/shift selection enters visual, paste replaces selection, copy syn
         assert app.vim.mode == moss.EditorMode.Insert
     }
 }
+
+priv fn mk_test_perm_req(id_s: str, cmd_s: str, tc_s: str) -> moss.AcpApprovalReq {
+    moss.AcpApprovalReq {
+        id: id_s.clone()
+        rpc_id: 0u64
+        rpc_id_str: id_s.clone()
+        session_id: "s-q"
+        tool_call_id: tc_s.clone()
+        title: cmd_s.clone()
+        kind: "execute"
+        command: cmd_s.clone()
+        options: [
+            moss.AcpPermissionOption { option_id: "allow", name: "Allow", kind: "allow_once" },
+            moss.AcpPermissionOption { option_id: "deny", name: "Deny", kind: "reject_once" },
+        ]
+    }
+}
+
+test "acp queues concurrent permission requests and cancels all queued rpcs on deny or stop" {
+    provide { std.sys.Host } {
+        let app = moss.App.new(moss.default_config(), moss.theme_moss_dark(), "/tmp")
+        app.ensure_acp_initialized()
+        let pid = "agy"
+        app.acp_tabs = [moss.AcpThread {
+            id: "t-q"
+            title: "Parallel shells"
+            provider_id: pid.clone()
+            session_id: "s-q"
+            status: moss.AcpThreadStatus.Streaming
+            turns: [moss.AcpTurn {
+                id: 1u64
+                parts: [moss.AcpPromptPart { kind: moss.AcpPromptPartKind.Text, text: "run 3 commands", path: "", mime: "" }]
+            }]
+        }]
+        app.acp_active_tab = 0u64
+        app.acp_mode = moss.AcpViewMode.Drawer
+        app.acp_focused = true
+
+        // 3 parallel permission requests arrive (matching agy acp parallel shell calls).
+        app.apply_acp_parsed_event(pid, "s-q", 0u64, moss.AcpEvent.PermissionReq(0u64, mk_test_perm_req("10", "echo one", "c1")))
+        app.apply_acp_parsed_event(pid, "s-q", 0u64, moss.AcpEvent.PermissionReq(0u64, mk_test_perm_req("11", "echo two", "c2")))
+        app.apply_acp_parsed_event(pid, "s-q", 0u64, moss.AcpEvent.PermissionReq(0u64, mk_test_perm_req("12", "echo three", "c3")))
+        // Duplicate of an active/queued request is ignored.
+        app.apply_acp_parsed_event(pid, "s-q", 0u64, moss.AcpEvent.PermissionReq(0u64, mk_test_perm_req("11", "echo two", "c2")))
+
+        assert app.acp_tabs[0u64].status == moss.AcpThreadStatus.WaitingApproval
+        assert app.acp_tabs[0u64].turns[0u64].approval_queue.len() == 2u64
+        if app.acp_tabs[0u64].turns[0u64].approval is .Some(first) {
+            assert first.rpc_id_str == "10"
+        } else {
+            assert false
+        }
+
+        // Approving #10 replies to "10" and promotes #11 while staying in WaitingApproval.
+        app.resolve_acp_approval(0u64, 0u64)
+        assert app.acp_pending_perm_jsons.len() == 1u64
+        assert app.acp_pending_perm_jsons[0u64].contains("\"id\":\"10\"")
+        assert app.acp_pending_perm_jsons[0u64].contains("\"optionId\":\"allow\"")
+        assert app.acp_tabs[0u64].status == moss.AcpThreadStatus.WaitingApproval
+        assert app.acp_tabs[0u64].turns[0u64].approval_queue.len() == 1u64
+        if app.acp_tabs[0u64].turns[0u64].approval is .Some(second) {
+            assert second.rpc_id_str == "11"
+        } else {
+            assert false
+        }
+
+        // Denying #11 sends "deny" for #11 and cancels queued #12 so neither RPC hangs on the agent.
+        app.acp_pending_perm_jsons = []
+        app.resolve_acp_approval(0u64, 1u64)
+        assert app.acp_pending_perm_jsons.len() == 2u64
+        assert app.acp_pending_perm_jsons[0u64].contains("\"id\":\"11\"")
+        assert app.acp_pending_perm_jsons[0u64].contains("\"optionId\":\"deny\"")
+        assert app.acp_pending_perm_jsons[1u64].contains("\"id\":\"12\"")
+        assert app.acp_pending_perm_jsons[1u64].contains("cancelled")
+        assert app.acp_tabs[0u64].turns[0u64].approval.is_none()
+        assert app.acp_tabs[0u64].turns[0u64].approval_queue.len() == 0u64
+        assert app.acp_tabs[0u64].status == moss.AcpThreadStatus.Idle
+
+        // Stopping a thread with active + queued approvals cancels all of them.
+        app.acp_pending_perm_jsons = []
+        app.acp_tabs[0u64].status = moss.AcpThreadStatus.Streaming
+        app.apply_acp_parsed_event(pid, "s-q", 0u64, moss.AcpEvent.PermissionReq(0u64, mk_test_perm_req("20", "ls", "c4")))
+        app.apply_acp_parsed_event(pid, "s-q", 0u64, moss.AcpEvent.PermissionReq(0u64, mk_test_perm_req("21", "pwd", "c5")))
+        app.stop_acp_thread(0u64)
+        assert app.acp_pending_perm_jsons.len() == 2u64
+        assert app.acp_pending_perm_jsons[0u64].contains("\"id\":\"20\"")
+        assert app.acp_pending_perm_jsons[1u64].contains("\"id\":\"21\"")
+        assert app.acp_tabs[0u64].turns[0u64].approval.is_none()
+        assert app.acp_tabs[0u64].turns[0u64].approval_queue.len() == 0u64
+    }
+}
