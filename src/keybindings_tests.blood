@@ -1,0 +1,153 @@
+/// Tests for rebindable global keybindings, chord normalization/display,
+/// conflict resolution, and right-aligned Settings → Keybindings layout.
+namespace moss
+
+test "keybinding chord normalization, formatting, and event decoding" {
+    assert moss.normalize_chord("CMD+Shift+P") == "shift+cmd+p"
+    assert moss.normalize_chord("super+k") == "cmd+k"
+    assert moss.normalize_chord("control+opt+cmd+enter") == "ctrl+alt+cmd+enter"
+    assert moss.normalize_chord("cmd++") == "cmd++"
+    assert moss.normalize_chord("  ") == ""
+
+    assert moss.format_chord_display("cmd+k") == "⌘K"
+    assert moss.format_chord_display("cmd+shift+p") == "⌘⇧P"
+    assert moss.format_chord_display("cmd+,") == "⌘,"
+    assert moss.format_chord_display("ctrl+/") == "⌃/"
+    assert moss.format_chord_display("cmd+shift+enter") == "⌘⇧↩"
+    assert moss.format_chord_display("") == "Unbound"
+
+    let ev_k = moss.KeyEvent { code: 107u32, text: "k", mods: moss.KeyMod { super: true } }
+    assert moss.chord_from_event(ev_k) == "cmd+k"
+    let ev_ctrl_slash = moss.KeyEvent { code: 31u32, text: "", mods: moss.KeyMod { ctrl: true } }
+    assert moss.chord_from_event(ev_ctrl_slash) == "ctrl+/"
+    let ev_shift_ent = moss.KeyEvent { code: moss.VIM_KEY_ENTER, text: "", mods: moss.KeyMod { super: true, shift: true } }
+    assert moss.chord_from_event(ev_shift_ent) == "shift+cmd+enter"
+    assert moss.resolve_global_action([], ev_shift_ent) == .Some("toggle_acp_popout")
+    let ev_cmd_shift_p = moss.KeyEvent { code: 112u32, text: "p", mods: moss.KeyMod { super: true, shift: true } }
+    assert moss.resolve_global_action([], ev_cmd_shift_p) == .Some("command_list")
+}
+
+test "keybinding overrides resolve conflicts and preserve non-global entries" {
+    let base: Vec<moss.KeymapOverride> = [
+        moss.KeymapOverride { mode: "normal", lhs: "<leader>x", rhs: ":w" },
+    ]
+    assert !moss.has_custom_global_keybinds(base.view_of())
+
+    // Defaults and secondary fallbacks work before customization.
+    assert moss.resolve_global_action(base.view_of(), moss.KeyEvent { code: 107u32, text: "k", mods: moss.KeyMod { super: true } }) == .Some("command_palette")
+    assert moss.resolve_global_action(base.view_of(), moss.KeyEvent { code: 112u32, text: "p", mods: moss.KeyMod { super: true } }) == .Some("command_palette")
+    assert moss.resolve_global_action(base.view_of(), moss.KeyEvent { code: 47u32, text: "/", mods: moss.KeyMod { ctrl: true } }) == .Some("toggle_terminal")
+
+    // Rebinding toggle_sidebar to cmd+k unbinds command_palette cleanly and frees old cmd+b.
+    let (ovs1, unbound) = moss.set_global_keybind(base.view_of(), "toggle_sidebar", "cmd+k")
+    assert unbound == .Some("Command palette / files")
+    assert moss.has_custom_global_keybinds(ovs1.view_of())
+    assert moss.resolve_global_action(ovs1.view_of(), moss.KeyEvent { code: 107u32, text: "k", mods: moss.KeyMod { super: true } }) == .Some("toggle_sidebar")
+    assert moss.resolve_global_action(ovs1.view_of(), moss.KeyEvent { code: 98u32, text: "b", mods: moss.KeyMod { super: true } }).is_none()
+    let (pal_chord, pal_custom) = moss.effective_global_chord(ovs1.view_of(), "command_palette")
+    assert pal_chord == "" && pal_custom
+    // Fallback cmd+p no longer fires command_palette once command_palette is customized/unbound.
+    assert moss.resolve_global_action(ovs1.view_of(), moss.KeyEvent { code: 112u32, text: "p", mods: moss.KeyMod { super: true } }).is_none()
+
+    // Reset single action restores default; reset all keeps non-global overrides intact.
+    let ovs2 = moss.reset_global_keybind(ovs1.view_of(), "toggle_sidebar")
+    let (sb_chord, sb_custom) = moss.effective_global_chord(ovs2.view_of(), "toggle_sidebar")
+    assert sb_chord == "cmd+b" && !sb_custom
+    let ovs3 = moss.reset_all_global_keybinds(ovs2.view_of())
+    assert !moss.has_custom_global_keybinds(ovs3.view_of())
+    assert ovs3.len() == 1u64
+    assert ovs3[0u64].mode == "normal" && ovs3[0u64].lhs == "<leader>x"
+}
+
+test "settings keybindings pills align flush right and rebind interactively" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("moss-kb-")?
+        defer td.close()?
+        let cfg_path = std.path.join(td.path(), "config.json")
+        let cfg = moss.default_config()
+        moss.save_config(cfg, cfg_path)?
+
+        let app = moss.App.new(cfg, moss.theme_night_canopy(), td.path())
+        app.config_file = cfg_path.clone()
+        app.open_settings()
+        app.settings_cat = 4u64
+        app.settings_scroll_y = 0.0
+
+        // Render and verify every visible keybindings row's rightmost quad shares exact same right edge.
+        let dl = moss.render_app_frame(mut app, 1440.0, 900.0)
+        let expected_right: f32 = 0.0
+        let pill_count: u64 = 0u64
+        for qi in 0u64..dl.quads.len() {
+            let q = dl.quads[qi]
+            let qr = std.simd.f32x4.to_array(q.rect)
+            let rad = std.simd.f16x4.to_array(q.radii)[0u64].to_f32()
+            if qr[3u64] == 22.0 && rad == 5.0 {
+                if qr[0u64] + qr[2u64] > expected_right {
+                    expected_right = qr[0u64] + qr[2u64]
+                }
+                pill_count += 1u64
+            }
+        }
+        assert pill_count >= 10u64
+        let rightmost_matches: u64 = 0u64
+        for qi in 0u64..dl.quads.len() {
+            let q = dl.quads[qi]
+            let qr = std.simd.f32x4.to_array(q.rect)
+            let rad = std.simd.f16x4.to_array(q.radii)[0u64].to_f32()
+            if qr[3u64] == 22.0 && rad == 5.0 {
+                let diff = (qr[0u64] + qr[2u64]) - expected_right
+                let adiff = if diff < 0.0 { 0.0 - diff } else { diff }
+                if adiff < 0.01 {
+                    rightmost_matches += 1u64
+                }
+            }
+        }
+        // Every visible row (sections excluded) must have a pill flush with expected_right.
+        assert rightmost_matches >= 12u64
+
+        // Clicking the first rebindable pill ("Command palette / files") enters capture mode.
+        let click_x = expected_right - 12.0
+        let click_y = 38.0 + 34.0 + 66.0 + 30.0 + 4.0 + 28.0 + 18.0
+        assert app.handle_settings_click(click_x, click_y)
+        assert app.keybind_capture_id == "command_palette"
+
+        // Scroll max is positive so long list scrolls cleanly.
+        let m = app.metrics()
+        let layout = moss.compute_layout(m, false, 1u64)
+        let sv_kb = moss.SettingsView { category: 4u64, cfg: app.cfg.clone(), scroll_y: app.settings_scroll_y }
+        let max_s = moss.settings_keybinds_max_scroll(layout, sv_kb)
+        assert max_s > 0.0
+
+        // Bare key stays in capture mode with note.
+        assert app.handle_keybind_capture(moss.KeyEvent { code: 101u32, text: "e", mods: moss.KeyMod.none() })
+        assert app.keybind_capture_id == "command_palette"
+        assert app.keybind_note.len() > 0u64
+
+        // Esc cancels capture cleanly.
+        assert app.handle_keybind_capture(moss.KeyEvent { code: moss.VIM_KEY_ESCAPE, mods: moss.KeyMod.none() })
+        assert app.keybind_capture_id.is_empty()
+
+        // Re-enter capture, bind Cmd+E, verify persisted to config.json.
+        assert app.handle_settings_click(click_x, click_y)
+        assert app.keybind_capture_id == "command_palette"
+        assert app.handle_keybind_capture(moss.KeyEvent { code: 101u32, text: "e", mods: moss.KeyMod { super: true } })
+        assert app.keybind_capture_id.is_empty()
+        let reloaded = moss.load_config_from_paths(cfg_path, "")
+        let (eff_pal, is_custom) = moss.effective_global_chord(reloaded.keymap_overrides.view_of(), "command_palette")
+        assert eff_pal == "cmd+e" && is_custom
+
+        // Backspace in capture resets to default.
+        assert app.handle_settings_click(click_x, click_y)
+        assert app.handle_keybind_capture(moss.KeyEvent { code: moss.VIM_KEY_BACKSPACE, mods: moss.KeyMod.none() })
+        let reloaded2 = moss.load_config_from_paths(cfg_path, "")
+        assert !moss.has_custom_global_keybinds(reloaded2.keymap_overrides.view_of())
+
+        // Leader capture accepts single printable key (comma) and persists.
+        app.keybind_capture_id = moss.KEYBIND_CAPTURE_LEADER
+        assert app.handle_keybind_capture(moss.KeyEvent { code: 44u32, text: ",", mods: moss.KeyMod.none() })
+        assert app.cfg.leader == ","
+        assert app.vim.leader == ","
+        let reloaded3 = moss.load_config_from_paths(cfg_path, "")
+        assert reloaded3.leader == ","
+    }
+}

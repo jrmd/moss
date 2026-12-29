@@ -206,6 +206,11 @@ pub struct App {
     settings_scroll_y: f32 = 0.0
     settings_project_scope: bool = false
     settings_note: str = ""
+    keybind_capture_id: str = ""
+    keybind_note: str = ""
+    kb_width_labels: Vec<str> = []
+    kb_width_vals: Vec<f32> = []
+    kb_width_font: str = ""
 
     // Command popover suggestions & inline file/folder prompts
     cmd_selected: u64 = 0u64
@@ -5967,7 +5972,7 @@ pub fn App.handle_scroll(mut app: moss.App, raw_dx: i32, raw_dy: i32, mods: u32)
                 }
                 moss.settings_agents_max_scroll(layout, sv_tmp)
             } else {
-                720.0
+                moss.settings_keybinds_max_scroll(layout, app.build_kb_settings_view())
             }
             let next_s = app.settings_scroll_y + (if precise { dy } else { dy * 2.0 })
             app.settings_scroll_y = if next_s < 0.0 { 0.0 } else if next_s > max_s { max_s } else { next_s }
@@ -6395,6 +6400,8 @@ pub fn App.reload_config_if_changed(mut app: moss.App) needs { std.sys.Fs, std.s
 pub fn App.open_settings(mut app: moss.App) {
     app.clear_all_drags()
     app.settings_active = true
+    app.keybind_capture_id = ""
+    app.keybind_note = ""
     app.cli_want_refresh = true
     app.picker_active = false
     app.comp_active = false
@@ -6416,6 +6423,8 @@ pub fn App.open_settings(mut app: moss.App) {
 pub fn App.toggle_settings(mut app: moss.App) {
     if app.settings_active {
         app.settings_active = false
+        app.keybind_capture_id = ""
+        app.keybind_note = ""
         app.sidebar_focused = false
         app.term_focused = false
     } else {
@@ -6445,6 +6454,100 @@ priv fn swatch_theme_id(idx: u64) -> str {
     }
 }
 
+priv fn App.build_kb_settings_view(app: moss.App) -> moss.SettingsView {
+    moss.SettingsView {
+        category: 4u64
+        cfg: app.cfg.clone()
+        scroll_y: app.settings_scroll_y
+        keybind_capture_id: app.keybind_capture_id.clone()
+        keybind_note: app.keybind_note.clone()
+        kb_width_labels: app.kb_width_labels.clone()
+        kb_width_vals: app.kb_width_vals.clone()
+    }
+}
+
+pub fn App.handle_keybind_capture(mut app: moss.App, kev: moss.KeyEvent) -> bool needs { std.sys.Fs, std.sys.Env } {
+    if !app.settings_active || app.keybind_capture_id.is_empty() {
+        return false
+    }
+    let cid = app.keybind_capture_id.clone()
+    let no_mods = kev.mods.is_empty()
+    // Escape cancels recording without changing the binding.
+    if no_mods && kev.code == moss.VIM_KEY_ESCAPE {
+        app.keybind_capture_id = ""
+        app.keybind_note = ""
+        app.dirty_frame = true
+        return true
+    }
+    // Backspace / Delete resets the binding to its default.
+    if no_mods && (kev.code == moss.VIM_KEY_BACKSPACE || kev.code == moss.VIM_KEY_DELETE) {
+        if cid == moss.KEYBIND_CAPTURE_LEADER {
+            app.cfg.leader = " "
+            app.keybind_note = "Reset Vim leader to Space"
+        } else {
+            app.cfg.keymap_overrides = moss.reset_global_keybind(app.cfg.keymap_overrides.view_of(), cid)
+            let lbl = match moss.find_global_keybind_def(cid) {
+                .Some(d) => d.label
+                .None => cid.clone()
+            }
+            app.keybind_note = "Reset ${lbl} to default"
+        }
+        app.keybind_capture_id = ""
+        app.persist_config()
+        return true
+    }
+    // Leader key takes a single printable non-modifier character.
+    if cid == moss.KEYBIND_CAPTURE_LEADER {
+        if kev.mods.super || kev.mods.ctrl || kev.mods.alt {
+            app.keybind_note = "Leader must be a single key without ⌘, ⌃, or ⌥"
+            app.dirty_frame = true
+            return true
+        }
+        let chosen = if kev.code == moss.VIM_KEY_SPACE {
+            " "
+        } else if kev.text.len() == 1u64 {
+            kev.text.clone()
+        } else {
+            ""
+        }
+        if chosen.is_empty() {
+            app.keybind_note = "Press a printable key (or Space) for leader"
+            app.dirty_frame = true
+            return true
+        }
+        app.cfg.leader = chosen
+        let disp = moss.format_leader_display(app.cfg.leader)
+        app.keybind_capture_id = ""
+        app.keybind_note = "Set Vim leader to ${disp}"
+        app.persist_config()
+        return true
+    }
+    // Global shortcut capture requires at least one of ⌘, ⌃, or ⌥.
+    if !moss.has_chord_modifier(kev) {
+        app.keybind_note = "Include ⌘, ⌃, or ⌥ · Esc cancels · ⌫ resets"
+        app.dirty_frame = true
+        return true
+    }
+    let chord = moss.chord_from_event(kev)
+    if chord.is_empty() {
+        return true
+    }
+    let (next_ovs, unbound_opt) = moss.set_global_keybind(app.cfg.keymap_overrides.view_of(), cid, chord)
+    app.cfg.keymap_overrides = next_ovs
+    let disp = moss.format_chord_display(chord)
+    let lbl = match moss.find_global_keybind_def(cid) {
+        .Some(d) => d.label
+        .None => cid.clone()
+    }
+    app.keybind_note = match unbound_opt {
+        .Some(other) => "Bound ${lbl} to ${disp} (unbound ${other})"
+        .None => "Bound ${lbl} to ${disp}"
+    }
+    app.keybind_capture_id = ""
+    app.persist_config()
+    true
+}
+
 pub fn App.handle_settings_click(mut app: moss.App, px: f32, py: f32) -> bool needs { std.sys.Fs, std.sys.Env } {
     if !app.settings_active { return false }
     let m = app.metrics()
@@ -6454,12 +6557,16 @@ pub fn App.handle_settings_click(mut app: moss.App, px: f32, py: f32) -> bool ne
     if moss.hit_settings_open_config(layout, px, py) {
         let p = try { moss.ensure_default_config()? } catch { _ => app.active_settings_path() }
         app.settings_active = false
+        app.keybind_capture_id = ""
+        app.keybind_note = ""
         app.open_file_at(p, 0u64, 0u64)
         return true
     }
     if moss.hit_settings_cat(layout, px, py) is .Some(cat) {
         app.settings_cat = cat
         app.settings_scroll_y = 0.0
+        app.keybind_capture_id = ""
+        app.keybind_note = ""
         if cat == 5u64 {
             app.ensure_acp_initialized()
         }
@@ -6606,6 +6713,49 @@ pub fn App.handle_settings_click(mut app: moss.App, px: f32, py: f32) -> bool ne
             }
             return true
         }
+    } else if app.settings_cat == 4u64 {
+        let sv_kb = app.build_kb_settings_view()
+        match moss.hit_settings_keybinds_item(layout, sv_kb, px, py) {
+            .None => {
+                if app.keybind_capture_id.len() > 0u64 || app.keybind_note.len() > 0u64 {
+                    app.keybind_capture_id = ""
+                    app.keybind_note = ""
+                    app.dirty_frame = true
+                }
+            }
+            .Bind(id) => {
+                if app.keybind_capture_id == id {
+                    app.keybind_capture_id = ""
+                    app.keybind_note = ""
+                } else {
+                    app.keybind_capture_id = id
+                    app.keybind_note = ""
+                }
+                app.dirty_frame = true
+            }
+            .Reset(id) => {
+                if id == moss.KEYBIND_CAPTURE_LEADER {
+                    app.cfg.leader = " "
+                    app.keybind_note = "Reset Vim leader to Space"
+                } else {
+                    app.cfg.keymap_overrides = moss.reset_global_keybind(app.cfg.keymap_overrides.view_of(), id)
+                    let lbl = match moss.find_global_keybind_def(id) {
+                        .Some(d) => d.label
+                        .None => id.clone()
+                    }
+                    app.keybind_note = "Reset ${lbl} to default"
+                }
+                app.keybind_capture_id = ""
+                app.persist_config()
+            }
+            .ResetAll => {
+                app.cfg.keymap_overrides = moss.reset_all_global_keybinds(app.cfg.keymap_overrides.view_of())
+                app.keybind_capture_id = ""
+                app.keybind_note = "Reset all global shortcuts to defaults"
+                app.persist_config()
+            }
+        }
+        return true
     } else if app.settings_cat == 5u64 {
         app.ensure_acp_initialized()
         let sv_hit = moss.SettingsView {
@@ -8710,6 +8860,10 @@ pub fn render_app_frame(mut app: moss.App, win_w: f32, win_h: f32) -> moss.DrawL
             updater_available_version: app.updater_available_version.clone()
             updater_last_checked: app.updater_last_checked
             updater_error: app.updater_error.clone()
+            keybind_capture_id: app.keybind_capture_id.clone()
+            keybind_note: app.keybind_note.clone()
+            kb_width_labels: app.kb_width_labels.clone()
+            kb_width_vals: app.kb_width_vals.clone()
         })
     } else {
         .None
@@ -11834,6 +11988,34 @@ pub fn run_gui(args: moss.CliArgs) -> u8 needs { std.sys.Host, std.os.Libc, ui.W
                     sh.measure_text("Project", 12.0, 1u8, ""),
                 ]
             }
+            if app.settings_active && app.settings_cat == 4u64 {
+                if app.kb_width_font != app.cfg.font_family {
+                    app.kb_width_labels = []
+                    app.kb_width_vals = []
+                    app.kb_width_font = app.cfg.font_family.clone()
+                }
+                let kb_rows = moss.build_keybind_rows(app.cfg)
+                let needed: Vec<str> = ["Press keys…", "Unbound"]
+                for kri in 0u64..kb_rows.len() {
+                    let kr = kb_rows[kri]
+                    if kr.is_section { continue }
+                    if kr.display_chord.len() > 0u64 && !needed.contains(kr.display_chord) {
+                        needed.push(kr.display_chord.clone())
+                    }
+                    for ai in 0u64..kr.aliases.len() {
+                        if !needed.contains(kr.aliases[ai]) {
+                            needed.push(kr.aliases[ai].clone())
+                        }
+                    }
+                }
+                for ni in 0u64..needed.len() {
+                    let lbl = needed[ni]
+                    if !app.kb_width_labels.contains(lbl) {
+                        app.kb_width_labels.push(lbl.clone())
+                        app.kb_width_vals.push(sh.measure_text(lbl, 11.0, 0u8, app.cfg.font_family))
+                    }
+                }
+            }
             if app.git_repo_root.len() > 0u64 {
                 app.ensure_git_diff_for_buf(app.active_buf)
                 if app.editor_split_tree.leaf_count() > 1u64 && !app.editor_maximized {
@@ -12758,167 +12940,224 @@ pub fn run_gui(args: moss.CliArgs) -> u8 needs { std.sys.Host, std.os.Libc, ui.W
                     app.close_hunk_peek()
                 } else if app.ctx_menu_active && kev.code == moss.VIM_KEY_ESCAPE {
                     app.close_ctx_menu()
-                } else if kev.mods.super && kev.mods.shift && (kev.text == "l" || kev.text == "L") {
-                    app.toggle_acp()
-                } else if kev.mods.super && !kev.mods.shift && !kev.mods.ctrl && !kev.mods.alt && (kev.text == "l" || kev.text == "L") {
-                    app.focus_acp_toggle()
-                } else if kev.mods.super && kev.mods.shift && kev.code == moss.VIM_KEY_ENTER {
-                    app.toggle_acp_popout()
-                } else if app.handle_acp_key(kev) {
-                } else if app.sig_help is .Some(_) && kev.code == moss.VIM_KEY_ESCAPE {
-                    app.sig_help = .None
-                    app.dirty_frame = true
-                } else if kev.mods.super && kev.mods.shift && (kev.text == "n" || kev.text == "N") {
-                    app.want_new_window = true
-                    app.want_new_window_path = app.project_root.clone()
-                } else if kev.mods.super && (kev.text == "o" || kev.text == "O") {
-                    app.want_pick_folder_mode = "open"
-                    app.want_pick_folder = true
-                } else if kev.mods.super && (kev.text == "=" || kev.text == "+") {
-                    app.adjust_ui_scale(0.1, false)
-                } else if kev.mods.super && (kev.text == "-" || kev.text == "_") {
-                    app.adjust_ui_scale(-0.1, false)
-                } else if kev.mods.super && kev.text == "0" {
-                    app.adjust_ui_scale(0.0, true)
-                } else if kev.mods.super && kev.text == "," {
-                    app.toggle_settings()
-                } else if app.projects_modal_open && app.file_prompt_mode.is_empty() && kev.code == moss.VIM_KEY_ESCAPE {
-                    app.close_projects_modal()
-                } else if app.picker_active && kev.code == moss.VIM_KEY_ESCAPE {
-                    app.close_picker()
-                } else if app.settings_active && kev.code == moss.VIM_KEY_ESCAPE {
-                    app.settings_active = false
-                    app.dirty_frame = true
-                } else if kev.mods.super && kev.text == "k" {
-                    app.open_picker(.Files)
-                } else if kev.mods.super && kev.text == "p" {
-                    app.open_picker(if kev.mods.shift { .Commands } else { .Files })
-                } else if kev.mods.super && kev.text == "f" {
-                    app.close_picker()
-                    app.settings_active = false
-                    app.term_focused = false
-                    app.sidebar_focused = false
-                    app.unfocus_acp()
-                    app.vim.mode = moss.EditorMode.SearchFwd
-                    app.vim.cmd_buf = ""
-                    app.vim.cmd_cursor = 0u64
-                    app.dirty_frame = true
-                } else if !app.settings_active && !app.sidebar_focused && !app.picker_active && !app.git_commit_focused && kev.mods.super && kev.text == "s" {
-                    let _ = app.save_active()
-                } else if kev.mods.super && kev.text == "w" {
-                    if app.acp_mode == moss.AcpViewMode.FullScreen || (app.acp_mode == moss.AcpViewMode.Drawer && app.acp_focused) {
-                        app.close_acp_thread(app.acp_active_tab)
-                    } else if app.settings_active {
-                        app.settings_active = false
-                        app.dirty_frame = true
-                    } else if app.editor_split_tree.leaf_count() > 1u64 && !app.editor_maximized && app.buf_pane_ref_count(app.active_buf) > 1u64 {
-                        if app.editor_pane_idx(app.active_pane_id) is .Some(pi) {
-                            app.close_tab_in_pane(app.active_pane_id, app.editor_panes[pi].active_tab)
-                        }
-                    } else {
-                        app.request_close_buffer(app.active_buf)
-                    }
-                } else if kev.mods.super && kev.text == "b" {
-                    app.show_sidebar = !app.show_sidebar
-                    app.dirty_frame = true
-                } else if kev.mods.super && kev.text == "j" {
-                    let _ = app.apply_action(.ToggleTerminal)
-                } else if kev.mods.super && kev.text == "v" {
-                    if app.acp_mode != moss.AcpViewMode.Closed && (app.acp_focused || app.acp_full_search_focused) {
-                        let clip = sh.clipboard_read() ?? ""
-                        app.paste_acp_clipboard(clip)
-                    } else if app.term_focused && !app.picker_active {
-                        let clip = sh.clipboard_read() ?? ""
-                        if app.active_term_leaf_id() is .Some(lid) {
-                            paste_to_term_leaf(mut term_handle_ids, mut term_panes, lid, clip)
-                            app.dirty_frame = true
-                        }
-                    } else if app.git_commit_focused {
-                        let clip = sh.clipboard_read() ?? ""
-                        if clip.len() > 0u64 {
-                            app.git_commit_msg.push(clip)
-                            app.dirty_frame = true
-                        }
-                    } else if !app.settings_active && !app.sidebar_focused && !app.picker_active {
-                        let clip = sh.clipboard_read() ?? ""
-                        handle_paste_text(mut app, clip)
-                    }
-                } else if app.term_focused && !app.picker_active && kev.mods.super && (kev.text == "c" || kev.text == "C") {
-                    if app.term_sel_active {
-                        let _ = sh.clipboard_write(app.copy_term_selection())
-                        app.status_msg = "Copied terminal selection"
-                        app.status_is_err = false
-                        app.dirty_frame = true
-                    }
-                } else if !app.term_focused && !app.settings_active && !app.sidebar_focused && !app.picker_active && !app.git_commit_focused && !app.acp_focused && !app.acp_full_search_focused && app.acp_mode != moss.AcpViewMode.FullScreen && kev.mods.super && kev.text == "c" {
-                    let txt = copy_active_selection_or_line(app)
-                    sync_register_from_copy(mut app, txt)
-                    let _ = sh.clipboard_write(txt)
-                    app.status_msg = "Copied"
-                    app.dirty_frame = true
-                } else if !app.term_focused && !app.settings_active && !app.sidebar_focused && !app.picker_active && !app.git_commit_focused && !app.acp_focused && !app.acp_full_search_focused && app.acp_mode != moss.AcpViewMode.FullScreen && kev.mods.super && kev.text == "x" {
-                    let txt = cut_active_selection_or_line(mut app)
-                    let _ = sh.clipboard_write(txt)
-                } else if !app.term_focused && !app.settings_active && !app.sidebar_focused && !app.picker_active && !app.git_commit_focused && !app.acp_focused && !app.acp_full_search_focused && app.acp_mode != moss.AcpViewMode.FullScreen && kev.mods.super && kev.text == "z" {
-                    undo_or_redo_active(mut app, kev.mods.shift)
-                } else if !app.term_focused && !app.settings_active && !app.sidebar_focused && !app.picker_active && !app.git_commit_focused && !app.acp_focused && !app.acp_full_search_focused && app.acp_mode != moss.AcpViewMode.FullScreen && kev.mods.super && kev.text == "a" {
-                    select_all_active(mut app)
-                } else if !app.term_focused && !app.settings_active && !app.sidebar_focused && !app.picker_active && !app.git_commit_focused && !app.acp_focused && !app.acp_full_search_focused && app.acp_mode != moss.AcpViewMode.FullScreen && kev.mods.super && (kev.text == "d" || kev.text == "D") {
-                    if app.active_buf < app.buffers.len() {
-                        if app.buffers[app.active_buf].add_next_occurrence_cursor() {
-                            app.vim.mode = moss.EditorMode.Insert
-                            app.status_msg = ""
-                        }
-                        app.dirty_frame = true
-                    }
-                } else if !app.term_focused && !app.settings_active && !app.sidebar_focused && !app.picker_active && !app.git_commit_focused && !app.acp_focused && !app.acp_full_search_focused && app.acp_mode != moss.AcpViewMode.FullScreen && kev.mods.super && kev.mods.alt && !kev.mods.shift && (kev.code == moss.VIM_KEY_UP || kev.code == moss.VIM_KEY_DOWN) {
-                    if app.active_buf < app.buffers.len() {
-                        if app.buffers[app.active_buf].add_cursor_vertical(kev.code == moss.VIM_KEY_DOWN) {
-                            app.vim.mode = moss.EditorMode.Insert
-                            app.status_msg = ""
-                        }
-                        app.dirty_frame = true
-                    }
-                } else if !app.term_focused && !app.settings_active && !app.sidebar_focused && !app.picker_active && !app.git_commit_focused && !app.acp_focused && !app.acp_full_search_focused && app.acp_mode != moss.AcpViewMode.FullScreen && kev.mods.super && !kev.mods.ctrl && !kev.mods.alt && (kev.text == "/" || kev.code == 47u32) {
-                    if app.active_buf < app.buffers.len() {
-                        let bi = app.active_buf
-                        moss.toggle_comment_selection_or_line(mut app.vim, mut app.buffers[bi])
-                        app.hover_active = false
-                        app.ensure_cache(bi)
-                        app.ensure_scroll_visible()
-                        app.dirty_frame = true
-                    }
-                } else if kev.mods.ctrl && (kev.text == "/" || kev.text == "_") {
-                    let _ = app.apply_action(.ToggleTerminal)
-                } else if app.term_focused && !app.picker_active {
-                    let plain_ctrl = kev.mods.ctrl && !kev.mods.alt && !kev.mods.shift && !kev.mods.super
-                    let nav_dir = if plain_ctrl && kev.text == "h" { "left" }
-                        else if plain_ctrl && kev.text == "j" { "down" }
-                        else if plain_ctrl && kev.text == "k" { "up" }
-                        else if plain_ctrl && kev.text == "l" { "right" }
-                        else { "" }
-                    let has_nav_neighbor = nav_dir.len() > 0u64
-                        && (app.term_focus_direction(nav_dir).is_some() || (nav_dir == "up" && !app.term_maximized))
-                    if has_nav_neighbor {
-                        app.handle_focus_direction(nav_dir)
-                    } else if app.active_term_leaf_id() is .Some(lid) {
-                        let is_eof = if app.term_leaf_meta_idx(lid) is .Some(mi) { app.term_leaves_meta[mi].eof } else { false }
-                        if is_eof {
-                            app.term_want_respawn = true
-                        } else {
-                            let tkev = moss.KeyEvent {
-                                code: key_code_to_term_code(kev.code)
-                                text: kev.text
-                                mods: kev.mods
-                                is_repeat: kev.is_repeat
-                            }
-                            handle_key_on_term_leaf(mut app, mut term_handle_ids, mut term_panes, mut term_wake_ids, mut term_wakes, lid, tkev)
-                            app.dirty_frame = true
-                        }
-                    }
+                } else if app.handle_keybind_capture(kev) {
                 } else {
-                    if app.handle_editor_key(kev) is .Some(clip) {
-                        let _ = sh.clipboard_write(clip)
+                    let pre_act = moss.resolve_global_action(app.cfg.keymap_overrides.view_of(), kev)
+                    let pre_consumed = false
+                    if pre_act is .Some(paid) {
+                        if paid == "toggle_acp" {
+                            app.toggle_acp()
+                            pre_consumed = true
+                        } else if paid == "focus_acp" {
+                            app.focus_acp_toggle()
+                            pre_consumed = true
+                        } else if paid == "toggle_acp_popout" {
+                            app.toggle_acp_popout()
+                            pre_consumed = true
+                        }
+                    }
+                    if pre_consumed {
+                    } else if app.handle_acp_key(kev) {
+                    } else if app.sig_help is .Some(_) && kev.code == moss.VIM_KEY_ESCAPE {
+                        app.sig_help = .None
+                        app.dirty_frame = true
+                    } else if app.projects_modal_open && app.file_prompt_mode.is_empty() && kev.code == moss.VIM_KEY_ESCAPE {
+                        app.close_projects_modal()
+                    } else if app.picker_active && kev.code == moss.VIM_KEY_ESCAPE {
+                        app.close_picker()
+                    } else if app.settings_active && kev.code == moss.VIM_KEY_ESCAPE {
+                        app.settings_active = false
+                        app.keybind_capture_id = ""
+                        app.keybind_note = ""
+                        app.dirty_frame = true
+                    } else {
+                        let editor_input_ok = !app.term_focused && !app.settings_active && !app.sidebar_focused
+                            && !app.picker_active && !app.git_commit_focused && !app.acp_focused
+                            && !app.acp_full_search_focused && app.acp_mode != moss.AcpViewMode.FullScreen
+                        let consumed_global = false
+                        if pre_act is .Some(aid) {
+                            if aid == "new_window" {
+                                app.want_new_window = true
+                                app.want_new_window_path = app.project_root.clone()
+                                consumed_global = true
+                            } else if aid == "open_folder" {
+                                app.want_pick_folder_mode = "open"
+                                app.want_pick_folder = true
+                                consumed_global = true
+                            } else if aid == "zoom_in" {
+                                app.adjust_ui_scale(0.1, false)
+                                consumed_global = true
+                            } else if aid == "zoom_out" {
+                                app.adjust_ui_scale(-0.1, false)
+                                consumed_global = true
+                            } else if aid == "zoom_reset" {
+                                app.adjust_ui_scale(0.0, true)
+                                consumed_global = true
+                            } else if aid == "settings" {
+                                app.toggle_settings()
+                                consumed_global = true
+                            } else if aid == "command_palette" {
+                                app.open_picker(.Files)
+                                consumed_global = true
+                            } else if aid == "command_list" {
+                                app.open_picker(.Commands)
+                                consumed_global = true
+                            } else if aid == "find" {
+                                app.close_picker()
+                                app.settings_active = false
+                                app.keybind_capture_id = ""
+                                app.keybind_note = ""
+                                app.term_focused = false
+                                app.sidebar_focused = false
+                                app.unfocus_acp()
+                                app.vim.mode = moss.EditorMode.SearchFwd
+                                app.vim.cmd_buf = ""
+                                app.vim.cmd_cursor = 0u64
+                                app.dirty_frame = true
+                                consumed_global = true
+                            } else if aid == "save" {
+                                if !app.settings_active && !app.sidebar_focused && !app.picker_active && !app.git_commit_focused {
+                                    let _ = app.save_active()
+                                    consumed_global = true
+                                }
+                            } else if aid == "close_tab" {
+                                if app.acp_mode == moss.AcpViewMode.FullScreen || (app.acp_mode == moss.AcpViewMode.Drawer && app.acp_focused) {
+                                    app.close_acp_thread(app.acp_active_tab)
+                                } else if app.settings_active {
+                                    app.settings_active = false
+                                    app.keybind_capture_id = ""
+                                    app.keybind_note = ""
+                                    app.dirty_frame = true
+                                } else if app.editor_split_tree.leaf_count() > 1u64 && !app.editor_maximized && app.buf_pane_ref_count(app.active_buf) > 1u64 {
+                                    if app.editor_pane_idx(app.active_pane_id) is .Some(pi) {
+                                        app.close_tab_in_pane(app.active_pane_id, app.editor_panes[pi].active_tab)
+                                    }
+                                } else {
+                                    app.request_close_buffer(app.active_buf)
+                                }
+                                consumed_global = true
+                            } else if aid == "toggle_sidebar" {
+                                app.show_sidebar = !app.show_sidebar
+                                app.dirty_frame = true
+                                consumed_global = true
+                            } else if aid == "toggle_terminal" {
+                                let _ = app.apply_action(.ToggleTerminal)
+                                consumed_global = true
+                            } else if aid == "paste" {
+                                if app.acp_mode != moss.AcpViewMode.Closed && (app.acp_focused || app.acp_full_search_focused) {
+                                    let clip = sh.clipboard_read() ?? ""
+                                    app.paste_acp_clipboard(clip)
+                                    consumed_global = true
+                                } else if app.term_focused && !app.picker_active {
+                                    let clip = sh.clipboard_read() ?? ""
+                                    if app.active_term_leaf_id() is .Some(lid) {
+                                        paste_to_term_leaf(mut term_handle_ids, mut term_panes, lid, clip)
+                                        app.dirty_frame = true
+                                    }
+                                    consumed_global = true
+                                } else if app.git_commit_focused {
+                                    let clip = sh.clipboard_read() ?? ""
+                                    if clip.len() > 0u64 {
+                                        app.git_commit_msg.push(clip)
+                                        app.dirty_frame = true
+                                    }
+                                    consumed_global = true
+                                } else if !app.settings_active && !app.sidebar_focused && !app.picker_active {
+                                    let clip = sh.clipboard_read() ?? ""
+                                    handle_paste_text(mut app, clip)
+                                    consumed_global = true
+                                }
+                            } else if aid == "copy" {
+                                if app.term_focused && !app.picker_active {
+                                    if app.term_sel_active {
+                                        let _ = sh.clipboard_write(app.copy_term_selection())
+                                        app.status_msg = "Copied terminal selection"
+                                        app.status_is_err = false
+                                        app.dirty_frame = true
+                                    }
+                                    consumed_global = true
+                                } else if editor_input_ok {
+                                    let txt = copy_active_selection_or_line(app)
+                                    sync_register_from_copy(mut app, txt)
+                                    let _ = sh.clipboard_write(txt)
+                                    app.status_msg = "Copied"
+                                    app.dirty_frame = true
+                                    consumed_global = true
+                                }
+                            } else if aid == "cut" && editor_input_ok {
+                                let txt = cut_active_selection_or_line(mut app)
+                                let _ = sh.clipboard_write(txt)
+                                consumed_global = true
+                            } else if aid == "undo" && editor_input_ok {
+                                undo_or_redo_active(mut app, false)
+                                consumed_global = true
+                            } else if aid == "redo" && editor_input_ok {
+                                undo_or_redo_active(mut app, true)
+                                consumed_global = true
+                            } else if aid == "select_all" && editor_input_ok {
+                                select_all_active(mut app)
+                                consumed_global = true
+                            } else if aid == "add_next_occurrence" && editor_input_ok {
+                                if app.active_buf < app.buffers.len() {
+                                    if app.buffers[app.active_buf].add_next_occurrence_cursor() {
+                                        app.vim.mode = moss.EditorMode.Insert
+                                        app.status_msg = ""
+                                    }
+                                    app.dirty_frame = true
+                                }
+                                consumed_global = true
+                            } else if aid == "toggle_comment" && editor_input_ok {
+                                if app.active_buf < app.buffers.len() {
+                                    let bi = app.active_buf
+                                    moss.toggle_comment_selection_or_line(mut app.vim, mut app.buffers[bi])
+                                    app.hover_active = false
+                                    app.ensure_cache(bi)
+                                    app.ensure_scroll_visible()
+                                    app.dirty_frame = true
+                                }
+                                consumed_global = true
+                            }
+                        }
+                        if consumed_global {
+                        } else if editor_input_ok && kev.mods.super && kev.mods.alt && !kev.mods.shift && (kev.code == moss.VIM_KEY_UP || kev.code == moss.VIM_KEY_DOWN) {
+                            if app.active_buf < app.buffers.len() {
+                                if app.buffers[app.active_buf].add_cursor_vertical(kev.code == moss.VIM_KEY_DOWN) {
+                                    app.vim.mode = moss.EditorMode.Insert
+                                    app.status_msg = ""
+                                }
+                                app.dirty_frame = true
+                            }
+                        } else if app.term_focused && !app.picker_active {
+                            let plain_ctrl = kev.mods.ctrl && !kev.mods.alt && !kev.mods.shift && !kev.mods.super
+                            let nav_dir = if plain_ctrl && kev.text == "h" { "left" }
+                                else if plain_ctrl && kev.text == "j" { "down" }
+                                else if plain_ctrl && kev.text == "k" { "up" }
+                                else if plain_ctrl && kev.text == "l" { "right" }
+                                else { "" }
+                            let has_nav_neighbor = nav_dir.len() > 0u64
+                                && (app.term_focus_direction(nav_dir).is_some() || (nav_dir == "up" && !app.term_maximized))
+                            if has_nav_neighbor {
+                                app.handle_focus_direction(nav_dir)
+                            } else if app.active_term_leaf_id() is .Some(lid) {
+                                let is_eof = if app.term_leaf_meta_idx(lid) is .Some(mi) { app.term_leaves_meta[mi].eof } else { false }
+                                if is_eof {
+                                    app.term_want_respawn = true
+                                } else {
+                                    let tkev = moss.KeyEvent {
+                                        code: key_code_to_term_code(kev.code)
+                                        text: kev.text
+                                        mods: kev.mods
+                                        is_repeat: kev.is_repeat
+                                    }
+                                    handle_key_on_term_leaf(mut app, mut term_handle_ids, mut term_panes, mut term_wake_ids, mut term_wakes, lid, tkev)
+                                    app.dirty_frame = true
+                                }
+                            }
+                        } else {
+                            if app.handle_editor_key(kev) is .Some(clip) {
+                                let _ = sh.clipboard_write(clip)
+                            }
+                        }
                     }
                 }
             }
