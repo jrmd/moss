@@ -2819,3 +2819,224 @@ test "acp composer expands text draw rect to prevent premature ellipsis and wrap
     let raw_q = dl_q.text.to_str()?
     assert raw_q.contains("+2 more")
 }
+
+test "settings languages and plugins sub-tab rendering and zero-drift hit-testing" {
+    let m = moss.LayoutMetrics { win_w: 1200.0, win_h: 520.0, show_sidebar: true, show_term: false }
+    let layout = moss.compute_layout(m, false, 10u64)
+
+    // Sub-tab hit-test works against rendered "Languages" and "Plugins" labels
+    let sv_lang = moss.SettingsView { category: 2u64, lang_subtab: 0u64 }
+    let dl_lang = moss.build_frame(layout, m, sample_theme(), moss.RenderScene { settings: .Some(sv_lang.clone()) }, 16u32, 0u32)
+    let raw_lang = dl_lang.text.to_str()?
+    assert raw_lang.contains("Languages")
+    assert raw_lang.contains("Plugins")
+    assert raw_lang.contains("Enable LSP")
+
+    let hit_lang_ok = false
+    let hit_plug_ok = false
+    for i in 0u64..dl_lang.runs.len() {
+        let r = dl_lang.runs[i]
+        let txt = raw_lang[r.byte_off.to_u64()..(r.byte_off + r.byte_len).to_u64()]
+        let arr = std.simd.f32x4.to_array(run_rect_val(r))
+        let mx = arr[0u64] + 8.0
+        let my = arr[1u64] + arr[3u64] * 0.5
+        if txt == "Languages" && my > 120.0 && my < 180.0 {
+            assert moss.hit_settings_lang_subtab(layout, mx, my) == .Some(0u64)
+            hit_lang_ok = true
+        }
+        if txt == "Plugins" && my > 120.0 && my < 180.0 {
+            assert moss.hit_settings_lang_subtab(layout, mx, my) == .Some(1u64)
+            hit_plug_ok = true
+        }
+    }
+    assert hit_lang_ok && hit_plug_ok
+    assert moss.hit_settings_lang_subtab(layout, 20.0, 20.0) == .None
+
+    // Plugins sub-tab with global expanded, project untrusted expanded, project trusted expanded, and recs
+    let p_global = moss.PluginListRow {
+        id: "hello-moss"
+        name: "Hello Moss"
+        version: "1.0.0"
+        description: "Starter plugin"
+        source: "global"
+        enabled: true
+        trusted: true
+        permissions: ["commands", "keymaps"]
+        commands: ["hello-moss.greet"]
+        keymaps: ["<leader>h"]
+        keymap_conflicts: ["<leader>h"]
+        expanded: true
+    }
+    let p_untrusted = moss.PluginListRow {
+        id: "proj-lint"
+        name: "Project Lint"
+        version: "0.2.0"
+        source: "project"
+        enabled: false
+        trusted: false
+        modified: true
+        expanded: true
+    }
+    let p_trusted = moss.PluginListRow {
+        id: "proj-ok"
+        name: "Project OK"
+        version: "0.3.0"
+        source: "project"
+        enabled: true
+        trusted: true
+        modified: false
+        expanded: true
+    }
+    let recs: Vec<moss.PluginRecRow> = [
+        moss.PluginRecRow { id: "wp-stubs", name: "WP Stubs", source: "https://example.com/wp.tar.gz", version: "2.0.0", sha256: "abcdef0123456789ffff", installed: false },
+        moss.PluginRecRow { id: "hello-moss", name: "Hello Moss", source: "https://example.com/h.tar.gz", version: "1.0.0", sha256: "123456", installed: true },
+    ]
+    let sv_plug = moss.SettingsView {
+        category: 2u64
+        lang_subtab: 1u64
+        plugins: [p_global, p_untrusted, p_trusted]
+        plugin_recs: recs
+        plugins_note: "Reloaded 3 plugins"
+    }
+
+    let max_plug = moss.settings_max_scroll_y_for_view(layout, sv_plug.clone())
+    assert max_plug > 0.0
+    assert max_plug == moss.settings_plugins_max_scroll(layout, sv_plug.clone())
+
+    // Collapsed view has smaller scroll height than expanded view
+    let sv_collapsed = sv_plug.clone()
+    sv_collapsed.plugins[0u64].expanded = false
+    sv_collapsed.plugins[1u64].expanded = false
+    sv_collapsed.plugins[2u64].expanded = false
+    assert moss.settings_plugins_max_scroll(layout, sv_collapsed) < max_plug
+
+    // Wrong sub-tab / category always returns None
+    assert moss.hit_settings_plugin_action(layout, sv_lang, 500.0, 220.0) == .None
+
+    // Verify zero-drift hit-testing against actual rendered button & row positions (top of list)
+    let dl_top = moss.build_frame(layout, m, sample_theme(), moss.RenderScene { settings: .Some(sv_plug.clone()) }, 16u32, 0u32)
+    let raw_top = dl_top.text.to_str()?
+    assert raw_top.contains("Enable plugins")
+    assert raw_top.contains("Hello Moss")
+    assert raw_top.contains("Reloaded 3 plugins")
+    assert raw_top.contains("Conflicts")
+    assert raw_top.contains("Remove")
+
+    let got_master = false
+    let got_install = false
+    let got_folder = false
+    let got_reload_all = false
+    let got_expand0 = false
+    let got_reload0 = false
+    let got_remove0 = false
+    let got_toggle0 = false
+    for i in 0u64..dl_top.runs.len() {
+        let r = dl_top.runs[i]
+        let txt = raw_top[r.byte_off.to_u64()..(r.byte_off + r.byte_len).to_u64()]
+        let arr = std.simd.f32x4.to_array(run_rect_val(r))
+        let mx = arr[0u64] + arr[2u64] * 0.5
+        let my = arr[1u64] + arr[3u64] * 0.5
+        if txt == "Enable plugins" {
+            assert moss.hit_settings_plugin_action(layout, sv_plug.clone(), mx, my) == .MasterToggle
+            got_master = true
+        } else if txt == "Install…" {
+            assert moss.hit_settings_plugin_action(layout, sv_plug.clone(), mx, my) == .InstallBtn
+            got_install = true
+        } else if txt == "Open Folder" {
+            assert moss.hit_settings_plugin_action(layout, sv_plug.clone(), mx, my) == .OpenFolderBtn
+            got_folder = true
+        } else if txt == "Reload All" {
+            assert moss.hit_settings_plugin_action(layout, sv_plug.clone(), mx, my) == .ReloadAllBtn
+            got_reload_all = true
+        } else if txt == "Hello Moss" {
+            assert moss.hit_settings_plugin_action(layout, sv_plug.clone(), mx, my) == .RowExpand(0u64)
+            // Toggle sits at the right edge of the same row (plugin row center y).
+            let tog_x = arr[0u64] + 685.0
+            assert moss.hit_settings_plugin_action(layout, sv_plug.clone(), tog_x, my) == .PluginToggle(0u64)
+            got_expand0 = true
+            got_toggle0 = true
+        } else if txt == "Reload" && !got_reload0 {
+            assert moss.hit_settings_plugin_action(layout, sv_plug.clone(), mx, my) == .PluginReload(0u64)
+            got_reload0 = true
+        } else if txt == "Remove" {
+            assert moss.hit_settings_plugin_action(layout, sv_plug.clone(), mx, my) == .RemovePlugin(0u64)
+            got_remove0 = true
+        }
+    }
+    assert got_master && got_install && got_folder && got_reload_all
+    assert got_expand0 && got_reload0 && got_remove0 && got_toggle0
+
+    // Scroll to bottom to verify ApproveTrust, RevokeTrust, and RecInstall
+    let sv_bot = sv_plug.clone()
+    sv_bot.scroll_y = max_plug
+    let dl_bot = moss.build_frame(layout, m, sample_theme(), moss.RenderScene { settings: .Some(sv_bot.clone()) }, 16u32, 0u32)
+    let raw_bot = dl_bot.text.to_str()?
+    assert raw_bot.contains("Approve Trust")
+    assert raw_bot.contains("Revoke Trust")
+    assert raw_bot.contains("Recommended (.moss/plugins.json)")
+    assert raw_bot.contains("Installed")
+
+    let got_approve = false
+    let got_revoke = false
+    let got_rec_install = false
+    for i in 0u64..dl_bot.runs.len() {
+        let r = dl_bot.runs[i]
+        let txt = raw_bot[r.byte_off.to_u64()..(r.byte_off + r.byte_len).to_u64()]
+        let arr = std.simd.f32x4.to_array(run_rect_val(r))
+        let mx = arr[0u64] + arr[2u64] * 0.5
+        let my = arr[1u64] + arr[3u64] * 0.5
+        if txt == "Approve Trust" {
+            assert moss.hit_settings_plugin_action(layout, sv_bot.clone(), mx, my) == .ApproveTrust(1u64)
+            got_approve = true
+        } else if txt == "Revoke Trust" {
+            assert moss.hit_settings_plugin_action(layout, sv_bot.clone(), mx, my) == .RevokeTrust(2u64)
+            got_revoke = true
+        } else if txt == "Install" {
+            assert moss.hit_settings_plugin_action(layout, sv_bot.clone(), mx, my) == .RecInstall(0u64)
+            got_rec_install = true
+        }
+    }
+    assert got_approve && got_revoke && got_rec_install
+}
+
+test "plugin status bar items render quietly, cap at 4, and hit-test cleanly" {
+    let m = moss.LayoutMetrics { win_w: 1280.0, win_h: 720.0, show_sidebar: true, show_term: false }
+    let layout = moss.compute_layout(m, false, 10u64)
+    let items: Vec<moss.PluginStatusItemView> = [
+        moss.PluginStatusItemView { plugin_id: "p1", id: "i1", text: "WP 6.7", side: "right", priority: 10 },
+        moss.PluginStatusItemView { plugin_id: "p2", id: "i2", text: "Hello", icon: "sparkles", side: "right", priority: 5 },
+        moss.PluginStatusItemView { plugin_id: "p3", id: "i3", text: "Idx", side: "right", priority: 3 },
+        moss.PluginStatusItemView { plugin_id: "p4", id: "i4", text: "L4", side: "left", priority: 1 },
+        moss.PluginStatusItemView { plugin_id: "p5", id: "i5", text: "HiddenCap", side: "right", priority: 0 },
+    ]
+    let scene = moss.RenderScene {
+        status: moss.StatusView { lang: "PHP", indent_label: "4 spaces", lsp_status: "intelephense" }
+        status_items: items
+    }
+    let dl = moss.build_frame(layout, m, sample_theme(), scene.clone(), 16u32, 0u32)
+    let raw = dl.text.to_str()?
+    assert raw.contains("WP 6.7")
+    assert raw.contains("Hello")
+    assert raw.contains("Idx")
+    assert raw.contains("L4")
+    assert !raw.contains("HiddenCap")
+
+    let hit_wp = false
+    for i in 0u64..dl.runs.len() {
+        let r = dl.runs[i]
+        let txt = raw[r.byte_off.to_u64()..(r.byte_off + r.byte_len).to_u64()]
+        if txt == "WP 6.7" {
+            let arr = std.simd.f32x4.to_array(run_rect_val(r))
+            let mx = arr[0u64] + arr[2u64] * 0.5
+            let my = arr[1u64] + arr[3u64] * 0.5
+            assert moss.hit_status_plugin_item(layout, scene.clone(), mx, my) == .Some(("p1", "i1"))
+            hit_wp = true
+        }
+    }
+    assert hit_wp
+
+    // Hidden when Settings overlay is open
+    let scene_set = scene.clone()
+    scene_set.settings = .Some(moss.SettingsView { category: 2u64 })
+    assert moss.hit_status_plugin_item(layout, scene_set, 500.0, layout.status_bar.y + 12.0) == .None
+}
