@@ -124,7 +124,7 @@ If users have already installed the bad build, bump `MOSS_BUILD` and publish a f
 
 ## Cloudflare Caching Gotchas
 
-- **Blood symlink rule**: `Sparkle.framework` is stored archived at `vendor/sparkle/Sparkle.framework.tar.gz` so `blood check` / `blood test` / `blood lint` never encounter symlinks in the package tree. `scripts/bundle-app.sh` extracts it into the `.app` bundle automatically. If you leave `build/Moss.app` inside the repo tree after bundling, remove it (or pass `APP_OUT=/tmp/Moss.app`) before re-running `blood` commands.
+- **Blood symlink rule**: `package.blood` sets `src: "src"` so `blood check` / `blood test` / `blood lint` / `blood build` only walk `src/` and ignore symlinks in `build/` (such as `Sparkle.framework` inside `Moss.app` bundles) and `vendor/`. `Sparkle.framework` is still kept archived at `vendor/sparkle/Sparkle.framework.tar.gz` for clean git history/portability, and `scripts/bundle-app.sh` extracts it into the `.app` bundle automatically.
 
 1. **Browser Cache TTL:** Set to *Respect Existing Headers* on `mosseditor.app` (already configured) so `Cache-Control: no-cache, max-age=0, must-revalidate` on rolling latest archives and feeds is never overridden by a longer browser TTL.
 2. **404 preflight before upload:** `scripts/release.sh --publish` sends a cache-busted request (`$RELEASE_BASE_URL/$ZIP?preflight=<ts>-<pid>`) and aborts if it does not return `404`. This prevents overwriting an existing versioned archive or polluting the edge cache.
