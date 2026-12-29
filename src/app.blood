@@ -10223,7 +10223,7 @@ priv fn present_draw_list(sh: ui.Window, dl: moss.DrawList) needs { ui.WindowHos
     )
 }
 
-priv fn resolve_nerd_font_path(project_root: str) -> str needs { std.sys.Fs, moss.MossFontSys, std.mem.Arena } {
+priv fn resolve_nerd_font_path(project_root: str) -> str needs { std.sys.Fs, moss.MossFontSys, moss.MossCliSys, std.mem.Arena } {
     let buf: Vec<u8> = Vec.filled<u8>(1024u64, 0u8)
     let res_len = try {
         let nm = std.ffi.CStr.from_str("SymbolsNerdFont-Regular")?
@@ -10234,6 +10234,24 @@ priv fn resolve_nerd_font_path(project_root: str) -> str needs { std.sys.Fs, mos
         let bundled = std.text.from_utf8_slice(buf.items.slice(0u64, res_len.to_u64())) catch { _ => "" }
         if bundled.len() > 0u64 && (std.sys.Fs.exists(bundled) catch { _ => false }) {
             return bundled
+        }
+    }
+    // Resolve relative to the running executable so dev builds (`../bled/moss .`)
+    // find the bundled font regardless of which project directory is open.
+    let exe_path = resolve_cli_exe_path()
+    if !exe_path.is_empty() {
+        let exe_dir = std.path.parent(exe_path) catch { _ => "" }
+        if !exe_dir.is_empty() {
+            let exe_candidates: [str] = [
+                std.path.join(exe_dir, "design/fonts/SymbolsNerdFont-Regular.ttf"),
+                std.path.join(exe_dir, "../Resources/SymbolsNerdFont-Regular.ttf"),
+            ]
+            for i in 0u64..exe_candidates.len() {
+                let p = std.path.normalize(exe_candidates[i])
+                if std.sys.Fs.exists(p) catch { _ => false } {
+                    return p
+                }
+            }
         }
     }
     if !project_root.trim().is_empty() && project_root != "/" {
@@ -10250,7 +10268,7 @@ priv fn resolve_nerd_font_path(project_root: str) -> str needs { std.sys.Fs, mos
     ""
 }
 
-priv fn register_editor_font(mut sh: ui.Window, mut app: moss.App) needs { std.sys.Fs, ui.WindowHost, moss.MossFontSys, std.mem.Arena } {
+priv fn register_editor_font(mut sh: ui.Window, mut app: moss.App) needs { std.sys.Fs, ui.WindowHost, moss.MossFontSys, moss.MossCliSys, std.mem.Arena } {
     let _ = sh.font(CODE_FACE_SLOT, app.cfg.font_family, TERM_FONT_WEIGHT_REGULAR)
     if app.cfg.ligatures {
         let _ = sh.font_features(CODE_FACE_SLOT, "liga=1,calt=1")
@@ -10334,14 +10352,24 @@ priv fn sync_nerd_fallbacks(mut app: moss.App) needs { moss.MossFontSys, std.mem
     }
 
     if app.show_term {
-        if app.term_snapshot is .Some(snap) {
-            let eff_term = if app.cfg.terminal_font_family.trim().len() > 0u64 {
-                app.cfg.terminal_font_family.trim()
-            } else {
-                app.cfg.font_family.clone()
-            }
-            if try { std.ffi.CStr.from_str(eff_term)? } is .Ok(term_cstr) {
-                let seen_term: Vec<u32> = []
+        let eff_term = if app.cfg.terminal_font_family.trim().len() > 0u64 {
+            app.cfg.terminal_font_family.trim()
+        } else {
+            app.cfg.font_family.clone()
+        }
+        if try { std.ffi.CStr.from_str(eff_term)? } is .Ok(term_cstr) {
+            let seen_term: Vec<u32> = []
+            if app.term_leaves_meta.len() > 0u64 {
+                for mi in 0u64..app.term_leaves_meta.len() {
+                    if app.term_leaves_meta[mi].snap is .Some(snap) {
+                        for idx in 0u64..snap.cells.len() {
+                            let cp = snap.cells[idx].cp
+                            if cp < 0x23FBu32 { continue }
+                            maybe_record_nerd_fallback(term_cstr, nerd_cstr, cp, mut seen_term, mut app.term_nerd_fallback)
+                        }
+                    }
+                }
+            } else if app.term_snapshot is .Some(snap) {
                 for idx in 0u64..snap.cells.len() {
                     let cp = snap.cells[idx].cp
                     if cp < 0x23FBu32 { continue }
