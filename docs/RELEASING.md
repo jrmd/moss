@@ -14,6 +14,7 @@ Moss reuses the existing Developer ID certificate and notarytool Keychain profil
 | Sparkle version | `2.11.0` (vendored in `vendor/sparkle/`) |
 | Sparkle EdDSA Keychain account | `moss` |
 | Sparkle EdDSA public key (`SUPublicEDKey`) | `RLhwbAUNp1OzoVnlk9cY5p/acYxXpP1v/rr7BHdz84M=` |
+| Publish token Keychain service | `moss-publish-token` (accounts: `moss` for prod, `moss-staging` for staging; matches Worker secret `PUBLISH_TOKEN`) |
 | R2 bucket (production) | `moss-releases` |
 | R2 bucket (staging) | `moss-releases-staging` |
 | Update service (production) | `https://updates.mosseditor.app` |
@@ -77,14 +78,14 @@ scripts/release.sh --channel stable
 ### Publish to staging
 
 ```sh
-export MOSS_PUBLISH_TOKEN="..."
+export MOSS_PUBLISH_TOKEN="$(security find-generic-password -a moss-staging -s moss-publish-token -w)"
 scripts/release.sh --channel beta --staging --publish
 ```
 
 ### Publish to production
 
 ```sh
-export MOSS_PUBLISH_TOKEN="..."
+export MOSS_PUBLISH_TOKEN="$(security find-generic-password -a moss -s moss-publish-token -w)"
 
 # Stable (requires `main` branch unless ALLOW_ANY_BRANCH=1)
 RELEASE_NOTES_FILE=/path/to/notes.md scripts/release.sh --channel stable --publish
