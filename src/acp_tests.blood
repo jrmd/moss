@@ -134,6 +134,26 @@ test "acp prompt request preserves inline image and skill order" {
     assert json.contains("$$blood-idioms")
 }
 
+test "acp context serialization covers inline content, resource link, text fallback, and legacy json" {
+    let ctx_parts = [
+        moss.AcpPromptPart { kind: moss.AcpPromptPartKind.Context, text: "app.blood:L10-L12", path: "/w/app.blood", content: "File: /w/app.blood:L10-L12\n```blood\nlet x = 1\n```" },
+        moss.AcpPromptPart { kind: moss.AcpPromptPartKind.Context, text: "app.blood", path: "/w/app.blood", content: "" },
+        moss.AcpPromptPart { kind: moss.AcpPromptPartKind.Context, text: "line:42", path: "", content: "" },
+    ]
+    let json = moss.build_acp_prompt_req(8u64, "sess-1", ctx_parts)
+    assert json.contains("\"type\":\"text\"")
+    assert json.contains("File: /w/app.blood:L10-L12")
+    assert json.contains("\"type\":\"resource_link\"")
+    assert json.contains("\"uri\":\"file:///w/app.blood\"")
+    assert json.contains("\"@line:42\"")
+    assert !json.contains("\"uri\":\"file://\"")
+
+    let old_part = r#"{"kind":"Context","text":"line:42","path":"","mime":""}"#
+    let decoded = std.json.decode<moss.AcpPromptPart>(old_part)?
+    assert decoded.content == ""
+    assert decoded.text == "line:42"
+}
+
 test "acp parse_acp_line handles updates, permissions, commands, and done" {
     let chunk = r#"{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Hello"}}}}"#
     match moss.parse_acp_line(chunk, "claude") {
@@ -262,12 +282,13 @@ test "acp parses rich tool calls, nested subagents, and running tasks" {
 
     let tc_ev = r#"{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"tool_call","toolCallId":"t-9","title":"Run unit tests","kind":"shell","parentToolCallId":"sub-1","rawInput":{"command":"blood test"}}}}"#
     match moss.parse_acp_line(tc_ev, "claude") {
-        .ToolStart(tid, title, kind, args, parent_id) => {
+        .ToolStart(tid, title, kind, args, parent_id, init_status) => {
             assert tid == "t-9"
             assert title == "Run unit tests"
             assert kind == "Shell"
             assert args == "blood test"
             assert parent_id == "sub-1"
+            assert init_status == moss.AcpTaskStatus.Running
         }
         _ => assert false
     }
@@ -310,6 +331,257 @@ test "acp parses rich tool calls, nested subagents, and running tasks" {
     assert moss.acp_running_count([th.clone()]) == 3u64
     let att = moss.acp_attention_status([th])
     assert att == .Some((moss.AcpThreadStatus.Streaming, "3 running"))
+}
+
+test "acp parses rich permission request, locations, diff preview, and options" {
+    let raw = r#"{"jsonrpc":"2.0","id":77,"method":"session/request_permission","params":{"sessionId":"sess-42","toolCall":{"toolCallId":"tc-99","title":"Edit file","kind":"edit","rawInput":{"command":"patch src/app.blood"},"locations":[{"path":"src/app.blood","line":120},{"path":"src/render.blood"}],"content":[{"type":"diff","path":"src/app.blood","oldText":"old line","newText":"new line 1\nnew line 2"}]},"options":[{"optionId":"allow-1","name":"Allow once","kind":"allow_once"},{"optionId":"always-1","name":"Allow always","kind":"allow_always"},{"optionId":"deny-1","name":"Reject","kind":"reject_once"}]}}"#
+    let pe = moss.parse_acp_event(raw, "claude")
+    assert pe.session_id == "sess-42"
+    assert pe.req_id == 77u64
+    match pe.event {
+        .PermissionReq(rid, req) => {
+            assert rid == 77u64
+            assert req.rpc_id == 77u64
+            assert req.session_id == "sess-42"
+            assert req.tool_call_id == "tc-99"
+            assert req.title == "Edit file"
+            assert req.kind == "edit"
+            assert req.command == "patch src/app.blood"
+            assert req.risk == moss.AcpRisk.Low
+            assert req.locations.len() == 2u64
+            assert req.locations[0] == "src/app.blood:120"
+            assert req.diff_preview.contains("- old line")
+            assert req.diff_preview.contains("+ new line 1")
+            assert req.options.len() == 3u64
+            assert req.options[0].option_id == "allow-1"
+            assert req.options[0].kind == "allow_once"
+            assert req.options[2].name == "Reject"
+        }
+        _ => assert false
+    }
+    let old_json = r#"{"id":"9","kind":"Run command","command":"ls","risk":"Low","pattern":"ls"}"#
+    let decoded = std.json.decode<moss.AcpApprovalReq>(old_json)?
+    assert decoded.id == "9"
+    assert decoded.rpc_id == 0u64
+    assert decoded.session_id == ""
+    assert decoded.options.len() == 0u64
+}
+
+test "acp permission extracts filePath, command_line, argv array, old_string diff, content text, and fallback summary" {
+    let fp = r#"{"jsonrpc":"2.0","id":1,"method":"session/request_permission","params":{"toolCall":{"toolCallId":"c1","title":"Edit","kind":"edit","rawInput":{"filePath":"src/main.blood","old_string":"let x = 1","new_string":"let x = 2"}}}}"#
+    match moss.parse_acp_line(fp, "claude") {
+        .PermissionReq(_, req) => {
+            assert req.command == "src/main.blood"
+            assert req.diff_preview.contains("--- src/main.blood")
+            assert req.diff_preview.contains("- let x = 1")
+            assert req.diff_preview.contains("+ let x = 2")
+        }
+        _ => assert false
+    }
+
+    let cl = r#"{"jsonrpc":"2.0","id":2,"method":"session/request_permission","params":{"toolCall":{"toolCallId":"c2","kind":"execute","rawInput":{"command_line":"rm -rf dist"}}}}"#
+    match moss.parse_acp_line(cl, "codex") {
+        .PermissionReq(_, req) => {
+            assert req.command == "rm -rf dist"
+            assert req.risk == moss.AcpRisk.High
+        }
+        _ => assert false
+    }
+
+    let av = r#"{"jsonrpc":"2.0","id":3,"method":"session/request_permission","params":{"toolCall":{"toolCallId":"c3","kind":"execute","rawInput":{"argv":["cargo","test","--lib"]}}}}"#
+    match moss.parse_acp_line(av, "agy") {
+        .PermissionReq(_, req) => assert req.command == "cargo test --lib"
+        _ => assert false
+    }
+
+    let ct = r#"{"jsonrpc":"2.0","id":4,"method":"session/request_permission","params":{"toolCall":{"toolCallId":"c4","title":"Run command","content":[{"type":"text","text":"git status --short"}]}}}"#
+    match moss.parse_acp_line(ct, "claude") {
+        .PermissionReq(_, req) => assert req.command == "git status --short"
+        _ => assert false
+    }
+
+    let fb = r#"{"jsonrpc":"2.0","id":5,"method":"session/request_permission","params":{"toolCall":{"toolCallId":"c5","title":"Custom","rawInput":{"bucket":"assets","region":"us-east-1"}}}}"#
+    match moss.parse_acp_line(fb, "claude") {
+        .PermissionReq(_, req) => {
+            assert req.command.contains("bucket")
+            assert req.command.contains("assets")
+        }
+        _ => assert false
+    }
+}
+
+test "acp tool_call honors initial status, prompt done beats sessionId, and session helpers" {
+    let tc_done = r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s-1","update":{"sessionUpdate":"tool_call","toolCallId":"t1","title":"Check","kind":"shell","status":"completed"}}}"#
+    let p_done = moss.parse_acp_event(tc_done, "claude")
+    assert p_done.session_id == "s-1"
+    match p_done.event {
+        .ToolStart(_, _, _, _, _, st) => assert st == moss.AcpTaskStatus.Done
+        _ => assert false
+    }
+
+    let tc_fail = r#"{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"tool_call","toolCallId":"t2","title":"Check","kind":"shell","status":"failed"}}}"#
+    match moss.parse_acp_line(tc_fail, "claude") {
+        .ToolStart(_, _, _, _, _, st) => assert st == moss.AcpTaskStatus.Failed
+        _ => assert false
+    }
+
+    let tc_cancel = r#"{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"tool_call","toolCallId":"t3","title":"Check","kind":"shell","status":"cancelled"}}}"#
+    match moss.parse_acp_line(tc_cancel, "claude") {
+        .ToolStart(_, _, _, _, _, st) => assert st == moss.AcpTaskStatus.Canceled
+        _ => assert false
+    }
+
+    let tc_pend = r#"{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"tool_call","toolCallId":"t4","title":"Check","kind":"shell","status":"pending"}}}"#
+    match moss.parse_acp_line(tc_pend, "claude") {
+        .ToolStart(_, _, _, _, _, st) => assert st == moss.AcpTaskStatus.Pending
+        _ => assert false
+    }
+
+    // Response with BOTH `sessionId` and `stopReason` must emit `TurnDone`, not `SessionConfig`.
+    let both = r#"{"jsonrpc":"2.0","id":15,"result":{"sessionId":"s-1","stopReason":"end_turn"}}"#
+    match moss.parse_acp_line(both, "claude") {
+        .TurnDone => assert true
+        _ => assert false
+    }
+
+    // Empty `{}` prompt response correlated by `pending_req_id`.
+    let empty_res = r#"{"jsonrpc":"2.0","id":19,"result":{}}"#
+    assert moss.acp_event_has_turn_done_id(empty_res, 19u64)
+    assert !moss.acp_event_has_turn_done_id(empty_res, 20u64)
+    assert !moss.acp_event_has_turn_done_id(empty_res, 0u64)
+
+    // `loadSession` capability and `session/load` request builder.
+    let init_yes = r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true}}}"#
+    let init_no = r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":false}}}"#
+    assert moss.acp_parse_load_session_cap(init_yes)
+    assert !moss.acp_parse_load_session_cap(init_no)
+    let load_req = moss.build_acp_session_load_req(4u64, "sess-9", "/tmp/proj")
+    assert load_req.contains("\"method\":\"session/load\"")
+    assert load_req.contains("\"sessionId\":\"sess-9\"")
+    assert moss.acp_json_session_id(tc_done) == "s-1"
+}
+
+test "acp finalize and sanitize clear stuck streaming, tools, subagents, and approvals" {
+    let p = moss.AcpProviderDef { id: "claude", name: "Claude", binary: "claude", installed: true, enabled: true }
+    let th = moss.acp_new_thread("t1", p)
+    th.status = moss.AcpThreadStatus.Streaming
+    th.turns.push(moss.AcpTurn {
+        id: 1u64, parts: [], refs: [], thinking: "", thinking_secs: 0u64, thinking_expanded: false,
+        tools: [
+            moss.AcpToolCall { id: "t-run", title: "Run", kind: "Shell", status: moss.AcpTaskStatus.Running, ok: true },
+            moss.AcpToolCall { id: "t-pend", title: "Pend", kind: "Read", status: moss.AcpTaskStatus.Pending, ok: true },
+            moss.AcpToolCall { id: "t-done", title: "Done", kind: "Read", status: moss.AcpTaskStatus.Done, ok: true },
+        ],
+        subagents: [
+            moss.AcpSubagent {
+                id: "sa-1", name: "Explore", status: moss.AcpTaskStatus.Running,
+                tools: [moss.AcpToolCall { id: "st-1", title: "Grep", kind: "Search", status: moss.AcpTaskStatus.Running, ok: true }],
+            }
+        ],
+        response: "", diffs: [],
+        approval: .Some(moss.AcpApprovalReq { id: "1", rpc_id: 1u64, command: "rm -rf build" }),
+        error_title: "", error_detail: "", checkpoints: [],
+    })
+    assert moss.acp_thread_has_running(th.clone())
+    assert moss.acp_running_thread_count([th.clone()]) == 1u64
+
+    let fin = th.clone()
+    moss.finalize_acp_thread_tasks(mut fin, moss.AcpTaskStatus.Done)
+    assert fin.turns[0].tools[0].status == moss.AcpTaskStatus.Done
+    assert fin.turns[0].tools[1].status == moss.AcpTaskStatus.Done
+    assert fin.turns[0].tools[2].status == moss.AcpTaskStatus.Done
+    assert fin.turns[0].subagents[0].status == moss.AcpTaskStatus.Done
+    assert fin.turns[0].subagents[0].tools[0].status == moss.AcpTaskStatus.Done
+    assert fin.turns[0].approval.is_none()
+
+    moss.sanitize_acp_loaded_thread(mut th)
+    assert th.status == moss.AcpThreadStatus.Idle
+    assert th.turns[0].tools[0].status == moss.AcpTaskStatus.Canceled
+    assert !th.turns[0].tools[0].ok
+    assert th.turns[0].tools[2].status == moss.AcpTaskStatus.Done
+    assert th.turns[0].subagents[0].status == moss.AcpTaskStatus.Canceled
+    assert th.turns[0].subagents[0].tools[0].status == moss.AcpTaskStatus.Canceled
+    assert th.turns[0].approval.is_none()
+    assert !moss.acp_thread_has_running(th)
+}
+
+test "acp history path hashes uniquely, normalizes slashes, upserts, and filters" {
+    provide { std.sys.Host } {
+        let p_a = moss.acp_history_path("/Users/a/work/app")
+        let p_b = moss.acp_history_path("/Users/b/work/app")
+        let p_a_slash = moss.acp_history_path("/Users/a/work/app/")
+        let p_a_dot = moss.acp_history_path("/Users/a/work/./app")
+        assert p_a != p_b
+        assert p_a == p_a_slash
+        assert p_a == p_a_dot
+    }
+
+    let prov = moss.AcpProviderDef { id: "claude", name: "Claude", binary: "claude", installed: true, enabled: true }
+    let t1 = moss.acp_new_thread("t1", prov.clone())
+    t1.title = "Fix auth"
+    t1.updated_at = 100u64
+    t1.status = moss.AcpThreadStatus.Streaming
+    t1.turns.push(moss.AcpTurn { id: 1u64, parts: [moss.AcpPromptPart { kind: moss.AcpPromptPartKind.Text, text: "Check oauth token" }] })
+
+    let t2 = moss.acp_new_thread("t2", moss.AcpProviderDef { id: "codex", name: "Codex", binary: "codex", installed: true, enabled: true })
+    t2.title = "Refactor parser"
+    t2.updated_at = 300u64
+    t2.turns.push(moss.AcpTurn { id: 1u64, parts: [moss.AcpPromptPart { kind: moss.AcpPromptPartKind.Text, text: "Simplify lexer" }] })
+
+    let t3 = moss.acp_new_thread("t3", prov.clone())
+    t3.title = "Add tests"
+    t3.updated_at = 200u64
+    t3.turns.push(moss.AcpTurn { id: 1u64, parts: [moss.AcpPromptPart { kind: moss.AcpPromptPartKind.Text, text: "Cover edge cases" }] })
+
+    let empty = moss.acp_new_thread("empty", prov)
+    let hist: Vec<moss.AcpThread> = []
+    moss.acp_upsert_history(mut hist, empty, 2u64)
+    moss.acp_upsert_history(mut hist, t1.clone(), 2u64)
+    moss.acp_upsert_history(mut hist, t2, 2u64)
+    assert hist.len() == 2u64
+    assert hist[0].id == "t2"
+    assert hist[1].id == "t1"
+    assert hist[1].status == moss.AcpThreadStatus.Idle
+
+    t1.updated_at = 500u64
+    t1.title = "Fix auth v2"
+    moss.acp_upsert_history(mut hist, t1, 2u64)
+    assert hist.len() == 2u64
+    assert hist[0].id == "t1"
+    assert hist[0].title == "Fix auth v2"
+
+    moss.acp_upsert_history(mut hist, t3, 2u64)
+    assert hist.len() == 2u64
+    assert hist[0].id == "t1"
+    assert hist[1].id == "t2"
+
+    assert moss.acp_filter_history_indices(hist.view_of(), "").len() == 2u64
+    let f_prompt = moss.acp_filter_history_indices(hist.view_of(), "OAUTH")
+    assert f_prompt.len() == 1u64 && f_prompt[0] == 0u64
+    let f_prov = moss.acp_filter_history_indices(hist.view_of(), "codex")
+    assert f_prov.len() == 1u64 && f_prov[0] == 1u64
+}
+
+test "acp time labels, files changed count, and attention routing" {
+    assert moss.acp_secs_label(5u64) == "0:05"
+    assert moss.acp_secs_label(83u64) == "1:23"
+    assert moss.acp_secs_label(3723u64) == "1:02:03"
+    assert moss.acp_relative_time_label(0u64, 1000u64) == ""
+    assert moss.acp_relative_time_label(980u64, 1000u64) == "just now"
+    assert moss.acp_relative_time_label(880u64, 1000u64) == "2m"
+    assert moss.acp_relative_time_label(1000u64, 11800u64) == "3h"
+    assert moss.acp_relative_time_label(1000u64, 173800u64) == "2d"
+
+    let prov = moss.AcpProviderDef { id: "claude", name: "Claude", binary: "claude", installed: true, enabled: true }
+    let th = moss.acp_new_thread("t1", prov)
+    th.turns.push(moss.AcpTurn { id: 1u64, diffs: [moss.AcpDiffItem { path: "a.blood" }, moss.AcpDiffItem { path: "b.blood" }] })
+    th.turns.push(moss.AcpTurn { id: 2u64, diffs: [moss.AcpDiffItem { path: "a.blood" }, moss.AcpDiffItem { path: "" }] })
+    assert moss.acp_thread_files_changed(th) == 2u64
+
+    assert moss.acp_attention_target_subview("3 running") == moss.AcpSubView.Tasks
+    assert moss.acp_attention_target_subview("1 approval") == moss.AcpSubView.Chat
+    assert moss.acp_attention_target_subview("error") == moss.AcpSubView.Chat
+    assert moss.acp_attention_target_subview("done") == moss.AcpSubView.Chat
 }
 
 test "moss-50 parse_signature_help_response locates active param span" {

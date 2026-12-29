@@ -360,10 +360,14 @@ pub struct App {
     lsp_servers: Vec<moss.LspServerInfo> = []
     lsp_popover_open: bool = false
     install_sheet: Option<moss.InstallSheetInfo> = .None
-    // Phase 6: ACP Agent Chat drawer & MOSS-50 Signature Help
-    acp_open: bool = false
+    // Phase 6: ACP Agent Chat drawer/fullscreen & MOSS-50 Signature Help
+    acp_mode: moss.AcpViewMode = moss.AcpViewMode.Closed
     acp_focused: bool = false
     acp_resizing: bool = false
+    acp_show_full_sidebar: bool = true
+    acp_full_search: str = ""
+    acp_full_search_focused: bool = false
+    acp_full_search_caret_w: f32 = 0.0
     acp_sub_view: moss.AcpSubView = moss.AcpSubView.Chat
     acp_popover: moss.AcpPopover = moss.AcpPopover.None
     acp_tabs: Vec<moss.AcpThread> = []
@@ -378,6 +382,9 @@ pub struct App {
     acp_mcps: Vec<moss.AcpMcpServer> = []
     acp_history: Vec<moss.AcpThread> = []
     acp_history_search: str = ""
+    acp_history_root: str = ""
+    acp_history_file: str = ""
+    acp_history_dirty: bool = false
     acp_composer_parts: Vec<moss.AcpPromptPart> = []
     acp_composer_part_ws: Vec<f32> = []
     acp_composer_text: str = ""
@@ -389,17 +396,36 @@ pub struct App {
     acp_next_img_num: u64 = 1u64
     acp_pop_selected: u64 = 0u64
     acp_scroll_y: f32 = 0.0
+    acp_follow_bottom: bool = true
+    acp_last_tick_ns: u64 = 0u64
+    acp_now_unix_secs: u64 = 0u64
     acp_next_thread_num: u64 = 1u64
     acp_want_spawn: bool = false
     acp_want_send: bool = false
     acp_want_cancel: bool = false
+    acp_want_restart: bool = false
+    disk_check_want: bool = false
     acp_pending_copy: str = ""
     acp_probe_queue: Vec<str> = []
     acp_init_pending: Vec<str> = []
+    acp_initialized_providers: Vec<str> = []
     acp_session_ids: Vec<(str, str)> = []
     acp_cfg_req_pids: Vec<str> = []
     acp_cfg_req_ids: Vec<str> = []
     acp_cfg_req_vals: Vec<str> = []
+    acp_pending_perm_pids: Vec<str> = []
+    acp_pending_perm_jsons: Vec<str> = []
+    acp_pending_cancel_pids: Vec<str> = []
+    acp_pending_cancel_sids: Vec<str> = []
+    acp_pending_load_pids: Vec<str> = []
+    acp_pending_load_sids: Vec<str> = []
+    acp_pending_send_tabs: Vec<str> = []
+    acp_prompt_req_pids: Vec<str> = []
+    acp_prompt_req_ids: Vec<u64> = []
+    acp_prompt_req_tids: Vec<str> = []
+    acp_session_new_req_pids: Vec<str> = []
+    acp_session_new_req_ids: Vec<u64> = []
+    acp_session_new_req_tids: Vec<str> = []
     sig_help: Option<moss.SignatureHelpView> = .None
     lsp_want_restart: bool = false
     lsp_want_format: bool = false
@@ -601,8 +627,8 @@ pub fn App.metrics(app: moss.App) -> moss.LayoutMetrics {
         status_bar_h: 26.0
         term_h: app.term_h
         show_sidebar: app.show_sidebar
-        show_term: app.show_term
-        show_acp: app.acp_open
+        show_term: app.show_term && app.acp_mode != moss.AcpViewMode.FullScreen
+        show_acp: app.acp_mode == moss.AcpViewMode.Drawer
         acp_w: app.cfg.acp_drawer_w
     }
 }
@@ -1659,6 +1685,7 @@ pub fn App.focus_editor_pane(mut app: moss.App, pane_id: u64) {
     if pane_id == app.active_pane_id {
         app.term_focused = false
         app.sidebar_focused = false
+        app.unfocus_acp()
         app.hover_active = false
         app.comp_active = false
         app.dirty_frame = true
@@ -1670,6 +1697,7 @@ pub fn App.focus_editor_pane(mut app: moss.App, pane_id: u64) {
     app.load_active_pane_into_app()
     app.term_focused = false
     app.sidebar_focused = false
+    app.unfocus_acp()
     app.hover_active = false
     app.comp_active = false
     app.vim.reset_pending()
@@ -1733,6 +1761,13 @@ priv fn App.handle_focus_direction(mut app: moss.App, dir: str) {
     }
     if app.editor_focus_direction(dir) is .Some(next_pane) {
         app.focus_editor_pane(next_pane)
+    } else if dir == "right" && app.acp_mode == moss.AcpViewMode.Drawer {
+        app.term_focused = false
+        app.sidebar_focused = false
+        app.acp_focused = true
+        app.acp_full_search_focused = false
+        app.clear_active_done_unread()
+        app.dirty_frame = true
     } else if dir == "down" && app.show_term {
         app.ensure_term_tab_exists()
         app.settings_active = false
@@ -2213,6 +2248,145 @@ priv fn App.set_buffer_text_preserve_cursor(mut app: moss.App, bi: u64, new_text
     app.recompute_git_diff_from_cache(bi)
 }
 
+priv fn file_disk_sig(path: str) -> (bool, u64, u64) needs { std.sys.Fs } {
+    if path.is_empty() { return (false, 0u64, 0u64) }
+    try {
+        let st = std.sys.Fs.stat(path)?
+        let mt = if st.modified.ns < 0 { 0u64 } else { st.modified.ns.to_u64() }
+        (true, mt, st.len)
+    } catch {
+        _ => (false, 0u64, 0u64)
+    }
+}
+
+priv fn App.stamp_buffer_disk_sig(mut app: moss.App, bi: u64) needs { std.sys.Fs } {
+    if bi >= app.buffers.len() { return }
+    let (ok, mt, ln) = file_disk_sig(app.buffers[bi].path)
+    if ok {
+        app.buffers[bi].disk_mtime_ns = mt
+        app.buffers[bi].disk_len = ln
+        app.buffers[bi].disk_conflict = false
+        app.buffers[bi].disk_deleted = false
+        app.buffers[bi].disk_dismissed_mtime_ns = 0u64
+        app.buffers[bi].disk_dismissed_len = 0u64
+    }
+}
+
+pub fn App.check_open_buffers_disk_changes(mut app: moss.App) needs { std.sys.Fs } {
+    for i in 0u64..app.buffers.len() {
+        let p = app.buffers[i].path.clone()
+        if p.is_empty() { continue }
+        let (exists, mt, ln) = file_disk_sig(p)
+        if !exists {
+            if app.buffers[i].disk_mtime_ns > 0u64
+                && !app.buffers[i].disk_deleted
+                && app.buffers[i].disk_dismissed_mtime_ns != std.u64.MAX {
+                app.buffers[i].disk_deleted = true
+                app.buffers[i].disk_conflict = false
+                app.buffers[i].dirty = true
+                app.dirty_frame = true
+            }
+            continue
+        }
+        if app.buffers[i].disk_mtime_ns == 0u64 && app.buffers[i].disk_len == 0u64 {
+            app.buffers[i].disk_mtime_ns = mt
+            app.buffers[i].disk_len = ln
+            continue
+        }
+        if app.buffers[i].disk_deleted {
+            app.buffers[i].disk_deleted = false
+            if app.buffers[i].disk_dismissed_mtime_ns == std.u64.MAX {
+                app.buffers[i].disk_dismissed_mtime_ns = 0u64
+                app.buffers[i].disk_dismissed_len = 0u64
+            }
+        }
+        if mt == app.buffers[i].disk_mtime_ns && ln == app.buffers[i].disk_len {
+            continue
+        }
+        if !app.buffers[i].dirty {
+            let text_opt: Option<str> = try {
+                .Some(moss.read_file_text(p)?)
+            } catch {
+                std.sys.IoError { .. } => .None
+                std.Malformed { .. } => .None
+            }
+            if text_opt is .Some(disk_text) {
+                if disk_text != app.buffers[i].to_text() {
+                    app.buffers[i].line_ending = if disk_text.contains("\r\n") { "\r\n" } else { "\n" }
+                    app.set_buffer_text_preserve_cursor(i, disk_text.clone(), false)
+                    if i == app.active_buf {
+                        app.sync_active_pane_from_app()
+                        app.ensure_scroll_visible()
+                    }
+                    if app.buffers[i].lang_hint == "blood" {
+                        app.ws_index.index_file(p, disk_text)
+                    }
+                    app.ws_todos_dirty = true
+                    app.git_dirty = true
+                    app.status_msg = "Reloaded ${moss.buf_basename(p)}"
+                    app.status_is_err = false
+                }
+                app.buffers[i].disk_mtime_ns = mt
+                app.buffers[i].disk_len = ln
+                app.buffers[i].disk_conflict = false
+                app.buffers[i].disk_deleted = false
+                app.buffers[i].disk_dismissed_mtime_ns = 0u64
+                app.buffers[i].disk_dismissed_len = 0u64
+                app.dirty_frame = true
+            }
+        } else {
+            if mt != app.buffers[i].disk_dismissed_mtime_ns || ln != app.buffers[i].disk_dismissed_len {
+                app.buffers[i].disk_conflict = true
+                app.dirty_frame = true
+            }
+        }
+    }
+}
+
+pub fn App.handle_disk_banner_action(mut app: moss.App, act: str) needs { std.sys.Fs } {
+    if app.active_buf >= app.buffers.len() { return }
+    let bi = app.active_buf
+    let p = app.buffers[bi].path.clone()
+    if act == "reload" {
+        let text_opt: Option<str> = try {
+            .Some(moss.read_file_text(p)?)
+        } catch {
+            std.sys.IoError { .. } => .None
+            std.Malformed { .. } => .None
+        }
+        if text_opt is .Some(disk_text) {
+            app.buffers[bi].line_ending = if disk_text.contains("\r\n") { "\r\n" } else { "\n" }
+            app.set_buffer_text_preserve_cursor(bi, disk_text.clone(), false)
+            app.sync_active_pane_from_app()
+            app.ensure_scroll_visible()
+            app.stamp_buffer_disk_sig(bi)
+            if app.buffers[bi].lang_hint == "blood" {
+                app.ws_index.index_file(p, disk_text)
+            }
+            app.ws_todos_dirty = true
+            app.git_dirty = true
+            app.status_msg = "Reloaded ${moss.buf_basename(p)}"
+            app.status_is_err = false
+            app.dirty_frame = true
+        }
+    } else if act == "keep" {
+        let (exists, mt, ln) = file_disk_sig(p)
+        if exists {
+            app.buffers[bi].disk_dismissed_mtime_ns = mt
+            app.buffers[bi].disk_dismissed_len = ln
+        }
+        app.buffers[bi].disk_conflict = false
+        app.dirty_frame = true
+    } else if act == "save" {
+        let _ = app.save_active()
+    } else if act == "dismiss" {
+        app.buffers[bi].disk_dismissed_mtime_ns = std.u64.MAX
+        app.buffers[bi].disk_dismissed_len = 0u64
+        app.buffers[bi].disk_deleted = false
+        app.dirty_frame = true
+    }
+}
+
 priv fn App.reload_open_buffer_from_disk(mut app: moss.App, abs_path: str) needs { std.sys.Fs } {
     let norm = std.path.normalize(abs_path)
     for i in 0u64..app.buffers.len() {
@@ -2225,6 +2399,7 @@ priv fn App.reload_open_buffer_from_disk(mut app: moss.App, abs_path: str) needs
             }
             if text_opt is .Some(disk_text) {
                 app.set_buffer_text_preserve_cursor(i, disk_text, false)
+                app.stamp_buffer_disk_sig(i)
             }
         }
     }
@@ -2657,6 +2832,7 @@ pub fn App.save_active_as(mut app: moss.App, raw_target: str) -> bool needs { st
             app.buffers[bi].edit_version += 1u64
         }
         app.buffers[bi].dirty = false
+        app.stamp_buffer_disk_sig(bi)
         app.ensure_cache(bi)
         if new_lang == "blood" {
             app.ws_index.index_file(dest, text)
@@ -3285,6 +3461,15 @@ pub fn App.save_session_file(app: moss.App) needs { std.sys.Fs } {
         std.sys.IoError { .. } => ()
         std.json.Bad { .. } => ()
     }
+    if !app.acp_history_file.is_empty() && (app.acp_history.len() > 0u64 || app.acp_tabs.len() > 0u64) {
+        let hist_copy = app.acp_history.clone()
+        for ti in 0u64..app.acp_tabs.len() {
+            if app.acp_tabs[ti].turns.len() > 0u64 {
+                moss.acp_upsert_history(mut hist_copy, app.acp_tabs[ti].clone(), 100u64)
+            }
+        }
+        moss.save_acp_history(hist_copy.view_of(), app.acp_history_file)
+    }
 }
 
 pub fn App.restore_session(mut app: moss.App, sess: moss.SessionState) -> bool needs { std.sys.Fs, std.sys.Env } {
@@ -3416,7 +3601,7 @@ priv fn cmd_suggestions_for(query: str) -> Vec<moss.PopupItemView> {
         "w", "wa", "q", "q!", "qa", "wq", "e ", "b", "bn", "bp", "bd",
         "vs", "sp", "term", "run", "newwin", "open-folder", "git", "gs", "commit",
         "project", "project add ", "project rm ", "folder add ", "folder rm ",
-        "theme", "config", "todos", "setf ", "eol ", "retab", "retab!",
+        "theme", "config", "update", "todos", "setf ", "eol ", "retab", "retab!",
         "set et", "set noet", "set ts=4", "relnum", "wrap", "noh", "lsp restart",
     ]
     let descs: Vec<str> = [
@@ -3485,6 +3670,10 @@ priv fn App.finish_switch_project(mut app: moss.App, proj: moss.ProjectDef) need
         return
     }
     let prev_root = app.project_root.clone()
+    if prev_root != std.path.normalize(valid[0u64]) && !prev_root.is_empty() && (app.acp_tabs.len() > 0u64 || app.acp_history.len() > 0u64) {
+        app.archive_open_acp_tabs()
+        app.save_acp_history_file()
+    }
     app.active_project_name = proj.name.clone()
     app.project_roots = valid.clone()
     app.sync_tree_from_roots()
@@ -3494,6 +3683,7 @@ priv fn App.finish_switch_project(mut app: moss.App, proj: moss.ProjectDef) need
     if prev_root != app.project_root {
         app.reset_buffers_for_project()
         app.lsp_want_restart = true
+        app.reset_acp_for_project()
     }
     let reloaded = moss.load_config(app.project_root)
     app.cfg = reloaded
@@ -4891,6 +5081,7 @@ pub fn App.handle_sidebar_drag_start(mut app: moss.App, px: f32, py: f32) -> boo
     let m = app.metrics()
     let layout = moss.compute_layout(m, app.is_cmd_bar_visible(), active_line_count(app))
     if !layout.sidebar.contains(px, py) { return false }
+    app.unfocus_acp()
     if app.sidebar_tab != 0u64 { return false }
     if moss.hit_sidebar_tab_3(layout, px, py, app.sidebar_tab_widths, app.sidebar_changes_tab_w, 0u64, app.git_status.total_changes()) is .Some(_) { return false }
     if moss.hit_sidebar_add_folder(layout, px, py) { return false }
@@ -5019,6 +5210,10 @@ pub fn App.switch_buffer(mut app: moss.App, idx: u64) {
     if idx >= app.buffers.len() { return }
     app.sync_active_pane_from_app()
     app.settings_active = false
+    if app.acp_mode == moss.AcpViewMode.FullScreen {
+        app.acp_mode = moss.AcpViewMode.Closed
+    }
+    app.unfocus_acp()
     app.active_buf = idx
     app.on_buffer_opened_in_pane(idx)
     app.load_active_pane_into_app()
@@ -5075,6 +5270,10 @@ pub fn App.open_file_at(mut app: moss.App, raw_path: str, goto_line: u64, goto_c
             return
         }
     }
+    if app.acp_mode == moss.AcpViewMode.FullScreen {
+        app.acp_mode = moss.AcpViewMode.Closed
+    }
+    app.unfocus_acp()
     let load_err = ""
     let text = try {
         moss.read_file_text(path)?
@@ -5091,6 +5290,13 @@ pub fn App.open_file_at(mut app: moss.App, raw_path: str, goto_line: u64, goto_c
         }
     }
     let buf = moss.Buffer.from_text(path, text)
+    if load_err.is_empty() {
+        let (ok_st, st_mt, st_ln) = file_disk_sig(path)
+        if ok_st {
+            buf.disk_mtime_ns = st_mt
+            buf.disk_len = st_ln
+        }
+    }
     let ec = moss.load_editorconfig(path)
     if ec.indent_style is .Some(st) {
         buf.expand_tab = .Some(st == "space")
@@ -5191,6 +5397,7 @@ pub fn App.save_active(mut app: moss.App) -> bool needs { std.sys.Fs } {
             app.buffers[app.active_buf].edit_version += 1u64
         }
         app.buffers[app.active_buf].dirty = false
+        app.stamp_buffer_disk_sig(app.active_buf)
         app.status_msg = "Saved ${moss.buf_basename(p)}"
         app.status_is_err = false
         let lh = app.buffers[app.active_buf].lang_hint.clone()
@@ -5237,6 +5444,7 @@ pub fn App.handle_sidebar_click(mut app: moss.App, px: f32, py: f32) -> bool nee
     let m = app.metrics()
     let layout = moss.compute_layout(m, app.is_cmd_bar_visible(), active_line_count(app))
     if !layout.sidebar.contains(px, py) { return false }
+    app.unfocus_acp()
     let sb_todo_total = if py < layout.sidebar.y + 36.0 {
         let (_, _, tc) = merged_todos_for_app(app)
         tc[0u64] + tc[1u64] + tc[2u64] + tc[3u64]
@@ -5499,6 +5707,7 @@ pub fn App.handle_code_click_in_rect(
         app.buffers[bi].selection_anchor = .None
         app.term_focused = false
         app.sidebar_focused = false
+        app.unfocus_acp()
         app.hover_active = false
         app.comp_active = false
         app.vim.reset_pending()
@@ -5526,6 +5735,7 @@ pub fn App.handle_code_click_in_rect(
         if pane_rect.contains(px, py) {
             app.term_focused = false
             app.sidebar_focused = false
+            app.unfocus_acp()
             app.hover_active = false
             app.comp_active = false
             app.dirty_frame = true
@@ -5534,6 +5744,7 @@ pub fn App.handle_code_click_in_rect(
     }
     app.term_focused = false
     app.sidebar_focused = false
+    app.unfocus_acp()
     app.hover_active = false
     app.comp_active = false
     app.vim.reset_pending()
@@ -5690,6 +5901,11 @@ pub fn App.handle_scroll(mut app: moss.App, raw_dx: i32, raw_dy: i32, mods: u32)
             }
             app.dirty_frame = true
         }
+        if is_end {
+            app.scroll_accum_y = 0.0
+            app.scroll_accum_x = 0.0
+        }
+        return 0i32
     } else if app.comp_active && app.comp_items.len() > 0u64 {
         let step: i64 = if precise {
             app.scroll_accum_y += dy / 30.0
@@ -5704,6 +5920,11 @@ pub fn App.handle_scroll(mut app: moss.App, raw_dx: i32, raw_dy: i32, mods: u32)
             app.comp_selected = clamped.to_u64()
             app.dirty_frame = true
         }
+        if is_end {
+            app.scroll_accum_y = 0.0
+            app.scroll_accum_x = 0.0
+        }
+        return 0i32
     } else if app.settings_active {
         if (app.settings_cat == 2u64 || app.settings_cat == 4u64 || app.settings_cat == 5u64) && app.pointer_y >= layout.tab_bar.bottom() && app.pointer_y < layout.status_bar.y {
             let max_s = if app.settings_cat == 2u64 {
@@ -5721,7 +5942,43 @@ pub fn App.handle_scroll(mut app: moss.App, raw_dx: i32, raw_dy: i32, mods: u32)
             app.settings_scroll_y = if next_s < 0.0 { 0.0 } else if next_s > max_s { max_s } else { next_s }
             app.dirty_frame = true
         }
-    } else if app.show_term && term_drawer_bounds(layout).contains(app.pointer_x, app.pointer_y) {
+        if is_end {
+            app.scroll_accum_y = 0.0
+            app.scroll_accum_x = 0.0
+        }
+        return 0i32
+    }
+    let over_acp_tx = false
+    if app.acp_mode != moss.AcpViewMode.Closed && app.acp_popover == moss.AcpPopover.None {
+        let av_s = app.build_acp_view()
+        if moss.active_acp_transcript_rect(m, av_s).contains(app.pointer_x, app.pointer_y) {
+            over_acp_tx = true
+        }
+    }
+    if over_acp_tx {
+        let av_s = app.build_acp_view()
+        let body = moss.active_acp_transcript_rect(m, av_s)
+        let content_h = moss.acp_transcript_content_h(av_s, body.w)
+        let max_s = if content_h > body.h { content_h - body.h } else { 0.0 }
+        let delta = if precise { dy } else { dy * 2.5 }
+        let next_s = app.acp_scroll_y + delta
+        app.acp_scroll_y = if next_s < 0.0 { 0.0 } else if next_s > max_s { max_s } else { next_s }
+        app.acp_follow_bottom = app.acp_scroll_y >= max_s - 4.0
+        app.dirty_frame = true
+        if is_end {
+            app.scroll_accum_y = 0.0
+            app.scroll_accum_x = 0.0
+        }
+        return 0i32
+    }
+    if app.acp_mode == moss.AcpViewMode.FullScreen {
+        if is_end {
+            app.scroll_accum_y = 0.0
+            app.scroll_accum_x = 0.0
+        }
+        return 0i32
+    }
+    if app.show_term && term_drawer_bounds(layout).contains(app.pointer_x, app.pointer_y) {
         let t_step: i32 = if precise {
             let tlh = if m.term_line_h > 8.0 { m.term_line_h } else { 18.0 }
             app.scroll_accum_y += dy / tlh
@@ -6095,6 +6352,9 @@ pub fn App.open_settings(mut app: moss.App) {
     app.hover_active = false
     app.term_focused = false
     app.sidebar_focused = false
+    app.acp_focused = false
+    app.acp_full_search_focused = false
+    app.acp_popover = moss.AcpPopover.None
     app.ws_dropdown_open = false
     app.git_branch_dropdown_open = false
     app.git_commit_focused = false
@@ -6660,6 +6920,7 @@ pub fn App.refresh_picker_items(mut app: moss.App) needs { std.sys.Fs, std.sys.E
                 "Switch Project", "Open Settings", "Save File", "Save All",
                 "Close Other Tabs", "Close Tabs to the Right", "Close All Tabs",
                 "Toggle Explorer", "Toggle Terminal",
+                "Toggle Agent Chat", "Expand / Dock Agent Chat", "Focus Agent Chat", "New Agent Thread", "Close Agent Thread",
                 "Restart Terminal", "Color Theme Picker", "Change Language Mode",
                 "Change Indentation", "Convert Indentation to Spaces", "Convert Indentation to Tabs",
                 "Change End of Line Sequence", "Find Files", "Grep Project",
@@ -6974,6 +7235,11 @@ pub fn App.accept_picker(mut app: moss.App) needs { std.sys.Fs, std.sys.Env, std
             else if val == "Close All Tabs" { app.request_close_all() }
             else if val == "Toggle Explorer" { app.show_sidebar = !app.show_sidebar }
             else if val == "Toggle Terminal" { let _ = app.apply_action(.ToggleTerminal) }
+            else if val == "Toggle Agent Chat" { app.toggle_acp() }
+            else if val == "Expand / Dock Agent Chat" { app.toggle_acp_popout() }
+            else if val == "Focus Agent Chat" { app.focus_acp_toggle() }
+            else if val == "New Agent Thread" { let _ = app.apply_action(.NewAcpThread) }
+            else if val == "Close Agent Thread" { let _ = app.apply_action(.CloseAcpThread) }
             else if val == "Restart Terminal" {
                 app.settings_active = false
                 app.show_term = true
@@ -7471,6 +7737,22 @@ pub fn App.apply_action(mut app: moss.App, action: moss.EditorAction) -> Option<
         .ThemePicker => app.open_picker(.Themes)
         .CommandPicker => app.open_picker(.Commands)
         .ToggleExplorer => app.show_sidebar = !app.show_sidebar
+        .ToggleAcp => app.toggle_acp()
+        .ToggleAcpFull => app.toggle_acp_popout()
+        .NewAcpThread => {
+            if app.acp_mode == moss.AcpViewMode.Closed {
+                app.acp_mode = moss.AcpViewMode.Drawer
+            }
+            app.settings_active = false
+            app.term_focused = false
+            app.sidebar_focused = false
+            app.new_acp_thread()
+        }
+        .CloseAcpThread => {
+            if app.acp_mode != moss.AcpViewMode.Closed {
+                app.close_acp_thread(app.acp_active_tab)
+            }
+        }
         .ToggleTerminal => {
             if app.show_term && app.term_focused {
                 app.show_term = false
@@ -7485,6 +7767,7 @@ pub fn App.apply_action(mut app: moss.App, action: moss.EditorAction) -> Option<
                 app.show_term = true
                 app.term_focused = true
                 app.sidebar_focused = false
+                app.unfocus_acp()
             }
         }
         .FocusTerminal => {
@@ -7493,6 +7776,7 @@ pub fn App.apply_action(mut app: moss.App, action: moss.EditorAction) -> Option<
             app.show_term = true
             app.term_focused = true
             app.sidebar_focused = false
+            app.unfocus_acp()
         }
         .NextBuffer => {
             if app.buffers.len() > 1u64 {
@@ -8594,6 +8878,18 @@ pub fn render_app_frame(mut app: moss.App, win_w: f32, win_h: f32) -> moss.DrawL
         .None
     }
 
+    let disk_banner_view: Option<moss.DiskBannerView> = if app.acp_mode != moss.AcpViewMode.FullScreen
+        && !app.settings_active
+        && app.active_buf < app.buffers.len()
+        && (app.buffers[app.active_buf].disk_conflict || app.buffers[app.active_buf].disk_deleted) {
+        .Some(moss.DiskBannerView {
+            path: app.buffers[app.active_buf].path.clone()
+            deleted: app.buffers[app.active_buf].disk_deleted
+        })
+    } else {
+        .None
+    }
+
     let scene = moss.RenderScene {
         tabs: move tabs
         tab_scroll_x: app.tab_scroll_x
@@ -8618,6 +8914,7 @@ pub fn render_app_frame(mut app: moss.App, win_w: f32, win_h: f32) -> moss.DrawL
         todo_ruler_tags: move todo_ruler_tags
         active_path: active_path.clone()
         project_root: app.project_root.clone()
+        disk_banner: move disk_banner_view
         code_lines: move code_views
         line_count
         scroll_line: app.scroll_line
@@ -8634,7 +8931,7 @@ pub fn render_app_frame(mut app: moss.App, win_w: f32, win_h: f32) -> moss.DrawL
         tab_drag: move tab_drag_view
         lsp_servers: app.lsp_servers.clone()
         lsp_popover_open: app.lsp_popover_open
-        acp: if app.acp_open || app.acp_tabs.len() > 0u64 { .Some(app.build_acp_view()) } else { .None }
+        acp: if app.acp_mode != moss.AcpViewMode.Closed || app.acp_tabs.len() > 0u64 { .Some(app.build_acp_view()) } else { .None }
         acp_attention: moss.acp_attention_status(app.acp_tabs.view_of())
         sig_help: app.sig_help.clone()
         inlay_hints_enabled: app.cfg.inlay_hints
@@ -10854,9 +11151,11 @@ priv fn drain_fs_watcher(mut app: moss.App, mut watches: Vec<watch.Watch>) needs
         if need_tree {
             app.refresh_tree()
             app.git_dirty = true
+            app.check_open_buffers_disk_changes()
         } else if saw_update {
             app.ws_todos_dirty = true
             app.git_dirty = true
+            app.check_open_buffers_disk_changes()
         }
         watches.push_linear(move w)
     } else {
@@ -11238,7 +11537,7 @@ pub fn run_gui(args: moss.CliArgs) -> u8 needs { std.sys.Host, std.os.Libc, ui.W
             } else {
                 app.git_commit_caret_w = 0.0
             }
-            if app.acp_open {
+            if app.acp_mode != moss.AcpViewMode.Closed {
                 let p_ws: Vec<f32> = []
                 for pi in 0u64..app.acp_composer_parts.len() {
                     let pt = app.acp_composer_parts[pi].clone()
@@ -11268,6 +11567,7 @@ pub fn run_gui(args: moss.CliArgs) -> u8 needs { std.sys.Host, std.os.Libc, ui.W
                     app.acp_composer_caret_w = 0.0
                 }
                 app.acp_model_search_caret_w = if app.acp_model_search.is_empty() { 0.0 } else { sh.measure_text(app.acp_model_search, 11.0, 0u8, "") }
+                app.acp_full_search_caret_w = if app.acp_full_search.is_empty() { 0.0 } else { sh.measure_text(app.acp_full_search, 11.0, 0u8, "") }
             }
             if !(app.settings_scope_widths[0u64] > 0.0) {
                 app.settings_scope_widths = [
@@ -11302,8 +11602,19 @@ pub fn run_gui(args: moss.CliArgs) -> u8 needs { std.sys.Host, std.os.Libc, ui.W
         for i in 0..n {
             let ev = evs[i]
             if ev.kind == ui.engine.EV_QUIT {
-                app.should_quit = true
+                let dirty_n = dirty_buffer_count(app.buffers.view_of())
+                if dirty_n > 0u64 && app.confirm_action is .None {
+                    app.confirm_action = .Some(moss.ConfirmAction.Quit)
+                    app.confirm_title = "Unsaved changes"
+                    app.confirm_msg = "$dirty_n modified buffer(s). Save changes before quitting?"
+                    app.dirty_frame = true
+                } else {
+                    app.should_quit = true
+                }
                 break
+            } else if ev.kind == 13u32 {
+                // EV_FOCUS: immediately detect external disk edits when returning to Moss.
+                app.check_open_buffers_disk_changes()
             } else if ev.kind == ui.engine.EV_RESIZE {
                 app.win_w = ev.a.to_f32() / 16.0
                 app.win_h = ev.b.to_f32() / 16.0
@@ -11644,7 +11955,8 @@ pub fn run_gui(args: moss.CliArgs) -> u8 needs { std.sys.Host, std.os.Libc, ui.W
                     }
                 } else {
                     let is_split = app.editor_split_tree.leaf_count() > 1u64 && !app.editor_maximized
-                    let show_global_tab_bar = app.settings_active || !is_split
+                    let is_acp_full = app.acp_mode == moss.AcpViewMode.FullScreen
+                    let show_global_tab_bar = app.settings_active || is_acp_full || !is_split
                     let is_welcome = app.is_welcome_state()
                     let tab_count = (if is_welcome { 0u64 } else { app.buffers.len() }) + (if app.settings_active { 1u64 } else { 0u64 })
                     let consumed = false
@@ -11724,7 +12036,7 @@ pub fn run_gui(args: moss.CliArgs) -> u8 needs { std.sys.Host, std.os.Libc, ui.W
                             app.lsp_popover_open = false
                             app.dirty_frame = true
                         }
-                    } else if is_ctx_click {
+                    } else if is_ctx_click && !is_acp_full {
                         if show_global_tab_bar && !is_welcome && moss.hit_tab_scrolled(layout, px, py, tab_count, app.tab_scroll_x) is .Some(ti) {
                             if ti < app.buffers.len() {
                                 app.open_tab_ctx_menu(px, py, ti)
@@ -11741,7 +12053,20 @@ pub fn run_gui(args: moss.CliArgs) -> u8 needs { std.sys.Host, std.os.Libc, ui.W
                             } else {
                                 app.open_sidebar_ctx_menu(px, py, app.project_root.clone(), true, true)
                             }
-                        } else if !app.settings_active && is_split && layout.editor_pane.contains(px, py) {
+                        } else if !app.settings_active && !is_welcome && app.active_buf < app.buffers.len()
+                        && (app.buffers[app.active_buf].disk_conflict || app.buffers[app.active_buf].disk_deleted)
+                        && moss.disk_banner_rect(layout).contains(px, py) {
+                        let db_hit = moss.DiskBannerView {
+                            path: app.buffers[app.active_buf].path.clone()
+                            deleted: app.buffers[app.active_buf].disk_deleted
+                        }
+                        let dact = moss.hit_disk_banner(layout, db_hit, px, py)
+                        if !dact.is_empty() {
+                            app.handle_disk_banner_action(dact)
+                        }
+                        // Consume entire banner rect so clicks on background never leak into code underneath.
+                        app.dirty_frame = true
+                    } else if !app.settings_active && is_split && layout.editor_pane.contains(px, py) {
                             if app.editor_split_tree.leaf_at(layout.editor_pane, 80.0, 1.0, px, py) is .Some(pid) {
                                 app.focus_editor_pane(pid)
                                 if app.editor_split_tree.leaf_rect(layout.editor_pane, 80.0, 1.0, pid) is .Some(pr) {
@@ -11771,9 +12096,10 @@ pub fn run_gui(args: moss.CliArgs) -> u8 needs { std.sys.Host, std.os.Libc, ui.W
                         } else if !app.settings_active && !is_welcome && layout.code_area.contains(px, py) {
                             app.open_editor_ctx_menu(px, py)
                         }
-                    } else if btn == ui.Button.Middle && show_global_tab_bar && !is_welcome && moss.hit_tab_scrolled(layout, px, py, tab_count, app.tab_scroll_x) is .Some(mi) {
+                    } else if btn == ui.Button.Middle && !app.settings_active && app.acp_mode != moss.AcpViewMode.Closed && app.handle_acp_middle_click(layout, px, py) {
+                    } else if btn == ui.Button.Middle && !is_acp_full && show_global_tab_bar && !is_welcome && moss.hit_tab_scrolled(layout, px, py, tab_count, app.tab_scroll_x) is .Some(mi) {
                         if mi < app.buffers.len() { app.request_close_buffer(mi) }
-                    } else if btn == ui.Button.Middle && !app.settings_active && is_split && layout.editor_pane.contains(px, py) {
+                    } else if btn == ui.Button.Middle && !is_acp_full && !app.settings_active && is_split && layout.editor_pane.contains(px, py) {
                         if app.editor_split_tree.leaf_at(layout.editor_pane, 80.0, 1.0, px, py) is .Some(pid) {
                             if app.editor_split_tree.leaf_rect(layout.editor_pane, 80.0, 1.0, pid) is .Some(pr) {
                                 let p_tab_count: u64 = 0u64
@@ -11807,7 +12133,7 @@ pub fn run_gui(args: moss.CliArgs) -> u8 needs { std.sys.Host, std.os.Libc, ui.W
                     } else if moss.hit_agent_btn(layout, px, py) {
                         app.term_focused = false
                         app.toggle_acp()
-                    } else if app.acp_open && app.handle_acp_click(layout, px, py) {
+                    } else if !app.settings_active && app.acp_mode != moss.AcpViewMode.Closed && app.handle_acp_click(layout, px, py) {
                     } else if show_global_tab_bar && moss.hit_tab_close_scrolled(layout, px, py, tab_count, app.tab_scroll_x) is .Some(ci) {
                         app.term_focused = false
                         if (is_welcome && app.settings_active && ci == 0u64) || (app.settings_active && ci == app.buffers.len()) {
@@ -11824,6 +12150,11 @@ pub fn run_gui(args: moss.CliArgs) -> u8 needs { std.sys.Host, std.os.Libc, ui.W
                             app.switch_buffer(ti)
                             app.begin_tab_drag(0u64, ti, ti, px, py)
                         }
+                    } else if is_acp_full && !app.settings_active {
+                        if layout.status_bar.contains(px, py) && moss.hit_status_acp_pill_full(layout, moss.acp_attention_status(app.acp_tabs.view_of()), px, py) {
+                            app.handle_status_acp_pill_click()
+                        }
+                        // Block editor, breadcrumb, split, welcome, terminal & sidebar clicks in FullScreen ACP mode.
                     } else if app.handle_settings_click(px, py) {
                     } else if app.handle_sidebar_drag_start(px, py) {
                     } else if app.handle_sidebar_click(px, py) {
@@ -11870,6 +12201,7 @@ pub fn run_gui(args: moss.CliArgs) -> u8 needs { std.sys.Host, std.os.Libc, ui.W
                     } else if moss.hit_term_header(layout, px, py) {
                         app.term_focused = true
                         app.sidebar_focused = false
+                        app.unfocus_acp()
                         app.hover_active = false
                         app.dirty_frame = true
                     } else if app.show_term && layout.term_pane.contains(px, py) {
@@ -11937,6 +12269,7 @@ pub fn run_gui(args: moss.CliArgs) -> u8 needs { std.sys.Host, std.os.Libc, ui.W
                         if !handled_div {
                             app.term_focused = true
                             app.sidebar_focused = false
+                            app.unfocus_acp()
                             app.hover_active = false
                             app.dirty_frame = true
                         }
@@ -11944,36 +12277,38 @@ pub fn run_gui(args: moss.CliArgs) -> u8 needs { std.sys.Host, std.os.Libc, ui.W
                         app.term_focused = false
                         let meta_st = active_meta_status(app)
                         if moss.status_lsp_rect(layout, meta_st).contains(px, py) {
+                            app.unfocus_acp()
                             app.lsp_popover_open = !app.lsp_popover_open
                             app.dirty_frame = true
                         } else if moss.hit_status_acp_pill(layout, meta_st, is_welcome, moss.acp_attention_status(app.acp_tabs.view_of()), px, py) {
-                            app.acp_open = true
-                            app.acp_focused = true
-                            app.settings_active = false
-                            app.ensure_acp_initialized()
-                            app.acp_sub_view = moss.AcpSubView.Tasks
-                            app.dirty_frame = true
+                            app.handle_status_acp_pill_click()
                         } else if moss.hit_status_git(layout, px, py, meta_st) {
+                            app.unfocus_acp()
                             if app.git_branch_dropdown_open && app.git_branch_dropdown_from_status {
                                 app.close_git_branch_dropdown()
                             } else {
                                 app.open_git_branch_dropdown_at(true)
                             }
                             app.dirty_frame = true
-                        } else if !is_welcome && moss.hit_status_todos(layout, px, py, meta_st) {
+                        } else if !is_welcome && moss.hit_status_todos_ex(layout, px, py, meta_st, moss.acp_attention_status(app.acp_tabs.view_of())) {
+                            app.unfocus_acp()
                             app.show_sidebar = true
                             app.sidebar_tab = if app.sidebar_tab == 1u64 { 0u64 } else { 1u64 }
                             if app.sidebar_tab == 1u64 { app.ensure_ws_todos() }
                             app.dirty_frame = true
                         } else if !is_welcome && moss.hit_status_lang(layout, px, py, meta_st) {
+                            app.unfocus_acp()
                             app.open_picker(.Languages)
                         } else if !is_welcome && moss.hit_status_indent(layout, px, py, meta_st) {
+                            app.unfocus_acp()
                             app.open_picker(.Indent)
                         } else if !is_welcome && moss.hit_status_eol(layout, px, py, meta_st) {
+                            app.unfocus_acp()
                             app.open_picker(.LineEndings)
                         }
                     } else if !app.settings_active && !is_welcome && !is_split && layout.breadcrumb.contains(px, py) {
                         app.term_focused = false
+                        app.unfocus_acp()
                         let meta_st = active_meta_status(app)
                         if moss.hit_breadcrumb_meta(layout, px, py, meta_st) is .Some(seg) {
                             if seg == 0u64 { app.open_picker(.Languages) }
@@ -11983,6 +12318,7 @@ pub fn run_gui(args: moss.CliArgs) -> u8 needs { std.sys.Host, std.os.Libc, ui.W
                     } else if !app.settings_active && is_welcome && !is_split && layout.editor_pane.contains(px, py) {
                         app.term_focused = false
                         app.sidebar_focused = false
+                        app.unfocus_acp()
                         if moss.hit_welcome_action(layout, px, py) is .Some(wi) {
                             if wi == 0u64 { app.open_picker(.Files) }
                             else if wi == 1u64 { app.start_file_prompt("new_file", app.project_root.clone(), "", "") }
@@ -11990,6 +12326,19 @@ pub fn run_gui(args: moss.CliArgs) -> u8 needs { std.sys.Host, std.os.Libc, ui.W
                             else if wi == 3u64 { let _ = app.apply_action(.ToggleTerminal) }
                             else if wi == 4u64 { app.toggle_settings() }
                         }
+                        app.dirty_frame = true
+                    } else if !app.settings_active && !is_welcome && app.active_buf < app.buffers.len()
+                        && (app.buffers[app.active_buf].disk_conflict || app.buffers[app.active_buf].disk_deleted)
+                        && moss.disk_banner_rect(layout).contains(px, py) {
+                        let db_hit = moss.DiskBannerView {
+                            path: app.buffers[app.active_buf].path.clone()
+                            deleted: app.buffers[app.active_buf].disk_deleted
+                        }
+                        let dact = moss.hit_disk_banner(layout, db_hit, px, py)
+                        if !dact.is_empty() {
+                            app.handle_disk_banner_action(dact)
+                        }
+                        // Consume entire banner rect so clicks on background never leak into code underneath.
                         app.dirty_frame = true
                     } else if !app.settings_active && is_split && layout.editor_pane.contains(px, py) {
                         if app.editor_split_tree.hit_divider(layout.editor_pane, 80.0, 1.0, px, py, 4.0) is .Some(div) {
@@ -12062,11 +12411,12 @@ pub fn run_gui(args: moss.CliArgs) -> u8 needs { std.sys.Host, std.os.Libc, ui.W
                     native_set_window_movable(want_mov)
                 }
             } else if ev.kind == ui.engine.EV_SCROLL {
-                if app.acp_open && app.acp_popover == moss.AcpPopover.ModelPicker {
-                    let comp = moss.acp_composer_rect(app_layout(app).acp_pane)
-                    let active_opt: Option<moss.AcpThread> = if app.acp_active_tab < app.acp_tabs.len() { .Some(app.acp_tabs[app.acp_active_tab].clone()) } else { .None }
+                if app.acp_mode != moss.AcpViewMode.Closed && app.acp_popover == moss.AcpPopover.ModelPicker {
                     let av = app.build_acp_view()
-                    let pl = moss.acp_model_picker_layout(comp, app.metrics().win_w, app.metrics().win_h, av.clone(), active_opt)
+                    let m_sc = app.metrics()
+                    let comp = moss.active_acp_composer_rect(m_sc, av.clone())
+                    let active_opt: Option<moss.AcpThread> = if app.acp_active_tab < app.acp_tabs.len() { .Some(app.acp_tabs[app.acp_active_tab].clone()) } else { .None }
+                    let pl = moss.acp_model_picker_layout(comp, m_sc.win_w, m_sc.win_h, av.clone(), active_opt)
                     if pl.rect.contains(app.pointer_x, app.pointer_y) {
                         let vis = moss.acp_visible_providers(app.acp_providers.view_of(), true)
                         if vis.len() > 0u64 {
@@ -12148,6 +12498,10 @@ pub fn run_gui(args: moss.CliArgs) -> u8 needs { std.sys.Host, std.os.Libc, ui.W
                     app.close_ctx_menu()
                 } else if kev.mods.super && kev.mods.shift && (kev.text == "l" || kev.text == "L") {
                     app.toggle_acp()
+                } else if kev.mods.super && !kev.mods.shift && !kev.mods.ctrl && !kev.mods.alt && (kev.text == "l" || kev.text == "L") {
+                    app.focus_acp_toggle()
+                } else if kev.mods.super && kev.mods.shift && kev.code == moss.VIM_KEY_ENTER {
+                    app.toggle_acp_popout()
                 } else if app.handle_acp_key(kev) {
                 } else if app.sig_help is .Some(_) && kev.code == moss.VIM_KEY_ESCAPE {
                     app.sig_help = .None
@@ -12182,6 +12536,7 @@ pub fn run_gui(args: moss.CliArgs) -> u8 needs { std.sys.Host, std.os.Libc, ui.W
                     app.settings_active = false
                     app.term_focused = false
                     app.sidebar_focused = false
+                    app.unfocus_acp()
                     app.vim.mode = moss.EditorMode.SearchFwd
                     app.vim.cmd_buf = ""
                     app.vim.cmd_cursor = 0u64
@@ -12189,7 +12544,9 @@ pub fn run_gui(args: moss.CliArgs) -> u8 needs { std.sys.Host, std.os.Libc, ui.W
                 } else if !app.settings_active && !app.sidebar_focused && !app.picker_active && !app.git_commit_focused && kev.mods.super && kev.text == "s" {
                     let _ = app.save_active()
                 } else if kev.mods.super && kev.text == "w" {
-                    if app.settings_active {
+                    if app.acp_mode == moss.AcpViewMode.FullScreen || (app.acp_mode == moss.AcpViewMode.Drawer && app.acp_focused) {
+                        app.close_acp_thread(app.acp_active_tab)
+                    } else if app.settings_active {
                         app.settings_active = false
                         app.dirty_frame = true
                     } else if app.editor_split_tree.leaf_count() > 1u64 && !app.editor_maximized && app.buf_pane_ref_count(app.active_buf) > 1u64 {
@@ -12205,7 +12562,7 @@ pub fn run_gui(args: moss.CliArgs) -> u8 needs { std.sys.Host, std.os.Libc, ui.W
                 } else if kev.mods.super && kev.text == "j" {
                     let _ = app.apply_action(.ToggleTerminal)
                 } else if kev.mods.super && kev.text == "v" {
-                    if app.acp_open && app.acp_focused {
+                    if app.acp_mode != moss.AcpViewMode.Closed && (app.acp_focused || app.acp_full_search_focused) {
                         let clip = sh.clipboard_read() ?? ""
                         app.paste_acp_clipboard(clip)
                     } else if app.term_focused && !app.picker_active {
@@ -12231,18 +12588,18 @@ pub fn run_gui(args: moss.CliArgs) -> u8 needs { std.sys.Host, std.os.Libc, ui.W
                         app.status_is_err = false
                         app.dirty_frame = true
                     }
-                } else if !app.term_focused && !app.settings_active && !app.sidebar_focused && !app.picker_active && !app.git_commit_focused && kev.mods.super && kev.text == "c" {
+                } else if !app.term_focused && !app.settings_active && !app.sidebar_focused && !app.picker_active && !app.git_commit_focused && !app.acp_focused && !app.acp_full_search_focused && app.acp_mode != moss.AcpViewMode.FullScreen && kev.mods.super && kev.text == "c" {
                     let _ = sh.clipboard_write(copy_active_selection_or_line(app))
                     app.status_msg = "Copied"
                     app.dirty_frame = true
-                } else if !app.term_focused && !app.settings_active && !app.sidebar_focused && !app.picker_active && !app.git_commit_focused && kev.mods.super && kev.text == "x" {
+                } else if !app.term_focused && !app.settings_active && !app.sidebar_focused && !app.picker_active && !app.git_commit_focused && !app.acp_focused && !app.acp_full_search_focused && app.acp_mode != moss.AcpViewMode.FullScreen && kev.mods.super && kev.text == "x" {
                     let txt = cut_active_selection_or_line(mut app)
                     let _ = sh.clipboard_write(txt)
-                } else if !app.term_focused && !app.settings_active && !app.sidebar_focused && !app.picker_active && !app.git_commit_focused && kev.mods.super && kev.text == "z" {
+                } else if !app.term_focused && !app.settings_active && !app.sidebar_focused && !app.picker_active && !app.git_commit_focused && !app.acp_focused && !app.acp_full_search_focused && app.acp_mode != moss.AcpViewMode.FullScreen && kev.mods.super && kev.text == "z" {
                     undo_or_redo_active(mut app, kev.mods.shift)
-                } else if !app.term_focused && !app.settings_active && !app.sidebar_focused && !app.picker_active && !app.git_commit_focused && kev.mods.super && kev.text == "a" {
+                } else if !app.term_focused && !app.settings_active && !app.sidebar_focused && !app.picker_active && !app.git_commit_focused && !app.acp_focused && !app.acp_full_search_focused && app.acp_mode != moss.AcpViewMode.FullScreen && kev.mods.super && kev.text == "a" {
                     select_all_active(mut app)
-                } else if !app.term_focused && !app.settings_active && !app.sidebar_focused && !app.picker_active && !app.git_commit_focused && kev.mods.super && (kev.text == "d" || kev.text == "D") {
+                } else if !app.term_focused && !app.settings_active && !app.sidebar_focused && !app.picker_active && !app.git_commit_focused && !app.acp_focused && !app.acp_full_search_focused && app.acp_mode != moss.AcpViewMode.FullScreen && kev.mods.super && (kev.text == "d" || kev.text == "D") {
                     if app.active_buf < app.buffers.len() {
                         if app.buffers[app.active_buf].add_next_occurrence_cursor() {
                             app.vim.mode = moss.EditorMode.Insert
@@ -12250,7 +12607,7 @@ pub fn run_gui(args: moss.CliArgs) -> u8 needs { std.sys.Host, std.os.Libc, ui.W
                         }
                         app.dirty_frame = true
                     }
-                } else if !app.term_focused && !app.settings_active && !app.sidebar_focused && !app.picker_active && !app.git_commit_focused && kev.mods.super && kev.mods.alt && !kev.mods.shift && (kev.code == moss.VIM_KEY_UP || kev.code == moss.VIM_KEY_DOWN) {
+                } else if !app.term_focused && !app.settings_active && !app.sidebar_focused && !app.picker_active && !app.git_commit_focused && !app.acp_focused && !app.acp_full_search_focused && app.acp_mode != moss.AcpViewMode.FullScreen && kev.mods.super && kev.mods.alt && !kev.mods.shift && (kev.code == moss.VIM_KEY_UP || kev.code == moss.VIM_KEY_DOWN) {
                     if app.active_buf < app.buffers.len() {
                         if app.buffers[app.active_buf].add_cursor_vertical(kev.code == moss.VIM_KEY_DOWN) {
                             app.vim.mode = moss.EditorMode.Insert
@@ -12299,6 +12656,7 @@ pub fn run_gui(args: moss.CliArgs) -> u8 needs { std.sys.Host, std.os.Libc, ui.W
         if app.config_poll_ticks >= 60u64 {
             app.config_poll_ticks = 0u64
             app.reload_config_if_changed()
+            app.check_open_buffers_disk_changes()
         }
         // Native kernel filesystem watcher (`pkg/watch` Darwin FSEvents + 80ms coalescer).
         if !roots_equal(app.project_roots.view_of(), fs_watched_roots.view_of()) {
@@ -12552,13 +12910,48 @@ pub fn run_gui(args: moss.CliArgs) -> u8 needs { std.sys.Host, std.os.Libc, ui.W
                 native_activate_app()
             }
         }
+        // Phase 6: ACP live clock & elapsed timer (once per second while any thread is Streaming).
+        let acp_wall_raw = std.sys.Clock.wall().ns
+        if acp_wall_raw > 0i64 {
+            app.acp_now_unix_secs = acp_wall_raw.to_u64() / 1_000_000_000u64
+        }
+        let acp_mono_now = std.sys.Clock.now()
+        if app.acp_last_tick_ns == 0u64 {
+            app.acp_last_tick_ns = acp_mono_now
+        } else if acp_mono_now >= app.acp_last_tick_ns && (acp_mono_now - app.acp_last_tick_ns) >= 1_000_000_000u64 {
+            let secs_dt = (acp_mono_now - app.acp_last_tick_ns) / 1_000_000_000u64
+            app.acp_last_tick_ns = acp_mono_now
+            if app.tick_acp_elapsed(secs_dt) {
+                app.dirty_frame = true
+            }
+        }
         // Phase 6: Non-blocking ACP stdio process lifecycle & polling (multi-provider live discovery + config sync).
+        if app.acp_want_restart {
+            app.acp_want_restart = false
+            app.acp_initialized_providers = []
+            while acp_procs.len() > 0u64 {
+                try {
+                    let p = acp_procs.pop_linear()?
+                    p.stop()
+                } catch {
+                    std.NotFound { .. } => break
+                }
+            }
+        }
         if app.acp_want_spawn {
             app.acp_want_spawn = false
             if app.acp_active_tab < app.acp_tabs.len() {
                 let pid = app.acp_tabs[app.acp_active_tab].provider_id.clone()
                 if !pid.is_empty() && !app.acp_probe_queue.contains(pid) {
                     app.acp_probe_queue.push(pid)
+                }
+            }
+            for sti in 0u64..app.acp_tabs.len() {
+                if app.acp_pending_send_tabs.contains(app.acp_tabs[sti].id) {
+                    let spid = app.acp_tabs[sti].provider_id.clone()
+                    if !spid.is_empty() && !app.acp_probe_queue.contains(spid) {
+                        app.acp_probe_queue.push(spid)
+                    }
                 }
             }
         }
@@ -12602,21 +12995,22 @@ pub fn run_gui(args: moss.CliArgs) -> u8 needs { std.sys.Host, std.os.Libc, ui.W
                                         break
                                     }
                                 }
-                                app.dirty_frame = true
+                                app.acp_fail_provider_threads(prov.id, "Agent start failed", "Could not start ${prov.binary}")
                             }
                         }
+                    } else {
+                        app.acp_fail_provider_threads(prov.id, "Agent not installed", "${prov.name} (${prov.binary}) is not installed.")
                     }
                 }
             }
         }
         if acp_procs.len() > 0u64 {
-            let active_pid = if app.acp_active_tab < app.acp_tabs.len() { app.acp_tabs[app.acp_active_tab].provider_id.clone() } else { "" }
             let next_acp: Vec<moss.AcpProcess> = Vec.new_linear<moss.AcpProcess>()
             loop {
                 try {
                     let proc = acp_procs.pop_linear()?
                     let pid = proc.provider_id.clone()
-                    // 1. After `initialize` responds, send `session/new` to obtain live configOptions.
+                    // 1. After `initialize` responds, send probe `session/new` to obtain live configOptions.
                     if app.acp_init_pending.contains(pid) {
                         let keep_init: Vec<str> = []
                         for ii in 0u64..app.acp_init_pending.len() {
@@ -12628,7 +13022,41 @@ pub fn run_gui(args: moss.CliArgs) -> u8 needs { std.sys.Host, std.os.Libc, ui.W
                             proc.send_json(moss.build_acp_session_new_req(sess_id, app.project_root))?
                         } catch { _ => () }
                     }
-                    // 2. Drain pending `session/set_config_option` updates for this provider.
+                    // 2. Drain queued permission responses (unblocks agent immediately!).
+                    if app.acp_pending_perm_pids.len() > 0u64 {
+                        let rp: Vec<str> = []
+                        let rj: Vec<str> = []
+                        for qi in 0u64..app.acp_pending_perm_pids.len() {
+                            if app.acp_pending_perm_pids[qi] == pid {
+                                let _ = try { proc.send_json(app.acp_pending_perm_jsons[qi])? } catch { _ => () }
+                            } else {
+                                rp.push(app.acp_pending_perm_pids[qi].clone())
+                                rj.push(app.acp_pending_perm_jsons[qi].clone())
+                            }
+                        }
+                        app.acp_pending_perm_pids = rp
+                        app.acp_pending_perm_jsons = rj
+                    }
+                    // 3. Drain queued `session/load` requests after `initialize` completes.
+                    let pid_initialized = app.acp_initialized_providers.contains(pid)
+                    if pid_initialized && app.acp_pending_load_pids.len() > 0u64 {
+                        let rlp: Vec<str> = []
+                        let rls: Vec<str> = []
+                        for qi in 0u64..app.acp_pending_load_pids.len() {
+                            if app.acp_pending_load_pids[qi] == pid {
+                                let lid_req = proc.alloc_id()
+                                let _ = try {
+                                    proc.send_json(moss.build_acp_session_load_req(lid_req, app.acp_pending_load_sids[qi], app.project_root))?
+                                } catch { _ => () }
+                            } else {
+                                rlp.push(app.acp_pending_load_pids[qi].clone())
+                                rls.push(app.acp_pending_load_sids[qi].clone())
+                            }
+                        }
+                        app.acp_pending_load_pids = rlp
+                        app.acp_pending_load_sids = rls
+                    }
+                    // 4. Drain pending `session/set_config_option` updates for this provider.
                     if app.acp_cfg_req_pids.len() > 0u64 {
                         let live_sid = app.acp_session_id_for(pid)
                         if !live_sid.is_empty() {
@@ -12652,8 +13080,22 @@ pub fn run_gui(args: moss.CliArgs) -> u8 needs { std.sys.Host, std.os.Libc, ui.W
                             app.acp_cfg_req_vals = rem_v
                         }
                     }
-                    // 3. Cancel / Prompt dispatch for active tab's provider.
-                    if pid == active_pid && app.acp_want_cancel && app.acp_active_tab < app.acp_tabs.len() {
+                    // 5. Drain queued per-thread `session/cancel` notifications.
+                    if app.acp_pending_cancel_pids.len() > 0u64 {
+                        let rcp: Vec<str> = []
+                        let rcs: Vec<str> = []
+                        for qi in 0u64..app.acp_pending_cancel_pids.len() {
+                            if app.acp_pending_cancel_pids[qi] == pid {
+                                let _ = try { proc.send_json(moss.build_acp_cancel_notif(app.acp_pending_cancel_sids[qi]))? } catch { _ => () }
+                            } else {
+                                rcp.push(app.acp_pending_cancel_pids[qi].clone())
+                                rcs.push(app.acp_pending_cancel_sids[qi].clone())
+                            }
+                        }
+                        app.acp_pending_cancel_pids = rcp
+                        app.acp_pending_cancel_sids = rcs
+                    }
+                    if app.acp_want_cancel && app.acp_active_tab < app.acp_tabs.len() && app.acp_tabs[app.acp_active_tab].provider_id == pid {
                         app.acp_want_cancel = false
                         let sid = app.acp_tabs[app.acp_active_tab].session_id.clone()
                         if sid.is_empty() { sid = app.acp_session_id_for(pid) }
@@ -12661,32 +13103,99 @@ pub fn run_gui(args: moss.CliArgs) -> u8 needs { std.sys.Host, std.os.Libc, ui.W
                             let _ = try { proc.send_json(moss.build_acp_cancel_notif(sid))? } catch { _ => () }
                         }
                     }
-                    if pid == active_pid && app.acp_want_send && app.acp_active_tab < app.acp_tabs.len() {
-                        let sid = app.acp_tabs[app.acp_active_tab].session_id.clone()
-                        if sid.is_empty() {
-                            sid = app.acp_session_id_for(pid)
-                            if !sid.is_empty() { app.acp_tabs[app.acp_active_tab].session_id = sid.clone() }
+                    // 6. Dispatch pending per-thread `session/prompt` after `initialize` completes.
+                    if pid_initialized && app.acp_pending_send_tabs.len() > 0u64 {
+                        let rem_send: Vec<str> = []
+                        for si in 0u64..app.acp_pending_send_tabs.len() {
+                            let want_tid = app.acp_pending_send_tabs[si].clone()
+                            let t_idx_opt: Option<u64> = .None
+                            for ti in 0u64..app.acp_tabs.len() {
+                                if app.acp_tabs[ti].id == want_tid {
+                                    t_idx_opt = .Some(ti)
+                                    break
+                                }
+                            }
+                            if t_idx_opt is .Some(t_idx) {
+                                if app.acp_tabs[t_idx].provider_id != pid {
+                                    rem_send.push(want_tid)
+                                } else {
+                                    let sid = app.acp_tabs[t_idx].session_id.clone()
+                                    if sid.is_empty() {
+                                        let probe_sid = app.acp_session_id_for(pid)
+                                        if !probe_sid.is_empty() && !app.acp_session_owned_by_other(pid, probe_sid, want_tid) {
+                                            app.acp_tabs[t_idx].session_id = probe_sid.clone()
+                                            sid = probe_sid
+                                        }
+                                    }
+                                    if sid.is_empty() {
+                                        // Wait if a per-thread session/new is already in flight; otherwise request one now.
+                                        if !app.acp_has_pending_session_new(pid, want_tid) {
+                                            let sn_id = proc.alloc_id()
+                                            app.acp_session_new_req_pids.push(pid.clone())
+                                            app.acp_session_new_req_ids.push(sn_id)
+                                            app.acp_session_new_req_tids.push(want_tid.clone())
+                                            let _ = try { proc.send_json(moss.build_acp_session_new_req(sn_id, app.project_root))? } catch { _ => () }
+                                        }
+                                        rem_send.push(want_tid)
+                                    } else if app.acp_tabs[t_idx].turns.len() > 0u64 {
+                                        let li = app.acp_tabs[t_idx].turns.len() - 1u64
+                                        let req_id = proc.alloc_id()
+                                        let parts = app.acp_tabs[t_idx].turns[li].parts.clone()
+                                        let send_ok = try {
+                                            proc.send_json(moss.build_acp_prompt_req(req_id, sid, parts.view_of()))?
+                                            true
+                                        } catch { _ => false }
+                                        if send_ok {
+                                            app.acp_prompt_req_pids.push(pid.clone())
+                                            app.acp_prompt_req_ids.push(req_id)
+                                            app.acp_prompt_req_tids.push(want_tid.clone())
+                                        } else {
+                                            app.acp_fail_provider_threads(pid, "Send failed", "Failed writing prompt to agent stdin.")
+                                        }
+                                    }
+                                }
+                            }
                         }
-                        if !sid.is_empty() && app.acp_tabs[app.acp_active_tab].turns.len() > 0u64 {
-                            app.acp_want_send = false
-                            let li = app.acp_tabs[app.acp_active_tab].turns.len() - 1u64
-                            let req_id = proc.alloc_id()
-                            let parts = app.acp_tabs[app.acp_active_tab].turns[li].parts.clone()
-                            let _ = try {
-                                proc.send_json(moss.build_acp_prompt_req(req_id, sid, parts.view_of()))?
-                            } catch { _ => () }
-                        }
+                        app.acp_pending_send_tabs = rem_send
                     }
+                    app.acp_want_send = app.acp_pending_send_tabs.len() > 0u64
+                    // 7. Read incoming lines using `parse_acp_event` + loadSession cap + pending prompt TurnDone ID correlation.
                     let lines_res: Option<Vec<str>> = try { .Some(proc.poll_lines()?) } catch { _ => .None }
                     if lines_res is .Some(lines) {
                         for li in 0u64..lines.len() {
-                            app.apply_acp_event(pid, moss.parse_acp_line(lines[li], pid))
+                            let line = lines[li].clone()
+                            let pe = moss.parse_acp_event(line, pid)
+                            if pe.event is .Initialized {
+                                let can_load = moss.acp_parse_load_session_cap(line)
+                                for pi in 0u64..app.acp_providers.len() {
+                                    if app.acp_providers[pi].id == pid {
+                                        app.acp_providers[pi].supports_load_session = can_load
+                                        break
+                                    }
+                                }
+                            }
+                            let matched_turn_done = false
+                            if pe.event is .None && app.acp_prompt_req_ids.len() > 0u64 {
+                                for pri in 0u64..app.acp_prompt_req_ids.len() {
+                                    if app.acp_prompt_req_pids[pri] == pid && moss.acp_event_has_turn_done_id(line, app.acp_prompt_req_ids[pri]) {
+                                        let done_tid = app.acp_prompt_req_tids[pri].clone()
+                                        let done_sid = app.acp_thread_session_id(done_tid)
+                                        app.apply_acp_parsed_event(pid, done_sid, 0u64, moss.AcpEvent.TurnDone)
+                                        matched_turn_done = true
+                                        break
+                                    }
+                                }
+                            }
+                            if !matched_turn_done {
+                                app.apply_acp_parsed_event(pid, pe.session_id, pe.req_id, move pe.event)
+                            }
                         }
                     }
                     if proc.is_running() {
                         next_acp.push_linear(move proc)
                     } else {
                         proc.stop()
+                        app.acp_fail_provider_threads(pid, "Agent disconnected", "The ACP agent process exited unexpectedly.")
                     }
                 } catch {
                     std.NotFound { .. } => break
@@ -12694,6 +13203,14 @@ pub fn run_gui(args: moss.CliArgs) -> u8 needs { std.sys.Host, std.os.Libc, ui.W
             }
             let old_acp = std.mem.replace(mut acp_procs, move next_acp)
             old_acp.drain_with { move p => p.stop() }
+        }
+        if app.acp_history_dirty {
+            app.acp_history_dirty = false
+            app.save_acp_history_file()
+        }
+        if app.disk_check_want {
+            app.disk_check_want = false
+            app.check_open_buffers_disk_changes()
         }
         if !app.acp_pending_copy.is_empty() {
             let clip_txt = app.acp_pending_copy.clone()
@@ -12748,6 +13265,305 @@ pub fn App.queue_acp_config_update(mut app: moss.App, provider_id: str, config_i
     app.acp_cfg_req_vals.push(value.clone())
 }
 
+pub fn App.acp_session_owned_by_other(app: moss.App, provider_id: str, session_id: str, thread_id: str) -> bool {
+    if session_id.is_empty() { return false }
+    for i in 0u64..app.acp_tabs.len() {
+        if app.acp_tabs[i].id != thread_id && app.acp_tabs[i].provider_id == provider_id && app.acp_tabs[i].session_id == session_id {
+            return true
+        }
+    }
+    false
+}
+
+pub fn App.acp_has_pending_session_new(app: moss.App, provider_id: str, thread_id: str) -> bool {
+    for i in 0u64..app.acp_session_new_req_tids.len() {
+        if app.acp_session_new_req_pids[i] == provider_id && app.acp_session_new_req_tids[i] == thread_id {
+            return true
+        }
+    }
+    false
+}
+
+pub fn App.acp_thread_session_id(app: moss.App, thread_id: str) -> str {
+    for i in 0u64..app.acp_tabs.len() {
+        if app.acp_tabs[i].id == thread_id {
+            return app.acp_tabs[i].session_id.clone()
+        }
+    }
+    ""
+}
+
+pub fn App.acp_clear_thread_pending(mut app: moss.App, thread_id: str) {
+    let rem_s: Vec<str> = []
+    for i in 0u64..app.acp_pending_send_tabs.len() {
+        if app.acp_pending_send_tabs[i] != thread_id {
+            rem_s.push(app.acp_pending_send_tabs[i].clone())
+        }
+    }
+    app.acp_pending_send_tabs = rem_s
+    app.acp_want_send = app.acp_pending_send_tabs.len() > 0u64
+
+    let rp: Vec<str> = []
+    let ri: Vec<u64> = []
+    let rt: Vec<str> = []
+    for i in 0u64..app.acp_prompt_req_tids.len() {
+        if app.acp_prompt_req_tids[i] != thread_id {
+            rp.push(app.acp_prompt_req_pids[i].clone())
+            ri.push(app.acp_prompt_req_ids[i])
+            rt.push(app.acp_prompt_req_tids[i].clone())
+        }
+    }
+    app.acp_prompt_req_pids = rp
+    app.acp_prompt_req_ids = ri
+    app.acp_prompt_req_tids = rt
+
+    let sp: Vec<str> = []
+    let si: Vec<u64> = []
+    let st: Vec<str> = []
+    for i in 0u64..app.acp_session_new_req_tids.len() {
+        if app.acp_session_new_req_tids[i] != thread_id {
+            sp.push(app.acp_session_new_req_pids[i].clone())
+            si.push(app.acp_session_new_req_ids[i])
+            st.push(app.acp_session_new_req_tids[i].clone())
+        }
+    }
+    app.acp_session_new_req_pids = sp
+    app.acp_session_new_req_ids = si
+    app.acp_session_new_req_tids = st
+}
+
+pub fn App.acp_find_target_thread_idx(app: moss.App, provider_id: str, session_id: str) -> Option<u64> {
+    if !session_id.is_empty() {
+        for i in 0u64..app.acp_tabs.len() {
+            if app.acp_tabs[i].provider_id == provider_id && app.acp_tabs[i].session_id == session_id {
+                return .Some(i)
+            }
+        }
+    }
+    for i in 0u64..app.acp_tabs.len() {
+        if app.acp_tabs[i].provider_id == provider_id && (app.acp_tabs[i].status == moss.AcpThreadStatus.Streaming || app.acp_tabs[i].status == moss.AcpThreadStatus.WaitingApproval) {
+            return .Some(i)
+        }
+    }
+    if app.acp_active_tab < app.acp_tabs.len() && app.acp_tabs[app.acp_active_tab].provider_id == provider_id {
+        return .Some(app.acp_active_tab)
+    }
+    for i in 0u64..app.acp_tabs.len() {
+        if app.acp_tabs[i].provider_id == provider_id {
+            return .Some(i)
+        }
+    }
+    if app.acp_active_tab < app.acp_tabs.len() {
+        return .Some(app.acp_active_tab)
+    }
+    .None
+}
+
+pub fn App.acp_fail_provider_threads(mut app: moss.App, provider_id: str, title: str, detail: str) {
+    let changed = false
+    for i in 0u64..app.acp_tabs.len() {
+        if app.acp_tabs[i].provider_id != provider_id { continue }
+        let st = app.acp_tabs[i].status
+        if st == moss.AcpThreadStatus.Streaming || st == moss.AcpThreadStatus.WaitingApproval {
+            moss.finalize_acp_thread_tasks(mut app.acp_tabs[i], moss.AcpTaskStatus.Failed)
+            if app.acp_tabs[i].turns.len() > 0u64 {
+                let ti = app.acp_tabs[i].turns.len() - 1u64
+                if app.acp_tabs[i].turns[ti].error_title.is_empty() {
+                    app.acp_tabs[i].turns[ti].error_title = title.clone()
+                    app.acp_tabs[i].turns[ti].error_detail = detail.clone()
+                }
+            }
+            if app.acp_now_unix_secs > 0u64 {
+                app.acp_tabs[i].updated_at = app.acp_now_unix_secs
+            }
+            app.acp_tabs[i].status = moss.AcpThreadStatus.Error
+            let tid_copy = app.acp_tabs[i].id.clone()
+            app.acp_clear_thread_pending(tid_copy)
+            app.upsert_acp_history(app.acp_tabs[i].clone())
+            changed = true
+        }
+    }
+    // Also clear any orphaned pending requests for this provider.
+    let rp: Vec<str> = []
+    let ri: Vec<u64> = []
+    let rt: Vec<str> = []
+    for i in 0u64..app.acp_prompt_req_pids.len() {
+        if app.acp_prompt_req_pids[i] != provider_id {
+            rp.push(app.acp_prompt_req_pids[i].clone())
+            ri.push(app.acp_prompt_req_ids[i])
+            rt.push(app.acp_prompt_req_tids[i].clone())
+        }
+    }
+    app.acp_prompt_req_pids = rp
+    app.acp_prompt_req_ids = ri
+    app.acp_prompt_req_tids = rt
+
+    let sp: Vec<str> = []
+    let si: Vec<u64> = []
+    let st: Vec<str> = []
+    for i in 0u64..app.acp_session_new_req_pids.len() {
+        if app.acp_session_new_req_pids[i] != provider_id {
+            sp.push(app.acp_session_new_req_pids[i].clone())
+            si.push(app.acp_session_new_req_ids[i])
+            st.push(app.acp_session_new_req_tids[i].clone())
+        }
+    }
+    app.acp_session_new_req_pids = sp
+    app.acp_session_new_req_ids = si
+    app.acp_session_new_req_tids = st
+    let keep_inited: Vec<str> = []
+    for i in 0u64..app.acp_initialized_providers.len() {
+        if app.acp_initialized_providers[i] != provider_id {
+            keep_inited.push(app.acp_initialized_providers[i].clone())
+        }
+    }
+    app.acp_initialized_providers = keep_inited
+    app.acp_want_send = app.acp_pending_send_tabs.len() > 0u64
+    if changed {
+        if app.cfg.acp_auto_open_on_error && app.acp_mode == moss.AcpViewMode.Closed {
+            app.acp_mode = moss.AcpViewMode.Drawer
+        }
+        app.dirty_frame = true
+    }
+}
+
+pub fn App.tick_acp_elapsed(mut app: moss.App, secs_dt: u64) -> bool {
+    if secs_dt == 0u64 { return false }
+    let any = false
+    for i in 0u64..app.acp_tabs.len() {
+        if app.acp_tabs[i].status == moss.AcpThreadStatus.Streaming {
+            app.acp_tabs[i].elapsed_secs += secs_dt
+            if app.acp_tabs[i].turns.len() > 0u64 {
+                let ti = app.acp_tabs[i].turns.len() - 1u64
+                if app.acp_tabs[i].turns[ti].response.is_empty() {
+                    app.acp_tabs[i].turns[ti].thinking_secs += secs_dt
+                }
+                for si in 0u64..app.acp_tabs[i].turns[ti].subagents.len() {
+                    if moss.acp_task_is_active(app.acp_tabs[i].turns[ti].subagents[si].status) {
+                        app.acp_tabs[i].turns[ti].subagents[si].elapsed_secs += secs_dt
+                    }
+                }
+            }
+            any = true
+        }
+    }
+    any
+}
+
+pub fn App.clear_active_done_unread(mut app: moss.App) {
+    if app.acp_active_tab < app.acp_tabs.len() && app.acp_tabs[app.acp_active_tab].status == moss.AcpThreadStatus.DoneUnread {
+        app.acp_tabs[app.acp_active_tab].status = moss.AcpThreadStatus.Idle
+        app.dirty_frame = true
+    }
+}
+
+pub fn App.queue_acp_cancel(mut app: moss.App, tab_idx: u64) {
+    if tab_idx >= app.acp_tabs.len() { return }
+    let pid = app.acp_tabs[tab_idx].provider_id.clone()
+    let sid = app.acp_tabs[tab_idx].session_id.clone()
+    if !pid.is_empty() && !sid.is_empty() {
+        app.acp_pending_cancel_pids.push(pid)
+        app.acp_pending_cancel_sids.push(sid)
+    } else if tab_idx == app.acp_active_tab {
+        app.acp_want_cancel = true
+    }
+}
+
+pub fn App.upsert_acp_history(mut app: moss.App, th: moss.AcpThread) {
+    if th.turns.len() == 0u64 { return }
+    moss.acp_upsert_history(mut app.acp_history, th, 100u64)
+    app.acp_history_dirty = true
+}
+
+pub fn App.archive_open_acp_tabs(mut app: moss.App) {
+    for ti in 0u64..app.acp_tabs.len() {
+        if app.acp_tabs[ti].turns.len() > 0u64 {
+            moss.acp_upsert_history(mut app.acp_history, app.acp_tabs[ti].clone(), 100u64)
+        }
+    }
+}
+
+pub fn App.load_acp_history_file(mut app: moss.App) needs { std.sys.Env, std.sys.Fs } {
+    if app.project_root.is_empty() || app.project_root == "/" { return }
+    let hpath = moss.acp_history_path(app.project_root)
+    app.acp_history_root = std.path.normalize(app.project_root)
+    app.acp_history_file = hpath.clone()
+    app.acp_history = moss.load_acp_history(hpath)
+    app.acp_history_dirty = false
+}
+
+pub fn App.save_acp_history_file(mut app: moss.App) needs { std.sys.Env, std.sys.Fs } {
+    if app.acp_history_file.is_empty() {
+        if app.project_root.is_empty() || app.project_root == "/" { return }
+        app.acp_history_file = moss.acp_history_path(app.project_root)
+        app.acp_history_root = std.path.normalize(app.project_root)
+    }
+    moss.save_acp_history(app.acp_history.view_of(), app.acp_history_file)
+    app.acp_history_dirty = false
+}
+
+pub fn App.reset_acp_for_project(mut app: moss.App) needs { std.sys.Env, std.sys.Fs } {
+    app.acp_want_restart = true
+    app.acp_tabs = []
+    app.acp_active_tab = 0u64
+    app.acp_history = []
+    app.acp_history_search = ""
+    app.acp_full_search = ""
+    app.acp_full_search_focused = false
+    app.acp_history_root = ""
+    app.acp_history_file = ""
+    app.acp_history_dirty = false
+    app.acp_session_ids = []
+    app.acp_init_pending = []
+    app.acp_initialized_providers = []
+    app.acp_cfg_req_pids = []
+    app.acp_cfg_req_ids = []
+    app.acp_cfg_req_vals = []
+    app.acp_pending_perm_pids = []
+    app.acp_pending_perm_jsons = []
+    app.acp_pending_cancel_pids = []
+    app.acp_pending_cancel_sids = []
+    app.acp_pending_load_pids = []
+    app.acp_pending_load_sids = []
+    app.acp_pending_send_tabs = []
+    app.acp_prompt_req_pids = []
+    app.acp_prompt_req_ids = []
+    app.acp_prompt_req_tids = []
+    app.acp_session_new_req_pids = []
+    app.acp_session_new_req_ids = []
+    app.acp_session_new_req_tids = []
+    app.acp_want_spawn = false
+    app.acp_want_send = false
+    app.acp_want_cancel = false
+    app.acp_popover = moss.AcpPopover.None
+    app.acp_sub_view = moss.AcpSubView.Chat
+    app.acp_scroll_y = 0.0
+    app.acp_follow_bottom = true
+    for pi in 0u64..app.acp_providers.len() {
+        app.acp_providers[pi].acp_loaded = false
+        app.acp_providers[pi].acp_error = ""
+    }
+    app.load_acp_history_file()
+    let def_p = if app.acp_providers.len() > 0u64 {
+        let vis = moss.acp_visible_providers(app.acp_providers.view_of(), true)
+        if moss.acp_find_provider(vis.view_of(), app.cfg.acp_default_agent) is .Some(dp) { dp }
+        else if vis.len() > 0u64 { vis[0].clone() }
+        else { app.acp_providers[0].clone() }
+    } else {
+        moss.builtin_acp_providers(app.cfg.clone())[0].clone()
+    }
+    let th = moss.acp_new_thread("t-${app.acp_next_thread_num}", def_p)
+    app.acp_next_thread_num += 1u64
+    app.acp_tabs.push(move th)
+    app.acp_active_tab = 0u64
+    if app.acp_mode != moss.AcpViewMode.Closed {
+        app.queue_acp_probe_all()
+        app.refresh_acp_skills()
+        app.refresh_acp_mcps()
+    }
+    app.dirty_frame = true
+}
+
 pub fn App.ensure_acp_initialized(mut app: moss.App) needs { std.sys.Env, std.sys.Fs } {
     if app.acp_providers.len() == 0u64 {
         app.acp_providers = moss.discover_acp_providers(app.cfg.clone())
@@ -12770,9 +13586,9 @@ pub fn App.ensure_acp_initialized(mut app: moss.App) needs { std.sys.Env, std.sy
     }
     app.refresh_acp_skills()
     app.refresh_acp_mcps()
-    let hpath = moss.acp_history_path(app.project_root)
-    if app.acp_history.len() == 0u64 {
-        app.acp_history = moss.load_acp_history(hpath)
+    let norm_root = if app.project_root.is_empty() { "" } else { std.path.normalize(app.project_root) }
+    if !norm_root.is_empty() && norm_root != "/" && app.acp_history_root != norm_root {
+        app.load_acp_history_file()
     }
 }
 
@@ -12792,15 +13608,68 @@ pub fn App.refresh_acp_mcps(mut app: moss.App) needs { std.sys.Fs } {
     app.acp_mcps = moss.load_mcp_servers(app.project_root, app.cfg.acp_disabled_mcps.view_of())
 }
 
+pub fn App.unfocus_acp(mut app: moss.App) {
+    app.acp_focused = false
+    app.acp_full_search_focused = false
+    app.acp_popover = moss.AcpPopover.None
+}
+
+pub fn App.focus_acp_toggle(mut app: moss.App) needs { std.sys.Env, std.sys.Fs } {
+    match app.acp_mode {
+        .Closed => {
+            app.acp_mode = moss.AcpViewMode.Drawer
+            app.settings_active = false
+            app.term_focused = false
+            app.sidebar_focused = false
+            app.ensure_acp_initialized()
+            app.clear_active_done_unread()
+            app.acp_focused = true
+            app.acp_full_search_focused = false
+        }
+        .Drawer => {
+            if app.acp_focused {
+                app.unfocus_acp()
+            } else {
+                app.term_focused = false
+                app.sidebar_focused = false
+                app.acp_focused = true
+                app.acp_full_search_focused = false
+                app.clear_active_done_unread()
+            }
+        }
+        .FullScreen => {
+            app.acp_full_search_focused = false
+            app.acp_focused = true
+            app.clear_active_done_unread()
+        }
+    }
+    app.dirty_frame = true
+}
+
 pub fn App.toggle_acp(mut app: moss.App) needs { std.sys.Env, std.sys.Fs } {
-    app.acp_open = !app.acp_open
-    if app.acp_open {
-        app.settings_active = false
-        app.ensure_acp_initialized()
-        app.acp_focused = true
-    } else {
-        app.acp_focused = false
-        app.acp_popover = moss.AcpPopover.None
+    match app.acp_mode {
+        .Closed => {
+            app.acp_mode = moss.AcpViewMode.Drawer
+            app.settings_active = false
+            app.term_focused = false
+            app.sidebar_focused = false
+            app.ensure_acp_initialized()
+            app.clear_active_done_unread()
+            app.acp_focused = true
+            app.acp_full_search_focused = false
+        }
+        .Drawer => {
+            app.acp_mode = moss.AcpViewMode.Closed
+            app.acp_focused = false
+            app.acp_full_search_focused = false
+            app.acp_popover = moss.AcpPopover.None
+        }
+        .FullScreen => {
+            app.acp_mode = moss.AcpViewMode.Closed
+            app.acp_focused = false
+            app.acp_full_search_focused = false
+            app.acp_popover = moss.AcpPopover.None
+        }
     }
     app.dirty_frame = true
 }
@@ -12815,37 +13684,200 @@ pub fn App.new_acp_thread(mut app: moss.App) needs { std.sys.Env, std.sys.Fs } {
     app.acp_active_tab = app.acp_tabs.len() - 1u64
     app.acp_sub_view = moss.AcpSubView.Chat
     app.acp_popover = moss.AcpPopover.None
+    app.acp_full_search_focused = false
+    app.acp_focused = true
+    app.acp_scroll_y = 0.0
+    app.acp_follow_bottom = true
     app.dirty_frame = true
 }
 
-pub fn App.toggle_acp_popout(mut app: moss.App) {
-    if app.acp_active_tab >= app.acp_tabs.len() { return }
-    app.acp_tabs[app.acp_active_tab].popped_out = !app.acp_tabs[app.acp_active_tab].popped_out
-    if app.acp_tabs[app.acp_active_tab].popped_out {
-        app.acp_open = false
+pub fn App.stop_acp_thread(mut app: moss.App, tab_idx: u64) {
+    if tab_idx >= app.acp_tabs.len() { return }
+    let tid = app.acp_tabs[tab_idx].id.clone()
+    app.queue_acp_cancel(tab_idx)
+    app.acp_clear_thread_pending(tid)
+    moss.finalize_acp_thread_tasks(mut app.acp_tabs[tab_idx], moss.AcpTaskStatus.Canceled)
+    if app.acp_now_unix_secs > 0u64 {
+        app.acp_tabs[tab_idx].updated_at = app.acp_now_unix_secs
+    }
+    app.acp_tabs[tab_idx].status = moss.AcpThreadStatus.Idle
+    if app.acp_tabs[tab_idx].turns.len() > 0u64 {
+        app.upsert_acp_history(app.acp_tabs[tab_idx].clone())
+    }
+    app.dirty_frame = true
+}
+
+pub fn App.close_acp_thread(mut app: moss.App, tab_idx: u64) needs { std.sys.Env, std.sys.Fs } {
+    if tab_idx >= app.acp_tabs.len() { return }
+    let st = app.acp_tabs[tab_idx].status
+    let tid = app.acp_tabs[tab_idx].id.clone()
+    if st == moss.AcpThreadStatus.Streaming || st == moss.AcpThreadStatus.WaitingApproval {
+        app.queue_acp_cancel(tab_idx)
+        moss.finalize_acp_thread_tasks(mut app.acp_tabs[tab_idx], moss.AcpTaskStatus.Canceled)
+        app.acp_tabs[tab_idx].status = moss.AcpThreadStatus.Idle
+    }
+    app.acp_clear_thread_pending(tid)
+    if app.acp_tabs[tab_idx].turns.len() > 0u64 {
+        if app.acp_now_unix_secs > 0u64 {
+            app.acp_tabs[tab_idx].updated_at = app.acp_now_unix_secs
+        }
+        app.upsert_acp_history(app.acp_tabs[tab_idx].clone())
+        app.save_acp_history_file()
+    }
+    let next_tabs: Vec<moss.AcpThread> = []
+    for i in 0u64..app.acp_tabs.len() {
+        if i != tab_idx {
+            next_tabs.push(app.acp_tabs[i].clone())
+        }
+    }
+    if next_tabs.len() == 0u64 {
+        let vis = moss.acp_visible_providers(app.acp_providers.view_of(), true)
+        let def_p = if vis.len() > 0u64 { vis[0].clone() }
+        else if app.acp_providers.len() > 0u64 { app.acp_providers[0].clone() }
+        else { moss.builtin_acp_providers(app.cfg.clone())[0].clone() }
+        let fresh = moss.acp_new_thread("t-${app.acp_next_thread_num}", def_p)
+        app.acp_next_thread_num += 1u64
+        next_tabs.push(move fresh)
+        app.acp_active_tab = 0u64
+    } else if app.acp_active_tab > tab_idx {
+        app.acp_active_tab -= 1u64
+    } else if app.acp_active_tab >= next_tabs.len() {
+        app.acp_active_tab = next_tabs.len() - 1u64
+    }
+    app.acp_tabs = next_tabs
+    app.acp_popover = moss.AcpPopover.None
+    app.acp_scroll_y = 0.0
+    app.acp_follow_bottom = true
+    app.clear_active_done_unread()
+    app.refresh_acp_skills()
+    app.dirty_frame = true
+}
+
+pub fn App.open_acp_history_idx(mut app: moss.App, hidx: u64) needs { std.sys.Env, std.sys.Fs } {
+    if hidx >= app.acp_history.len() { return }
+    let picked = app.acp_history[hidx].clone()
+    for ti in 0u64..app.acp_tabs.len() {
+        if app.acp_tabs[ti].id == picked.id {
+            app.acp_active_tab = ti
+            app.clear_active_done_unread()
+            app.acp_sub_view = moss.AcpSubView.Chat
+            app.acp_popover = moss.AcpPopover.None
+            app.acp_full_search_focused = false
+            app.acp_scroll_y = 0.0
+            app.acp_follow_bottom = true
+            app.refresh_acp_skills()
+            app.dirty_frame = true
+            return
+        }
+    }
+    moss.sanitize_acp_loaded_thread(mut picked)
+    let can_load = false
+    if moss.acp_find_provider(app.acp_providers.view_of(), picked.provider_id) is .Some(prov) {
+        can_load = prov.supports_load_session
+    }
+    if can_load && !picked.session_id.is_empty() {
+        app.acp_pending_load_pids.push(picked.provider_id.clone())
+        app.acp_pending_load_sids.push(picked.session_id.clone())
+        if !app.acp_probe_queue.contains(picked.provider_id) {
+            app.acp_probe_queue.push(picked.provider_id.clone())
+        }
     } else {
-        app.acp_open = true
+        picked.session_id = ""
+    }
+    app.acp_tabs.push(move picked)
+    app.acp_active_tab = app.acp_tabs.len() - 1u64
+    app.acp_sub_view = moss.AcpSubView.Chat
+    app.acp_popover = moss.AcpPopover.None
+    app.acp_full_search_focused = false
+    app.acp_scroll_y = 0.0
+    app.acp_follow_bottom = true
+    app.refresh_acp_skills()
+    app.dirty_frame = true
+}
+
+pub fn App.delete_acp_history_idx(mut app: moss.App, hidx: u64) needs { std.sys.Env, std.sys.Fs } {
+    if hidx >= app.acp_history.len() { return }
+    let next: Vec<moss.AcpThread> = []
+    for i in 0u64..app.acp_history.len() {
+        if i != hidx {
+            next.push(app.acp_history[i].clone())
+        }
+    }
+    app.acp_history = next
+    app.save_acp_history_file()
+    app.dirty_frame = true
+}
+
+pub fn App.toggle_acp_popout(mut app: moss.App) needs { std.sys.Env, std.sys.Fs } {
+    match app.acp_mode {
+        .Drawer => {
+            app.acp_mode = moss.AcpViewMode.FullScreen
+            app.term_focused = false
+            app.sidebar_focused = false
+            app.ensure_acp_initialized()
+            app.clear_active_done_unread()
+            app.acp_focused = true
+            app.acp_full_search_focused = false
+            app.acp_popover = moss.AcpPopover.None
+        }
+        .FullScreen => {
+            app.acp_mode = moss.AcpViewMode.Drawer
+            app.term_focused = false
+            app.sidebar_focused = false
+            app.acp_focused = true
+            app.acp_full_search_focused = false
+            app.acp_popover = moss.AcpPopover.None
+        }
+        .Closed => {
+            app.acp_mode = moss.AcpViewMode.FullScreen
+            app.settings_active = false
+            app.term_focused = false
+            app.sidebar_focused = false
+            app.ensure_acp_initialized()
+            app.clear_active_done_unread()
+            app.acp_focused = true
+            app.acp_full_search_focused = false
+            app.acp_popover = moss.AcpPopover.None
+        }
     }
     app.dirty_frame = true
 }
 
 pub fn App.build_acp_view(app: moss.App) -> moss.AcpDrawerView {
     let hist_meta: Vec<moss.AcpHistoryMeta> = []
-    let q = std.text.ascii_lower_str(app.acp_history_search.trim())
-    for i in 0u64..app.acp_history.len() {
-        let th = app.acp_history[i].clone()
-        if !q.is_empty() && !std.text.ascii_lower_str(th.title).contains(q) { continue }
-        let (_, a, r) = moss.acp_pending_diff_totals(th)
+    let active_q = if app.acp_mode == moss.AcpViewMode.FullScreen { app.acp_full_search } else { app.acp_history_search }
+    let idxs = moss.acp_filter_history_indices(app.acp_history.view_of(), active_q)
+    for k in 0u64..idxs.len() {
+        let hi = idxs[k]
+        let th = app.acp_history[hi].clone()
+        let (_, a, r) = moss.acp_pending_diff_totals(th.clone())
         let pname = if moss.acp_find_provider(app.acp_providers.view_of(), th.provider_id) is .Some(p) { p.name } else { th.provider_id }
+        let is_open = false
+        let is_active = false
+        let is_streaming = false
+        for ti in 0u64..app.acp_tabs.len() {
+            if app.acp_tabs[ti].id == th.id {
+                is_open = true
+                is_active = ti == app.acp_active_tab
+                is_streaming = app.acp_tabs[ti].status == moss.AcpThreadStatus.Streaming
+                break
+            }
+        }
         hist_meta.push(moss.AcpHistoryMeta {
-            id: th.id
-            title: th.title
+            id: th.id.clone()
+            title: th.title.clone()
             provider_name: pname
-            updated_label: "recent"
-            files_changed: 0u64
+            provider_id: th.provider_id.clone()
+            updated_label: moss.acp_relative_time_label(th.updated_at, app.acp_now_unix_secs)
+            files_changed: moss.acp_thread_files_changed(th.clone())
             added: a
             removed: r
             updated_at: th.updated_at
+            turn_count: th.turns.len()
+            history_idx: hi
+            is_open
+            is_active
+            is_streaming
         })
     }
     let vis = moss.acp_visible_providers(app.acp_providers.view_of(), true)
@@ -12856,10 +13888,22 @@ pub fn App.build_acp_view(app: moss.App) -> moss.AcpDrawerView {
         missing_cmd = app.acp_providers[0].install_cmd.clone()
     }
     let filtered_skills = moss.filter_acp_skills(app.acp_skills.view_of(), "", true)
+    let proj_name = if !app.active_project_name.trim().is_empty() {
+        app.active_project_name.trim()
+    } else if !app.project_root.is_empty() {
+        moss.buf_basename(app.project_root)
+    } else {
+        ""
+    }
     moss.AcpDrawerView {
-        open: app.acp_open
+        mode: app.acp_mode
         width: app.cfg.acp_drawer_w
         focused: app.acp_focused
+        show_full_sidebar: app.acp_show_full_sidebar
+        full_search: app.acp_full_search.clone()
+        full_search_focused: app.acp_full_search_focused
+        full_search_caret_w: app.acp_full_search_caret_w
+        project_name: proj_name
         sub_view: app.acp_sub_view
         popover: app.acp_popover
         tabs: app.acp_tabs.clone()
@@ -12902,6 +13946,13 @@ pub fn App.paste_acp_clipboard(mut app: moss.App, text_fallback: str) needs { st
         }
         return
     }
+    if app.acp_mode == moss.AcpViewMode.FullScreen && app.acp_full_search_focused {
+        if !text_fallback.is_empty() {
+            app.acp_full_search.push(text_fallback)
+            app.dirty_frame = true
+        }
+        return
+    }
     if app.acp_sub_view == moss.AcpSubView.History {
         if !text_fallback.is_empty() {
             app.acp_history_search.push(text_fallback)
@@ -12936,10 +13987,326 @@ pub fn App.paste_acp_clipboard(mut app: moss.App, text_fallback: str) needs { st
     }
 }
 
+priv fn acp_slice_line_cols(line: str, c0: u64, c1: u64) -> str {
+    let n = line.len()
+    let a = if c0 > n { n } else { line.floor_char_boundary(c0) }
+    let b = if c1 > n { n } else { line.floor_char_boundary(c1) }
+    if b <= a { "" } else { line[a..b].clone() }
+}
+
+priv fn acp_trim_trailing_nl(s: str) -> str {
+    if s.ends_with("\r\n") {
+        s[0..s.len() - 2u64].clone()
+    } else if s.ends_with("\n") {
+        s[0..s.len() - 1u64].clone()
+    } else {
+        s.clone()
+    }
+}
+
+priv fn acp_span_label_range(sline: u64, eline: u64) -> str {
+    if sline == eline {
+        "L${sline + 1u64}"
+    } else {
+        "L${sline + 1u64}-L${eline + 1u64}"
+    }
+}
+
+priv fn acp_is_standalone_at_selection(text: str, pos: u64) -> bool {
+    let tok_len: u64 = 10u64 // "@selection"
+    if pos + tok_len > text.len() { return false }
+    if !text.is_char_boundary(pos) || !text.is_char_boundary(pos + tok_len) { return false }
+    let slice = text[pos..pos + tok_len].clone()
+    let sub = std.text.ascii_lower_str(slice)
+    if sub != "@selection" { return false }
+    if pos > 0u64 {
+        let prev = text.byte(pos - 1u64)
+        if moss.is_word_byte(prev) || prev == 64u8 { return false }
+    }
+    let after = pos + tok_len
+    if after < text.len() {
+        let next = text.byte(after)
+        if moss.is_word_byte(next) { return false }
+        if next == 46u8 && after + 1u64 < text.len() && moss.is_word_byte(text.byte(after + 1u64)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn acp_text_has_standalone_at_selection(text: str) -> bool {
+    if text.len() < 10u64 { return false }
+    let i: u64 = 0u64
+    let limit = text.len() - 10u64
+    while i <= limit {
+        if text.byte(i) == 64u8 && acp_is_standalone_at_selection(text, i) {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn acp_expand_at_selection_in_text(text: str, sel_part: moss.AcpPromptPart) -> Vec<moss.AcpPromptPart> {
+    let out: Vec<moss.AcpPromptPart> = []
+    if text.len() < 10u64 {
+        out.push(moss.AcpPromptPart { kind: moss.AcpPromptPartKind.Text, text: text.clone(), path: "", mime: "", content: "" })
+        return out
+    }
+    let seg_start: u64 = 0u64
+    let i: u64 = 0u64
+    while i + 10u64 <= text.len() {
+        if text.byte(i) == 64u8 && acp_is_standalone_at_selection(text, i) {
+            if i > seg_start {
+                let before = text[seg_start..i].clone()
+                out.push(moss.AcpPromptPart { kind: moss.AcpPromptPartKind.Text, text: before, path: "", mime: "", content: "" })
+            }
+            out.push(sel_part.clone())
+            i += 10u64
+            seg_start = i
+        } else {
+            i += 1u64
+        }
+    }
+    if seg_start < text.len() {
+        let tail = text[seg_start..text.len()].clone()
+        out.push(moss.AcpPromptPart { kind: moss.AcpPromptPartKind.Text, text: tail, path: "", mime: "", content: "" })
+    }
+    out
+}
+
+/// Captures the active editor selection(s) — supporting charwise `Visual`, `VisualLine` (even single-line),
+/// `VisualBlock`, mouse/Shift ranges, `extra_cursors` ranged multi-select (`Cmd+D`), vertical multi-cursor
+/// line select, and current-line fallback — into a `.Context` prompt part with fenced code `content`.
+pub fn App.capture_active_selection_context(app: moss.App) -> moss.AcpPromptPart {
+    if app.active_buf >= app.buffers.len() {
+        return moss.AcpPromptPart { kind: moss.AcpPromptPartKind.Context, text: "selection", path: "", mime: "", content: "" }
+    }
+    let b = app.buffers[app.active_buf]
+    let base = if !b.path.is_empty() { moss.buf_basename(b.path) } else if !b.title.is_empty() { b.title.clone() } else { "untitled" }
+    let path_disp = if !b.path.is_empty() { b.path.clone() } else { base.clone() }
+    let lang = if !b.lang_hint.is_empty() && b.lang_hint != "text" { b.lang_hint.clone() } else { "" }
+
+    let spans_sl: Vec<u64> = []
+    let spans_sc: Vec<u64> = []
+    let spans_el: Vec<u64> = []
+    let spans_ec: Vec<u64> = []
+    let spans_txt: Vec<str> = []
+
+    // 1. Primary selection (`b.selection_anchor`).
+    let primary_has_span = false
+    if b.selection_anchor is .Some(anc) {
+        let nr = moss.normalize_range(moss.Range.new(anc, b.cursor))
+        if app.vim.mode == moss.EditorMode.VisualLine {
+            let end_len = b.line(nr.end.line).len()
+            let rng = moss.Range.new(moss.Pos.new(nr.start.line, 0u64), moss.Pos.new(nr.end.line, end_len))
+            spans_sl.push(nr.start.line)
+            spans_sc.push(0u64)
+            spans_el.push(nr.end.line)
+            spans_ec.push(end_len)
+            spans_txt.push(b.slice_range(rng))
+            primary_has_span = true
+        } else if app.vim.mode == moss.EditorMode.VisualBlock {
+            let min_c = if anc.col < b.cursor.col { anc.col } else { b.cursor.col }
+            let max_c = if anc.col > b.cursor.col { anc.col } else { b.cursor.col }
+            let blines: Vec<str> = []
+            for ln in nr.start.line..=nr.end.line {
+                let lt = b.line(ln)
+                let end_c = moss.next_char_col(lt, max_c)
+                blines.push(acp_slice_line_cols(lt, min_c, end_c))
+            }
+            spans_sl.push(nr.start.line)
+            spans_sc.push(min_c)
+            spans_el.push(nr.end.line)
+            spans_ec.push(max_c)
+            spans_txt.push(std.text.join(blines, "\n"))
+            primary_has_span = true
+        } else if app.vim.mode == moss.EditorMode.Visual {
+            let end_col = moss.next_char_col(b.line(nr.end.line), nr.end.col)
+            let rng = moss.Range.new(nr.start, moss.Pos.new(nr.end.line, end_col))
+            spans_sl.push(nr.start.line)
+            spans_sc.push(nr.start.col)
+            spans_el.push(nr.end.line)
+            spans_ec.push(end_col)
+            spans_txt.push(b.slice_range(rng))
+            primary_has_span = true
+        } else if anc != b.cursor {
+            let trim_nl = nr.end.col == 0u64 && nr.end.line > nr.start.line
+            let disp_el = if trim_nl { nr.end.line - 1u64 } else { nr.end.line }
+            let raw_snip = b.slice_range(nr)
+            let snip = if trim_nl { acp_trim_trailing_nl(raw_snip) } else { raw_snip }
+            spans_sl.push(nr.start.line)
+            spans_sc.push(nr.start.col)
+            spans_el.push(disp_el)
+            spans_ec.push(nr.end.col)
+            spans_txt.push(snip)
+            primary_has_span = true
+        }
+    }
+
+    // 2. Multi-select (`b.extra_cursors`): ranged (`Cmd+D`) and vertical multi-cursor lines (`anchor: .None`).
+    let has_unanchored_extra = false
+    for ei in 0u64..b.extra_cursors.len() {
+        let ec = b.extra_cursors[ei]
+        if ec.anchor is .Some(ea) {
+            if ea != ec.pos {
+                let enr = moss.normalize_range(moss.Range.new(ea, ec.pos))
+                if app.vim.mode == moss.EditorMode.VisualLine {
+                    let end_len = b.line(enr.end.line).len()
+                    let rng = moss.Range.new(moss.Pos.new(enr.start.line, 0u64), moss.Pos.new(enr.end.line, end_len))
+                    spans_sl.push(enr.start.line)
+                    spans_sc.push(0u64)
+                    spans_el.push(enr.end.line)
+                    spans_ec.push(end_len)
+                    spans_txt.push(b.slice_range(rng))
+                } else {
+                    let trim_nl = enr.end.col == 0u64 && enr.end.line > enr.start.line
+                    let disp_el = if trim_nl { enr.end.line - 1u64 } else { enr.end.line }
+                    let raw_snip = b.slice_range(enr)
+                    let snip = if trim_nl { acp_trim_trailing_nl(raw_snip) } else { raw_snip }
+                    spans_sl.push(enr.start.line)
+                    spans_sc.push(enr.start.col)
+                    spans_el.push(disp_el)
+                    spans_ec.push(enr.end.col)
+                    spans_txt.push(snip)
+                }
+            } else {
+                has_unanchored_extra = true
+                let lt = b.line(ec.pos.line)
+                spans_sl.push(ec.pos.line)
+                spans_sc.push(0u64)
+                spans_el.push(ec.pos.line)
+                spans_ec.push(lt.len())
+                spans_txt.push(lt)
+            }
+        } else {
+            has_unanchored_extra = true
+            let lt = b.line(ec.pos.line)
+            spans_sl.push(ec.pos.line)
+            spans_sc.push(0u64)
+            spans_el.push(ec.pos.line)
+            spans_ec.push(lt.len())
+            spans_txt.push(lt)
+        }
+    }
+    if has_unanchored_extra && !primary_has_span {
+        let lt = b.line(b.cursor.line)
+        spans_sl.push(b.cursor.line)
+        spans_sc.push(0u64)
+        spans_el.push(b.cursor.line)
+        spans_ec.push(lt.len())
+        spans_txt.push(lt)
+    }
+
+    // 3. Fallback: current cursor line when no selection and no extra cursors.
+    if spans_sl.len() == 0u64 {
+        let lt = b.line(b.cursor.line)
+        spans_sl.push(b.cursor.line)
+        spans_sc.push(0u64)
+        spans_el.push(b.cursor.line)
+        spans_ec.push(lt.len())
+        spans_txt.push(lt)
+    }
+
+    // 4. Sort ascending by (start_line, start_col, end_line, end_col) and dedup identical spans.
+    let n = spans_sl.len()
+    for i in 0u64..n {
+        let j = i + 1u64
+        while j < n {
+            let swap = false
+            if spans_sl[j] < spans_sl[i] { swap = true }
+            else if spans_sl[j] == spans_sl[i] && spans_sc[j] < spans_sc[i] { swap = true }
+            else if spans_sl[j] == spans_sl[i] && spans_sc[j] == spans_sc[i] && spans_el[j] < spans_el[i] { swap = true }
+            else if spans_sl[j] == spans_sl[i] && spans_sc[j] == spans_sc[i] && spans_el[j] == spans_el[i] && spans_ec[j] < spans_ec[i] { swap = true }
+            if swap {
+                let tsl = spans_sl[i]; spans_sl[i] = spans_sl[j]; spans_sl[j] = tsl
+                let tsc = spans_sc[i]; spans_sc[i] = spans_sc[j]; spans_sc[j] = tsc
+                let tel = spans_el[i]; spans_el[i] = spans_el[j]; spans_el[j] = tel
+                let tec = spans_ec[i]; spans_ec[i] = spans_ec[j]; spans_ec[j] = tec
+                let ttx = spans_txt[i].clone(); spans_txt[i] = spans_txt[j].clone(); spans_txt[j] = ttx
+            }
+            j += 1u64
+        }
+    }
+    let d_sl: Vec<u64> = []
+    let d_sc: Vec<u64> = []
+    let d_el: Vec<u64> = []
+    let d_ec: Vec<u64> = []
+    let d_txt: Vec<str> = []
+    for i in 0u64..n {
+        let dup = false
+        if d_sl.len() > 0u64 {
+            let li = d_sl.len() - 1u64
+            if d_sl[li] == spans_sl[i] && d_sc[li] == spans_sc[i] && d_el[li] == spans_el[i] && d_ec[li] == spans_ec[i] {
+                dup = true
+            }
+        }
+        if !dup {
+            d_sl.push(spans_sl[i])
+            d_sc.push(spans_sc[i])
+            d_el.push(spans_el[i])
+            d_ec.push(spans_ec[i])
+            d_txt.push(spans_txt[i].clone())
+        }
+    }
+
+    let label = if d_sl.len() == 1u64 {
+        "${base}:${acp_span_label_range(d_sl[0u64], d_el[0u64])}"
+    } else {
+        "${base} (${d_sl.len()} selections)"
+    }
+    let content = ""
+    if d_sl.len() == 1u64 {
+        content = "Selected code from ${path_disp}:${acp_span_label_range(d_sl[0u64], d_el[0u64])}:\n```${lang}\n${d_txt[0u64]}\n```"
+    } else {
+        content = "Selected code from ${path_disp} (${d_sl.len()} selections):"
+        for i in 0u64..d_sl.len() {
+            content.push("\n${acp_span_label_range(d_sl[i], d_el[i])}:\n```${lang}\n${d_txt[i]}\n```")
+        }
+    }
+    let max_bytes: u64 = 16384u64
+    if content.len() > max_bytes {
+        let cut = content.floor_char_boundary(max_bytes)
+        content = content[0..cut].clone()
+        content.push("\n```\n... (truncated)")
+    }
+    moss.AcpPromptPart {
+        kind: moss.AcpPromptPartKind.Context
+        text: label
+        path: b.path.clone()
+        mime: ""
+        content
+    }
+}
+
 pub fn App.submit_acp_prompt(mut app: moss.App) needs { std.sys.Env, std.sys.Fs } {
     moss.acp_comp_ensure_valid(mut app.acp_composer_parts, mut app.acp_composer_cursor_seg, mut app.acp_composer_cursor)
     if moss.acp_comp_is_empty(app.acp_composer_parts.view_of()) { return }
-    let submit_parts = moss.acp_comp_submit_parts(app.acp_composer_parts.view_of())
+    let raw_parts = moss.acp_comp_submit_parts(app.acp_composer_parts.view_of())
+    let need_sel = false
+    for pi in 0u64..raw_parts.len() {
+        if raw_parts[pi].kind == moss.AcpPromptPartKind.Text && acp_text_has_standalone_at_selection(raw_parts[pi].text) {
+            need_sel = true
+            break
+        }
+    }
+    let submit_parts: Vec<moss.AcpPromptPart> = []
+    if need_sel {
+        let sel_ctx = app.capture_active_selection_context()
+        for pi in 0u64..raw_parts.len() {
+            let p = raw_parts[pi].clone()
+            if p.kind == moss.AcpPromptPartKind.Text && acp_text_has_standalone_at_selection(p.text) {
+                let expanded = acp_expand_at_selection_in_text(p.text, sel_ctx.clone())
+                for xi in 0u64..expanded.len() {
+                    submit_parts.push(expanded[xi].clone())
+                }
+            } else {
+                submit_parts.push(move p)
+            }
+        }
+    } else {
+        submit_parts = move raw_parts
+    }
     let plain = moss.acp_comp_plain_text(app.acp_composer_parts.view_of())
     app.ensure_acp_initialized()
     let idx = app.acp_active_tab
@@ -12981,12 +14348,21 @@ pub fn App.submit_acp_prompt(mut app: moss.App) needs { std.sys.Env, std.sys.Fs 
         checkpoints: snaps
     })
     app.acp_tabs[idx].status = moss.AcpThreadStatus.Streaming
+    app.acp_tabs[idx].elapsed_secs = 0u64
+    if app.acp_now_unix_secs > 0u64 {
+        app.acp_tabs[idx].updated_at = app.acp_now_unix_secs
+    }
+    let tid_send = app.acp_tabs[idx].id.clone()
+    if !app.acp_pending_send_tabs.contains(tid_send) {
+        app.acp_pending_send_tabs.push(tid_send)
+    }
     app.acp_composer_parts = [moss.AcpPromptPart { kind: moss.AcpPromptPartKind.Text, text: "", path: "", mime: "" }]
     app.acp_composer_text = ""
     app.acp_composer_cursor_seg = 0u64
     app.acp_composer_cursor = 0u64
     app.acp_composer_chips = []
     app.acp_popover = moss.AcpPopover.None
+    app.acp_follow_bottom = true
     app.acp_want_spawn = true
     app.acp_want_send = true
     app.dirty_frame = true
@@ -13049,16 +14425,61 @@ pub fn App.resolve_acp_approval(mut app: moss.App, turn_idx: u64, option_idx: u6
     if app.acp_active_tab >= app.acp_tabs.len() { return }
     let idx = app.acp_active_tab
     if turn_idx >= app.acp_tabs[idx].turns.len() { return }
-    if option_idx == 2u64 {
-        if app.acp_tabs[idx].turns[turn_idx].approval is .Some(ap) {
-            if !ap.pattern.is_empty() && !app.cfg.acp_always_allow.contains(ap.pattern) {
-                app.cfg.acp_always_allow.push(ap.pattern.clone())
+    let is_deny = option_idx == 3u64
+    let is_always = option_idx == 2u64
+    if app.acp_tabs[idx].turns[turn_idx].approval is .Some(ap) {
+        let chosen_id = ""
+        let chosen_name = ""
+        let chosen_kind = ""
+        if option_idx < ap.options.len() {
+            chosen_id = ap.options[option_idx].option_id.clone()
+            chosen_name = ap.options[option_idx].name.clone()
+            chosen_kind = ap.options[option_idx].kind.clone()
+        } else if ap.options.len() > 0u64 {
+            let want_kind = if option_idx == 3u64 { "reject_once" }
+                else if option_idx == 2u64 { "allow_always" }
+                else { "allow_once" }
+            for oi in 0u64..ap.options.len() {
+                let opt = ap.options[oi].clone()
+                let nl = std.text.ascii_lower_str(opt.name)
+                let opt_rej = opt.kind.starts_with("reject") || nl.contains("deny") || nl.contains("reject")
+                if opt.kind == want_kind || (option_idx == 3u64 && opt_rej) {
+                    chosen_id = opt.option_id.clone()
+                    chosen_name = opt.name.clone()
+                    chosen_kind = opt.kind.clone()
+                    break
+                }
+            }
+            if chosen_id.is_empty() {
+                return
+            }
+        }
+        if chosen_id.is_empty() {
+            chosen_id = if option_idx == 3u64 { "cancel" } else { "allow" }
+        }
+        let opt_nl = std.text.ascii_lower_str(chosen_name)
+        let opt_il = std.text.ascii_lower_str(chosen_id)
+        if ap.options.len() > 0u64 {
+            let is_reject = chosen_kind.starts_with("reject") || opt_nl.contains("deny") || opt_nl.contains("reject")
+            let is_session = !is_reject && (opt_nl.contains("session") || opt_il.contains("session"))
+            is_deny = is_reject
+            is_always = !is_reject && !is_session && chosen_kind == "allow_always"
+        }
+        if is_always && !ap.pattern.is_empty() && !app.cfg.acp_always_allow.contains(ap.pattern) {
+            app.cfg.acp_always_allow.push(ap.pattern.clone())
+        }
+        if !ap.id.is_empty() || ap.rpc_id > 0u64 || ap.options.len() > 0u64 {
+            let pid = app.acp_tabs[idx].provider_id.clone()
+            if !pid.is_empty() {
+                app.acp_pending_perm_pids.push(pid)
+                app.acp_pending_perm_jsons.push(moss.build_acp_permission_response(ap.rpc_id, chosen_id))
             }
         }
     }
     app.acp_tabs[idx].turns[turn_idx].approval = .None
-    if option_idx == 3u64 {
-        app.acp_want_cancel = true
+    if is_deny {
+        app.queue_acp_cancel(idx)
+        moss.finalize_acp_thread_tasks(mut app.acp_tabs[idx], moss.AcpTaskStatus.Canceled)
         app.acp_tabs[idx].status = moss.AcpThreadStatus.Idle
     } else {
         app.acp_tabs[idx].status = moss.AcpThreadStatus.Streaming
@@ -13066,17 +14487,465 @@ pub fn App.resolve_acp_approval(mut app: moss.App, turn_idx: u64, option_idx: u6
     app.dirty_frame = true
 }
 
-pub fn App.handle_acp_click(mut app: moss.App, layout: moss.EditorLayout, px: f32, py: f32) -> bool needs { std.sys.Env, std.sys.Fs, moss.MossWindowSys, std.mem.Arena } {
-    // ALWAYS check open composer popovers FIRST — even if they extend slightly outside `layout.acp_pane`!
-    if app.acp_popover != moss.AcpPopover.None {
-        let comp = moss.acp_composer_rect(layout.acp_pane)
+priv fn acp_extract_code_block(text: str, target_idx: u64) -> str {
+    if text.is_empty() { return "" }
+    let raw = text.lines()
+    let in_code = false
+    let code_lines: Vec<str> = []
+    let block_idx: u64 = 0u64
+    for i in 0u64..raw.len() {
+        let ln = raw[i].clone()
+        if ln.trim().starts_with("```") {
+            if !in_code {
+                in_code = true
+                code_lines = []
+            } else {
+                if block_idx == target_idx {
+                    return std.text.join(code_lines, "\n")
+                }
+                block_idx += 1u64
+                in_code = false
+                code_lines = []
+            }
+            continue
+        }
+        if in_code {
+            code_lines.push(ln)
+        }
+    }
+    if in_code && block_idx == target_idx {
+        return std.text.join(code_lines, "\n")
+    }
+    ""
+}
+
+priv fn acp_approval_key_option_idx(ap: moss.AcpApprovalReq, key_ch: str) -> Option<u64> {
+    let want_y = key_ch == "y" || key_ch == "Y"
+    let want_s = key_ch == "s" || key_ch == "S"
+    let want_a = key_ch == "a" || key_ch == "A"
+    let want_n = key_ch == "n" || key_ch == "N"
+    if !want_y && !want_s && !want_a && !want_n { return .None }
+    if ap.options.len() == 0u64 {
+        if want_y { return .Some(0u64) }
+        if want_s { return .Some(1u64) }
+        if want_a { return .Some(2u64) }
+        return .Some(3u64)
+    }
+    let used_y = false
+    let used_s = false
+    let used_a = false
+    let used_n = false
+    for oi in 0u64..ap.options.len() {
+        let opt = ap.options[oi].clone()
+        let opt_nl = std.text.ascii_lower_str(opt.name)
+        let opt_il = std.text.ascii_lower_str(opt.option_id)
+        let is_reject = opt.kind.starts_with("reject") || opt_nl.contains("deny") || opt_nl.contains("reject")
+        let is_session = !is_reject && (opt_nl.contains("session") || opt_il.contains("session"))
+        let is_primary = !is_reject && !is_session && (opt.kind == "allow_once" || (oi == 0u64 && opt.kind != "allow_always"))
+        if is_primary && !used_y {
+            used_y = true
+            if want_y { return .Some(oi) }
+        } else if is_session && !used_s {
+            used_s = true
+            if want_s { return .Some(oi) }
+        } else if opt.kind == "allow_always" && !used_a {
+            used_a = true
+            if want_a { return .Some(oi) }
+        } else if is_reject && !used_n {
+            used_n = true
+            if want_n { return .Some(oi) }
+        }
+    }
+    .None
+}
+
+priv fn App.handle_status_acp_pill_click(mut app: moss.App) needs { std.sys.Env, std.sys.Fs } {
+    let attn_opt = moss.acp_attention_status(app.acp_tabs.view_of())
+    let target_sv = if attn_opt is .Some((_, st_lbl)) {
+        moss.acp_attention_target_subview(st_lbl)
+    } else {
+        moss.AcpSubView.Chat
+    }
+    if app.acp_mode == moss.AcpViewMode.Closed {
+        app.acp_mode = moss.AcpViewMode.Drawer
+    }
+    app.acp_focused = true
+    app.acp_full_search_focused = false
+    app.settings_active = false
+    app.ensure_acp_initialized()
+    if attn_opt is .Some((want_st, _)) {
+        for ti in 0u64..app.acp_tabs.len() {
+            if app.acp_tabs[ti].status == want_st {
+                app.acp_active_tab = ti
+                break
+            }
+        }
+    }
+    app.clear_active_done_unread()
+    app.acp_sub_view = target_sv
+    app.dirty_frame = true
+}
+
+priv fn acp_parse_suffix_u64(s: str, prefix_len: u64) -> Option<u64> {
+    if s.len() <= prefix_len { return .None }
+    let sub = moss.str_slice(s, prefix_len, s.len())
+    try { .Some(std.num.parse_u64(sub)?) } catch { _ => .None }
+}
+
+pub fn App.handle_acp_middle_click(mut app: moss.App, layout: moss.EditorLayout, px: f32, py: f32) -> bool needs { std.sys.Env, std.sys.Fs } {
+    if app.acp_mode == moss.AcpViewMode.FullScreen {
         let m = app.metrics()
+        let av = app.build_acp_view()
+        let act = moss.hit_acp_full_action(m, av, px, py)
+        if act.starts_with("tab:") {
+            if acp_parse_suffix_u64(act, 4u64) is .Some(ti) {
+                app.close_acp_thread(ti)
+                return true
+            }
+        }
+        return false
+    }
+    if app.acp_mode == moss.AcpViewMode.Drawer {
+        if moss.hit_acp_thread_tab(layout, px, py, app.acp_tabs.view_of()) is .Some(mi) {
+            app.close_acp_thread(mi)
+            return true
+        }
+    }
+    false
+}
+
+priv fn App.handle_acp_tasks_click(mut app: moss.App, area: moss.Rect, px: f32, py: f32) {
+    let top_y = area.y + 34.0
+    if py >= top_y {
+        let tasks = moss.acp_running_tasks(app.acp_tabs.view_of())
+        let idx = ((py - top_y) / 50.0).to_u64()
+        if idx < tasks.len() {
+            let tk = tasks[idx].clone()
+            if tk.can_stop && px >= area.right() - 44.0 {
+                if tk.sub_idx is .Some(si) {
+                    app.stop_acp_subagent(tk.thread_idx, tk.turn_idx, si)
+                } else {
+                    app.stop_acp_thread(tk.thread_idx)
+                }
+            } else if tk.thread_idx < app.acp_tabs.len() {
+                app.acp_active_tab = tk.thread_idx
+                app.clear_active_done_unread()
+                app.acp_sub_view = moss.AcpSubView.Chat
+                app.acp_scroll_y = 0.0
+                app.acp_follow_bottom = true
+            }
+            app.dirty_frame = true
+        }
+    }
+}
+
+priv fn App.handle_acp_mcp_click(mut app: moss.App, area: moss.Rect, px: f32, py: f32) needs { std.sys.Fs } {
+    let foot_y = area.bottom() - 36.0
+    if py >= foot_y {
+        if px >= area.right() - 150.0 {
+            app.settings_active = true
+            app.settings_cat = 5u64
+            app.settings_scroll_y = 0.0
+            app.acp_mode = moss.AcpViewMode.Closed
+            app.acp_focused = false
+            app.acp_full_search_focused = false
+        } else {
+            app.refresh_acp_mcps()
+        }
+        app.dirty_frame = true
+        return
+    }
+    if py >= area.y {
+        let idx = ((py - area.y) / 46.0).to_u64()
+        if idx < app.acp_mcps.len() {
+            app.toggle_acp_mcp(idx)
+        }
+    }
+}
+
+priv fn App.handle_acp_composer_click(mut app: moss.App, comp: moss.Rect, av: moss.AcpDrawerView, px: f32, py: f32) -> bool needs { std.sys.Env, std.sys.Fs, moss.MossWindowSys, std.mem.Arena } {
+    let cur_mode = if app.acp_active_tab < app.acp_tabs.len() { if !app.acp_tabs[app.acp_active_tab].mode.is_empty() { app.acp_tabs[app.acp_active_tab].mode } else { "Default" } } else { "Default" }
+    let cur_model = if app.acp_active_tab < app.acp_tabs.len() { if !app.acp_tabs[app.acp_active_tab].model_label.is_empty() { app.acp_tabs[app.acp_active_tab].model_label } else { "Default" } } else { "Default" }
+    if moss.hit_acp_composer_btn_in(comp, px, py, cur_mode, cur_model) is .Some(cbtn) {
+        if cbtn == "model" {
+            if app.acp_popover == moss.AcpPopover.ModelPicker {
+                app.acp_popover = moss.AcpPopover.None
+            } else {
+                let vis = moss.acp_visible_providers(app.acp_providers.view_of(), true)
+                if app.acp_active_tab < app.acp_tabs.len() {
+                    let cur_pid = app.acp_tabs[app.acp_active_tab].provider_id.clone()
+                    for vi in 0u64..vis.len() {
+                        if vis[vi].id == cur_pid {
+                            app.acp_picker_provider_idx = vi
+                            break
+                        }
+                    }
+                }
+                app.queue_acp_probe_all()
+                app.acp_model_search = ""
+                app.acp_model_scroll = 0u64
+                app.acp_popover = moss.AcpPopover.ModelPicker
+            }
+        } else if cbtn == "mode" {
+            app.queue_acp_probe_all()
+            app.acp_popover = if app.acp_popover == moss.AcpPopover.ModePicker { moss.AcpPopover.None } else { moss.AcpPopover.ModePicker }
+        } else if cbtn == "attach" {
+            app.paste_acp_clipboard("")
+            app.acp_focused = true
+        } else if cbtn == "send" {
+            if app.acp_active_tab < app.acp_tabs.len() && app.acp_tabs[app.acp_active_tab].status == moss.AcpThreadStatus.Streaming {
+                app.stop_acp_thread(app.acp_active_tab)
+            } else {
+                app.submit_acp_prompt()
+            }
+        }
+        app.acp_full_search_focused = false
+        app.dirty_frame = true
+        return true
+    }
+    if moss.hit_acp_composer_input_in(comp, px, py) {
+        app.acp_focused = true
+        app.acp_full_search_focused = false
+        if moss.hit_acp_composer_chip_remove(comp, av.clone(), px, py) is .Some(chip_idx) {
+            moss.acp_comp_remove_chip(mut app.acp_composer_parts, mut app.acp_composer_cursor_seg, mut app.acp_composer_cursor, chip_idx)
+            app.sync_acp_trigger_popover()
+            app.dirty_frame = true
+            return true
+        }
+        if moss.hit_acp_composer_cursor(comp, av, px, py) is .Some((seg, off)) {
+            app.acp_composer_cursor_seg = seg
+            app.acp_composer_cursor = off
+            app.sync_acp_trigger_popover()
+        }
+        app.dirty_frame = true
+        return true
+    }
+    false
+}
+
+priv fn App.handle_acp_transcript_hit(mut app: moss.App, thit: moss.AcpTranscriptHit) -> bool needs { std.sys.Fs } {
+    if app.acp_active_tab >= app.acp_tabs.len() { return false }
+    let idx = app.acp_active_tab
+    match thit {
+        .None => false
+        .Thinking(ti) => {
+            app.acp_tabs[idx].turns[ti].thinking_expanded = !app.acp_tabs[idx].turns[ti].thinking_expanded
+            app.dirty_frame = true
+            true
+        }
+        .Tool(ti, tci) => {
+            app.acp_tabs[idx].turns[ti].tools[tci].expanded = !app.acp_tabs[idx].turns[ti].tools[tci].expanded
+            app.dirty_frame = true
+            true
+        }
+        .CopyTool(ti, tci) => {
+            let tc = app.acp_tabs[idx].turns[ti].tools[tci].clone()
+            app.acp_pending_copy = if !tc.output.is_empty() { tc.output } else { tc.args }
+            app.dirty_frame = true
+            true
+        }
+        .CopyCode(ti, bi) => {
+            if ti < app.acp_tabs[idx].turns.len() {
+                let code_txt = acp_extract_code_block(app.acp_tabs[idx].turns[ti].response, bi)
+                if !code_txt.is_empty() {
+                    app.acp_pending_copy = code_txt
+                    app.dirty_frame = true
+                }
+            }
+            true
+        }
+        .Subagent(ti, si) => {
+            app.acp_tabs[idx].turns[ti].subagents[si].expanded = !app.acp_tabs[idx].turns[ti].subagents[si].expanded
+            app.dirty_frame = true
+            true
+        }
+        .SubagentStop(ti, si) => {
+            app.stop_acp_subagent(idx, ti, si)
+            true
+        }
+        .SubagentTool(ti, si, stci) => {
+            app.acp_tabs[idx].turns[ti].subagents[si].tools[stci].expanded = !app.acp_tabs[idx].turns[ti].subagents[si].tools[stci].expanded
+            app.dirty_frame = true
+            true
+        }
+        .DiffAccept(ti, di) => {
+            app.acp_tabs[idx].turns[ti].diffs[di].accepted = true
+            app.dirty_frame = true
+            true
+        }
+        .DiffReject(ti, di) => {
+            app.acp_tabs[idx].turns[ti].diffs[di].rejected = true
+            app.dirty_frame = true
+            true
+        }
+        .Approval(ti, oi) => {
+            app.resolve_acp_approval(ti, oi)
+            true
+        }
+        .RevertOpen(ti) => {
+            app.acp_tabs[idx].revert_turn_idx = .Some(ti)
+            app.dirty_frame = true
+            true
+        }
+        .RevertCancel(_) => {
+            app.acp_tabs[idx].revert_turn_idx = .None
+            app.dirty_frame = true
+            true
+        }
+        .RevertConfirm(ti) => {
+            let snaps = app.acp_tabs[idx].turns[ti].checkpoints.clone()
+            let _ = moss.acp_restore_checkpoints(snaps.view_of())
+            app.acp_tabs[idx].revert_turn_idx = .None
+            app.dirty_frame = true
+            true
+        }
+    }
+}
+
+priv fn App.handle_acp_full_click(mut app: moss.App, px: f32, py: f32) -> bool needs { std.sys.Env, std.sys.Fs, moss.MossWindowSys, std.mem.Arena } {
+    let m = app.metrics()
+    let av = app.build_acp_view()
+    let fl = moss.compute_acp_full_layout(m, av.clone())
+    let act = moss.hit_acp_full_action(m, av.clone(), px, py)
+    if !act.is_empty() {
+        if act == "sidebar_toggle" {
+            app.acp_show_full_sidebar = !app.acp_show_full_sidebar
+            app.acp_full_search_focused = false
+        } else if act == "new" {
+            app.new_acp_thread()
+        } else if act == "search" {
+            app.acp_full_search_focused = true
+            app.acp_focused = false
+            app.acp_popover = moss.AcpPopover.None
+        } else if act == "dock" {
+            app.toggle_acp_popout()
+        } else if act == "close" {
+            app.acp_mode = moss.AcpViewMode.Closed
+            app.acp_focused = false
+            app.acp_full_search_focused = false
+            app.acp_popover = moss.AcpPopover.None
+        } else if act == "activity" {
+            app.acp_sub_view = if app.acp_sub_view == moss.AcpSubView.Tasks { moss.AcpSubView.Chat } else { moss.AcpSubView.Tasks }
+            app.acp_popover = moss.AcpPopover.None
+            app.acp_full_search_focused = false
+        } else if act == "mcp" {
+            app.acp_sub_view = if app.acp_sub_view == moss.AcpSubView.Mcp { moss.AcpSubView.Chat } else { moss.AcpSubView.Mcp }
+            app.refresh_acp_mcps()
+            app.acp_popover = moss.AcpPopover.None
+            app.acp_full_search_focused = false
+        } else if act == "stop" {
+            app.stop_acp_thread(app.acp_active_tab)
+        } else if act == "accept_all" {
+            app.accept_acp_diff_all()
+        } else if act == "reject_all" {
+            app.reject_acp_diff_all()
+        } else if act == "queue_promote" {
+            if app.acp_active_tab < app.acp_tabs.len() {
+                if moss.acp_dequeue_prompt(mut app.acp_tabs[app.acp_active_tab]) is .Some(qtxt) {
+                    app.acp_composer_parts = [moss.AcpPromptPart { kind: moss.AcpPromptPartKind.Text, text: qtxt.clone(), path: "", mime: "" }]
+                    app.acp_composer_text = qtxt.clone()
+                    app.acp_composer_cursor_seg = 0u64
+                    app.acp_composer_cursor = qtxt.len()
+                    app.acp_focused = true
+                    app.acp_full_search_focused = false
+                }
+            }
+        } else if act == "queue_drop" {
+            if app.acp_active_tab < app.acp_tabs.len() {
+                let _ = moss.acp_dequeue_prompt(mut app.acp_tabs[app.acp_active_tab])
+            }
+        } else if act.starts_with("tab_close:") {
+            if acp_parse_suffix_u64(act, 10u64) is .Some(ti) {
+                app.close_acp_thread(ti)
+            }
+        } else if act.starts_with("tab:") {
+            if acp_parse_suffix_u64(act, 4u64) is .Some(ti) {
+                if ti < app.acp_tabs.len() {
+                    app.acp_active_tab = ti
+                    app.clear_active_done_unread()
+                    app.acp_sub_view = moss.AcpSubView.Chat
+                    app.acp_popover = moss.AcpPopover.None
+                    app.acp_full_search_focused = false
+                    app.acp_focused = true
+                    app.acp_scroll_y = 0.0
+                    app.acp_follow_bottom = true
+                    app.refresh_acp_skills()
+                }
+            }
+        } else if act.starts_with("hist_del:") {
+            if acp_parse_suffix_u64(act, 9u64) is .Some(hi) {
+                app.delete_acp_history_idx(hi)
+            }
+        } else if act.starts_with("hist:") {
+            if acp_parse_suffix_u64(act, 5u64) is .Some(hi) {
+                app.open_acp_history_idx(hi)
+            }
+        } else if act.starts_with("quick:") {
+            let qi = acp_parse_suffix_u64(act, 6u64) ?? 0u64
+            let qtxt = if qi == 0u64 { "@git diff " }
+                else if qi == 1u64 { "@file" }
+                else if qi == 2u64 { "$$skill" }
+                else { "" }
+            app.acp_composer_parts = [moss.AcpPromptPart { kind: moss.AcpPromptPartKind.Text, text: qtxt.clone(), path: "", mime: "" }]
+            app.acp_composer_text = qtxt.clone()
+            app.acp_composer_cursor_seg = 0u64
+            app.acp_composer_cursor = qtxt.len()
+            app.acp_focused = true
+            app.acp_full_search_focused = false
+            app.sync_acp_trigger_popover()
+        }
+        app.dirty_frame = true
+        return true
+    }
+    if fl.utility_drawer.w > 0.0 && fl.utility_drawer.contains(px, py) {
+        app.acp_full_search_focused = false
+        if app.acp_sub_view == moss.AcpSubView.Tasks {
+            app.handle_acp_tasks_click(fl.utility_drawer, px, py)
+        } else if app.acp_sub_view == moss.AcpSubView.Mcp {
+            app.handle_acp_mcp_click(fl.utility_drawer, px, py)
+        }
+        return true
+    }
+    if fl.composer.contains(px, py) {
+        app.acp_full_search_focused = false
+        if app.handle_acp_composer_click(fl.composer, av, px, py) {
+            return true
+        }
+        app.acp_focused = true
+        app.dirty_frame = true
+        return true
+    }
+    if fl.body.contains(px, py) && app.acp_active_tab < app.acp_tabs.len() {
+        app.acp_full_search_focused = false
+        let th_cur = app.acp_tabs[app.acp_active_tab].clone()
+        let thit = moss.hit_acp_transcript(fl.body, th_cur, app.acp_scroll_y, px, py)
+        if app.handle_acp_transcript_hit(thit) {
+            return true
+        }
+        app.acp_focused = true
+        app.dirty_frame = true
+        return true
+    }
+    if fl.sidebar.contains(px, py) || fl.stage.contains(px, py) {
+        app.acp_full_search_focused = false
+        app.acp_focused = true
+        app.dirty_frame = true
+        return true
+    }
+    false
+}
+
+pub fn App.handle_acp_click(mut app: moss.App, layout: moss.EditorLayout, px: f32, py: f32) -> bool needs { std.sys.Env, std.sys.Fs, moss.MossWindowSys, std.mem.Arena } {
+    let m = app.metrics()
+    // ALWAYS check open composer popovers FIRST — even if they extend slightly outside the pane!
+    if app.acp_popover != moss.AcpPopover.None {
+        let av_p = app.build_acp_view()
+        let comp = moss.active_acp_composer_rect(m, av_p.clone())
         let active_opt: Option<moss.AcpThread> = if app.acp_active_tab < app.acp_tabs.len() { .Some(app.acp_tabs[app.acp_active_tab].clone()) } else { .None }
         let cur_mode = if active_opt is .Some(th) { if !th.mode.is_empty() { th.mode } else { "Default" } } else { "Default" }
         let cur_model = if active_opt is .Some(th) { if !th.model_label.is_empty() { th.model_label } else { "Default" } } else { "Default" }
         if app.acp_popover == moss.AcpPopover.ModelPicker {
-            let av = app.build_acp_view()
-            let hit = moss.hit_acp_model_picker(comp, m.win_w, m.win_h, av, active_opt.clone(), px, py)
+            let hit = moss.hit_acp_model_picker(comp, m.win_w, m.win_h, av_p, active_opt.clone(), px, py)
             let vis = moss.acp_visible_providers(app.acp_providers.view_of(), true)
             match hit {
                 .Provider(pi) => {
@@ -13171,7 +15040,7 @@ pub fn App.handle_acp_click(mut app: moss.App, layout: moss.EditorLayout, px: f3
                     app.acp_model_scroll = 0u64
                     app.dirty_frame = true
                     // If clicking the composer toggle button itself, stop here so it doesn't immediately reopen.
-                    if moss.hit_acp_composer_btn(layout, px, py, cur_mode, cur_model) == .Some("model") {
+                    if moss.hit_acp_composer_btn_in(comp, px, py, cur_mode, cur_model) == .Some("model") {
                         return true
                     }
                     return true
@@ -13261,9 +15130,14 @@ pub fn App.handle_acp_click(mut app: moss.App, layout: moss.EditorLayout, px: f3
             }
         }
     }
+    if app.acp_mode == moss.AcpViewMode.FullScreen {
+        return app.handle_acp_full_click(px, py)
+    }
     if !layout.acp_pane.contains(px, py) && !moss.hit_acp_divider(layout, px, py) {
         return false
     }
+    app.term_focused = false
+    app.sidebar_focused = false
     if moss.hit_acp_divider(layout, px, py) {
         app.acp_resizing = true
         return true
@@ -13277,8 +15151,9 @@ pub fn App.handle_acp_click(mut app: moss.App, layout: moss.EditorLayout, px: f3
     }
     if moss.hit_acp_header_btn(layout, px, py) is .Some(btn) {
         if btn == "close" {
-            app.acp_open = false
+            app.acp_mode = moss.AcpViewMode.Closed
             app.acp_focused = false
+            app.acp_full_search_focused = false
         } else if btn == "new" {
             app.new_acp_thread()
         } else if btn == "tasks" {
@@ -13296,142 +15171,56 @@ pub fn App.handle_acp_click(mut app: moss.App, layout: moss.EditorLayout, px: f3
         return true
     }
     if app.acp_sub_view == moss.AcpSubView.Tasks {
-        let top_y = layout.acp_pane.y + 36.0 + 34.0
-        if py >= top_y {
-            let tasks = moss.acp_running_tasks(app.acp_tabs.view_of())
-            let idx = ((py - top_y) / 50.0).to_u64()
-            if idx < tasks.len() {
-                let tk = tasks[idx].clone()
-                if tk.can_stop && px >= layout.acp_pane.right() - 44.0 {
-                    if tk.sub_idx is .Some(si) {
-                        app.stop_acp_subagent(tk.thread_idx, tk.turn_idx, si)
-                    } else if tk.thread_idx < app.acp_tabs.len() {
-                        app.acp_active_tab = tk.thread_idx
-                        app.acp_want_cancel = true
-                        app.acp_tabs[tk.thread_idx].status = moss.AcpThreadStatus.Idle
-                    }
-                } else {
-                    if tk.thread_idx < app.acp_tabs.len() {
-                        app.acp_active_tab = tk.thread_idx
-                        app.acp_sub_view = moss.AcpSubView.Chat
-                    }
-                }
-                app.dirty_frame = true
-                return true
-            }
-        }
+        let tasks_area = moss.Rect.new(layout.acp_pane.x, layout.acp_pane.y + 36.0, layout.acp_pane.w, layout.acp_pane.h - 36.0)
+        app.handle_acp_tasks_click(tasks_area, px, py)
         return true
     }
     if app.acp_sub_view == moss.AcpSubView.Mcp {
-        let top_y = layout.acp_pane.y + 36.0
-        let foot_y = layout.acp_pane.bottom() - 36.0
-        if py >= foot_y {
-            if px >= layout.acp_pane.right() - 150.0 {
-                app.settings_active = true
-                app.settings_cat = 5u64
-                app.settings_scroll_y = 0.0
-                app.acp_open = false
-            } else {
-                app.refresh_acp_mcps()
-            }
-            app.dirty_frame = true
-            return true
-        }
-        if py >= top_y {
-            let idx = ((py - top_y) / 46.0).to_u64()
-            if idx < app.acp_mcps.len() {
-                app.toggle_acp_mcp(idx)
-            }
-            return true
-        }
+        let mcp_area = moss.Rect.new(layout.acp_pane.x, layout.acp_pane.y + 36.0, layout.acp_pane.w, layout.acp_pane.h - 36.0)
+        app.handle_acp_mcp_click(mcp_area, px, py)
         return true
     }
     if app.acp_sub_view == moss.AcpSubView.History {
-        let top_y = layout.acp_pane.y + 36.0 + 44.0
-        if py >= top_y {
-            let idx = ((py - top_y) / 48.0).to_u64()
-            if idx < app.acp_history.len() {
-                let picked = app.acp_history[idx].clone()
-                app.acp_tabs.push(move picked)
-                app.acp_active_tab = app.acp_tabs.len() - 1u64
-                app.acp_sub_view = moss.AcpSubView.Chat
-                app.dirty_frame = true
+        let hist_area = moss.Rect.new(layout.acp_pane.x, layout.acp_pane.y + 36.0, layout.acp_pane.w, layout.acp_pane.h - 36.0)
+        let av_h = app.build_acp_view()
+        let hact = moss.hit_acp_history_action(hist_area, av_h, px, py)
+        if hact.starts_with("del:") {
+            if acp_parse_suffix_u64(hact, 4u64) is .Some(hi) {
+                app.delete_acp_history_idx(hi)
+            }
+        } else if hact.starts_with("open:") {
+            if acp_parse_suffix_u64(hact, 5u64) is .Some(hi) {
+                app.open_acp_history_idx(hi)
             }
         }
+        return true
+    }
+    let av_d = app.build_acp_view()
+    let close_tab_i = moss.hit_acp_thread_tab_close(m, av_d.clone(), px, py)
+    if close_tab_i >= 0i64 {
+        app.close_acp_thread(close_tab_i.to_u64())
         return true
     }
     if moss.hit_acp_thread_tab(layout, px, py, app.acp_tabs.view_of()) is .Some(ti) {
         app.acp_active_tab = ti
+        app.clear_active_done_unread()
         app.acp_popover = moss.AcpPopover.None
+        app.acp_scroll_y = 0.0
+        app.acp_follow_bottom = true
         app.refresh_acp_skills()
         app.dirty_frame = true
         return true
     }
-    let cur_mode = if app.acp_active_tab < app.acp_tabs.len() { if !app.acp_tabs[app.acp_active_tab].mode.is_empty() { app.acp_tabs[app.acp_active_tab].mode } else { "Default" } } else { "Default" }
-    let cur_model = if app.acp_active_tab < app.acp_tabs.len() { if !app.acp_tabs[app.acp_active_tab].model_label.is_empty() { app.acp_tabs[app.acp_active_tab].model_label } else { "Default" } } else { "Default" }
-    if moss.hit_acp_composer_btn(layout, px, py, cur_mode, cur_model) is .Some(cbtn) {
-        if cbtn == "model" {
-            if app.acp_popover == moss.AcpPopover.ModelPicker {
-                app.acp_popover = moss.AcpPopover.None
-            } else {
-                // Sync left rail to the active thread's provider and trigger live ACP discovery if needed.
-                let vis = moss.acp_visible_providers(app.acp_providers.view_of(), true)
-                if app.acp_active_tab < app.acp_tabs.len() {
-                    let cur_pid = app.acp_tabs[app.acp_active_tab].provider_id.clone()
-                    for vi in 0u64..vis.len() {
-                        if vis[vi].id == cur_pid {
-                            app.acp_picker_provider_idx = vi
-                            break
-                        }
-                    }
-                }
-                app.queue_acp_probe_all()
-                app.acp_model_search = ""
-                app.acp_model_scroll = 0u64
-                app.acp_popover = moss.AcpPopover.ModelPicker
-            }
-        } else if cbtn == "mode" {
-            app.queue_acp_probe_all()
-            app.acp_popover = if app.acp_popover == moss.AcpPopover.ModePicker { moss.AcpPopover.None } else { moss.AcpPopover.ModePicker }
-        } else if cbtn == "attach" {
-            app.paste_acp_clipboard("")
-            app.acp_focused = true
-        } else if cbtn == "send" {
-            if app.acp_active_tab < app.acp_tabs.len() && app.acp_tabs[app.acp_active_tab].status == moss.AcpThreadStatus.Streaming {
-                app.acp_want_cancel = true
-                app.acp_tabs[app.acp_active_tab].status = moss.AcpThreadStatus.Idle
-            } else {
-                app.submit_acp_prompt()
-            }
-        }
-        app.dirty_frame = true
-        return true
-    }
-    if moss.hit_acp_composer_input(layout, px, py) {
-        app.acp_focused = true
-        let comp = moss.acp_composer_rect(layout.acp_pane)
-        let av = app.build_acp_view()
-        if moss.hit_acp_composer_chip_remove(comp, av.clone(), px, py) is .Some(chip_idx) {
-            moss.acp_comp_remove_chip(mut app.acp_composer_parts, mut app.acp_composer_cursor_seg, mut app.acp_composer_cursor, chip_idx)
-            app.sync_acp_trigger_popover()
-            app.dirty_frame = true
-            return true
-        }
-        if moss.hit_acp_composer_cursor(comp, av, px, py) is .Some((seg, off)) {
-            app.acp_composer_cursor_seg = seg
-            app.acp_composer_cursor = off
-            app.sync_acp_trigger_popover()
-        }
-        app.dirty_frame = true
+    let comp_d = moss.acp_composer_rect(layout.acp_pane)
+    if app.handle_acp_composer_click(comp_d, av_d, px, py) {
         return true
     }
     // Check pending diff bar above composer (`Accept all` / `Reject`).
     if app.acp_active_tab < app.acp_tabs.len() {
         let th_cur = app.acp_tabs[app.acp_active_tab].clone()
-        let comp = moss.acp_composer_rect(layout.acp_pane)
         let (pf, _, _) = moss.acp_pending_diff_totals(th_cur)
         if pf > 0u64 {
-            let pb_top = comp.y - (if th_cur.queued.len() > 0u64 { 28.0 } else { 0.0 }) - 32.0
+            let pb_top = comp_d.y - (if th_cur.queued.len() > 0u64 { 28.0 } else { 0.0 }) - 32.0
             let pb = moss.Rect.new(layout.acp_pane.x, pb_top, layout.acp_pane.w, 32.0)
             if pb.contains(px, py) {
                 if px >= pb.right() - 44.0 {
@@ -13445,70 +15234,8 @@ pub fn App.handle_acp_click(mut app: moss.App, layout: moss.EditorLayout, px: f3
         // Check interactive transcript items (thinking, tools, copy, subagents, diffs, approvals, revert).
         let body = moss.acp_transcript_body_rect(layout.acp_pane, .Some(th_cur.clone()))
         let thit = moss.hit_acp_transcript(body, th_cur, app.acp_scroll_y, px, py)
-        let idx = app.acp_active_tab
-        match thit {
-            .None => ()
-            .Thinking(ti) => {
-                app.acp_tabs[idx].turns[ti].thinking_expanded = !app.acp_tabs[idx].turns[ti].thinking_expanded
-                app.dirty_frame = true
-                return true
-            }
-            .Tool(ti, tci) => {
-                app.acp_tabs[idx].turns[ti].tools[tci].expanded = !app.acp_tabs[idx].turns[ti].tools[tci].expanded
-                app.dirty_frame = true
-                return true
-            }
-            .CopyTool(ti, tci) => {
-                let tc = app.acp_tabs[idx].turns[ti].tools[tci].clone()
-                app.acp_pending_copy = if !tc.output.is_empty() { tc.output } else { tc.args }
-                app.dirty_frame = true
-                return true
-            }
-            .Subagent(ti, si) => {
-                app.acp_tabs[idx].turns[ti].subagents[si].expanded = !app.acp_tabs[idx].turns[ti].subagents[si].expanded
-                app.dirty_frame = true
-                return true
-            }
-            .SubagentStop(ti, si) => {
-                app.stop_acp_subagent(idx, ti, si)
-                return true
-            }
-            .SubagentTool(ti, si, stci) => {
-                app.acp_tabs[idx].turns[ti].subagents[si].tools[stci].expanded = !app.acp_tabs[idx].turns[ti].subagents[si].tools[stci].expanded
-                app.dirty_frame = true
-                return true
-            }
-            .DiffAccept(ti, di) => {
-                app.acp_tabs[idx].turns[ti].diffs[di].accepted = true
-                app.dirty_frame = true
-                return true
-            }
-            .DiffReject(ti, di) => {
-                app.acp_tabs[idx].turns[ti].diffs[di].rejected = true
-                app.dirty_frame = true
-                return true
-            }
-            .Approval(ti, oi) => {
-                app.resolve_acp_approval(ti, oi)
-                return true
-            }
-            .RevertOpen(ti) => {
-                app.acp_tabs[idx].revert_turn_idx = .Some(ti)
-                app.dirty_frame = true
-                return true
-            }
-            .RevertCancel(_) => {
-                app.acp_tabs[idx].revert_turn_idx = .None
-                app.dirty_frame = true
-                return true
-            }
-            .RevertConfirm(ti) => {
-                let snaps = app.acp_tabs[idx].turns[ti].checkpoints.clone()
-                let _ = moss.acp_restore_checkpoints(snaps.view_of())
-                app.acp_tabs[idx].revert_turn_idx = .None
-                app.dirty_frame = true
-                return true
-            }
+        if app.handle_acp_transcript_hit(thit) {
+            return true
         }
     }
     app.acp_focused = true
@@ -13518,9 +15245,59 @@ pub fn App.handle_acp_click(mut app: moss.App, layout: moss.EditorLayout, px: f3
 
 /// Applies one incoming `AcpEvent` from `provider_id` to provider config and matching threads.
 pub fn App.apply_acp_event(mut app: moss.App, provider_id: str, move ev: moss.AcpEvent) {
-    if app.acp_active_tab >= app.acp_tabs.len() { return }
-    let idx = app.acp_active_tab
+    let sid = moss.acp_event_session_id(ev.clone())
+    app.apply_acp_parsed_event(provider_id, sid, 0u64, move ev)
+}
+
+/// Applies one parsed `AcpEvent` correlated by `(provider_id, session_id, req_id)`.
+pub fn App.apply_acp_parsed_event(mut app: moss.App, provider_id: str, session_id: str, req_id: u64, move ev: moss.AcpEvent) {
+    if ev is .Initialized {
+        if !app.acp_initialized_providers.contains(provider_id) {
+            app.acp_initialized_providers.push(provider_id.clone())
+        }
+    }
+    if app.acp_tabs.len() == 0u64 { return }
+    let idx_opt: Option<u64> = .None
+    if !session_id.is_empty() {
+        for i in 0u64..app.acp_tabs.len() {
+            if app.acp_tabs[i].provider_id == provider_id && app.acp_tabs[i].session_id == session_id {
+                idx_opt = .Some(i)
+                break
+            }
+        }
+    }
+    if idx_opt.is_none() && req_id > 0u64 {
+        for qi in 0u64..app.acp_prompt_req_ids.len() {
+            if app.acp_prompt_req_pids[qi] == provider_id && app.acp_prompt_req_ids[qi] == req_id {
+                let target_tid = app.acp_prompt_req_tids[qi].clone()
+                for i in 0u64..app.acp_tabs.len() {
+                    if app.acp_tabs[i].id == target_tid {
+                        idx_opt = .Some(i)
+                        break
+                    }
+                }
+                break
+            }
+        }
+    }
+    if idx_opt.is_none() && req_id > 0u64 {
+        for qi in 0u64..app.acp_session_new_req_ids.len() {
+            if app.acp_session_new_req_pids[qi] == provider_id && app.acp_session_new_req_ids[qi] == req_id {
+                let target_tid = app.acp_session_new_req_tids[qi].clone()
+                for i in 0u64..app.acp_tabs.len() {
+                    if app.acp_tabs[i].id == target_tid {
+                        idx_opt = .Some(i)
+                        break
+                    }
+                }
+                break
+            }
+        }
+    }
+    let idx = idx_opt ?? (app.acp_find_target_thread_idx(provider_id, session_id) ?? app.acp_active_tab)
+    if idx >= app.acp_tabs.len() { return }
     let last_t: Option<u64> = if app.acp_tabs[idx].turns.len() > 0u64 { .Some(app.acp_tabs[idx].turns.len() - 1u64) } else { .None }
+    let want_follow = false
     match move ev {
         .None => ()
         .Initialized => {
@@ -13529,15 +15306,68 @@ pub fn App.apply_acp_event(mut app: moss.App, provider_id: str, move ev: moss.Ac
             }
         }
         .SessionCreated(sid) => {
-            app.set_acp_session_id(provider_id, sid.clone())
-            for ti in 0u64..app.acp_tabs.len() {
-                if app.acp_tabs[ti].provider_id == provider_id && app.acp_tabs[ti].session_id.is_empty() {
-                    app.acp_tabs[ti].session_id = sid.clone()
+            let matched_thread = false
+            if req_id > 0u64 {
+                let sp: Vec<str> = []
+                let si_v: Vec<u64> = []
+                let st: Vec<str> = []
+                for qi in 0u64..app.acp_session_new_req_ids.len() {
+                    if app.acp_session_new_req_pids[qi] == provider_id && app.acp_session_new_req_ids[qi] == req_id {
+                        let target_tid = app.acp_session_new_req_tids[qi].clone()
+                        for ti in 0u64..app.acp_tabs.len() {
+                            if app.acp_tabs[ti].id == target_tid {
+                                app.acp_tabs[ti].session_id = sid.clone()
+                                matched_thread = true
+                                break
+                            }
+                        }
+                    } else {
+                        sp.push(app.acp_session_new_req_pids[qi].clone())
+                        si_v.push(app.acp_session_new_req_ids[qi])
+                        st.push(app.acp_session_new_req_tids[qi].clone())
+                    }
+                }
+                app.acp_session_new_req_pids = sp
+                app.acp_session_new_req_ids = si_v
+                app.acp_session_new_req_tids = st
+            }
+            if !matched_thread {
+                app.set_acp_session_id(provider_id, sid.clone())
+                for ti in 0u64..app.acp_tabs.len() {
+                    if app.acp_tabs[ti].provider_id == provider_id && app.acp_tabs[ti].session_id.is_empty() && !app.acp_session_owned_by_other(provider_id, sid, app.acp_tabs[ti].id) {
+                        app.acp_tabs[ti].session_id = sid.clone()
+                        break
+                    }
                 }
             }
         }
         .SessionConfig(cfg) => {
-            if !cfg.session_id.is_empty() {
+            let matched_thread = false
+            if !cfg.session_id.is_empty() && req_id > 0u64 {
+                let sp: Vec<str> = []
+                let si_v: Vec<u64> = []
+                let st: Vec<str> = []
+                for qi in 0u64..app.acp_session_new_req_ids.len() {
+                    if app.acp_session_new_req_pids[qi] == provider_id && app.acp_session_new_req_ids[qi] == req_id {
+                        let target_tid = app.acp_session_new_req_tids[qi].clone()
+                        for ti in 0u64..app.acp_tabs.len() {
+                            if app.acp_tabs[ti].id == target_tid {
+                                app.acp_tabs[ti].session_id = cfg.session_id.clone()
+                                matched_thread = true
+                                break
+                            }
+                        }
+                    } else {
+                        sp.push(app.acp_session_new_req_pids[qi].clone())
+                        si_v.push(app.acp_session_new_req_ids[qi])
+                        st.push(app.acp_session_new_req_tids[qi].clone())
+                    }
+                }
+                app.acp_session_new_req_pids = sp
+                app.acp_session_new_req_ids = si_v
+                app.acp_session_new_req_tids = st
+            }
+            if !cfg.session_id.is_empty() && !matched_thread {
                 app.set_acp_session_id(provider_id, cfg.session_id.clone())
             }
             let updated_prov: Option<moss.AcpProviderDef> = .None
@@ -13551,7 +15381,7 @@ pub fn App.apply_acp_event(mut app: moss.App, provider_id: str, move ev: moss.Ac
             if updated_prov is .Some(prov) {
                 for ti in 0u64..app.acp_tabs.len() {
                     if app.acp_tabs[ti].provider_id != provider_id { continue }
-                    if !cfg.session_id.is_empty() && app.acp_tabs[ti].session_id.is_empty() {
+                    if !cfg.session_id.is_empty() && !matched_thread && app.acp_tabs[ti].session_id.is_empty() && !app.acp_session_owned_by_other(provider_id, cfg.session_id, app.acp_tabs[ti].id) {
                         app.acp_tabs[ti].session_id = cfg.session_id.clone()
                     }
                     if prov.models.len() > 0u64 && (app.acp_tabs[ti].model_id.is_empty() || cfg.has_models) {
@@ -13602,14 +15432,16 @@ pub fn App.apply_acp_event(mut app: moss.App, provider_id: str, move ev: moss.Ac
         .AgentText(chunk) => {
             if last_t is .Some(ti) {
                 app.acp_tabs[idx].turns[ti].response.push(chunk)
+                want_follow = true
             }
         }
         .AgentThought(chunk) => {
             if last_t is .Some(ti) {
                 app.acp_tabs[idx].turns[ti].thinking.push(chunk)
+                want_follow = true
             }
         }
-        .ToolStart(tid, title, kind, args, parent_id) => {
+        .ToolStart(tid, title, kind, args, parent_id, init_status) => {
             if last_t is .Some(ti) {
                 let tc = moss.AcpToolCall {
                     id: move tid
@@ -13618,8 +15450,8 @@ pub fn App.apply_acp_event(mut app: moss.App, provider_id: str, move ev: moss.Ac
                     detail: ""
                     args: move args
                     output: ""
-                    status: moss.AcpTaskStatus.Running
-                    ok: true
+                    status: init_status
+                    ok: init_status != moss.AcpTaskStatus.Failed && init_status != moss.AcpTaskStatus.Canceled
                     elapsed_ms: 0u64
                     parent_tool_id: parent_id.clone()
                     is_subagent: false
@@ -13638,6 +15470,7 @@ pub fn App.apply_acp_event(mut app: moss.App, provider_id: str, move ev: moss.Ac
                 if !attached {
                     app.acp_tabs[idx].turns[ti].tools.push(move tc)
                 }
+                want_follow = true
             }
         }
         .ToolUpdate(tid, out_txt, st, elapsed_ms, ok) => {
@@ -13649,6 +15482,9 @@ pub fn App.apply_acp_event(mut app: moss.App, provider_id: str, move ev: moss.Ac
                         app.acp_tabs[idx].turns[ti].tools[j].status = st
                         if elapsed_ms > 0u64 { app.acp_tabs[idx].turns[ti].tools[j].elapsed_ms = elapsed_ms }
                         app.acp_tabs[idx].turns[ti].tools[j].ok = ok
+                        if !moss.acp_task_is_active(st) {
+                            app.disk_check_want = true
+                        }
                         found = true
                         break
                     }
@@ -13661,11 +15497,35 @@ pub fn App.apply_acp_event(mut app: moss.App, provider_id: str, move ev: moss.Ac
                                 app.acp_tabs[idx].turns[ti].subagents[si].tools[sj].status = st
                                 if elapsed_ms > 0u64 { app.acp_tabs[idx].turns[ti].subagents[si].tools[sj].elapsed_ms = elapsed_ms }
                                 app.acp_tabs[idx].turns[ti].subagents[si].tools[sj].ok = ok
+                                if !moss.acp_task_is_active(st) {
+                                    app.disk_check_want = true
+                                }
+                                found = true
                                 break
                             }
                         }
+                        if found { break }
                     }
                 }
+                if !found {
+                    for si in 0u64..app.acp_tabs[idx].turns[ti].subagents.len() {
+                        if app.acp_tabs[idx].turns[ti].subagents[si].id == tid {
+                            app.acp_tabs[idx].turns[ti].subagents[si].status = st
+                            if !out_txt.is_empty() { app.acp_tabs[idx].turns[ti].subagents[si].summary = out_txt.clone() }
+                            if elapsed_ms > 0u64 { app.acp_tabs[idx].turns[ti].subagents[si].elapsed_secs = elapsed_ms / 1000u64 }
+                            if !moss.acp_task_is_active(st) {
+                                for sj in 0u64..app.acp_tabs[idx].turns[ti].subagents[si].tools.len() {
+                                    if moss.acp_task_is_active(app.acp_tabs[idx].turns[ti].subagents[si].tools[sj].status) {
+                                        app.acp_tabs[idx].turns[ti].subagents[si].tools[sj].status = st
+                                        app.acp_tabs[idx].turns[ti].subagents[si].tools[sj].ok = st != moss.AcpTaskStatus.Failed && st != moss.AcpTaskStatus.Canceled
+                                    }
+                                }
+                            }
+                            break
+                        }
+                    }
+                }
+                want_follow = true
             }
         }
         .SubagentStart(sid, name, role) => {
@@ -13680,6 +15540,7 @@ pub fn App.apply_acp_event(mut app: moss.App, provider_id: str, move ev: moss.Ac
                     tools: []
                     expanded: true
                 })
+                want_follow = true
             }
         }
         .SubagentUpdate(sid, st, summary, elapsed_secs) => {
@@ -13689,9 +15550,18 @@ pub fn App.apply_acp_event(mut app: moss.App, provider_id: str, move ev: moss.Ac
                         app.acp_tabs[idx].turns[ti].subagents[si].status = st
                         if !summary.is_empty() { app.acp_tabs[idx].turns[ti].subagents[si].summary = summary.clone() }
                         if elapsed_secs > 0u64 { app.acp_tabs[idx].turns[ti].subagents[si].elapsed_secs = elapsed_secs }
+                        if !moss.acp_task_is_active(st) {
+                            for sj in 0u64..app.acp_tabs[idx].turns[ti].subagents[si].tools.len() {
+                                if moss.acp_task_is_active(app.acp_tabs[idx].turns[ti].subagents[si].tools[sj].status) {
+                                    app.acp_tabs[idx].turns[ti].subagents[si].tools[sj].status = st
+                                    app.acp_tabs[idx].turns[ti].subagents[si].tools[sj].ok = st != moss.AcpTaskStatus.Failed && st != moss.AcpTaskStatus.Canceled
+                                }
+                            }
+                        }
                         break
                     }
                 }
+                want_follow = true
             }
         }
         .CommandsUpdate(items) => {
@@ -13706,11 +15576,72 @@ pub fn App.apply_acp_event(mut app: moss.App, provider_id: str, move ev: moss.Ac
         }
         .PermissionReq(_, req) => {
             if last_t is .Some(ti) {
+                // Backfill missing title/kind/command from matching tool_call (or latest active tool).
+                let matched_tc: Option<moss.AcpToolCall> = .None
+                if !req.tool_call_id.is_empty() {
+                    for j in 0u64..app.acp_tabs[idx].turns[ti].tools.len() {
+                        if app.acp_tabs[idx].turns[ti].tools[j].id == req.tool_call_id {
+                            matched_tc = .Some(app.acp_tabs[idx].turns[ti].tools[j].clone())
+                            break
+                        }
+                    }
+                    if matched_tc.is_none() {
+                        for si in 0u64..app.acp_tabs[idx].turns[ti].subagents.len() {
+                            for sj in 0u64..app.acp_tabs[idx].turns[ti].subagents[si].tools.len() {
+                                if app.acp_tabs[idx].turns[ti].subagents[si].tools[sj].id == req.tool_call_id {
+                                    matched_tc = .Some(app.acp_tabs[idx].turns[ti].subagents[si].tools[sj].clone())
+                                    break
+                                }
+                            }
+                            if matched_tc.is_some() { break }
+                        }
+                    }
+                }
+                if matched_tc.is_none() && req.command.is_empty() {
+                    let tn = app.acp_tabs[idx].turns[ti].tools.len()
+                    for k in 0u64..tn {
+                        let rev_i = tn - 1u64 - k
+                        if moss.acp_task_is_active(app.acp_tabs[idx].turns[ti].tools[rev_i].status) {
+                            matched_tc = .Some(app.acp_tabs[idx].turns[ti].tools[rev_i].clone())
+                            break
+                        }
+                    }
+                    if matched_tc.is_none() && tn > 0u64 {
+                        matched_tc = .Some(app.acp_tabs[idx].turns[ti].tools[tn - 1u64].clone())
+                    }
+                }
+                if matched_tc is .Some(tc) {
+                    if req.title.is_empty() && !tc.title.is_empty() {
+                        req.title = tc.title.clone()
+                    }
+                    if (req.kind.is_empty() || req.kind == "Run command") && !tc.kind.is_empty() {
+                        req.kind = tc.kind.clone()
+                    }
+                    if req.command.is_empty() {
+                        if !tc.args.is_empty() {
+                            req.command = tc.args.clone()
+                        } else if !tc.title.is_empty() && tc.title != req.kind {
+                            req.command = tc.title.clone()
+                        }
+                    }
+                    if req.pattern.is_empty() && !req.command.is_empty() {
+                        req.pattern = req.command.clone()
+                    }
+                    req.risk = moss.classify_acp_risk(req.kind, req.command)
+                }
                 app.acp_tabs[idx].turns[ti].approval = .Some(move req)
             }
             app.acp_tabs[idx].status = moss.AcpThreadStatus.WaitingApproval
+            want_follow = true
         }
         .TurnDone => {
+            app.disk_check_want = true
+            moss.finalize_acp_thread_tasks(mut app.acp_tabs[idx], moss.AcpTaskStatus.Done)
+            if app.acp_now_unix_secs > 0u64 {
+                app.acp_tabs[idx].updated_at = app.acp_now_unix_secs
+            }
+            let tid_done = app.acp_tabs[idx].id.clone()
+            app.acp_clear_thread_pending(tid_done.clone())
             if moss.acp_dequeue_prompt(mut app.acp_tabs[idx]) is .Some(next_prompt) {
                 let turn_id = app.acp_tabs[idx].turns.len() + 1u64
                 app.acp_tabs[idx].turns.push(moss.AcpTurn {
@@ -13730,21 +15661,46 @@ pub fn App.apply_acp_event(mut app: moss.App, provider_id: str, move ev: moss.Ac
                     checkpoints: []
                 })
                 app.acp_tabs[idx].status = moss.AcpThreadStatus.Streaming
+                app.acp_tabs[idx].elapsed_secs = 0u64
+                if !app.acp_pending_send_tabs.contains(tid_done) {
+                    app.acp_pending_send_tabs.push(tid_done)
+                }
                 app.acp_want_send = true
             } else {
-                app.acp_tabs[idx].status = if app.acp_open { moss.AcpThreadStatus.Idle } else { moss.AcpThreadStatus.DoneUnread }
+                app.acp_tabs[idx].status = if app.acp_mode != moss.AcpViewMode.Closed && idx == app.acp_active_tab {
+                    moss.AcpThreadStatus.Idle
+                } else {
+                    moss.AcpThreadStatus.DoneUnread
+                }
             }
+            app.upsert_acp_history(app.acp_tabs[idx].clone())
+            want_follow = true
         }
         .Error(title, detail) => {
+            moss.finalize_acp_thread_tasks(mut app.acp_tabs[idx], moss.AcpTaskStatus.Failed)
             if last_t is .Some(ti) {
                 app.acp_tabs[idx].turns[ti].error_title = move title
                 app.acp_tabs[idx].turns[ti].error_detail = move detail
             }
-            app.acp_tabs[idx].status = moss.AcpThreadStatus.Error
-            if app.cfg.acp_auto_open_on_error {
-                app.acp_open = true
+            if app.acp_now_unix_secs > 0u64 {
+                app.acp_tabs[idx].updated_at = app.acp_now_unix_secs
             }
+            let tid_err = app.acp_tabs[idx].id.clone()
+            app.acp_clear_thread_pending(tid_err)
+            app.acp_tabs[idx].status = moss.AcpThreadStatus.Error
+            if app.cfg.acp_auto_open_on_error && app.acp_mode == moss.AcpViewMode.Closed {
+                app.acp_mode = moss.AcpViewMode.Drawer
+            }
+            app.upsert_acp_history(app.acp_tabs[idx].clone())
+            want_follow = true
         }
+    }
+    if want_follow && idx == app.acp_active_tab && app.acp_follow_bottom && app.acp_mode != moss.AcpViewMode.Closed {
+        let m_av = app.metrics()
+        let av_f = app.build_acp_view()
+        let body_f = moss.active_acp_transcript_rect(m_av, av_f.clone())
+        let ch_f = moss.acp_transcript_content_h(av_f, body_f.w)
+        app.acp_scroll_y = if ch_f > body_f.h { ch_f - body_f.h } else { 0.0 }
     }
     app.dirty_frame = true
 }
@@ -13788,20 +15744,22 @@ pub fn App.accept_acp_autocomplete(mut app: moss.App, chosen_idx: u64) {
         if items.len() > 0u64 {
             let si = if chosen_idx < items.len() { chosen_idx } else { 0u64 }
             let (nm, _) = items[si]
-            let label = if nm == "File" && app.active_buf < app.buffers.len() && !app.buffers[app.active_buf].path.is_empty() {
-                moss.buf_basename(app.buffers[app.active_buf].path)
-            } else if nm == "Selection" && app.active_buf < app.buffers.len() {
-                "line:${app.buffers[app.active_buf].cursor.line + 1u64}"
-            } else {
-                nm.clone()
-            }
-            let path = if nm == "File" && app.active_buf < app.buffers.len() { app.buffers[app.active_buf].path.clone() } else { "" }
             // Strip `@query` token before inserting the inline `.Context` chip!
             let next = txt[0..start].clone()
             next.push(txt[safe_cur..txt.len()])
             app.acp_composer_parts[app.acp_composer_cursor_seg].text = next
             app.acp_composer_cursor = start
-            let chip = moss.AcpPromptPart { kind: moss.AcpPromptPartKind.Context, text: label, path, mime: "" }
+            let chip = if nm == "Selection" {
+                app.capture_active_selection_context()
+            } else {
+                let label = if nm == "File" && app.active_buf < app.buffers.len() && !app.buffers[app.active_buf].path.is_empty() {
+                    moss.buf_basename(app.buffers[app.active_buf].path)
+                } else {
+                    nm.clone()
+                }
+                let path = if nm == "File" && app.active_buf < app.buffers.len() { app.buffers[app.active_buf].path.clone() } else { "" }
+                moss.AcpPromptPart { kind: moss.AcpPromptPartKind.Context, text: label, path, mime: "", content: "" }
+            }
             moss.acp_comp_insert_chip(mut app.acp_composer_parts, mut app.acp_composer_cursor_seg, mut app.acp_composer_cursor, move chip)
             moss.acp_comp_insert_text(mut app.acp_composer_parts, mut app.acp_composer_cursor_seg, mut app.acp_composer_cursor, " ")
         }
@@ -13862,11 +15820,52 @@ priv fn acp_popover_item_count(app: moss.App) -> u64 {
     }
 }
 
-/// Handles keyboard input when the ACP drawer / composer has focus.
+/// Handles keyboard input when the ACP drawer or FullScreen view has focus.
 pub fn App.handle_acp_key(mut app: moss.App, kev: moss.KeyEvent) -> bool needs { std.sys.Env, std.sys.Fs } {
-    if !app.acp_open || !app.acp_focused { return false }
+    if app.acp_mode == moss.AcpViewMode.Closed { return false }
+    if app.picker_active || app.settings_active || app.projects_modal_open || !app.file_prompt_mode.is_empty() { return false }
+    let is_full = app.acp_mode == moss.AcpViewMode.FullScreen
+    if !app.acp_focused && !app.acp_full_search_focused && !is_full { return false }
     if kev.mods.super && !kev.mods.shift { return false }
+    if !is_full && kev.mods.ctrl && !kev.mods.alt && !kev.mods.shift && !kev.mods.super && (kev.text == "h" || kev.text == "H") {
+        app.unfocus_acp()
+        app.dirty_frame = true
+        return true
+    }
     moss.acp_comp_ensure_valid(mut app.acp_composer_parts, mut app.acp_composer_cursor_seg, mut app.acp_composer_cursor)
+
+    if is_full && app.acp_full_search_focused {
+        if kev.code == moss.VIM_KEY_ESCAPE {
+            if !app.acp_full_search.is_empty() {
+                app.acp_full_search = ""
+            } else {
+                app.acp_full_search_focused = false
+                app.acp_focused = true
+            }
+            app.dirty_frame = true
+            return true
+        }
+        if kev.code == moss.VIM_KEY_BACKSPACE {
+            if app.acp_full_search.len() > 0u64 {
+                let cut = app.acp_full_search.floor_char_boundary(app.acp_full_search.len() - 1u64)
+                app.acp_full_search = app.acp_full_search[0..cut].clone()
+                app.dirty_frame = true
+            }
+            return true
+        }
+        if kev.code == moss.VIM_KEY_ENTER {
+            app.acp_full_search_focused = false
+            app.acp_focused = true
+            app.dirty_frame = true
+            return true
+        }
+        if kev.text.len() > 0u64 && !kev.mods.ctrl && !kev.mods.alt {
+            app.acp_full_search.push(kev.text)
+            app.dirty_frame = true
+            return true
+        }
+        return true
+    }
 
     if kev.code == moss.VIM_KEY_ESCAPE {
         if app.acp_popover != moss.AcpPopover.None {
@@ -13874,6 +15873,10 @@ pub fn App.handle_acp_key(mut app: moss.App, kev: moss.KeyEvent) -> bool needs {
             app.acp_pop_selected = 0u64
         } else if app.acp_sub_view != moss.AcpSubView.Chat {
             app.acp_sub_view = moss.AcpSubView.Chat
+        } else if is_full {
+            app.acp_mode = moss.AcpViewMode.Closed
+            app.acp_focused = false
+            app.acp_full_search_focused = false
         } else {
             app.acp_focused = false
         }
@@ -13969,10 +15972,13 @@ pub fn App.handle_acp_key(mut app: moss.App, kev: moss.KeyEvent) -> bool needs {
             let idx = app.acp_active_tab
             if app.acp_tabs[idx].status == moss.AcpThreadStatus.WaitingApproval && app.acp_tabs[idx].turns.len() > 0u64 {
                 let ti = app.acp_tabs[idx].turns.len() - 1u64
-                if kev.text == "y" || kev.text == "Y" { app.resolve_acp_approval(ti, 0u64); return true }
-                if kev.text == "s" || kev.text == "S" { app.resolve_acp_approval(ti, 1u64); return true }
-                if kev.text == "a" || kev.text == "A" { app.resolve_acp_approval(ti, 2u64); return true }
-                if kev.text == "n" || kev.text == "N" { app.resolve_acp_approval(ti, 3u64); return true }
+                let ap_opt = app.acp_tabs[idx].turns[ti].approval.clone()
+                if ap_opt is .Some(ap) {
+                    if acp_approval_key_option_idx(ap, kev.text) is .Some(oi) {
+                        app.resolve_acp_approval(ti, oi)
+                        return true
+                    }
+                }
             }
         }
         if app.acp_popover == moss.AcpPopover.ModelPicker {
@@ -13992,5 +15998,5 @@ pub fn App.handle_acp_key(mut app: moss.App, kev: moss.KeyEvent) -> bool needs {
         app.dirty_frame = true
         return true
     }
-    false
+    is_full
 }

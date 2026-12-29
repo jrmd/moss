@@ -515,6 +515,25 @@ pub fn build_acp_session_new_req(id: u64, cwd: str) -> str {
     w.finish()
 }
 
+/// Builds a `session/load` JSON-RPC request for agents advertising `agentCapabilities.loadSession`.
+pub fn build_acp_session_load_req(id: u64, session_id: str, cwd: str) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("jsonrpc", "2.0")
+    w.field_u64("id", id)
+    w.field_str("method", "session/load")
+    w.key("params")
+    w.begin_object()
+    w.field_str("sessionId", session_id)
+    w.field_str("cwd", cwd)
+    w.key("mcpServers")
+    w.begin_array()
+    w.end_array()
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
 /// Builds a `session/prompt` request preserving exact inline order of text, image, `$skill`, and context parts.
 pub fn build_acp_prompt_req(id: u64, session_id: str, parts: [moss.AcpPromptPart]) -> str {
     let w = std.json.Writer.new()
@@ -551,11 +570,24 @@ pub fn build_acp_prompt_req(id: u64, session_id: str, parts: [moss.AcpPromptPart
                 w.end_object()
             }
             .Context => {
-                w.begin_object()
-                w.field_str("type", "resource_link")
-                w.field_str("uri", "file://${p.path}")
-                w.field_str("name", p.text)
-                w.end_object()
+                if !p.content.is_empty() {
+                    w.begin_object()
+                    w.field_str("type", "text")
+                    w.field_str("text", p.content)
+                    w.end_object()
+                } else if !p.path.is_empty() {
+                    w.begin_object()
+                    w.field_str("type", "resource_link")
+                    w.field_str("uri", "file://${p.path}")
+                    w.field_str("name", p.text)
+                    w.end_object()
+                } else {
+                    w.begin_object()
+                    w.field_str("type", "text")
+                    let lbl = if p.text.starts_with("@") { p.text.clone() } else { let s = "@"; s.push(p.text); s }
+                    w.field_str("text", lbl)
+                    w.end_object()
+                }
             }
         }
     }
@@ -626,7 +658,7 @@ pub enum AcpEvent {
     CurrentMode(str)
     AgentText(str)
     AgentThought(str)
-    ToolStart(str, str, str, str, str)
+    ToolStart(str, str, str, str, str, moss.AcpTaskStatus)
     ToolUpdate(str, str, moss.AcpTaskStatus, u64, bool)
     SubagentStart(str, str, str)
     SubagentUpdate(str, moss.AcpTaskStatus, str, u64)
@@ -634,6 +666,65 @@ pub enum AcpEvent {
     PermissionReq(u64, moss.AcpApprovalReq)
     TurnDone
     Error(str, str)
+}
+
+/// Incoming ACP event paired with its JSON-RPC `session_id` and `id` for per-thread routing.
+pub struct AcpParsedEvent {
+    session_id: str = ""
+    req_id: u64 = 0u64
+    event: moss.AcpEvent = moss.AcpEvent.None
+}
+
+/// Returns the session ID embedded directly inside an `AcpEvent` (if any).
+pub fn acp_event_session_id(ev: moss.AcpEvent) -> str {
+    match ev {
+        .SessionCreated(sid) => sid.clone()
+        .SessionConfig(cfg) => cfg.session_id.clone()
+        .PermissionReq(_, req) => req.session_id.clone()
+        _ => ""
+    }
+}
+
+/// Extracts `params.sessionId`, `params.update.sessionId`, or `result.sessionId` from a raw ACP JSON line.
+pub fn acp_json_session_id(json_text: str) -> str {
+    let parsed: Option<std.json.Value> = try { .Some(std.json.Value.parse(json_text)?) } catch { _ => .None }
+    let .Some(root) = parsed else { return "" }
+    if root.get_view("params") is .Some(p) {
+        if acp_json_str(p, "sessionId") is .Some(sid) {
+            if !sid.is_empty() { return sid }
+        }
+        if p.get_view("update") is .Some(upd) {
+            if acp_json_str(upd, "sessionId") is .Some(sid) {
+                if !sid.is_empty() { return sid }
+            }
+        }
+    }
+    if root.get_view("result") is .Some(res) {
+        if acp_json_str(res, "sessionId") is .Some(sid) {
+            if !sid.is_empty() { return sid }
+        }
+    }
+    ""
+}
+
+/// True when `line` is a JSON-RPC `result` matching `pending_req_id` (even an empty `{}` result).
+pub fn acp_event_has_turn_done_id(line: str, pending_req_id: u64) -> bool {
+    if pending_req_id == 0u64 { return false }
+    let parsed: Option<std.json.Value> = try { .Some(std.json.Value.parse(line)?) } catch { _ => .None }
+    let .Some(root) = parsed else { return false }
+    let rid = acp_json_u64(root, "id") ?? 0u64
+    if rid != pending_req_id { return false }
+    root.get_view("result").is_some()
+}
+
+/// Inspects an `initialize` JSON-RPC response for `result.agentCapabilities.loadSession == true`.
+pub fn acp_parse_load_session_cap(line: str) -> bool {
+    let parsed: Option<std.json.Value> = try { .Some(std.json.Value.parse(line)?) } catch { _ => .None }
+    let .Some(root) = parsed else { return false }
+    let .Some(res) = root.get_view("result") else { return false }
+    let .Some(caps) = res.get_view("agentCapabilities") else { return false }
+    let .Some(ls) = caps.get_view("loadSession") else { return false }
+    ls.as_bool() ?? false
 }
 
 /// Formats a raw thinking level value (e.g. `"xhigh"`, `"medium"`, `"off"`) cleanly if no label was provided.
@@ -906,28 +997,99 @@ pub fn acp_tool_elapsed_label(ms: u64) -> str {
     "${mins}m ${pad}${secs}s"
 }
 
-/// Formats seconds concisely (`"12s"`, `"1m 05s"`).
+/// Formats elapsed seconds cleanly (`"0:05"`, `"1:23"`, `"1:02:03"`).
 pub fn acp_secs_label(secs: u64) -> str {
-    if secs < 60u64 { return "${secs}s" }
-    let mins = secs / 60u64
-    let rem = secs % 60u64
-    let pad = if rem < 10u64 { "0" } else { "" }
-    "${mins}m ${pad}${rem}s"
+    let h = secs / 3600u64
+    let m = (secs % 3600u64) / 60u64
+    let s = secs % 60u64
+    let sp = if s < 10u64 { "0" } else { "" }
+    if h > 0u64 {
+        let mp = if m < 10u64 { "0" } else { "" }
+        return "${h}:${mp}${m}:${sp}${s}"
+    }
+    "${m}:${sp}${s}"
+}
+
+/// Formats relative elapsed time for history rows (`""`, `"just now"`, `"2m"`, `"3h"`, `"2d"`).
+pub fn acp_relative_time_label(updated_at: u64, now_secs: u64) -> str {
+    if updated_at == 0u64 { return "" }
+    if now_secs <= updated_at { return "just now" }
+    let diff = now_secs - updated_at
+    if diff < 60u64 { return "just now" }
+    if diff < 3600u64 { return "${diff / 60u64}m" }
+    if diff < 86400u64 { return "${diff / 3600u64}h" }
+    "${diff / 86400u64}d"
+}
+
+/// Counts distinct non-empty file paths changed across all turns in `th`.
+pub fn acp_thread_files_changed(th: moss.AcpThread) -> u64 {
+    let seen: Vec<str> = []
+    for ti in 0u64..th.turns.len() {
+        let turn = th.turns[ti].clone()
+        for di in 0u64..turn.diffs.len() {
+            let p = turn.diffs[di].path.trim()
+            if p.is_empty() { continue }
+            if !seen.contains(p) {
+                seen.push(p)
+            }
+        }
+    }
+    seen.len()
+}
+
+/// Maps an attention pill label (`"1 approval"`, `"error"`, `"3 running"`, `"done"`) to its target sub-view.
+pub fn acp_attention_target_subview(status: str) -> moss.AcpSubView {
+    if status.ends_with("running") { return moss.AcpSubView.Tasks }
+    moss.AcpSubView.Chat
+}
+
+/// Formats a JSON string array as space-separated command args (returns `""` if not a non-empty string array).
+priv fn acp_format_str_array(v: view std.json.Value) -> str {
+    if !v.is_array() || v.len() == 0u64 { return "" }
+    let parts: Vec<str> = []
+    for i in 0u64..v.len() {
+        let .Some(it) = v.at_view(i) else { continue }
+        if it.as_str() is .Some(s) {
+            let t = s.trim()
+            if !t.is_empty() { parts.push(t) }
+        }
+    }
+    if parts.len() == 0u64 { return "" }
+    acp_truncate_line(std.text.join(parts, " "), 140u64)
 }
 
 /// Extracts a concise single-line input summary from an ACP `rawInput` JSON value.
 priv fn acp_format_raw_input(v: view std.json.Value) -> str {
     if v.as_str() is .Some(s) { return acp_truncate_line(s, 140u64) }
-    let keys: [str; 7] = ["command", "cmd", "path", "file_path", "query", "pattern", "prompt"]
-    for i in 0u64..7u64 {
+    if v.is_array() {
+        let arr_s = acp_format_str_array(v)
+        if !arr_s.is_empty() { return arr_s }
+    }
+    let arr_keys: [str; 4] = ["command", "argv", "args", "cmd"]
+    for i in 0u64..4u64 {
+        if v.get_view(arr_keys[i]) is .Some(sub) {
+            if sub.is_array() {
+                let joined = acp_format_str_array(sub)
+                if !joined.is_empty() { return joined }
+            }
+        }
+    }
+    let keys: [str; 19] = [
+        "command", "cmd", "command_line", "commandLine",
+        "path", "file_path", "filePath", "target_file", "targetFile",
+        "filepath", "filename", "script", "code", "url", "uri",
+        "query", "pattern", "prompt", "description",
+    ]
+    for i in 0u64..19u64 {
         if acp_json_str(v, keys[i]) is .Some(val) {
             if !val.trim().is_empty() {
                 return acp_truncate_line(val, 140u64)
             }
         }
     }
-    if acp_json_str(v, "description") is .Some(desc) {
-        if !desc.trim().is_empty() { return acp_truncate_line(desc, 140u64) }
+    let enc = v.encode().trim()
+    if !enc.is_empty() && enc != "{}" && enc != "[]" && enc != "null" {
+        return acp_truncate_line(enc, 140u64)
     }
     ""
 }
@@ -971,69 +1133,227 @@ priv fn acp_json_u64(v: view std.json.Value, key: str) -> Option<u64> {
     if v.get_view(key) is .Some(sub) { sub.as_u64() } else { .None }
 }
 
-/// Parses one incoming ACP JSON line into a typed `AcpEvent`.
-pub fn parse_acp_line(json_text: str, provider_id: str) -> moss.AcpEvent {
+/// Appends up to 16 `-`/`+` diff lines from `old_t`/`new_t` into `preview_lines`.
+priv fn acp_push_diff_lines(mut preview_lines: Vec<str>, dpath: str, old_t: str, new_t: str, max_total: u64) {
+    if preview_lines.len() >= max_total { return }
+    let p = dpath.trim()
+    if !p.is_empty() {
+        preview_lines.push("--- ${p}")
+    }
+    if !old_t.is_empty() {
+        let ol = old_t.lines()
+        let cap = if ol.len() < 16u64 { ol.len() } else { 16u64 }
+        for li in 0u64..cap {
+            if preview_lines.len() >= max_total { break }
+            preview_lines.push("- ${ol[li]}")
+        }
+    }
+    if !new_t.is_empty() {
+        let nl = new_t.lines()
+        let cap = if nl.len() < 16u64 { nl.len() } else { 16u64 }
+        for li in 0u64..cap {
+            if preview_lines.len() >= max_total { break }
+            preview_lines.push("+ ${nl[li]}")
+        }
+    }
+}
+
+/// Extracts `locations[]` path strings, optional `diff_preview`, and optional `content[]` text from a permission `toolCall`.
+priv fn acp_extract_permission_details(tc: view std.json.Value) -> (Vec<str>, str, str) {
+    let locs: Vec<str> = []
+    if tc.get_view("locations") is .Some(larr) {
+        if larr.is_array() {
+            for i in 0u64..larr.len() {
+                let .Some(item) = larr.at_view(i) else { continue }
+                let path = if item.as_str() is .Some(s) {
+                    s.trim()
+                } else {
+                    (acp_json_str(item, "path") ?? "").trim()
+                }
+                if path.is_empty() { continue }
+                if acp_json_u64(item, "line") is .Some(ln) {
+                    let entry = "${path}:${ln}"
+                    if !locs.contains(entry) { locs.push(entry) }
+                } else if !locs.contains(path) {
+                    locs.push(path)
+                }
+            }
+        }
+    }
+    let preview_lines: Vec<str> = []
+    let content_text = ""
+    let max_total: u64 = 40u64
+    if tc.get_view("content") is .Some(carr) {
+        if carr.is_array() {
+            for i in 0u64..carr.len() {
+                let .Some(item) = carr.at_view(i) else { continue }
+                let ctype = std.text.ascii_lower_str(acp_json_str(item, "type") ?? "")
+                if ctype == "diff" {
+                    if preview_lines.len() < max_total {
+                        let dpath = acp_json_str(item, "path") ?? ""
+                        let old_t = acp_json_str(item, "oldText") ?? (acp_json_str(item, "old_string") ?? "")
+                        let new_t = acp_json_str(item, "newText") ?? (acp_json_str(item, "new_string") ?? "")
+                        acp_push_diff_lines(mut preview_lines, dpath, old_t, new_t, max_total)
+                    }
+                } else if (ctype == "text" || ctype == "content") && content_text.is_empty() {
+                    let txt = acp_json_str(item, "text") ?? (acp_json_str(item, "value") ?? "")
+                    let final_txt = if !txt.trim().is_empty() {
+                        txt.trim()
+                    } else if item.get_view("content") is .Some(inner) {
+                        (acp_json_str(inner, "text") ?? "").trim()
+                    } else {
+                        ""
+                    }
+                    if !final_txt.is_empty() {
+                        content_text = acp_truncate_line(final_txt, 140u64)
+                    }
+                }
+            }
+        }
+    }
+    // Fallback: extract inline edit diffs from `rawInput` / `input` / `args` when `content[]` had no diff.
+    if preview_lines.len() == 0u64 {
+        let src_keys: [str; 3] = ["rawInput", "input", "args"]
+        for si in 0u64..3u64 {
+            if tc.get_view(src_keys[si]) is .Some(ri) {
+                let old_t = acp_json_str(ri, "old_string") ?? (acp_json_str(ri, "oldText") ?? "")
+                let new_t = acp_json_str(ri, "new_string") ?? (acp_json_str(ri, "newText") ?? "")
+                if !old_t.is_empty() || !new_t.is_empty() {
+                    let dpath = acp_json_str(ri, "filePath") ?? (acp_json_str(ri, "file_path") ?? (acp_json_str(ri, "path") ?? (acp_json_str(ri, "target_file") ?? "")))
+                    acp_push_diff_lines(mut preview_lines, dpath, old_t, new_t, max_total)
+                    break
+                }
+            }
+        }
+    }
+    let diff_preview = if preview_lines.len() > 0u64 { std.text.join(preview_lines, "\n") } else { "" }
+    (move locs, move diff_preview, move content_text)
+}
+
+/// Parses one incoming ACP JSON line into a routed `AcpParsedEvent` (preserving `session_id` and `req_id`).
+pub fn parse_acp_event(json_text: str, provider_id: str) -> moss.AcpParsedEvent {
     let parsed: Option<std.json.Value> = try { .Some(std.json.Value.parse(json_text)?) } catch { _ => .None }
-    let .Some(root) = parsed else { return moss.AcpEvent.None }
+    let .Some(root) = parsed else { return moss.AcpParsedEvent {} }
+    let req_id = acp_json_u64(root, "id") ?? 0u64
+    let session_id = ""
+    if root.get_view("params") is .Some(p0) {
+        if acp_json_str(p0, "sessionId") is .Some(s0) {
+            if !s0.is_empty() { session_id = s0 }
+        }
+        if session_id.is_empty() {
+            if p0.get_view("update") is .Some(u0) {
+                if acp_json_str(u0, "sessionId") is .Some(s1) {
+                    if !s1.is_empty() { session_id = s1 }
+                }
+            }
+        }
+    }
+    if session_id.is_empty() {
+        if root.get_view("result") is .Some(r0) {
+            if acp_json_str(r0, "sessionId") is .Some(s2) {
+                if !s2.is_empty() { session_id = s2 }
+            }
+        }
+    }
 
     // Error response
     if root.get_view("error") is .Some(err) {
         let msg = acp_json_str(err, "message") ?? "ACP error"
-        return moss.AcpEvent.Error("Agent error", msg)
+        return moss.AcpParsedEvent { session_id, req_id, event: moss.AcpEvent.Error("Agent error", msg) }
     }
 
     let method = acp_json_str(root, "method") ?? ""
 
     // Permission request from agent
     if method == "session/request_permission" {
-        let rid = acp_json_u64(root, "id") ?? 0u64
+        let rid = req_id
+        let tool_call_id = ""
+        let title = ""
         let cmd = ""
         let kind = "Run command"
+        let locs: Vec<str> = []
+        let diff_preview = ""
+        let opts: Vec<moss.AcpPermissionOption> = []
         if root.get_view("params") is .Some(p) {
             if p.get_view("toolCall") is .Some(tc) {
-                cmd = acp_json_str(tc, "title") ?? ""
+                tool_call_id = acp_json_str(tc, "toolCallId") ?? ""
+                title = acp_json_str(tc, "title") ?? ""
                 let k = acp_json_str(tc, "kind") ?? ""
                 if !k.is_empty() { kind = k }
+                if tc.get_view("rawInput") is .Some(ri) {
+                    cmd = acp_format_raw_input(ri)
+                } else if tc.get_view("input") is .Some(inp) {
+                    cmd = acp_format_raw_input(inp)
+                } else if tc.get_view("args") is .Some(ag) {
+                    cmd = acp_format_raw_input(ag)
+                }
+                let (l, dp, ct) = acp_extract_permission_details(tc)
+                locs = move l
+                diff_preview = move dp
+                if cmd.is_empty() && !ct.is_empty() { cmd = ct }
+                if cmd.is_empty() { cmd = title.clone() }
+            }
+            if p.get_view("options") is .Some(oarr) {
+                if oarr.is_array() {
+                    for oi in 0u64..oarr.len() {
+                        let .Some(oit) = oarr.at_view(oi) else { continue }
+                        let oid = acp_json_str(oit, "optionId") ?? (acp_json_str(oit, "id") ?? "")
+                        let oname = acp_json_str(oit, "name") ?? oid.clone()
+                        let okind = acp_json_str(oit, "kind") ?? ""
+                        if oid.is_empty() && oname.is_empty() { continue }
+                        opts.push(moss.AcpPermissionOption { option_id: oid, name: oname, kind: okind })
+                    }
+                }
             }
         }
-        return moss.AcpEvent.PermissionReq(rid, moss.AcpApprovalReq {
+        let req = moss.AcpApprovalReq {
             id: "$rid"
+            rpc_id: rid
+            session_id: session_id.clone()
+            tool_call_id
+            title: if !title.is_empty() { title } else { cmd.clone() }
             kind
             command: cmd.clone()
+            locations: move locs
+            diff_preview
+            options: move opts
             risk: moss.classify_acp_risk(kind, cmd)
             pattern: cmd
-        })
+        }
+        return moss.AcpParsedEvent { session_id, req_id: rid, event: moss.AcpEvent.PermissionReq(rid, move req) }
     }
 
     // Streaming `session/update` notifications
     if method == "session/update" {
-        let .Some(params) = root.get_view("params") else { return moss.AcpEvent.None }
-        let .Some(upd) = params.get_view("update") else { return moss.AcpEvent.None }
+        let .Some(params) = root.get_view("params") else { return moss.AcpParsedEvent { session_id, req_id, event: moss.AcpEvent.None } }
+        let .Some(upd) = params.get_view("update") else { return moss.AcpParsedEvent { session_id, req_id, event: moss.AcpEvent.None } }
         let tag = acp_json_str(upd, "sessionUpdate") ?? ""
         if tag == "agent_message_chunk" {
             let txt = if upd.get_view("content") is .Some(c) { acp_json_str(c, "text") ?? "" } else { "" }
-            if !txt.is_empty() { return moss.AcpEvent.AgentText(txt) }
+            if !txt.is_empty() { return moss.AcpParsedEvent { session_id, req_id, event: moss.AcpEvent.AgentText(txt) } }
         } else if tag == "agent_thought_chunk" {
             let txt = if upd.get_view("content") is .Some(c) { acp_json_str(c, "text") ?? "" } else { "" }
-            if !txt.is_empty() { return moss.AcpEvent.AgentThought(txt) }
+            if !txt.is_empty() { return moss.AcpParsedEvent { session_id, req_id, event: moss.AcpEvent.AgentThought(txt) } }
         } else if tag == "subagent_start" || tag == "task_started" {
             let sid = acp_json_str(upd, "subagentId") ?? (acp_json_str(upd, "toolCallId") ?? "")
             let name = acp_json_str(upd, "name") ?? (acp_json_str(upd, "title") ?? "Subagent")
             let role = acp_json_str(upd, "role") ?? (acp_json_str(upd, "description") ?? "")
-            return moss.AcpEvent.SubagentStart(sid, name, role)
+            return moss.AcpParsedEvent { session_id, req_id, event: moss.AcpEvent.SubagentStart(sid, name, role) }
         } else if tag == "subagent_update" || tag == "task_progress" || tag == "subagent_done" {
             let sid = acp_json_str(upd, "subagentId") ?? (acp_json_str(upd, "toolCallId") ?? "")
             let st_raw = if tag == "subagent_done" { "completed" } else { acp_json_str(upd, "status") ?? "running" }
             let st = moss.parse_task_status(st_raw)
             let summary = acp_json_str(upd, "summary") ?? (acp_json_str(upd, "rawOutput") ?? "")
             let elapsed = acp_json_u64(upd, "elapsedSecs") ?? ((acp_json_u64(upd, "elapsedMs") ?? 0u64) / 1000u64)
-            return moss.AcpEvent.SubagentUpdate(sid, st, summary, elapsed)
+            return moss.AcpParsedEvent { session_id, req_id, event: moss.AcpEvent.SubagentUpdate(sid, st, summary, elapsed) }
         } else if tag == "tool_call" {
             let tid = acp_json_str(upd, "toolCallId") ?? ""
             let title = acp_json_str(upd, "title") ?? "Tool call"
             let raw_kind = acp_json_str(upd, "kind") ?? ""
             let kind = moss.normalize_tool_kind(raw_kind, title)
             let parent_id = acp_json_str(upd, "parentToolCallId") ?? (acp_json_str(upd, "parentId") ?? "")
+            let st_raw = (acp_json_str(upd, "status") ?? "").trim()
+            let init_status = if st_raw.is_empty() { moss.AcpTaskStatus.Running } else { moss.parse_task_status(st_raw) }
             let args = if upd.get_view("rawInput") is .Some(ri) {
                 acp_format_raw_input(ri)
             } else if upd.get_view("input") is .Some(inp) {
@@ -1044,9 +1364,9 @@ pub fn parse_acp_line(json_text: str, provider_id: str) -> moss.AcpEvent {
                 ""
             }
             if kind == "Subagent" && parent_id.is_empty() {
-                return moss.AcpEvent.SubagentStart(tid, title, args)
+                return moss.AcpParsedEvent { session_id, req_id, event: moss.AcpEvent.SubagentStart(tid, title, args) }
             }
-            return moss.AcpEvent.ToolStart(tid, title, kind, args, parent_id)
+            return moss.AcpParsedEvent { session_id, req_id, event: moss.AcpEvent.ToolStart(tid, title, kind, args, parent_id, init_status) }
         } else if tag == "tool_call_update" {
             let tid = acp_json_str(upd, "toolCallId") ?? ""
             let raw_kind = acp_json_str(upd, "kind") ?? ""
@@ -1061,15 +1381,16 @@ pub fn parse_acp_line(json_text: str, provider_id: str) -> moss.AcpEvent {
             let elapsed_ms = acp_json_u64(upd, "elapsedMs") ?? (acp_json_u64(upd, "durationMs") ?? 0u64)
             let ok = st != moss.AcpTaskStatus.Failed && st != moss.AcpTaskStatus.Canceled
             if moss.normalize_tool_kind(raw_kind, "") == "Subagent" {
-                return moss.AcpEvent.SubagentUpdate(tid, st, out_txt, elapsed_ms / 1000u64)
+                return moss.AcpParsedEvent { session_id, req_id, event: moss.AcpEvent.SubagentUpdate(tid, st, out_txt, elapsed_ms / 1000u64) }
             }
-            return moss.AcpEvent.ToolUpdate(tid, out_txt, st, elapsed_ms, ok)
+            return moss.AcpParsedEvent { session_id, req_id, event: moss.AcpEvent.ToolUpdate(tid, out_txt, st, elapsed_ms, ok) }
         } else if tag == "config_option_update" {
             let cfg = moss.parse_acp_session_config(upd)
-            return moss.AcpEvent.SessionConfig(move cfg)
+            if cfg.session_id.is_empty() && !session_id.is_empty() { cfg.session_id = session_id.clone() }
+            return moss.AcpParsedEvent { session_id, req_id, event: moss.AcpEvent.SessionConfig(move cfg) }
         } else if tag == "current_mode_update" {
             let mid = acp_json_str(upd, "currentModeId") ?? ""
-            if !mid.is_empty() { return moss.AcpEvent.CurrentMode(mid) }
+            if !mid.is_empty() { return moss.AcpParsedEvent { session_id, req_id, event: moss.AcpEvent.CurrentMode(mid) } }
         } else if tag == "available_commands_update" {
             let cmds: Vec<moss.AcpSkillInfo> = []
             if upd.get_view("availableCommands") is .Some(arr) {
@@ -1091,28 +1412,35 @@ pub fn parse_acp_line(json_text: str, provider_id: str) -> moss.AcpEvent {
                     }
                 }
             }
-            return moss.AcpEvent.CommandsUpdate(move cmds)
+            return moss.AcpParsedEvent { session_id, req_id, event: moss.AcpEvent.CommandsUpdate(move cmds) }
         }
-        return moss.AcpEvent.None
+        return moss.AcpParsedEvent { session_id, req_id, event: moss.AcpEvent.None }
     }
 
-    // Response to `initialize`, `session/new`, `session/set_config_option`, or `session/prompt`
+    // Response to `initialize`, `session/prompt`, `session/new`, or `session/set_config_option`
     if root.get_view("result") is .Some(res) {
         if res.get_view("protocolVersion") is .Some(_) || res.get_view("agentInfo") is .Some(_) {
-            return moss.AcpEvent.Initialized
+            return moss.AcpParsedEvent { session_id, req_id, event: moss.AcpEvent.Initialized }
+        }
+        // Check `stopReason` BEFORE `parse_acp_session_config` so a `session/prompt`
+        // response containing both `sessionId` and `stopReason` emits `TurnDone`.
+        if res.get_view("stopReason") is .Some(_) {
+            return moss.AcpParsedEvent { session_id, req_id, event: moss.AcpEvent.TurnDone }
         }
         let cfg = moss.parse_acp_session_config(res)
         if !cfg.session_id.is_empty() || cfg.has_models || cfg.has_modes || cfg.has_thought_levels {
-            return moss.AcpEvent.SessionConfig(move cfg)
+            return moss.AcpParsedEvent { session_id, req_id, event: moss.AcpEvent.SessionConfig(move cfg) }
         }
         if acp_json_str(res, "sessionId") is .Some(sid) {
-            if !sid.is_empty() { return moss.AcpEvent.SessionCreated(sid) }
-        }
-        if res.get_view("stopReason") is .Some(_) {
-            return moss.AcpEvent.TurnDone
+            if !sid.is_empty() { return moss.AcpParsedEvent { session_id: sid.clone(), req_id, event: moss.AcpEvent.SessionCreated(sid) } }
         }
     }
-    moss.AcpEvent.None
+    moss.AcpParsedEvent { session_id, req_id, event: moss.AcpEvent.None }
+}
+
+/// Parses one incoming ACP JSON line into a typed `AcpEvent`.
+pub fn parse_acp_line(json_text: str, provider_id: str) -> moss.AcpEvent {
+    moss.parse_acp_event(json_text, provider_id).event
 }
 
 // ============================================================================
@@ -1574,6 +1902,69 @@ pub fn acp_running_tasks(threads: [moss.AcpThread]) -> Vec<moss.AcpTaskInfo> {
     move out
 }
 
+/// Marks every `Pending`/`Running` tool, subagent, and nested subagent tool in `th` as `target`.
+/// Clears `turn.approval` when `target` is terminal (`Done`, `Failed`, or `Canceled`).
+pub fn finalize_acp_thread_tasks(mut th: moss.AcpThread, target: moss.AcpTaskStatus) {
+    let clear_approval = target == moss.AcpTaskStatus.Done || target == moss.AcpTaskStatus.Failed || target == moss.AcpTaskStatus.Canceled
+    let ok_val = target != moss.AcpTaskStatus.Failed && target != moss.AcpTaskStatus.Canceled
+    for ti in 0u64..th.turns.len() {
+        for j in 0u64..th.turns[ti].tools.len() {
+            if moss.acp_task_is_active(th.turns[ti].tools[j].status) {
+                th.turns[ti].tools[j].status = target
+                if clear_approval { th.turns[ti].tools[j].ok = ok_val }
+            }
+        }
+        for si in 0u64..th.turns[ti].subagents.len() {
+            if moss.acp_task_is_active(th.turns[ti].subagents[si].status) {
+                th.turns[ti].subagents[si].status = target
+            }
+            for sj in 0u64..th.turns[ti].subagents[si].tools.len() {
+                if moss.acp_task_is_active(th.turns[ti].subagents[si].tools[sj].status) {
+                    th.turns[ti].subagents[si].tools[sj].status = target
+                    if clear_approval { th.turns[ti].subagents[si].tools[sj].ok = ok_val }
+                }
+            }
+        }
+        if clear_approval {
+            th.turns[ti].approval = .None
+        }
+    }
+}
+
+/// Ensures no loaded/restored thread starts stuck in `Streaming`/`WaitingApproval` or with active tasks.
+pub fn sanitize_acp_loaded_thread(mut th: moss.AcpThread) {
+    if th.status == moss.AcpThreadStatus.Streaming || th.status == moss.AcpThreadStatus.WaitingApproval {
+        th.status = moss.AcpThreadStatus.Idle
+    }
+    moss.finalize_acp_thread_tasks(mut th, moss.AcpTaskStatus.Canceled)
+}
+
+/// True if `th` is `Streaming` or has any `Pending`/`Running` tool or subagent.
+pub fn acp_thread_has_running(th: moss.AcpThread) -> bool {
+    if th.status == moss.AcpThreadStatus.Streaming { return true }
+    for ti in 0u64..th.turns.len() {
+        for j in 0u64..th.turns[ti].tools.len() {
+            if moss.acp_task_is_active(th.turns[ti].tools[j].status) { return true }
+        }
+        for si in 0u64..th.turns[ti].subagents.len() {
+            if moss.acp_task_is_active(th.turns[ti].subagents[si].status) { return true }
+            for sj in 0u64..th.turns[ti].subagents[si].tools.len() {
+                if moss.acp_task_is_active(th.turns[ti].subagents[si].tools[sj].status) { return true }
+            }
+        }
+    }
+    false
+}
+
+/// Counts threads that are `Streaming` or have active tools/subagents.
+pub fn acp_running_thread_count(threads: [moss.AcpThread]) -> u64 {
+    let n: u64 = 0u64
+    for i in 0u64..threads.len() {
+        if moss.acp_thread_has_running(threads[i].clone()) { n += 1u64 }
+    }
+    n
+}
+
 /// Counts actively running or pending tasks across all open threads.
 pub fn acp_running_count(threads: [moss.AcpThread]) -> u64 {
     let tasks = moss.acp_running_tasks(threads)
@@ -1657,15 +2048,51 @@ pub fn acp_dequeue_prompt(mut thread: moss.AcpThread) -> Option<str> {
 // Workspace-Scoped Session History Persistence
 // ============================================================================
 
+@overflow(wrap)
+priv fn acp_fnv1a64(s: str) -> u64 {
+    let h: u64 = 0xCBF29CE484222325u64
+    for i in 0u64..s.len() {
+        h = h ^ s.byte(i).to_u64()
+        h = h * 0x100000001B3u64
+    }
+    h
+}
+
+priv fn acp_hex_u64(v: u64) -> str {
+    let digits = "0123456789abcdef"
+    let b = std.bytes.Bytes.with_capacity(16u64)
+    for i in 0u64..16u64 {
+        let shift = (15u64 - i) * 4u64
+        let nib = (v >> shift) & 0xFu64
+        b.push_byte(digits.byte(nib))
+    }
+    try { b.to_str()? } catch { _ => "0000000000000000" }
+}
+
+priv fn acp_normalize_project_root(root: str) -> str {
+    let trimmed = root.trim()
+    if trimmed.is_empty() { return "" }
+    let norm = std.path.normalize(trimmed)
+    let end = norm.len()
+    while end > 1u64 && norm.byte(end - 1u64) == '/' {
+        end -= 1u64
+    }
+    norm[0..end].clone()
+}
+
 priv fn acp_ws_slug(root: str) -> str {
+    let norm = acp_normalize_project_root(root)
+    if norm.is_empty() { return "default-0000000000000000" }
     let b = std.bytes.Bytes.new()
-    for i in 0u64..root.len() {
-        let c = root.byte(i)
+    for i in 0u64..norm.len() {
+        let c = norm.byte(i)
         let is_ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_'
         b.push_byte(if is_ok { c } else { '_' })
     }
     let s = try { b.to_str()? } catch { _ => "default" }
-    if s.len() > 64u64 { s[(s.len() - 64u64)..s.len()].clone() } else { s }
+    let short_s = if s.len() > 48u64 { s[(s.len() - 48u64)..s.len()].clone() } else { s }
+    let hash = acp_hex_u64(acp_fnv1a64(norm))
+    "${short_s}-${hash}"
 }
 
 pub fn acp_history_path(project_root: str) -> str needs { std.sys.Env } {
@@ -1684,13 +2111,69 @@ pub fn acp_history_path(project_root: str) -> str needs { std.sys.Env } {
     std.path.join(dir, "${acp_ws_slug(project_root)}.json")
 }
 
+/// Inserts or updates a sanitized copy of `th` in `history`, sorted descending by `updated_at`, capped at `max_keep`.
+pub fn acp_upsert_history(mut history: Vec<moss.AcpThread>, th: moss.AcpThread, max_keep: u64) {
+    if th.id.trim().is_empty() || th.turns.len() == 0u64 { return }
+    let copy = th.clone()
+    moss.sanitize_acp_loaded_thread(mut copy)
+    let found = false
+    for i in 0u64..history.len() {
+        if history[i].id == copy.id {
+            history[i] = copy.clone()
+            found = true
+            break
+        }
+    }
+    if !found {
+        history.push(move copy)
+    }
+    history.sort_by { a, b =>
+        if a.updated_at > b.updated_at { .Less }
+        else if a.updated_at < b.updated_at { .Greater }
+        else { .Equal }
+    }
+    if max_keep > 0u64 {
+        while history.len() > max_keep {
+            let _ = try { let _ = history.pop()?; true } catch { _ => false }
+        }
+    }
+}
+
+/// Returns indices into `history` matching `query` (case-insensitive substring on `title`, first prompt, or `provider_id`).
+pub fn acp_filter_history_indices(history: [moss.AcpThread], query: str) -> Vec<u64> {
+    let q = std.text.ascii_lower_str(query.trim())
+    let out: Vec<u64> = []
+    for i in 0u64..history.len() {
+        if q.is_empty() {
+            out.push(i)
+            continue
+        }
+        let th = history[i].clone()
+        let title_hit = std.text.ascii_lower_str(th.title).contains(q)
+        let prov_hit = std.text.ascii_lower_str(th.provider_id).contains(q)
+        let prompt_hit = if th.turns.len() > 0u64 {
+            std.text.ascii_lower_str(moss.acp_comp_plain_text(th.turns[0].parts.view_of())).contains(q)
+        } else {
+            false
+        }
+        if title_hit || prov_hit || prompt_hit {
+            out.push(i)
+        }
+    }
+    move out
+}
+
 pub fn load_acp_history(path: str) -> Vec<moss.AcpThread> needs { std.sys.Fs } {
     if path.is_empty() { return [] }
     let exists = std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false }
     if !exists { return [] }
     let txt = try { std.sys.Fs.read_text(path)? } catch { _ => "" }
     if txt.trim().is_empty() { return [] }
-    try { std.json.decode<Vec<moss.AcpThread>>(txt)? } catch { _ => [] }
+    let list = try { std.json.decode<Vec<moss.AcpThread>>(txt)? } catch { _ => [] }
+    for i in 0u64..list.len() {
+        moss.sanitize_acp_loaded_thread(mut list[i])
+    }
+    move list
 }
 
 pub fn save_acp_history(threads: [moss.AcpThread], path: str) needs { std.sys.Fs } {
@@ -1704,7 +2187,9 @@ pub fn save_acp_history(threads: [moss.AcpThread], path: str) needs { std.sys.Fs
     let list: Vec<moss.AcpThread> = []
     for i in 0u64..threads.len() {
         if threads[i].turns.len() > 0u64 {
-            list.push(threads[i].clone())
+            let copy = threads[i].clone()
+            moss.sanitize_acp_loaded_thread(mut copy)
+            list.push(move copy)
         }
     }
     let encoded = std.json.encode(list)

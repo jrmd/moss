@@ -1814,3 +1814,643 @@ test "should_window_be_movable blocks top-bar tab hover and drags" {
         assert moss.should_window_be_movable(app, tab_x, tab_y)
     }
 }
+
+test "acp view mode transitions prevent dual drawer+fullscreen and close on switch_buffer" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("moss_acp_mode_")?
+        defer td.close()?
+        let fp = std.path.join(td.path(), "main.blood")
+        std.sys.write_text(fp, "fn main() {}\n")?
+
+        let app = moss.App.new(moss.default_config(), moss.theme_moss_dark(), td.path())
+        app.win_w = 1440.0
+        app.win_h = 900.0
+        app.show_term = true
+        app.open_file_at(fp, 0u64, 0u64)
+
+        assert app.acp_mode == moss.AcpViewMode.Closed
+        assert !app.metrics().show_acp
+        assert app.metrics().show_term
+
+        // Open drawer.
+        app.toggle_acp()
+        assert app.acp_mode == moss.AcpViewMode.Drawer
+        assert app.acp_focused
+        assert app.metrics().show_acp
+        assert app.metrics().show_term
+
+        // Expand Drawer -> FullScreen (hides drawer & terminal, preserves app.show_term).
+        app.toggle_acp_popout()
+        assert app.acp_mode == moss.AcpViewMode.FullScreen
+        assert !app.metrics().show_acp
+        assert !app.metrics().show_term
+        assert app.show_term
+        let dl = moss.render_app_frame(mut app, 1440.0, 900.0)
+        assert dl.quads.len() > 5u64
+
+        // Dock FullScreen -> Drawer.
+        app.toggle_acp_popout()
+        assert app.acp_mode == moss.AcpViewMode.Drawer
+        assert app.metrics().show_acp
+        assert app.metrics().show_term
+
+        // FullScreen -> toggle_acp closes completely.
+        app.toggle_acp_popout()
+        assert app.acp_mode == moss.AcpViewMode.FullScreen
+        app.toggle_acp()
+        assert app.acp_mode == moss.AcpViewMode.Closed
+        assert !app.acp_focused
+        assert !app.metrics().show_acp
+
+        // FullScreen -> switch_buffer closes FullScreen so the file is visible.
+        app.toggle_acp_popout()
+        assert app.acp_mode == moss.AcpViewMode.FullScreen
+        app.switch_buffer(0u64)
+        assert app.acp_mode == moss.AcpViewMode.Closed
+        assert !app.acp_focused
+
+        // Clearing DoneUnread when opening drawer.
+        app.acp_tabs[0u64].status = moss.AcpThreadStatus.DoneUnread
+        app.toggle_acp()
+        assert app.acp_tabs[0u64].status == moss.AcpThreadStatus.Idle
+    }
+}
+
+test "acp close_acp_thread handles middle, active, last tab, and archives streaming threads" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("moss_acp_close_")?
+        defer td.close()?
+
+        let app = moss.App.new(moss.default_config(), moss.theme_moss_dark(), td.path())
+        app.ensure_acp_initialized()
+        app.new_acp_thread()
+        app.new_acp_thread()
+        assert app.acp_tabs.len() == 3u64
+        let id0 = app.acp_tabs[0u64].id.clone()
+        let id1 = app.acp_tabs[1u64].id.clone()
+        let id2 = app.acp_tabs[2u64].id.clone()
+
+        // Give middle tab a streaming turn with an active tool and session_id.
+        app.acp_tabs[1u64].title = "Work thread"
+        app.acp_tabs[1u64].session_id = "sess-mid"
+        app.acp_tabs[1u64].status = moss.AcpThreadStatus.Streaming
+        app.acp_tabs[1u64].turns.push(moss.AcpTurn {
+            id: 1u64
+            parts: [moss.AcpPromptPart { kind: moss.AcpPromptPartKind.Text, text: "hello", path: "", mime: "" }]
+            tools: [moss.AcpToolCall { id: "tc1", title: "run", kind: "exec", status: moss.AcpTaskStatus.Running, ok: true }]
+        })
+        app.acp_active_tab = 2u64
+
+        // Close middle tab while tab 2 is active: active shifts to 1 (still id2), tool canceled, archived.
+        app.close_acp_thread(1u64)
+        assert app.acp_tabs.len() == 2u64
+        assert app.acp_active_tab == 1u64
+        assert app.acp_tabs[0u64].id == id0
+        assert app.acp_tabs[1u64].id == id2
+        assert app.acp_pending_cancel_sids.contains("sess-mid")
+        assert app.acp_history.len() == 1u64
+        assert app.acp_history[0u64].id == id1
+        assert app.acp_history[0u64].turns[0u64].tools[0u64].status == moss.AcpTaskStatus.Canceled
+
+        // Close active tab (index 1): clamps active to 0.
+        app.close_acp_thread(1u64)
+        assert app.acp_tabs.len() == 1u64
+        assert app.acp_active_tab == 0u64
+
+        // Closing the last tab creates one fresh idle thread.
+        app.close_acp_thread(0u64)
+        assert app.acp_tabs.len() == 1u64
+        assert app.acp_active_tab == 0u64
+        assert app.acp_tabs[0u64].status == moss.AcpThreadStatus.Idle
+        assert app.acp_tabs[0u64].turns.len() == 0u64
+    }
+}
+
+test "acp lifecycle finalizes tools/subagents, routes by session_id, responds to permissions, ticks elapsed" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("moss_acp_life_")?
+        defer td.close()?
+
+        let app = moss.App.new(moss.default_config(), moss.theme_moss_dark(), td.path())
+        app.ensure_acp_initialized()
+        app.acp_mode = moss.AcpViewMode.Drawer
+        let pid = app.acp_tabs[0u64].provider_id.clone()
+        app.acp_tabs[0u64].session_id = "s-one"
+        app.acp_tabs[0u64].status = moss.AcpThreadStatus.Streaming
+        app.acp_tabs[0u64].turns.push(moss.AcpTurn {
+            id: 1u64
+            parts: [moss.AcpPromptPart { kind: moss.AcpPromptPartKind.Text, text: "do stuff", path: "", mime: "" }]
+        })
+        app.new_acp_thread()
+        app.acp_tabs[1u64].provider_id = pid.clone()
+        app.acp_tabs[1u64].session_id = "s-two"
+        app.acp_active_tab = 1u64
+
+        // Event for s-one routes to tab 0 even though tab 1 is active!
+        app.apply_acp_parsed_event(pid, "s-one", 0u64, moss.AcpEvent.ToolStart("t-done", "ls", "exec", "", "", moss.AcpTaskStatus.Done))
+        assert app.acp_tabs[0u64].turns[0u64].tools.len() == 1u64
+        assert app.acp_tabs[0u64].turns[0u64].tools[0u64].status == moss.AcpTaskStatus.Done
+        assert app.acp_tabs[0u64].turns[0u64].tools[0u64].ok
+
+        app.apply_acp_parsed_event(pid, "s-one", 0u64, moss.AcpEvent.ToolStart("t-run", "build", "exec", "", "", moss.AcpTaskStatus.Running))
+        app.apply_acp_parsed_event(pid, "s-one", 0u64, moss.AcpEvent.SubagentStart("sa-1", "Helper", "research"))
+        app.apply_acp_parsed_event(pid, "s-one", 0u64, moss.AcpEvent.ToolStart("t-nested", "grep", "search", "", "sa-1", moss.AcpTaskStatus.Running))
+
+        // Elapsed tick increments streaming thread, thinking_secs, and running subagent.
+        assert app.tick_acp_elapsed(2u64)
+        assert app.acp_tabs[0u64].elapsed_secs == 2u64
+        assert app.acp_tabs[0u64].turns[0u64].thinking_secs == 2u64
+        assert app.acp_tabs[0u64].turns[0u64].subagents[0u64].elapsed_secs == 2u64
+
+        // ToolUpdate matching subagent id updates subagent and finalizes nested tools.
+        app.apply_acp_parsed_event(pid, "s-one", 0u64, moss.AcpEvent.ToolUpdate("sa-1", "found 3", moss.AcpTaskStatus.Done, 3000u64, true))
+        assert app.acp_tabs[0u64].turns[0u64].subagents[0u64].status == moss.AcpTaskStatus.Done
+        assert app.acp_tabs[0u64].turns[0u64].subagents[0u64].tools[0u64].status == moss.AcpTaskStatus.Done
+
+        // TurnDone finalizes remaining running tools and sets DoneUnread (since tab 0 is inactive).
+        app.apply_acp_parsed_event(pid, "s-one", 0u64, moss.AcpEvent.TurnDone)
+        assert app.acp_tabs[0u64].turns[0u64].tools[1u64].status == moss.AcpTaskStatus.Done
+        assert app.acp_tabs[0u64].status == moss.AcpThreadStatus.DoneUnread
+        assert app.acp_history_dirty
+
+        // Permission approval sends real JSON-RPC response using rpc_id and options[].
+        app.acp_active_tab = 0u64
+        let req = moss.AcpApprovalReq {
+            id: "42"
+            rpc_id: 42u64
+            session_id: "s-one"
+            title: "Run rm"
+            kind: "Run command"
+            command: "echo ok"
+            options: [
+                moss.AcpPermissionOption { option_id: "opt-allow", name: "Allow", kind: "allow_once" },
+                moss.AcpPermissionOption { option_id: "opt-deny", name: "Deny", kind: "reject_once" },
+            ]
+        }
+        app.apply_acp_parsed_event(pid, "s-one", 42u64, moss.AcpEvent.PermissionReq(42u64, move req))
+        assert app.acp_tabs[0u64].status == moss.AcpThreadStatus.WaitingApproval
+        app.resolve_acp_approval(0u64, 0u64)
+        assert app.acp_pending_perm_jsons.len() == 1u64
+        assert app.acp_pending_perm_jsons[0u64].contains("\"id\":42")
+        assert app.acp_pending_perm_jsons[0u64].contains("opt-allow")
+        assert app.acp_tabs[0u64].status == moss.AcpThreadStatus.Streaming
+
+        // Stop finalizes running tools to Canceled.
+        app.apply_acp_parsed_event(pid, "s-one", 0u64, moss.AcpEvent.ToolStart("t-stop", "sleep", "exec", "", "", moss.AcpTaskStatus.Running))
+        app.stop_acp_thread(0u64)
+        assert app.acp_tabs[0u64].status == moss.AcpThreadStatus.Idle
+        assert app.acp_tabs[0u64].turns[0u64].tools[2u64].status == moss.AcpTaskStatus.Canceled
+    }
+}
+
+test "acp history persists per project and resets cleanly on project switch" {
+    provide { std.sys.Host } {
+        let td1 = std.r#test.TempDir.with_prefix("moss_acp_p1_")?
+        defer td1.close()?
+        let td2 = std.r#test.TempDir.with_prefix("moss_acp_p2_")?
+        defer td2.close()?
+
+        let app = moss.App.new(moss.default_config(), moss.theme_moss_dark(), td1.path())
+        app.ensure_acp_initialized()
+        app.acp_tabs[0u64].title = "Alpha thread"
+        app.acp_tabs[0u64].turns.push(moss.AcpTurn {
+            id: 1u64
+            parts: [moss.AcpPromptPart { kind: moss.AcpPromptPartKind.Text, text: "alpha prompt", path: "", mime: "" }]
+        })
+        app.acp_full_search = "alpha"
+        app.acp_session_ids.push((app.acp_tabs[0u64].provider_id.clone(), "sess-p1"))
+
+        // Switching to project 2 archives & saves project 1, flags restart, and isolates project 2.
+        app.activate_project_def(moss.ProjectDef { name: "p2", roots: [td2.path()] })
+        assert app.acp_want_restart
+        assert app.acp_full_search.is_empty()
+        assert app.acp_session_ids.len() == 0u64
+        assert app.acp_tabs.len() == 1u64
+        assert app.acp_tabs[0u64].turns.len() == 0u64
+        assert app.acp_history.len() == 0u64
+
+        // Switching back to project 1 reloads saved history!
+        app.activate_project_def(moss.ProjectDef { name: "p1", roots: [td1.path()] })
+        assert app.acp_history.len() == 1u64
+        assert app.acp_history[0u64].title == "Alpha thread"
+
+        // Reopening history focuses existing open tab instead of duplicating.
+        app.open_acp_history_idx(0u64)
+        let n_tabs = app.acp_tabs.len()
+        app.open_acp_history_idx(0u64)
+        assert app.acp_tabs.len() == n_tabs
+
+        // Deleting history entry removes it cleanly.
+        app.delete_acp_history_idx(0u64)
+        assert app.acp_history.len() == 0u64
+    }
+}
+
+test "acp 3-option approval shortcuts match option kind, not position" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("moss_acp_apkey_")?
+        defer td.close()?
+
+        let app = moss.App.new(moss.default_config(), moss.theme_moss_dark(), td.path())
+        app.ensure_acp_initialized()
+        app.acp_mode = moss.AcpViewMode.Drawer
+        app.acp_focused = true
+        let pid = app.acp_tabs[0u64].provider_id.clone()
+        app.acp_tabs[0u64].session_id = "s-ap"
+        app.acp_tabs[0u64].turns.push(moss.AcpTurn {
+            id: 1u64
+            parts: [moss.AcpPromptPart { kind: moss.AcpPromptPartKind.Text, text: "run", path: "", mime: "" }]
+        })
+        let req3 = moss.AcpApprovalReq {
+            id: "99"
+            rpc_id: 99u64
+            session_id: "s-ap"
+            title: "Run cmd"
+            pattern: "ls -la"
+            options: [
+                moss.AcpPermissionOption { option_id: "opt-once", name: "Allow once", kind: "allow_once" },
+                moss.AcpPermissionOption { option_id: "opt-always", name: "Always allow", kind: "allow_always" },
+                moss.AcpPermissionOption { option_id: "opt-deny", name: "Reject", kind: "reject_once" },
+            ]
+        }
+        // Pressing 'a' MUST pick allow_always (index 1), NOT reject_once (index 2)!
+        app.apply_acp_parsed_event(pid, "s-ap", 99u64, moss.AcpEvent.PermissionReq(99u64, req3.clone()))
+        assert app.handle_acp_key(moss.KeyEvent { code: 97u32, text: "a" })
+        assert app.acp_pending_perm_jsons.len() == 1u64
+        assert app.acp_pending_perm_jsons[0u64].contains("opt-always")
+        assert !app.acp_pending_perm_jsons[0u64].contains("opt-deny")
+        assert app.acp_tabs[0u64].status == moss.AcpThreadStatus.Streaming
+        assert app.cfg.acp_always_allow.contains("ls -la")
+
+        // Pressing 'n' picks reject_once (index 2) and cancels.
+        app.acp_pending_perm_jsons = []
+        app.apply_acp_parsed_event(pid, "s-ap", 99u64, moss.AcpEvent.PermissionReq(99u64, req3.clone()))
+        assert app.handle_acp_key(moss.KeyEvent { code: 110u32, text: "n" })
+        assert app.acp_pending_perm_jsons.len() == 1u64
+        assert app.acp_pending_perm_jsons[0u64].contains("opt-deny")
+        assert app.acp_tabs[0u64].status == moss.AcpThreadStatus.Idle
+
+        // Pressing 's' on a 3-option card with no session kind does NOT trigger reject_once.
+        app.acp_pending_perm_jsons = []
+        app.apply_acp_parsed_event(pid, "s-ap", 99u64, moss.AcpEvent.PermissionReq(99u64, req3))
+        let _ = app.handle_acp_key(moss.KeyEvent { code: 115u32, text: "s" })
+        assert app.acp_pending_perm_jsons.len() == 0u64
+        assert app.acp_tabs[0u64].status == moss.AcpThreadStatus.WaitingApproval
+    }
+}
+
+test "acp fullscreen does not hijack pickers/settings/open_file_at and correlates TurnDone by req_id" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("moss_acp_fsguard_")?
+        defer td.close()?
+        let fp = std.path.join(td.path(), "new_file.blood")
+        std.sys.write_text(fp, "fn hi() {}\n")?
+
+        let app = moss.App.new(moss.default_config(), moss.theme_moss_dark(), td.path())
+        app.ensure_acp_initialized()
+        app.toggle_acp_popout()
+        assert app.acp_mode == moss.AcpViewMode.FullScreen
+        app.acp_full_search_focused = true
+
+        // Settings, picker, projects modal, and file prompt bypass handle_acp_key in FullScreen.
+        app.open_settings()
+        assert !app.acp_focused
+        assert !app.acp_full_search_focused
+        assert !app.handle_acp_key(moss.KeyEvent { code: 120u32, text: "x" })
+        app.settings_active = false
+
+        app.picker_active = true
+        assert !app.handle_acp_key(moss.KeyEvent { code: 120u32, text: "x" })
+        app.picker_active = false
+
+        app.projects_modal_open = true
+        assert !app.handle_acp_key(moss.KeyEvent { code: 120u32, text: "x" })
+        app.projects_modal_open = false
+
+        // Opening a brand-new file exits FullScreen -> Closed.
+        app.open_file_at(fp, 0u64, 0u64)
+        assert app.acp_mode == moss.AcpViewMode.Closed
+
+        // TurnDone with empty session_id routes by prompt req_id to tab 1, NOT tab 0.
+        let pid = app.acp_tabs[0u64].provider_id.clone()
+        app.acp_tabs[0u64].status = moss.AcpThreadStatus.Streaming
+        app.acp_tabs[0u64].turns.push(moss.AcpTurn { id: 1u64 })
+        app.new_acp_thread()
+        app.acp_tabs[1u64].provider_id = pid.clone()
+        app.acp_tabs[1u64].status = moss.AcpThreadStatus.Streaming
+        app.acp_tabs[1u64].turns.push(moss.AcpTurn { id: 1u64 })
+        app.acp_prompt_req_pids = [pid.clone(), pid.clone()]
+        app.acp_prompt_req_ids = [10u64, 20u64]
+        app.acp_prompt_req_tids = [app.acp_tabs[0u64].id.clone(), app.acp_tabs[1u64].id.clone()]
+        app.acp_active_tab = 0u64
+
+        app.apply_acp_parsed_event(pid, "", 20u64, moss.AcpEvent.TurnDone)
+        assert app.acp_tabs[0u64].status == moss.AcpThreadStatus.Streaming
+        assert app.acp_tabs[1u64].status == moss.AcpThreadStatus.DoneUnread
+    }
+}
+
+test "acp permission req backfills from matching tool_call and maps session s vs always a" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("moss_acp_bf_")?
+        defer td.close()?
+
+        let app = moss.App.new(moss.default_config(), moss.theme_moss_dark(), td.path())
+        app.ensure_acp_initialized()
+        app.acp_mode = moss.AcpViewMode.Drawer
+        app.acp_focused = true
+        let pid = app.acp_tabs[0u64].provider_id.clone()
+        app.acp_tabs[0u64].session_id = "s-bf"
+        app.acp_tabs[0u64].turns.push(moss.AcpTurn {
+            id: 1u64
+            parts: [moss.AcpPromptPart { kind: moss.AcpPromptPartKind.Text, text: "edit", path: "", mime: "" }]
+            tools: [moss.AcpToolCall {
+                id: "tc-77"
+                title: "Edit file"
+                kind: "edit"
+                args: "src/main.blood"
+                status: moss.AcpTaskStatus.Pending
+                ok: true
+            }]
+        })
+
+        // Minimal PermissionReq omits title/command and defaults kind to "Run command".
+        let req_min = moss.AcpApprovalReq {
+            id: "77"
+            rpc_id: 77u64
+            session_id: "s-bf"
+            tool_call_id: "tc-77"
+            kind: "Run command"
+            options: [
+                moss.AcpPermissionOption { option_id: "o-once", name: "Allow once", kind: "allow_once" },
+                moss.AcpPermissionOption { option_id: "o-sess", name: "Allow for remainder of this session (edits inside this workspace)", kind: "allow_always" },
+                moss.AcpPermissionOption { option_id: "o-alw", name: "Always allow (edits inside this workspace)", kind: "allow_always" },
+                moss.AcpPermissionOption { option_id: "o-deny", name: "Deny", kind: "reject_once" },
+            ]
+        }
+        app.apply_acp_parsed_event(pid, "s-bf", 77u64, moss.AcpEvent.PermissionReq(77u64, move req_min))
+        let ap = app.acp_tabs[0u64].turns[0u64].approval.clone()
+        assert ap is .Some(_)
+        if ap is .Some(filled) {
+            assert filled.title == "Edit file"
+            assert filled.kind == "edit"
+            assert filled.command == "src/main.blood"
+            assert filled.pattern == "src/main.blood"
+        }
+
+        // Pressing 's' picks o-sess and does NOT persist to acp_always_allow.
+        assert app.handle_acp_key(moss.KeyEvent { code: 115u32, text: "s" })
+        assert app.acp_pending_perm_jsons.len() == 1u64
+        assert app.acp_pending_perm_jsons[0u64].contains("o-sess")
+        assert !app.cfg.acp_always_allow.contains("src/main.blood")
+
+        // Pressing 'a' picks o-alw and DOES persist to acp_always_allow.
+        let req_a = app.acp_tabs[0u64].turns[0u64].approval
+        assert req_a is .None
+        let req_min2 = moss.AcpApprovalReq {
+            id: "78"
+            rpc_id: 78u64
+            session_id: "s-bf"
+            tool_call_id: "tc-77"
+            kind: "Run command"
+            options: [
+                moss.AcpPermissionOption { option_id: "o-once", name: "Allow once", kind: "allow_once" },
+                moss.AcpPermissionOption { option_id: "o-sess", name: "Allow for remainder of this session (edits inside this workspace)", kind: "allow_always" },
+                moss.AcpPermissionOption { option_id: "o-alw", name: "Always allow (edits inside this workspace)", kind: "allow_always" },
+                moss.AcpPermissionOption { option_id: "o-deny", name: "Deny", kind: "reject_once" },
+            ]
+        }
+        app.acp_pending_perm_jsons = []
+        app.apply_acp_parsed_event(pid, "s-bf", 78u64, moss.AcpEvent.PermissionReq(78u64, move req_min2))
+        assert app.handle_acp_key(moss.KeyEvent { code: 97u32, text: "a" })
+        assert app.acp_pending_perm_jsons.len() == 1u64
+        assert app.acp_pending_perm_jsons[0u64].contains("o-alw")
+        assert app.cfg.acp_always_allow.contains("src/main.blood")
+    }
+}
+
+test "external disk change auto-reloads clean buffer, flags dirty conflict, preserves deleted, skips self-save" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("moss_disk_sync_")?
+        defer td.close()?
+        let fp = std.path.join(td.path(), "note.txt")
+        std.sys.write_text(fp, "line 1\nline 2\nline 3\n")?
+
+        let app = moss.App.new(moss.default_config(), moss.theme_moss_dark(), td.path())
+        app.open_file_at(fp, 1u64, 3u64)
+        assert app.buffers[0u64].disk_mtime_ns > 0u64
+        assert !app.buffers[0u64].disk_conflict
+        assert !app.buffers[0u64].disk_deleted
+
+        // 1. Clean buffer auto-reloads on disk change and preserves cursor.
+        std.sys.write_text(fp, "line 1\nline 2 updated!\nline 3\n")?
+        app.check_open_buffers_disk_changes()
+        assert app.buffers[0u64].to_text().contains("updated!")
+        assert !app.buffers[0u64].dirty
+        assert app.buffers[0u64].cursor.line == 1u64
+        assert app.buffers[0u64].cursor.col == 3u64
+        assert app.status_msg.contains("Reloaded")
+
+        // 2. Self-save stamps disk sig so immediate check does not reload/conflict.
+        app.buffers[0u64].lines[0u64] = "self edited"
+        app.buffers[0u64].dirty = true
+        assert app.save_active()
+        app.status_msg = ""
+        app.check_open_buffers_disk_changes()
+        assert !app.buffers[0u64].disk_conflict
+        assert app.status_msg == ""
+
+        // 3. Dirty buffer conflict never overwrites; "keep" suppresses re-nag until disk changes again.
+        app.buffers[0u64].lines[0u64] = "my unsaved edit"
+        app.buffers[0u64].dirty = true
+        std.sys.write_text(fp, "external change A\nlonger text\n")?
+        app.check_open_buffers_disk_changes()
+        assert app.buffers[0u64].disk_conflict
+        assert app.buffers[0u64].lines[0u64] == "my unsaved edit"
+
+        app.handle_disk_banner_action("keep")
+        assert !app.buffers[0u64].disk_conflict
+        app.check_open_buffers_disk_changes()
+        assert !app.buffers[0u64].disk_conflict
+
+        // New external change re-triggers conflict; "reload" accepts disk text cleanly.
+        std.sys.write_text(fp, "external change B — even longer!\n")?
+        app.check_open_buffers_disk_changes()
+        assert app.buffers[0u64].disk_conflict
+        app.handle_disk_banner_action("reload")
+        assert !app.buffers[0u64].disk_conflict
+        assert !app.buffers[0u64].dirty
+        assert app.buffers[0u64].to_text().contains("external change B")
+
+        // 4. External deletion preserves buffer text and marks disk_deleted.
+        let _ = try { std.sys.Fs.remove(fp)? } catch { _ => () }
+        app.check_open_buffers_disk_changes()
+        assert app.buffers[0u64].disk_deleted
+        assert app.buffers[0u64].dirty
+        assert app.buffers[0u64].to_text().contains("external change B")
+        app.handle_disk_banner_action("dismiss")
+        assert !app.buffers[0u64].disk_deleted
+    }
+}
+
+test "acp @selection captures visual, line, block, multi-select, vertical cursors, and manual submit" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("moss_acp_sel_")?
+        defer td.close()?
+        let fp = std.path.join(td.path(), "demo.blood")
+        std.sys.write_text(fp, "alpha beta\ngamma\ndelta epsilon\nzeta\n")?
+
+        let app = moss.App.new(moss.default_config(), moss.theme_moss_dark(), td.path())
+        app.ensure_acp_initialized()
+        app.open_file_at(fp, 0u64, 0u64)
+
+        // 1. Charwise Visual (inclusive end char: "alpha" = cols 0..4 inclusive -> "alpha").
+        app.vim.mode = moss.EditorMode.Visual
+        app.buffers[0u64].selection_anchor = .Some(moss.Pos.new(0u64, 0u64))
+        app.buffers[0u64].cursor = moss.Pos.new(0u64, 4u64)
+        let pv = app.capture_active_selection_context()
+        assert pv.text == "demo.blood:L1"
+        assert pv.path == fp
+        assert pv.content.contains("```blood\nalpha\n```")
+
+        // 2a. VisualLine single-line (anchor == cursor).
+        app.vim.mode = moss.EditorMode.VisualLine
+        app.buffers[0u64].selection_anchor = .Some(moss.Pos.new(1u64, 0u64))
+        app.buffers[0u64].cursor = moss.Pos.new(1u64, 0u64)
+        let pvl1 = app.capture_active_selection_context()
+        assert pvl1.text == "demo.blood:L2"
+        assert pvl1.content.contains("gamma")
+
+        // 2b. VisualLine multi-line (reversed anchor > cursor).
+        app.buffers[0u64].selection_anchor = .Some(moss.Pos.new(2u64, 2u64))
+        app.buffers[0u64].cursor = moss.Pos.new(0u64, 1u64)
+        let pvl2 = app.capture_active_selection_context()
+        assert pvl2.text == "demo.blood:L1-L3"
+        assert pvl2.content.contains("alpha beta")
+        assert pvl2.content.contains("delta epsilon")
+
+        // 3. VisualBlock (cols 0..2 inclusive across lines 0..2, safe on shorter lines).
+        app.vim.mode = moss.EditorMode.VisualBlock
+        app.buffers[0u64].selection_anchor = .Some(moss.Pos.new(0u64, 0u64))
+        app.buffers[0u64].cursor = moss.Pos.new(2u64, 2u64)
+        let pvb = app.capture_active_selection_context()
+        assert pvb.text == "demo.blood:L1-L3"
+        assert pvb.content.contains("alp\ngam\ndel")
+
+        // 4. Mouse/Shift line-select ending at (end_line, col 0) trims empty trailing line.
+        app.vim.mode = moss.EditorMode.Insert
+        app.buffers[0u64].selection_anchor = .Some(moss.Pos.new(0u64, 0u64))
+        app.buffers[0u64].cursor = moss.Pos.new(2u64, 0u64)
+        let pms = app.capture_active_selection_context()
+        assert pms.text == "demo.blood:L1-L2"
+        assert !pms.content.contains("delta")
+
+        // 5. Ranged multi-select (Cmd+D via extra_cursors with anchors).
+        app.buffers[0u64].selection_anchor = .Some(moss.Pos.new(0u64, 0u64))
+        app.buffers[0u64].cursor = moss.Pos.new(0u64, 5u64)
+        app.buffers[0u64].extra_cursors = [
+            moss.ExtraCursor { pos: moss.Pos.new(2u64, 5u64), anchor: .Some(moss.Pos.new(2u64, 0u64)) },
+        ]
+        let pmul = app.capture_active_selection_context()
+        assert pmul.text == "demo.blood (2 selections)"
+        assert pmul.content.contains("L1:\n```blood\nalpha\n```")
+        assert pmul.content.contains("L3:\n```blood\ndelta\n```")
+
+        // 6. Vertical multi-cursor line select (anchor: .None, deduped + includes primary line).
+        app.buffers[0u64].selection_anchor = .None
+        app.buffers[0u64].cursor = moss.Pos.new(0u64, 1u64)
+        app.buffers[0u64].extra_cursors = [
+            moss.ExtraCursor { pos: moss.Pos.new(3u64, 0u64), anchor: .None },
+            moss.ExtraCursor { pos: moss.Pos.new(1u64, 2u64), anchor: .None },
+            moss.ExtraCursor { pos: moss.Pos.new(1u64, 4u64), anchor: .None },
+        ]
+        let pvcur = app.capture_active_selection_context()
+        assert pvcur.text == "demo.blood (3 selections)"
+        assert pvcur.content.contains("alpha beta")
+        assert pvcur.content.contains("gamma")
+        assert pvcur.content.contains("zeta")
+
+        // 7. Manual @selection expansion on submit_acp_prompt (ignores @selections, foo@selection, @selection.com).
+        app.buffers[0u64].extra_cursors = []
+        app.buffers[0u64].selection_anchor = .Some(moss.Pos.new(1u64, 0u64))
+        app.buffers[0u64].cursor = moss.Pos.new(1u64, 0u64)
+        app.vim.mode = moss.EditorMode.VisualLine
+        app.acp_composer_parts = [moss.AcpPromptPart { kind: moss.AcpPromptPartKind.Text, text: "explain @Selection please (@selections foo@selection @selection.com)", path: "", mime: "" }]
+        app.acp_composer_cursor_seg = 0u64
+        app.acp_composer_cursor = 0u64
+        app.submit_acp_prompt()
+        let parts = app.acp_tabs[0u64].turns[0u64].parts.clone()
+        let ctx_n: u64 = 0u64
+        for pi in 0u64..parts.len() {
+            if parts[pi].kind == moss.AcpPromptPartKind.Context {
+                ctx_n += 1u64
+                assert parts[pi].text == "demo.blood:L2"
+                assert parts[pi].content.contains("gamma")
+            }
+        }
+        assert ctx_n == 1u64
+    }
+}
+
+test "acp drawer unfocuses on editor click/tab/Esc/Ctrl-h and supports focus/leader shortcuts" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("moss_acp_focus_")?
+        defer td.close()?
+        let fp = std.path.join(td.path(), "code.blood")
+        std.sys.write_text(fp, "fn a() {}\nfn b() {}\n")?
+
+        let app = moss.App.new(moss.default_config(), moss.theme_moss_dark(), td.path())
+        app.win_w = 1440.0
+        app.win_h = 900.0
+        app.open_file_at(fp, 0u64, 0u64)
+
+        // Open drawer via <leader>aa (ToggleAcp).
+        let _ = app.apply_action(.ToggleAcp)
+        assert app.acp_mode == moss.AcpViewMode.Drawer
+        assert app.acp_focused
+
+        // Put draft text in composer and press Esc -> unfocuses Drawer while keeping draft.
+        app.acp_composer_parts = [moss.AcpPromptPart { kind: moss.AcpPromptPartKind.Text, text: "keep me", path: "", mime: "" }]
+        assert app.handle_acp_key(moss.KeyEvent { code: moss.VIM_KEY_ESCAPE })
+        assert !app.acp_focused
+        assert app.acp_mode == moss.AcpViewMode.Drawer
+        assert app.acp_composer_parts[0u64].text == "keep me"
+        // Vim keys no longer swallowed by ACP drawer.
+        assert !app.handle_acp_key(moss.KeyEvent { code: 106u32, text: "j" })
+
+        // focus_acp_toggle (Cmd+L) focuses back in, then toggles back to editor.
+        app.focus_acp_toggle()
+        assert app.acp_focused
+        app.focus_acp_toggle()
+        assert !app.acp_focused
+
+        // <C-l> from editor moves focus into open ACP Drawer; <C-h> moves back to editor.
+        app.handle_focus_direction("right")
+        assert app.acp_focused
+        assert app.handle_acp_key(moss.KeyEvent { code: 104u32, text: "h", mods: moss.KeyMod { ctrl: true } })
+        assert !app.acp_focused
+
+        // Clicking inside editor pane clears acp_focused even when Drawer stays open.
+        app.acp_focused = true
+        let layout = app_layout(app)
+        let _ = app.handle_code_click_mods(layout.code_area.x + 20.0, layout.code_area.y + 10.0, false, false)
+        assert !app.acp_focused
+        assert app.acp_mode == moss.AcpViewMode.Drawer
+
+        // switch_buffer clears acp_focused in Drawer mode too.
+        app.acp_focused = true
+        app.switch_buffer(0u64)
+        assert !app.acp_focused
+
+        // Leader actions: af (expand/dock), an (new thread), ax (close thread).
+        let _ = app.apply_action(.ToggleAcpFull)
+        assert app.acp_mode == moss.AcpViewMode.FullScreen
+        let _ = app.apply_action(.ToggleAcpFull)
+        assert app.acp_mode == moss.AcpViewMode.Drawer
+        let n_before = app.acp_tabs.len()
+        let _ = app.apply_action(.NewAcpThread)
+        assert app.acp_tabs.len() == n_before + 1u64
+        let _ = app.apply_action(.CloseAcpThread)
+        assert app.acp_tabs.len() == n_before
+    }
+}
