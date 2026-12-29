@@ -1,6 +1,6 @@
 # `bled` Design Specification
 
-Implementation-ready specification derived from local user configuration and Blood 0.0.25 assets:
+Implementation-ready specification derived from local user configuration and Blood 0.0.26 assets:
 - `/Users/jerome/.config/nvim` (stock LazyVim v16.0.2, `install_version: 8`, `lazyvim.json` `extras: []`)
 - `/Users/jerome/Work/blood-highlight/{syntax/blood.vim,indent/blood.vim,ftplugin/blood.lua,lsp/blood.lua}`
 - `/Users/jerome/Work/blood-type/src/{lib/bloodSyntax.ts,index.css}`
@@ -14,7 +14,7 @@ Implementation-ready specification derived from local user configuration and Blo
 
 ---
 
-## 1. Blood 0.0.25 Lexer & Indentation Rules
+## 1. Blood 0.0.26 Lexer & Indentation Rules
 
 Case-sensitive; identifier chars are `[A-Za-z0-9_]` (starting with `[A-Za-z_]`). Match rules in priority order so longer/specific tokens win. Emit `{ start, end, kind }` byte offsets per line (multi-line state carries across lines for `"""..."""`, `r#*"..."#*`, and invalid `/*...*/`).
 
