@@ -1,0 +1,131 @@
+/// Native macOS Sparkle 2 updater bridge (`native/moss_updater.{h,m}`).
+/// Safe no-op when running unbundled (`./moss`) or without a configured feed URL.
+namespace moss
+
+pub const UPDATER_IDLE: u64 = 0u64
+pub const UPDATER_CHECKING: u64 = 1u64
+pub const UPDATER_AVAILABLE: u64 = 2u64
+pub const UPDATER_UP_TO_DATE: u64 = 3u64
+pub const UPDATER_ERROR: u64 = 4u64
+pub const UPDATER_UNAVAILABLE: u64 = 5u64
+
+pub extern service MossUpdaterSys {
+    fn init(channel: std.ffi.CStr, auto_check: i32, feed_url_override: Option<std.ffi.CStr>) -> i32 = "moss_updater_init"
+    fn is_available() -> i32 = "moss_updater_is_available"
+    fn check_now() = "moss_updater_check_now"
+    fn check_background() = "moss_updater_check_background"
+    fn open_update_ui() = "moss_updater_open_update_ui"
+    fn set_channel(channel: std.ffi.CStr) = "moss_updater_set_channel"
+    fn set_auto_check(enabled: i32) = "moss_updater_set_auto_check"
+    fn set_feed_url(feed_url_override: Option<std.ffi.CStr>) = "moss_updater_set_feed_url"
+    fn poll_status() -> i32 = "moss_updater_poll_status"
+    fn available_version(@ptr mut out_buf: [u8], out_cap: i32) -> i32 = "moss_updater_available_version"
+    fn available_build(@ptr mut out_buf: [u8], out_cap: i32) -> i32 = "moss_updater_available_build"
+    fn last_error(@ptr mut out_buf: [u8], out_cap: i32) -> i32 = "moss_updater_last_error"
+    fn last_checked_unix() -> i64 = "moss_updater_last_checked_unix"
+    fn dismiss_available() = "moss_updater_dismiss_available"
+}
+
+/// Normalizes an update channel name to `"stable"`, `"beta"`, or `"nightly"`.
+pub fn normalize_update_channel(raw: str) -> str {
+    let ch = std.text.lower(raw.trim())
+    if ch == "beta" { return "beta" }
+    if ch == "nightly" { return "nightly" }
+    "stable"
+}
+
+/// Cycles `stable` -> `beta` -> `nightly` -> `stable`.
+pub fn next_update_channel(raw: str, dir: i32) -> str {
+    let cur = moss.normalize_update_channel(raw)
+    if dir < 0i32 {
+        if cur == "stable" { return "nightly" }
+        if cur == "nightly" { return "beta" }
+        return "stable"
+    }
+    if cur == "stable" { return "beta" }
+    if cur == "beta" { return "nightly" }
+    "stable"
+}
+
+/// Human-readable label for an update channel.
+pub fn update_channel_label(raw: str) -> str {
+    let cur = moss.normalize_update_channel(raw)
+    if cur == "beta" { return "Beta" }
+    if cur == "nightly" { return "Nightly" }
+    "Stable"
+}
+
+priv fn updater_bytes_to_str(buf: [u8], n: i32) -> str {
+    if n <= 0i32 { return "" }
+    let len = n.to_u64()
+    if len > buf.len() { return "" }
+    std.text.from_utf8_slice(buf[0u64..len]) catch { _ => "" }
+}
+
+/// Initializes Sparkle if running inside a bundled `Moss.app` with a feed URL.
+pub fn updater_init(channel: str, auto_check: bool, feed_url_override: str) -> bool needs { moss.MossUpdaterSys, std.mem.Arena } {
+    let ch_norm = moss.normalize_update_channel(channel)
+    let feed = feed_url_override.trim()
+    try {
+        let ch_c = std.ffi.CStr.from_str(ch_norm)?
+        let feed_c: Option<std.ffi.CStr> = if feed.is_empty() {
+            .None
+        } else {
+            .Some(std.ffi.CStr.from_str(feed)?)
+        }
+        let ac = if auto_check { 1i32 } else { 0i32 }
+        moss.MossUpdaterSys.init(ch_c, ac, feed_c) != 0i32
+    } catch { _ => false }
+}
+
+pub fn updater_set_channel(channel: str) needs { moss.MossUpdaterSys, std.mem.Arena } {
+    let ch_norm = moss.normalize_update_channel(channel)
+    try {
+        let ch_c = std.ffi.CStr.from_str(ch_norm)?
+        moss.MossUpdaterSys.set_channel(ch_c)
+    } catch { _ => () }
+}
+
+pub fn updater_set_auto_check(enabled: bool) needs { moss.MossUpdaterSys } {
+    moss.MossUpdaterSys.set_auto_check(if enabled { 1i32 } else { 0i32 })
+}
+
+pub fn updater_set_feed_url(feed_url_override: str) needs { moss.MossUpdaterSys, std.mem.Arena } {
+    let feed = feed_url_override.trim()
+    try {
+        let feed_c: Option<std.ffi.CStr> = if feed.is_empty() {
+            .None
+        } else {
+            .Some(std.ffi.CStr.from_str(feed)?)
+        }
+        moss.MossUpdaterSys.set_feed_url(feed_c)
+    } catch { _ => () }
+}
+
+pub fn updater_poll_status() -> u64 needs { moss.MossUpdaterSys } {
+    let s = moss.MossUpdaterSys.poll_status()
+    if s < 0i32 { moss.UPDATER_UNAVAILABLE } else { s.to_u64() }
+}
+
+pub fn updater_available_version() -> str needs { moss.MossUpdaterSys } {
+    let buf: Vec<u8> = Vec.filled<u8>(128u64, 0u8)
+    let n = moss.MossUpdaterSys.available_version(mut buf.items.slice_mut(0u64, 128u64), 128i32)
+    updater_bytes_to_str(buf.items.slice(0u64, 128u64), n)
+}
+
+pub fn updater_available_build() -> str needs { moss.MossUpdaterSys } {
+    let buf: Vec<u8> = Vec.filled<u8>(64u64, 0u8)
+    let n = moss.MossUpdaterSys.available_build(mut buf.items.slice_mut(0u64, 64u64), 64i32)
+    updater_bytes_to_str(buf.items.slice(0u64, 64u64), n)
+}
+
+pub fn updater_last_error() -> str needs { moss.MossUpdaterSys } {
+    let buf: Vec<u8> = Vec.filled<u8>(512u64, 0u8)
+    let n = moss.MossUpdaterSys.last_error(mut buf.items.slice_mut(0u64, 512u64), 512i32)
+    updater_bytes_to_str(buf.items.slice(0u64, 512u64), n)
+}
+
+pub fn updater_last_checked_unix() -> u64 needs { moss.MossUpdaterSys } {
+    let ts = moss.MossUpdaterSys.last_checked_unix()
+    if ts < 0i64 { 0u64 } else { ts.to_u64() }
+}

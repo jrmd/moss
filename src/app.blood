@@ -445,6 +445,15 @@ pub struct App {
     cli_status: str = ""
     cli_want_install: bool = false
     cli_want_refresh: bool = false
+    updater_available: bool = false
+    updater_status: u64 = 0u64
+    updater_available_version: str = ""
+    updater_available_build: str = ""
+    updater_last_checked: u64 = 0u64
+    updater_error: str = ""
+    updater_want_check: bool = false
+    updater_want_open_ui: bool = false
+    updater_poll_ticks: u64 = 0u64
     lsp_want_def: bool = false
     lsp_want_hover: bool = false
     lsp_want_comp: bool = false
@@ -3612,7 +3621,7 @@ priv fn cmd_suggestions_for(query: str) -> Vec<moss.PopupItemView> {
         "Open folder picker", "Toggle Git changes panel", "Toggle Git changes panel",
         "Focus Git commit message", "Switch project", "Add project folder", "Remove project",
         "Add folder to project", "Remove folder from project", "Color theme picker",
-        "Open Settings", "Jump to TODO/FIXME/NOTE comments", "Set file language", "Set line ending (lf/crlf)",
+        "Open Settings", "Check for Updates", "Jump to TODO/FIXME/NOTE comments", "Set file language", "Set line ending (lf/crlf)",
         "Convert indent to spaces", "Convert indent to tabs", "Use spaces for indent",
         "Use tabs for indent", "Set tab width to 4", "Toggle relative line numbers",
         "Toggle soft line wrap", "Clear search highlight", "Restart LSP server",
@@ -6530,6 +6539,29 @@ pub fn App.handle_settings_click(mut app: moss.App, px: f32, py: f32) -> bool ne
             }
             return true
         }
+    } else if app.settings_cat == 6u64 {
+        if moss.hit_settings_row(layout, 6u64, px, py) is .Some((row, side)) {
+            if row == 1u64 {
+                let dir = if side < 0i32 { -1i32 } else { 1i32 }
+                app.cfg.update_channel = moss.next_update_channel(app.cfg.update_channel, dir)
+                app.persist_config()
+            } else if row == 2u64 {
+                app.cfg.auto_check_updates = !app.cfg.auto_check_updates
+                app.persist_config()
+            } else if row == 3u64 && side != 0i32 {
+                if !app.updater_available {
+                    app.status_msg = "Updates are disabled in unbundled dev builds"
+                    app.status_is_err = false
+                } else if app.updater_status == moss.UPDATER_AVAILABLE {
+                    app.updater_want_open_ui = true
+                } else {
+                    app.updater_want_check = true
+                    app.updater_status = moss.UPDATER_CHECKING
+                }
+                app.dirty_frame = true
+            }
+            return true
+        }
     } else if app.settings_cat == 5u64 {
         app.ensure_acp_initialized()
         let sv_hit = moss.SettingsView {
@@ -6925,7 +6957,7 @@ pub fn App.refresh_picker_items(mut app: moss.App) needs { std.sys.Fs, std.sys.E
                 "Change Indentation", "Convert Indentation to Spaces", "Convert Indentation to Tabs",
                 "Change End of Line Sequence", "Find Files", "Grep Project",
                 "Document Symbols", "Workspace Symbols", "Todos (Comment Tags)", "Toggle Relative Numbers",
-                "Format Document", "Lint Document", "Code Action / Quick Fix", "Toggle Inlay Hints", "Restart Language Servers", "Install Missing Language Tools", "Restart Blood LSP", "Install CLI (moss)",
+                "Format Document", "Lint Document", "Code Action / Quick Fix", "Toggle Inlay Hints", "Restart Language Servers", "Install Missing Language Tools", "Restart Blood LSP", "Install CLI (moss)", "Check for Updates",
             ]
             for i in 0..cmds.len() {
                 let c = cmds[i].clone()
@@ -7275,6 +7307,7 @@ pub fn App.accept_picker(mut app: moss.App) needs { std.sys.Fs, std.sys.Env, std
             else if val == "Restart Language Servers" || val == "Restart Blood LSP" { let _ = app.apply_action(.RestartLsp) }
             else if val == "Install Missing Language Tools" { app.open_install_sheet_for_active() }
             else if val == "Install CLI (moss)" { app.cli_want_install = true }
+            else if val == "Check for Updates" { let _ = app.apply_action(.CheckForUpdates) }
             app.dirty_frame = true
         }
         .Languages => {
@@ -7676,6 +7709,18 @@ pub fn App.apply_action(mut app: moss.App, action: moss.EditorAction) -> Option<
             app.lsp_want_restart = true
             app.status_msg = "Restarting blood-lsp..."
             app.status_is_err = false
+        }
+        .CheckForUpdates => {
+            if !app.updater_available {
+                app.status_msg = "Updates are disabled in unbundled dev builds (run Moss.app)"
+                app.status_is_err = false
+            } else {
+                app.updater_want_check = true
+                app.updater_status = moss.UPDATER_CHECKING
+                app.status_msg = "Checking for updates…"
+                app.status_is_err = false
+            }
+            app.dirty_frame = true
         }
         .NextDiag => app.jump_diag(true)
         .PrevDiag => app.jump_diag(false)
@@ -8351,6 +8396,7 @@ priv fn active_meta_status(app: moss.App) -> moss.StatusView {
         todo_note: st_counts[3u64]
         git_summary: git_summary_for_app(app)
         vim_mode: app.cfg.vim_mode
+        update_available_version: if app.updater_status == moss.UPDATER_AVAILABLE { app.updater_available_version.clone() } else { "" }
     }
 }
 
@@ -8609,6 +8655,13 @@ pub fn render_app_frame(mut app: moss.App, win_w: f32, win_h: f32) -> moss.DrawL
             acp_providers: app.acp_providers.clone()
             acp_mcps: app.acp_mcps.clone()
             acp_skills_count: app.acp_skills.len()
+            updater_available: app.updater_available
+            updater_status: app.updater_status
+            updater_version: moss.VERSION
+            updater_build: "1"
+            updater_available_version: app.updater_available_version.clone()
+            updater_last_checked: app.updater_last_checked
+            updater_error: app.updater_error.clone()
         })
     } else {
         .None
@@ -8660,6 +8713,7 @@ pub fn render_app_frame(mut app: moss.App, win_w: f32, win_h: f32) -> moss.DrawL
         breadcrumb_sym_w: app.bc_sym_w
         git_summary
         vim_mode: app.cfg.vim_mode
+        update_available_version: if app.updater_status == moss.UPDATER_AVAILABLE { app.updater_available_version.clone() } else { "" }
     }
 
     let cmd_title = if app.file_prompt_mode == "new_file" { "New file:" }
@@ -11164,7 +11218,7 @@ priv fn drain_fs_watcher(mut app: moss.App, mut watches: Vec<watch.Watch>) needs
 }
 
 /// Runs the native macOS **moss** editor GUI event loop until quit.
-pub fn run_gui(args: moss.CliArgs) -> u8 needs { std.sys.Host, std.os.Libc, ui.WindowHost, moss.GhosttyTermSys, moss.MossIconSys, moss.MossFontSys, moss.MossCliSys, moss.MossWindowSys, std.mem.Arena } {
+pub fn run_gui(args: moss.CliArgs) -> u8 needs { std.sys.Host, std.os.Libc, ui.WindowHost, moss.GhosttyTermSys, moss.MossIconSys, moss.MossFontSys, moss.MossCliSys, moss.MossWindowSys, moss.MossUpdaterSys, std.mem.Arena } {
     let cwd = if args.cwd.len() > 0u64 {
         args.cwd.clone()
     } else {
@@ -11227,6 +11281,9 @@ pub fn run_gui(args: moss.CliArgs) -> u8 needs { std.sys.Host, std.os.Libc, ui.W
     app.config_mtime_global = moss.config_mtime(app.config_file)
     app.show_term = true
     refresh_cli_status(mut app)
+    app.updater_available = moss.updater_init(app.cfg.update_channel, app.cfg.auto_check_updates, app.cfg.update_feed_url)
+    app.updater_status = moss.updater_poll_status()
+    app.updater_last_checked = moss.updater_last_checked_unix()
 
     let restored = false
     if saved_session is .Some(sess) {
@@ -11328,8 +11385,36 @@ pub fn run_gui(args: moss.CliArgs) -> u8 needs { std.sys.Host, std.os.Libc, ui.W
     let last_ligatures = app.cfg.ligatures
     let last_term_font_family = app.cfg.terminal_font_family.clone()
     let last_term_font_size = app.cfg.terminal_font_size
+    let last_update_channel = app.cfg.update_channel.clone()
+    let last_auto_check_updates = app.cfg.auto_check_updates
+    let last_update_feed_url = app.cfg.update_feed_url.clone()
 
     while !app.should_quit {
+        if app.updater_available {
+            if app.cfg.update_channel != last_update_channel {
+                last_update_channel = app.cfg.update_channel.clone()
+                moss.updater_set_channel(last_update_channel)
+            }
+            if app.cfg.auto_check_updates != last_auto_check_updates {
+                last_auto_check_updates = app.cfg.auto_check_updates
+                moss.updater_set_auto_check(last_auto_check_updates)
+            }
+            if app.cfg.update_feed_url != last_update_feed_url {
+                last_update_feed_url = app.cfg.update_feed_url.clone()
+                moss.updater_set_feed_url(last_update_feed_url)
+            }
+            if app.updater_want_check {
+                app.updater_want_check = false
+                moss.MossUpdaterSys.check_now()
+            }
+            if app.updater_want_open_ui {
+                app.updater_want_open_ui = false
+                moss.MossUpdaterSys.open_update_ui()
+            }
+        } else {
+            app.updater_want_check = false
+            app.updater_want_open_ui = false
+        }
         if app.cli_want_refresh {
             app.cli_want_refresh = false
             refresh_cli_status(mut app)
@@ -12282,6 +12367,9 @@ pub fn run_gui(args: moss.CliArgs) -> u8 needs { std.sys.Host, std.os.Libc, ui.W
                             app.dirty_frame = true
                         } else if moss.hit_status_acp_pill(layout, meta_st, is_welcome, moss.acp_attention_status(app.acp_tabs.view_of()), px, py) {
                             app.handle_status_acp_pill_click()
+                        } else if moss.hit_status_update_pill(layout, meta_st, is_welcome, moss.acp_attention_status(app.acp_tabs.view_of()), px, py) {
+                            app.updater_want_open_ui = true
+                            app.dirty_frame = true
                         } else if moss.hit_status_git(layout, px, py, meta_st) {
                             app.unfocus_acp()
                             if app.git_branch_dropdown_open && app.git_branch_dropdown_from_status {
@@ -12657,6 +12745,27 @@ pub fn run_gui(args: moss.CliArgs) -> u8 needs { std.sys.Host, std.os.Libc, ui.W
             app.config_poll_ticks = 0u64
             app.reload_config_if_changed()
             app.check_open_buffers_disk_changes()
+            if app.updater_available {
+                let prev_st = app.updater_status
+                let prev_ver = app.updater_available_version.clone()
+                let next_st = moss.updater_poll_status()
+                app.updater_status = next_st
+                app.updater_last_checked = moss.updater_last_checked_unix()
+                if next_st == moss.UPDATER_AVAILABLE {
+                    app.updater_available_version = moss.updater_available_version()
+                    app.updater_available_build = moss.updater_available_build()
+                    app.updater_error = ""
+                } else if next_st == moss.UPDATER_ERROR {
+                    app.updater_error = moss.updater_last_error()
+                } else if next_st == moss.UPDATER_UP_TO_DATE || next_st == moss.UPDATER_IDLE {
+                    app.updater_available_version = ""
+                    app.updater_available_build = ""
+                    app.updater_error = ""
+                }
+                if next_st != prev_st || app.updater_available_version != prev_ver {
+                    app.dirty_frame = true
+                }
+            }
         }
         // Native kernel filesystem watcher (`pkg/watch` Darwin FSEvents + 80ms coalescer).
         if !roots_equal(app.project_roots.view_of(), fs_watched_roots.view_of()) {
