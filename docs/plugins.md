@@ -1,8 +1,8 @@
-# Moss Plugin Developer Guide (`moss_api_version: "1"`)
+# Moss Plugin Developer Guide (`moss_api_version: "1"` & `"2"`)
 
 Moss plugins are written in **pure sandboxed Lua 5.1** and run in-process via Blood `v0.0.26`'s `pkg/lua` engine — zero C/native FFI, zero `unsafe`, zero subprocess authority inside Lua, and zero new capability `Grant`s in `package.blood`.
 
-This guide covers everything needed to **build, test, debug, package, and share** a Moss plugin from scratch, plus the complete API reference and security specification verified against Moss `0.2.0`.
+This guide covers everything needed to **build, test, debug, package, and share** a Moss plugin from scratch, plus the complete API v1 + v2 reference and security specification.
 
 ---
 
@@ -218,12 +218,16 @@ Moss reads `plugin.json` **without executing any Lua**, so `moss plugin list`, S
 | `author` | `string` | no | `""` | Author or organization name. |
 | `license` | `string` | no | `""` | SPDX license identifier (e.g. `"MIT"`, `"Apache-2.0"`). |
 | `homepage` | `string` | no | `""` | Optional HTTPS documentation or repository URL. |
-| `moss_api_version` | `string` | yes | — | Must be `"1"`. |
+| `moss_api_version` | `string` | yes | — | `"1"` or `"2"` (API v2 enables custom grammars, decorations, diagnostics, intellisense, panels, store, jailed fs, tasks, HTTPS, and agent tools). |
 | `entry` | `string` | no | `"init.lua"` | Relative path to entry Lua script. Empty, `..`, and dot-prefixed segments (e.g. `.hidden.lua`) are rejected. |
 | `dependencies` | `string[]` | no | `[]` | Plugin IDs that must load first. Topologically sorted; cycles or missing deps suspend dependents cleanly. |
 | `activation` | `string[]` | no | `["startup"]` | Lazy activation triggers (see below). |
 | `contributes` | `object` | no | `{}` | Static metadata shown in Settings / trust prompts before any Lua runs. |
 | `permissions` | `string[]` | no | `[]` | Least-privilege host API capabilities (see Section 4). |
+| `themes` | `string[]` | no | `[]` | *(API v2)* Relative `.json`/`.jsonc` theme files confined inside the plugin root. |
+| `snippets` | `string[]` | no | `[]` | *(API v2)* Optional snippet asset paths declared in the manifest. |
+| `skills` | `string[]` | no | `[]` | *(API v2)* Optional ACP skill directory paths (`skills/*/SKILL.md`). |
+| `tasks` | `object[]` | no | `[]` | *(API v2)* Declared task templates `{ id, title, binary, args, cwd, timeout_ms }` required for `moss.task.run`. |
 
 ### 3.2 Activation Events
 
@@ -279,7 +283,17 @@ Every permission-gated `moss.*` call fails with a **catchable** Lua error (`perm
 | `"events"` | `moss.on`, `moss.events.emit`, `moss.filetype.hook` |
 | `"config_read"` | `moss.config.get` |
 | `"api_expose"` | `moss.api.expose` *(calling an already-exposed endpoint via `moss.api.call` does not require `api_expose`)* |
-| `"ui"` | `moss.ui.pick`, `moss.ui.input`, `moss.ui.confirm`, `moss.ui.status_item`, `moss.ui.popup` |
+| `"ui"` | `moss.ui.pick`, `moss.ui.input`, `moss.ui.confirm`, `moss.ui.status_item`, `moss.ui.popup`, `moss.ui.open_virtual`, `moss.ui.panel.*`, `moss.ui.progress` |
+| `"syntax"` | *(API v2)* `moss.lang.register`, `moss.syntax.overlay` |
+| `"decorations"` | *(API v2)* `moss.decorations.set`, `moss.decorations.clear` |
+| `"diagnostics"` | *(API v2)* `moss.diagnostics.set`, `moss.diagnostics.clear` |
+| `"intellisense"` | *(API v2)* `moss.complete.register`, `moss.hover.register`, `moss.code_action.register` |
+| `"storage"` | *(API v2)* `moss.store.get`, `moss.store.set`, `moss.store.delete`, `moss.store.keys` |
+| `"fs_read"` | *(API v2)* `moss.fs.read`, `moss.fs.list`, `moss.fs.exists` (workspace-jailed, secret-denylist enforced) |
+| `"fs_write"` | *(API v2)* `moss.fs.write` (workspace-jailed, secret-denylist & symlink-escape enforced) |
+| `"tasks"` | *(API v2)* `moss.task.run` (manifest-declared argv templates only; zero shell) |
+| `"agent"` | *(API v2)* `moss.agent.tool.register` (plus ACP `skills/*/SKILL.md` discovery) |
+| `"net:<hostname>"` | *(API v2)* `moss.http.request` scoped to the exact HTTPS hostname (e.g. `"net:api.wordpress.org"`) |
 
 `moss.notify` and `moss.log` are always allowed.
 
@@ -570,6 +584,31 @@ All UI is rendered natively by Moss in **Night Canopy** (hairlines, zero box sou
 - **`moss.ui.input([opts,] on_submit) -> true`** — `opts = { title, prompt, default }`. `on_submit(text)` fires on Enter.
 - **`moss.ui.confirm([opts,] on_result) -> true`** — `opts = { title, message }`. `on_result(accepted)` receives a boolean.
 - **`moss.ui.popup(lines, [opts]) -> true`** — `lines` is an array of strings; `opts = { title }`.
+- **`moss.ui.open_virtual(opts) -> true`** *(API v2)* — opens a read-only/scratch virtual buffer tab (`{ title, uri?, lang?, text, readonly? }`) with full syntax highlighting.
+- **`moss.ui.panel.register(id, spec) -> true`** *(API v2)* — registers a declarative sidebar panel (`{ title, icon?, items? }`) rendered with Moss's hairline Night Canopy layout.
+- **`moss.ui.panel.update(id, items) -> true`** *(API v2)* — updates the rows (`{ id, label, detail?, icon?, badge?, depth?, expandable?, expanded? }`) in a registered sidebar panel.
+- **`moss.ui.progress(title, [msg]) -> true`** *(API v2)* — sets or clears the quiet status-bar progress indicator.
+
+### 6.9 API v2: Custom Languages, Decorations, Diagnostics & Intellisense
+- **`moss.lang.register(spec) -> true`** *(perm: `"syntax"`)* — registers a declarative, zero-Lua-per-frame syntax grammar executed in pure Blood (`{ id, name, extensions, filenames, comment_prefix, tab_width, line_comments, block_comment_start, block_comment_end, string_delims, keywords, control_keywords, types, builtins, constants, operators, attr_prefix, number_highlight, bracket_pairs, indent_open, indent_close }`).
+- **`moss.syntax.overlay(path, items) -> true`** *(perm: `"syntax"`)* — applies clamped, non-overlapping semantic token overlays (`{ line, start, end, kind }`, UTF-8 byte cols) merged over base lexer tokens.
+- **`moss.decorations.set(kind, path, items) -> true`** / **`moss.decorations.clear(path) -> true`** *(perm: `"decorations"`)* — attaches `"virtual_text"`, `"gutter"` signs (`glyph`, `color`, `tooltip`), or `"highlight"` ranges (with optional inline hex color swatches) per buffer.
+- **`moss.diagnostics.set(path, items) -> true`** / **`moss.diagnostics.clear(path) -> true`** *(perm: `"diagnostics"`)* — publishes diagnostics merged into the gutter, status bar, `]d`/`[d`, `⌘.` code actions, and **Fix with Agent**.
+- **`moss.complete.register(lang, fn) -> true`** *(perm: `"intellisense"`)* — registers a completion provider callback.
+- **`moss.hover.register(lang, fn) -> true`** *(perm: `"intellisense"`)* — registers a hover card provider callback.
+- **`moss.code_action.register(lang, fn) -> true`** *(perm: `"intellisense"`)* — registers quick-fix / refactor actions surfaced in the native **`⌘.` / `<leader>ca`** popover (alongside LSP actions and **`Fix with Agent…`**).
+
+### 6.10 API v2: Storage, Workspace-Jailed FS, Tasks, HTTPS & Agent Tools
+All async host operations queue cleanly without re-entering `Vm`.
+
+- **KV Store (`perm: "storage"`):** `moss.store.get(key)`, `moss.store.set(key, value)`, `moss.store.delete(key)`, `moss.store.keys()`. Persisted per plugin at `<config_dir>/plugin-data/<plugin_id>.json` (`2 MiB` quota, JSON-validated values, atomic temp+rename write).
+- **Workspace-Jailed FS (`perm: "fs_read"` / `"fs_write"`):** `moss.fs.read(rel_path)`, `moss.fs.write(rel_path, content)`, `moss.fs.list(rel_dir)`, `moss.fs.exists(rel_path)`. Confined inside `workspace_root` with trailing-`/` boundary checks, `1 MiB` read/write cap, symlink-escape rejection (re-checked on non-existent target paths as well as existing targets), and a **hard case-insensitive secret denylist** blocking **all** paths under `.git/` (including `.git/hooks/*`, `.git/config`, `.git/credentials`), `.env`, `.env.*`, `.ssh/**`, `*.pem`, `*.key`, `id_rsa*`, `id_ed25519*`, `.npmrc`, `.netrc`, and `credentials.json`.
+- **Audited Task Templates (`perm: "tasks"`):** `moss.task.run(task_id, [on_done])`. Runs only tasks declared verbatim in `plugin.json`'s `tasks` array via `std.sys.Process` argv arrays (zero shell interpolation; rejects shell wrappers `sh`/`bash`/`zsh`/`dash`/`fish`/`cmd`/`cmd.exe`/`powershell`/`pwsh` and shell meta chars). Bounded to `256 KiB` output and `10s` default / `60s` max timeout.
+- **Host-Allowlisted HTTPS (`perm: "net:<hostname>"`):** `moss.http.request(opts, [on_done])`. Enforces HTTPS-only, exact `"net:<hostname>"` permission match, `--proto =https --proto-redir =https --max-redirs 0`, blocks userinfo `@`, `localhost`, `*.local`, private/reserved IPv4, IPv6, and integer/hex/octal/short IP literals, with `1 MiB` response cap and `10s` max timeout.
+- **Agent Tools & Skills (`perm: "agent"`):** `moss.agent.tool.register(spec, fn)` registers plugin tools for ACP workflows; bundled `skills/*/SKILL.md` directories are discovered into ACP skills automatically.
+
+### 6.11 LuaLS Type Definitions
+Add `types/moss.lua` to your editor's `.luarc.json` (`"runtime.version": "Lua 5.1"`, `"workspace.library": ["/path/to/moss/types"]`) for full autocomplete and signature checking across API v1 + v2.
 
 ---
 
@@ -588,6 +627,7 @@ moss plugin update <id>                         # re-install a locked plugin fro
 moss plugin remove <id>                         # remove global plugin and lockfile entry
 moss plugin enable <id>                         # remove from disabled_plugins in config.json
 moss plugin disable <id>                        # add to disabled_plugins in config.json
+moss plugin test <dir>                          # run <dir>/tests/*_test.lua in isolated mock VMs (exit 0/1)
 moss plugin reload                              # print reload instructions for running Moss windows
 ```
 
@@ -627,7 +667,7 @@ Every `.tar.gz` extraction validates:
 2. **SHA-256 verification** before extraction when pinned (`--sha256`, `.moss/plugins.json`, or `plugins.lock.json`).
 3. **Pre-extract listing & mode check** (`tar -tzf` / `tar -tvzf`): rejects absolute paths, `..` traversal, symlinks/hardlinks, special files, and pre-summed byte bombs.
 4. **Post-extract `lstat` walk** verifying real paths stay strictly inside the staging directory (trailing-`/` boundary check).
-5. **Atomic swap with rollback:** validates `plugin.json`, `moss_api_version == "1"`, matching `id`, and valid `entry` before replacing `~/.config/moss/plugins/<id>/`.
+5. **Atomic swap with rollback:** validates `plugin.json`, `moss_api_version` (`"1"` or `"2"`), matching `id`, and valid `entry` before replacing `~/.config/moss/plugins/<id>/`.
 
 ---
 
@@ -635,6 +675,8 @@ Every `.tar.gz` extraction validates:
 
 - **Inspect plugins in GUI:** open **Settings → Languages & Plugins → Plugins** (or `:plugins`). Expand any plugin row to inspect declared permissions, registered commands, keymaps (with conflict warnings), LSPs, formatters, stub packs, trust status, and fault messages.
 - **Verify runtime health:** run `./moss --check` — look for `plugins-lua=ok api=1`.
+- **View plugin logs & faults:** run `:plugin log <id>` to open a read-only `moss://logs/<id>` virtual buffer containing the plugin's log ring and fault history.
+- **Run plugin tests:** run `moss plugin test <dir>` to execute `tests/*_test.lua` inside isolated VMs with strict `Limits` and a mock `moss.*` host.
 - **Reload after editing (`--dev` symlink):** run `:plugin reload` or click **Reload** in Settings → Plugins.
 - **Common mistakes:**
   - *`permission denied: plugin '...' lacks '...'`* — add the missing capability to `permissions` in `plugin.json` and reload.
@@ -677,6 +719,8 @@ Moss embeds Blood `v0.0.26` `pkg/lua` (`caps: []`, zero FFI, zero `unsafe`, comm
 
 ## 11. Reference Examples
 
-See [`examples/plugins/`](../examples/plugins/) for complete working starter plugins:
-- [`examples/plugins/hello-moss/`](../examples/plugins/hello-moss/) — multi-file plugin using `require("helpers")`, commands, `<leader>ph` chord, `filetype.hook`, `buffer.save`, `status_item`, `pick`, and `notify`.
+See [`examples/plugins/`](../examples/plugins/) and [`types/moss.lua`](../types/moss.lua) for complete working starter plugins and LuaLS stubs:
+- [`examples/plugins/hello-moss/`](../examples/plugins/hello-moss/) — multi-file v1 plugin using `require("helpers")`, commands, `<leader>ph` chord, `filetype.hook`, `buffer.save`, `status_item`, `pick`, and `notify`.
 - [`examples/plugins/wp-stub-pack/`](../examples/plugins/wp-stub-pack/) — additive multi-pack WordPress stub template (`wordpress-core`, `woocommerce`, `acf-pro`, `wp-cli`) with `detect` markers, `pick`, and `popup`.
+- [`examples/plugins/nix-lang/`](../examples/plugins/nix-lang/) — v2 custom language example using declarative zero-Lua-per-frame `moss.lang.register` for `.nix` files.
+- [`examples/plugins/todo-lens/`](../examples/plugins/todo-lens/) — v2 showcase using `moss.decorations.set` (gutter/virtual text/color swatches), `moss.diagnostics.set`, `moss.code_action.register`, `moss.ui.panel.register`, `moss.ui.open_virtual`, and `moss.store`.
