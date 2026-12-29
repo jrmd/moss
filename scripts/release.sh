@@ -339,6 +339,7 @@ python3 - \
   "$CHANNEL" \
   "$MIN_OS_VERSION" \
   "$DOWNLOAD_URL" \
+  "$ZIP" \
   "$SHA256" \
   "$ED_SIGNATURE" \
   "$SIZE" \
@@ -353,12 +354,13 @@ import html, json, re, sys
     channel,
     min_os,
     url,
+    object_key,
     sha256,
     ed_sig,
     size_str,
     published_at,
     notes_file,
-) = sys.argv[1:12]
+) = sys.argv[1:13]
 
 if notes_file:
     notes_md = open(notes_file, encoding="utf-8").read().strip()
@@ -418,6 +420,7 @@ metadata = {
     "platform": "macos",
     "arch": "arm64",
     "minOsVersion": min_os,
+    "objectKey": object_key,
     "url": url,
     "sha256": sha256,
     "ed25519Signature": ed_sig,
