@@ -143,6 +143,8 @@ pub struct App {
     tree_rows: Vec<moss.FileEntry> = []
     tree_scroll_y: f32 = 0.0
     all_files: Vec<str> = []
+    all_files_dirty: bool = true
+    all_files_indexed: bool = false
 
     // Comment annotation tags (`TODO:`, `FIXME:`, `HACK:`, `NOTE:`) state
     sidebar_tab: u64 = 0u64
@@ -3029,7 +3031,7 @@ pub fn App.handle_sidebar_key(mut app: moss.App, ev: moss.KeyEvent) needs { std.
     } else if ev.code == moss.VIM_KEY_LEFT || ev.text == "h" {
         let entry = app.tree_rows[sel]
         if entry.is_dir && entry.expanded {
-            moss.toggle_dir(mut app.tree, entry.path)
+            moss.toggle_dir_lazy(mut app.tree, entry.path)
             app.tree_rows = moss.visible_entries(app.tree)
             app.clamp_tree_scroll()
         } else if entry.depth > 0u64 {
@@ -3048,7 +3050,7 @@ pub fn App.handle_sidebar_key(mut app: moss.App, ev: moss.KeyEvent) needs { std.
         let entry = app.tree_rows[sel].clone()
         if entry.is_dir {
             if !entry.expanded {
-                moss.toggle_dir(mut app.tree, entry.path)
+                moss.toggle_dir_lazy(mut app.tree, entry.path)
                 app.tree_rows = moss.visible_entries(app.tree)
                 app.clamp_tree_scroll()
             }
@@ -3060,7 +3062,7 @@ pub fn App.handle_sidebar_key(mut app: moss.App, ev: moss.KeyEvent) needs { std.
     } else if ev.code == moss.VIM_KEY_ENTER {
         let entry = app.tree_rows[sel].clone()
         if entry.is_dir {
-            moss.toggle_dir(mut app.tree, entry.path)
+            moss.toggle_dir_lazy(mut app.tree, entry.path)
             app.tree_rows = moss.visible_entries(app.tree)
             app.clamp_tree_scroll()
         } else {
@@ -3126,7 +3128,7 @@ pub fn App.new(cfg: moss.Config, theme: moss.Theme, project_root: str) -> moss.A
     let raw_root = project_root.trim()
     let norm_root = if raw_root.is_empty() { "" } else { std.path.normalize(raw_root) }
     let has_root = !norm_root.is_empty() && norm_root != "/"
-    let tree = if has_root { moss.scan_tree(norm_root, 4000u64) } else { moss.scan_tree("", 4000u64) }
+    let tree = if has_root { moss.scan_tree_lazy(norm_root) } else { moss.scan_tree_lazy("") }
     let rows = if has_root { moss.visible_entries(tree) } else { [] }
     let files = if has_root { collect_all_files(tree) } else { [] }
     let ws = moss.WorkspaceIndex.new()
@@ -3577,10 +3579,12 @@ priv fn App.sync_tree_from_roots(mut app: moss.App) needs { std.sys.Fs } {
     if roots.len() == 0u64 {
         app.project_roots = []
         app.project_root = ""
-        app.tree = moss.scan_tree("", 4000u64)
+        app.tree = moss.scan_tree_lazy("")
         app.tree_rows = []
         app.tree_scroll_y = 0.0
         app.all_files = []
+        app.all_files_dirty = false
+        app.all_files_indexed = false
         app.ws_todos = []
         app.ws_todos_dirty = false
         app.todos_poll_ticks = 0u64
@@ -3589,10 +3593,12 @@ priv fn App.sync_tree_from_roots(mut app: moss.App) needs { std.sys.Fs } {
     }
     app.project_roots = roots.clone()
     app.project_root = roots[0u64].clone()
-    app.tree = moss.scan_multi_tree(roots.view_of(), 4000u64)
+    app.tree = moss.scan_multi_tree_lazy(roots.view_of())
     app.tree_rows = moss.visible_entries(app.tree)
     app.tree_scroll_y = 0.0
     app.all_files = collect_all_files(app.tree)
+    app.all_files_dirty = true
+    app.all_files_indexed = false
     app.ws_todos_dirty = true
     app.todos_poll_ticks = 0u64
     app.run_tasks_dirty = true
@@ -5253,10 +5259,12 @@ pub fn App.open_file_at(mut app: moss.App, raw_path: str, goto_line: u64, goto_c
         }
         let prev_root = app.project_root.clone()
         app.project_root = path.clone()
-        app.tree = moss.scan_tree(path, 4000u64)
+        app.tree = moss.scan_tree_lazy(path)
         app.tree_rows = moss.visible_entries(app.tree)
         app.tree_scroll_y = 0.0
         app.all_files = collect_all_files(app.tree)
+        app.all_files_dirty = true
+        app.all_files_indexed = false
         app.run_tasks_dirty = true
         app.git_dirty = true
         app.invalidate_git_heads()
@@ -5676,7 +5684,7 @@ pub fn App.handle_sidebar_click(mut app: moss.App, px: f32, py: f32) -> bool nee
             app.term_focused = false
             let entry = app.tree_rows[ri].clone()
             if entry.is_dir {
-                moss.toggle_dir(mut app.tree, entry.path)
+                moss.toggle_dir_lazy(mut app.tree, entry.path)
                 app.tree_rows = moss.visible_entries(app.tree)
                 app.clamp_tree_scroll()
             } else {
@@ -6167,6 +6175,8 @@ pub fn App.refresh_tree(mut app: moss.App) needs { std.sys.Fs } {
     moss.refresh(mut app.tree)
     app.tree_rows = moss.visible_entries(app.tree)
     app.all_files = collect_all_files(app.tree)
+    app.all_files_dirty = true
+    app.all_files_indexed = false
     app.ws_todos_dirty = true
     if app.sidebar_selected is .Some(si) {
         if app.tree_rows.len() == 0u64 {
@@ -11534,6 +11544,24 @@ pub fn run_gui(args: moss.CliArgs) -> u8 needs { std.sys.Host, std.os.Libc, ui.W
             app.cli_want_refresh = false
             refresh_cli_status(mut app)
             app.dirty_frame = true
+        }
+        if app.picker_active && app.picker_kind == moss.PickerKind.Files && app.all_files_dirty {
+            app.all_files_dirty = false
+            if app.resolve_rg_bin() is .Some(rg_bin) {
+                let idx_roots: Vec<str> = if app.project_roots.len() > 0u64 {
+                    app.project_roots.clone()
+                } else if !app.project_root.trim().is_empty() {
+                    [app.project_root.clone()]
+                } else {
+                    []
+                }
+                if moss.list_project_files_rg(idx_roots.view_of(), app.tree.ignored_dirs.view_of(), 50000u64, rg_bin) is .Some(idx_files) {
+                    app.all_files = move idx_files
+                    app.all_files_indexed = true
+                    app.refresh_picker_items()
+                    app.dirty_frame = true
+                }
+            }
         }
         if app.cli_want_install {
             app.cli_want_install = false

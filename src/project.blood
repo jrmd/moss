@@ -20,6 +20,8 @@ pub struct ProjectTree {
     ignored_dirs: Vec<str> = []
     max_files: u64 = 5000u64
     all_files: Vec<str> = []
+    lazy: bool = false
+    loaded_dirs: Set<str> = Set.new()
 }
 
 @derive(Eq, Show)
@@ -572,11 +574,381 @@ pub fn toggle_dir(mut tree: moss.ProjectTree, path: str) {
     }
 }
 
+/// Reads a single directory level (sorted dirs-first, skipping ignored names & dangling symlinks).
+priv fn list_dir_entries(
+    dir: str,
+    rel_prefix: str,
+    depth: u64,
+    ignored: [str],
+    expanded_dirs: Set<str>,
+) -> Vec<moss.FileEntry> needs { std.sys.Fs } {
+    let out: Vec<moss.FileEntry> = []
+    if depth > 64u64 { return out }
+    let listed_opt: Option<Vec<std.sys.DirEntry>> = try {
+        .Some(std.sys.Fs.list(dir)?)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+    let .Some(items) = listed_opt else { return out }
+    sort_dir_entries(mut items)
+
+    for item in items {
+        if moss.is_ignored_name(item.name, ignored) { continue }
+        let full_path = std.path.normalize(std.path.join(dir, item.name))
+        let rel_path = if rel_prefix.is_empty() {
+            item.name.clone()
+        } else {
+            let rp = rel_prefix.clone()
+            rp.push("/")
+            rp.push(item.name)
+            rp
+        }
+        let is_dir = false
+        if item.kind == .Dir {
+            is_dir = true
+        } else if item.kind == .Symlink {
+            let target_opt: Option<str> = try {
+                .Some(std.path.resolve(full_path)?)
+            } catch {
+                std.sys.IoError { .. } => .None
+            }
+            let .Some(target) = target_opt else { continue }
+            if moss.is_dir(target) {
+                is_dir = true
+            } else if !path_exists_quiet(target) {
+                continue
+            }
+        }
+        let is_exp = is_dir && expanded_dirs.contains(full_path)
+        out.push(moss.FileEntry {
+            path: full_path
+            rel_path
+            name: item.name.clone()
+            is_dir
+            depth
+            expanded: is_exp
+        })
+    }
+    move out
+}
+
+/// Recursively loads only directories currently present in `expanded_dirs` (one level per expanded dir, no file cap).
+priv fn scan_dir_lazy_expanded(
+    dir: str,
+    rel_prefix: str,
+    depth: u64,
+    ignored: [str],
+    expanded_dirs: Set<str>,
+    mut ancestor_dirs: Set<str>,
+    mut loaded_dirs: Set<str>,
+    mut entries: Vec<moss.FileEntry>,
+    mut all_files: Vec<str>,
+) needs { std.sys.Fs } {
+    if depth > 64u64 { return }
+    let _ = loaded_dirs.insert(std.path.normalize(dir))
+    let children = list_dir_entries(dir, rel_prefix, depth, ignored, expanded_dirs)
+    for child in children {
+        let is_d = child.is_dir
+        let is_exp = child.expanded
+        let cpath = child.path.clone()
+        let crel = child.rel_path.clone()
+        entries.push(child.clone())
+        if is_d {
+            if is_exp {
+                let canon = canonical_dir_path(cpath)
+                if !ancestor_dirs.contains(canon) {
+                    let _ = ancestor_dirs.insert(canon.clone())
+                    scan_dir_lazy_expanded(
+                        cpath,
+                        crel,
+                        depth + 1u64,
+                        ignored,
+                        expanded_dirs,
+                        mut ancestor_dirs,
+                        mut loaded_dirs,
+                        mut entries,
+                        mut all_files,
+                    )
+                    let _ = ancestor_dirs.remove(canon)
+                }
+            }
+        } else {
+            all_files.push(crel)
+        }
+    }
+}
+
+priv fn scan_tree_lazy_with_state(
+    root: str,
+    ignored: Vec<str>,
+    expanded_dirs: Set<str>,
+) -> moss.ProjectTree needs { std.sys.Fs } {
+    let entries: Vec<moss.FileEntry> = []
+    let all_files: Vec<str> = []
+    let loaded_dirs: Set<str> = Set.new()
+    let ancestor_dirs: Set<str> = Set.new()
+    let clean_root = std.path.normalize(root)
+    let _ = ancestor_dirs.insert(canonical_dir_path(clean_root))
+    scan_dir_lazy_expanded(
+        clean_root,
+        "",
+        0u64,
+        ignored.view_of(),
+        expanded_dirs,
+        mut ancestor_dirs,
+        mut loaded_dirs,
+        mut entries,
+        mut all_files,
+    )
+    moss.ProjectTree {
+        root: clean_root
+        entries
+        expanded_dirs: expanded_dirs.clone()
+        ignored_dirs: ignored.clone()
+        max_files: 0u64
+        all_files
+        lazy: true
+        loaded_dirs
+    }
+}
+
+/// Scans only the top level of `root` (and any previously expanded dirs) with no file-count cap.
+pub fn scan_tree_lazy(root: str) -> moss.ProjectTree needs { std.sys.Fs } {
+    let ignored = moss.default_ignored_dirs()
+    let expanded: Set<str> = Set.new()
+    let raw_root = root.trim()
+    if raw_root.is_empty() {
+        return moss.ProjectTree {
+            root: ""
+            entries: []
+            expanded_dirs: expanded
+            ignored_dirs: ignored
+            max_files: 0u64
+            all_files: []
+            lazy: true
+            loaded_dirs: Set.new()
+        }
+    }
+    let clean_root = std.path.normalize(raw_root)
+    if clean_root.is_empty() || clean_root == "/" {
+        return moss.ProjectTree {
+            root: ""
+            entries: []
+            expanded_dirs: expanded
+            ignored_dirs: ignored
+            max_files: 0u64
+            all_files: []
+            lazy: true
+            loaded_dirs: Set.new()
+        }
+    }
+    scan_tree_lazy_with_state(clean_root, ignored, expanded)
+}
+
+priv fn scan_multi_tree_lazy_with_state(
+    roots: [str],
+    ignored: Vec<str>,
+    expanded_dirs: Set<str>,
+) -> moss.ProjectTree needs { std.sys.Fs } {
+    if roots.len() <= 1u64 {
+        let primary = if roots.len() == 1u64 { roots[0u64].clone() } else { "." }
+        return scan_tree_lazy_with_state(primary, ignored, expanded_dirs)
+    }
+    let entries: Vec<moss.FileEntry> = []
+    let all_files: Vec<str> = []
+    let loaded_dirs: Set<str> = Set.new()
+    let primary = std.path.normalize(roots[0u64])
+    let extras: Vec<str> = []
+    let next_exp = expanded_dirs.clone()
+    for i in 0u64..roots.len() {
+        let r = std.path.normalize(roots[i])
+        if i > 0u64 { extras.push(r.clone()) }
+        let rname = moss.buf_basename(r)
+        let is_exp = next_exp.contains(r)
+        entries.push(moss.FileEntry {
+            path: r.clone()
+            rel_path: rname.clone()
+            name: rname.clone()
+            is_dir: true
+            depth: 0u64
+            expanded: is_exp
+            is_root: true
+        })
+        if is_exp {
+            let ancestor_dirs: Set<str> = Set.new()
+            let _ = ancestor_dirs.insert(canonical_dir_path(r))
+            scan_dir_lazy_expanded(
+                r,
+                rname,
+                1u64,
+                ignored.view_of(),
+                next_exp,
+                mut ancestor_dirs,
+                mut loaded_dirs,
+                mut entries,
+                mut all_files,
+            )
+        }
+    }
+    moss.ProjectTree {
+        root: primary
+        extra_roots: extras
+        entries
+        expanded_dirs: next_exp
+        ignored_dirs: ignored.clone()
+        max_files: 0u64
+        all_files
+        lazy: true
+        loaded_dirs
+    }
+}
+
+/// Scans one or more root directories lazily (only 1 level per expanded root, no file-count cap).
+pub fn scan_multi_tree_lazy(roots: [str]) -> moss.ProjectTree needs { std.sys.Fs } {
+    let ignored = moss.default_ignored_dirs()
+    let expanded: Set<str> = Set.new()
+    let safe_roots: Vec<str> = []
+    let seen_canon: Set<str> = Set.new()
+    for i in 0u64..roots.len() {
+        let raw = roots[i].trim()
+        if raw.is_empty() { continue }
+        let norm = std.path.normalize(raw)
+        if norm.is_empty() || norm == "/" { continue }
+        let canon = canonical_dir_path(norm)
+        if !seen_canon.contains(canon) {
+            let _ = seen_canon.insert(canon)
+            safe_roots.push(norm)
+        }
+    }
+    if safe_roots.len() == 0u64 {
+        return moss.ProjectTree {
+            root: ""
+            entries: []
+            expanded_dirs: expanded
+            ignored_dirs: ignored
+            max_files: 0u64
+            all_files: []
+            lazy: true
+            loaded_dirs: Set.new()
+        }
+    }
+    if safe_roots.len() > 1u64 {
+        for i in 0u64..safe_roots.len() {
+            let _ = expanded.insert(safe_roots[i].clone())
+        }
+    }
+    scan_multi_tree_lazy_with_state(safe_roots.view_of(), ignored, expanded)
+}
+
+/// Toggles `path` in `tree`, lazily loading direct children (one level per expanded dir) on expand
+/// and releasing descendant entries from memory on collapse.
+pub fn toggle_dir_lazy(mut tree: moss.ProjectTree, path: str) needs { std.sys.Fs } {
+    if !tree.lazy {
+        moss.toggle_dir(mut tree, path)
+        return
+    }
+    let target = std.path.normalize(path)
+    let now_expanded = if tree.expanded_dirs.contains(target) {
+        let _ = tree.expanded_dirs.remove(target)
+        false
+    } else {
+        let _ = tree.expanded_dirs.insert(target.clone())
+        true
+    }
+    let hit_idx: Option<u64> = .None
+    for i in 0u64..tree.entries.len() {
+        let cur = tree.entries[i]
+        if cur.is_dir && std.path.normalize(cur.path) == target {
+            tree.entries[i] = moss.FileEntry {
+                path: cur.path.clone()
+                rel_path: cur.rel_path.clone()
+                name: cur.name.clone()
+                is_dir: true
+                depth: cur.depth
+                expanded: now_expanded
+                is_root: cur.is_root
+            }
+            hit_idx = .Some(i)
+            break
+        }
+    }
+    let .Some(idx) = hit_idx else { return }
+    let base_entry = tree.entries[idx].clone()
+    if !now_expanded {
+        // Release collapsed subtree entries and mark them unloaded to keep RAM bounded.
+        let end_idx = idx + 1u64
+        while end_idx < tree.entries.len() && tree.entries[end_idx].depth > base_entry.depth {
+            let dp = std.path.normalize(tree.entries[end_idx].path)
+            let _ = tree.loaded_dirs.remove(dp)
+            end_idx += 1u64
+        }
+        let _ = tree.loaded_dirs.remove(target)
+        if end_idx > idx + 1u64 {
+            let next_entries: Vec<moss.FileEntry> = []
+            for i in 0u64..(idx + 1u64) { next_entries.push(tree.entries[i].clone()) }
+            for i in end_idx..tree.entries.len() { next_entries.push(tree.entries[i].clone()) }
+            tree.entries = move next_entries
+        }
+        return
+    }
+    if tree.loaded_dirs.contains(target) { return }
+    let ancestor_dirs: Set<str> = Set.new()
+    if !tree.root.is_empty() {
+        let _ = ancestor_dirs.insert(canonical_dir_path(tree.root))
+    }
+    let cur_depth = base_entry.depth
+    let walk_i = idx
+    while walk_i > 0u64 && cur_depth > 0u64 {
+        walk_i -= 1u64
+        let prev = tree.entries[walk_i]
+        if prev.is_dir && prev.depth < cur_depth {
+            let _ = ancestor_dirs.insert(canonical_dir_path(prev.path))
+            cur_depth = prev.depth
+        }
+    }
+    let _ = ancestor_dirs.insert(canonical_dir_path(base_entry.path))
+    let inserted: Vec<moss.FileEntry> = []
+    let dummy_files: Vec<str> = []
+    scan_dir_lazy_expanded(
+        base_entry.path,
+        base_entry.rel_path,
+        base_entry.depth + 1u64,
+        tree.ignored_dirs.view_of(),
+        tree.expanded_dirs,
+        mut ancestor_dirs,
+        mut tree.loaded_dirs,
+        mut inserted,
+        mut dummy_files,
+    )
+    if inserted.len() > 0u64 {
+        let next_entries: Vec<moss.FileEntry> = []
+        for i in 0u64..(idx + 1u64) { next_entries.push(tree.entries[i].clone()) }
+        for i in 0u64..inserted.len() { next_entries.push(inserted[i].clone()) }
+        for i in (idx + 1u64)..tree.entries.len() { next_entries.push(tree.entries[i].clone()) }
+        tree.entries = move next_entries
+    }
+}
+
 /// Re-scans `tree` (single or multi-root) from disk while preserving expanded directories and ignore rules.
 pub fn refresh(mut tree: moss.ProjectTree) needs { std.sys.Fs } {
     let ignored = tree.ignored_dirs.clone()
     let expanded = tree.expanded_dirs.clone()
     let max_files = tree.max_files
+    if tree.lazy {
+        if tree.extra_roots.len() > 0u64 {
+            let all_roots: Vec<str> = [tree.root.clone()]
+            for i in 0u64..tree.extra_roots.len() {
+                all_roots.push(tree.extra_roots[i].clone())
+            }
+            tree = scan_multi_tree_lazy_with_state(all_roots.view_of(), ignored, expanded)
+        } else if tree.root.is_empty() {
+            tree = scan_tree_lazy("")
+        } else {
+            let root = tree.root.clone()
+            tree = scan_tree_lazy_with_state(root, ignored, expanded)
+        }
+        return
+    }
     if tree.extra_roots.len() > 0u64 {
         let all_roots: Vec<str> = [tree.root.clone()]
         for i in 0u64..tree.extra_roots.len() {
@@ -587,6 +959,76 @@ pub fn refresh(mut tree: moss.ProjectTree) needs { std.sys.Fs } {
         let root = tree.root.clone()
         tree = scan_tree_with_state(root, ignored, expanded, max_files)
     }
+}
+
+/// Lists project file paths via `rg --files` (respecting `.gitignore` and ignored dirs), capped at `max_files`.
+/// Returns `.None` if `rg` is unavailable or fails.
+pub fn list_project_files_rg(
+    roots: [str],
+    ignored: [str],
+    max_files: u64,
+    rg_bin: str,
+) -> Option<Vec<str>> needs { std.sys.Fs, std.sys.Process } {
+    if max_files == 0u64 || roots.len() == 0u64 || rg_bin.is_empty() {
+        return if max_files == 0u64 || roots.len() == 0u64 { .Some([]) } else { .None }
+    }
+    let valid_roots: Vec<str> = []
+    for i in 0u64..roots.len() {
+        let raw = roots[i].trim()
+        if raw.is_empty() { continue }
+        let r = std.path.normalize(raw)
+        if r.len() > 0u64 && r != "/" && is_dir_quiet(r) && !valid_roots.contains(r) {
+            valid_roots.push(r)
+        }
+    }
+    if valid_roots.len() == 0u64 { return .Some([]) }
+    let multi = valid_roots.len() > 1u64
+    let out_files: Vec<str> = []
+    for ri in 0u64..valid_roots.len() {
+        if out_files.len() >= max_files { break }
+        let root = valid_roots[ri].clone()
+        let root_name = moss.buf_basename(root)
+        let cmd = std.sys.command(rg_bin)
+        cmd.timeout_ns = 3_000_000_000u64
+        cmd.cwd = root.clone()
+        cmd.args.push("--files")
+        cmd.args.push("--hidden")
+        cmd.args.push("--no-messages")
+        cmd.args.push("--color=never")
+        for i in 0u64..ignored.len() {
+            cmd.args.push("--glob=!${ignored[i]}")
+        }
+        let out_opt: Option<std.sys.Output> = try {
+            .Some(std.sys.Process.run(cmd)?)
+        } catch {
+            std.sys.Nonzero { output } => {
+                if output.status == (std.sys.Exit.Code { code: 1u8 }) {
+                    continue
+                }
+                return .None
+            }
+            std.sys.IoError { .. } => {
+                return .None
+            }
+        }
+        let .Some(out) = out_opt else { return .None }
+        let lines = out.stdout.lines()
+        for li in 0u64..lines.len() {
+            if out_files.len() >= max_files { break }
+            let raw_rel = lines[li].trim()
+            if raw_rel.is_empty() { continue }
+            let rel = if raw_rel.starts_with("./") { raw_rel[2u64..raw_rel.len()].clone() } else { raw_rel }
+            if multi {
+                let prefixed = root_name.clone()
+                prefixed.push("/")
+                prefixed.push(rel)
+                out_files.push(prefixed)
+            } else {
+                out_files.push(rel)
+            }
+        }
+    }
+    .Some(move out_files)
 }
 
 /// Ranks `all_files` against `query` using the `fuzzy` package (`Smart` case, `Fuzzy` mode).

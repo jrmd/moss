@@ -752,3 +752,64 @@ test "project scan follows symlinked dirs with cycle guard and canonical dedup" 
         assert multi.all_files.len() == 2u64
     }
 }
+
+test "lazy tree scans one level at a time, frees collapsed subtrees, and refreshes expanded only" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("moss_lazy_tree_")?
+        defer { td.close() catch { _ => () } }
+        let root = td.path()
+
+        let apps_dir = std.path.join(root, "apps")
+        let web_dir = std.path.join(apps_dir, "web")
+        let src_dir = std.path.join(web_dir, "src")
+        moss.create_dir(apps_dir)?
+        moss.create_dir(web_dir)?
+        moss.create_dir(src_dir)?
+        moss.create_dir(std.path.join(root, "node_modules"))?
+        moss.write_file_text(std.path.join(root, "README.md"), "top")?
+        moss.write_file_text(std.path.join(root, "z_last.txt"), "tail")?
+        moss.write_file_text(std.path.join(apps_dir, "apps.md"), "apps")?
+        moss.write_file_text(std.path.join(web_dir, "package.json"), "{}")?
+        moss.write_file_text(std.path.join(src_dir, "index.ts"), "export {}")?
+        moss.write_file_text(std.path.join(root, "node_modules/pkg.js"), "x")?
+
+        let tree = moss.scan_tree_lazy(root)
+        assert tree.lazy
+        assert tree.max_files == 0u64
+        // Only top-level entries are loaded initially (apps, README.md, z_last.txt) — node_modules skipped.
+        assert tree.entries.len() == 3u64
+        assert tree.entries[0u64].name == "apps" && tree.entries[0u64].is_dir && !tree.entries[0u64].expanded
+        assert tree.entries[2u64].name == "z_last.txt"
+        assert !tree.loaded_dirs.contains(apps_dir)
+
+        // Expanding `apps` loads ONLY direct children of `apps` (`web`, `apps.md`), not `web/src`.
+        moss.toggle_dir_lazy(mut tree, apps_dir)
+        assert tree.entries.len() == 5u64
+        assert tree.loaded_dirs.contains(apps_dir)
+        assert !tree.loaded_dirs.contains(web_dir)
+
+        // Expanding `apps/web` loads ONLY direct children of `web` (`src`, `package.json`).
+        moss.toggle_dir_lazy(mut tree, web_dir)
+        assert tree.entries.len() == 7u64
+        assert tree.loaded_dirs.contains(web_dir)
+        assert !tree.loaded_dirs.contains(src_dir)
+
+        // Refresh picks up new file inside expanded `apps/web` without loading collapsed `apps/web/src`.
+        moss.write_file_text(std.path.join(web_dir, "vite.config.ts"), "export default {}")?
+        moss.refresh(mut tree)
+        assert tree.entries.len() == 8u64
+        assert !tree.loaded_dirs.contains(src_dir)
+
+        // Collapsing `apps` releases its descendant entries from memory.
+        moss.toggle_dir_lazy(mut tree, apps_dir)
+        assert tree.entries.len() == 3u64
+        assert !tree.loaded_dirs.contains(apps_dir)
+        assert !tree.loaded_dirs.contains(web_dir)
+
+        // Re-expanding `apps` restores nested expanded `apps/web`.
+        moss.toggle_dir_lazy(mut tree, apps_dir)
+        assert tree.entries.len() == 8u64
+        assert tree.loaded_dirs.contains(apps_dir)
+        assert tree.loaded_dirs.contains(web_dir)
+    }
+}
