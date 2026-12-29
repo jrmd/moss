@@ -2,6 +2,225 @@
 /// `libghostty-vt 1.1.0`, Vim + `mini.surround`, VS Code themes, and Blood autocomplete LSP.
 namespace moss
 
+priv fn print_plugin_help() -> u8 needs { std.sys.Stdio } {
+    let text = """
+Usage: moss plugin <command> [args]
+
+Commands:
+  list                              List installed global plugins
+  install <src> [--sha256 <hex>] [--dev]
+                                    Install from HTTPS .tar.gz, local .tar.gz, or local dir (--dev symlinks)
+  pack <dir> [-o <out.tar.gz>]      Validate and pack a plugin directory into .tar.gz (prints SHA-256)
+  update <id>                       Re-install a locked plugin from its recorded source
+  remove <id>                       Remove an installed global plugin and its lock entry
+  enable <id>                       Enable a plugin in config.json
+  disable <id>                      Disable a plugin in config.json
+  reload                            Show how to reload plugins in running Moss windows
+  init <dir> [id] [name]            Scaffold a starter Lua plugin (plugin.json, init.lua, README.md)
+"""
+    try { std.sys.Stdio.write_out(text)?; 0u8 } catch { _ => 1u8 }
+}
+
+priv fn run_plugin_cli(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    if args.is_empty() || args[0u64] == "-h" || args[0u64] == "--help" || args[0u64] == "help" {
+        return moss.print_plugin_help()
+    }
+    let sub = args[0u64]
+    if sub == "list" {
+        let cfg = moss.load_config("")
+        let items = moss.plugin_list(cfg.disabled_plugins.view_of())
+        if items.is_empty() {
+            return try { std.sys.Stdio.write_out("No plugins installed.\n")?; 0u8 } catch { _ => 1u8 }
+        }
+        let out = ""
+        for it in items {
+            let state = if it.enabled { "enabled" } else { "disabled" }
+            let kind = if it.is_symlink { " [dev]" } else { "" }
+            let sha = if it.sha256.len() > 12u64 { it.sha256[0u64..12u64].clone() } else { it.sha256.clone() }
+            out.push("${it.id} ${it.version} ($state)$kind")
+            if !sha.is_empty() { out.push(" sha256=$sha") }
+            if !it.source.is_empty() { out.push(" source=${it.source}") }
+            out.push("\n")
+        }
+        return try { std.sys.Stdio.write_out(out)?; 0u8 } catch { _ => 1u8 }
+    }
+    if sub == "install" {
+        if args.len() < 2u64 {
+            std.sys.Stdio.eprintln("moss plugin install: missing <source>")
+            return 2u8
+        }
+        let src = args[1u64].clone()
+        let sha = ""
+        let dev = false
+        let i: u64 = 2u64
+        while i < args.len() {
+            let a = args[i]
+            if a == "--sha256" && i + 1u64 < args.len() {
+                sha = args[i + 1u64].clone()
+                i += 2u64
+            } else if a == "--dev" || a == "--symlink" {
+                dev = true
+                i += 1u64
+            } else {
+                std.sys.Stdio.eprintln("moss plugin install: unknown option '$a'")
+                return 2u8
+            }
+        }
+        match moss.plugin_install(src, sha, dev) {
+            .Ok(entry) => {
+                let short = if entry.sha256.len() > 12u64 { entry.sha256[0u64..12u64].clone() } else { entry.sha256.clone() }
+                let msg = "Installed ${entry.id} ${entry.version} (sha256=$short…)\n"
+                return try { std.sys.Stdio.write_out(msg)?; 0u8 } catch { _ => 1u8 }
+            }
+            .Err(e) => {
+                std.sys.Stdio.eprintln("moss plugin install: $e")
+                return 1u8
+            }
+        }
+    }
+    if sub == "pack" {
+        if args.len() < 2u64 {
+            std.sys.Stdio.eprintln("moss plugin pack: missing <dir>")
+            return 2u8
+        }
+        let pdir = args[1u64].clone()
+        let out_path = ""
+        let i: u64 = 2u64
+        while i < args.len() {
+            let a = args[i]
+            if (a == "-o" || a == "--out") && i + 1u64 < args.len() {
+                out_path = args[i + 1u64].clone()
+                i += 2u64
+            } else {
+                std.sys.Stdio.eprintln("moss plugin pack: unknown option '$a'")
+                return 2u8
+            }
+        }
+        if out_path.is_empty() {
+            let mpath = std.path.join(pdir, "plugin.json")
+            let raw = std.sys.Fs.read_text(mpath) catch {
+                _ => {
+                    std.sys.Stdio.eprintln("moss plugin pack: missing plugin.json in '$pdir'")
+                    return 1u8
+                }
+            }
+            let m = match moss.parse_plugin_manifest(raw) {
+                .Ok(mm) => mm
+                .Err(e) => {
+                    std.sys.Stdio.eprintln("moss plugin pack: $e")
+                    return 1u8
+                }
+            }
+            out_path = "${m.id}-${m.version}.tar.gz"
+        }
+        match moss.plugin_pack(pdir, out_path) {
+            .Ok(sha) => {
+                let msg = "Packed $out_path\nsha256: $sha\n"
+                return try { std.sys.Stdio.write_out(msg)?; 0u8 } catch { _ => 1u8 }
+            }
+            .Err(e) => {
+                std.sys.Stdio.eprintln("moss plugin pack: $e")
+                return 1u8
+            }
+        }
+    }
+    if sub == "update" {
+        if args.len() < 2u64 {
+            std.sys.Stdio.eprintln("moss plugin update: missing <id>")
+            return 2u8
+        }
+        match moss.plugin_update(args[1u64]) {
+            .Ok(entry) => {
+                let msg = "Updated ${entry.id} ${entry.version}\n"
+                return try { std.sys.Stdio.write_out(msg)?; 0u8 } catch { _ => 1u8 }
+            }
+            .Err(e) => {
+                std.sys.Stdio.eprintln("moss plugin update: $e")
+                return 1u8
+            }
+        }
+    }
+    if sub == "remove" || sub == "rm" {
+        if args.len() < 2u64 {
+            std.sys.Stdio.eprintln("moss plugin remove: missing <id>")
+            return 2u8
+        }
+        match moss.plugin_remove(args[1u64]) {
+            .Ok(_) => {
+                let msg = "Removed ${args[1u64]}\n"
+                return try { std.sys.Stdio.write_out(msg)?; 0u8 } catch { _ => 1u8 }
+            }
+            .Err(e) => {
+                std.sys.Stdio.eprintln("moss plugin remove: $e")
+                return 1u8
+            }
+        }
+    }
+    if sub == "enable" {
+        if args.len() < 2u64 {
+            std.sys.Stdio.eprintln("moss plugin enable: missing <id>")
+            return 2u8
+        }
+        match moss.plugin_enable(args[1u64]) {
+            .Ok(_) => {
+                let msg = "Enabled ${args[1u64]}\n"
+                return try { std.sys.Stdio.write_out(msg)?; 0u8 } catch { _ => 1u8 }
+            }
+            .Err(e) => {
+                std.sys.Stdio.eprintln("moss plugin enable: $e")
+                return 1u8
+            }
+        }
+    }
+    if sub == "disable" {
+        if args.len() < 2u64 {
+            std.sys.Stdio.eprintln("moss plugin disable: missing <id>")
+            return 2u8
+        }
+        match moss.plugin_disable(args[1u64]) {
+            .Ok(_) => {
+                let msg = "Disabled ${args[1u64]}\n"
+                return try { std.sys.Stdio.write_out(msg)?; 0u8 } catch { _ => 1u8 }
+            }
+            .Err(e) => {
+                std.sys.Stdio.eprintln("moss plugin disable: $e")
+                return 1u8
+            }
+        }
+    }
+    if sub == "reload" {
+        let msg = "To reload plugins inside a running Moss window, run :plugin reload or click Reload All in Settings → Languages & Plugins → Plugins.\n"
+        return try { std.sys.Stdio.write_out(msg)?; 0u8 } catch { _ => 1u8 }
+    }
+    if sub == "init" {
+        if args.len() < 2u64 {
+            std.sys.Stdio.eprintln("moss plugin init: missing <dir>")
+            return 2u8
+        }
+        let target = args[1u64].clone()
+        let id = if args.len() >= 3u64 {
+            args[2u64].clone()
+        } else {
+            let trimmed = target.trim()
+            let parts = trimmed.split("/")
+            if parts.len() > 0u64 { parts[parts.len() - 1u64].clone() } else { "my-plugin" }
+        }
+        let name = if args.len() >= 4u64 { args[3u64].clone() } else { id.clone() }
+        match moss.plugin_init(target, id, name) {
+            .Ok(dir) => {
+                let msg = "Initialized plugin '$id' at $dir\n"
+                return try { std.sys.Stdio.write_out(msg)?; 0u8 } catch { _ => 1u8 }
+            }
+            .Err(e) => {
+                std.sys.Stdio.eprintln("moss plugin init: $e")
+                return 1u8
+            }
+        }
+    }
+    std.sys.Stdio.eprintln("moss plugin: unknown command '$sub' (try 'moss plugin --help')")
+    2u8
+}
+
 pub fn main() -> u8 {
     provide { std.sys.Host, std.os.Libc, std.sys.FsSys, ui.WindowHost, moss.GhosttyTermSys, moss.MossIconSys, moss.MossFontSys, moss.MossCliSys, moss.MossWindowSys, moss.MossUpdaterSys, std.mem.Arena } {
         let args = moss.parse_env_args()
@@ -20,6 +239,9 @@ pub fn main() -> u8 {
             .Lsp => {
                 return moss.run_lsp_server()
             }
+            .Plugin => {
+                return moss.run_plugin_cli(args.plugin_args.view_of())
+            }
             .Check => {
                 let cwd = std.sys.Env.var("PWD") ?? "."
                 let root = if args.cwd.len() > 0u64 { args.cwd.clone() } else { cwd }
@@ -30,7 +252,8 @@ pub fn main() -> u8 {
                 let idx = moss.WorkspaceIndex.new()
                 let comps = moss.complete(idx, "check.blood", "let s: str = \"hi\"\ns.", moss.Pos.new(1u64, 2u64), 5u64)
                 let toks = moss.lex_lines(moss.Lang.Blood, ["pub fn main() -> u8"])
-                let ok_msg = "moss check: ok (theme=${theme.name}, font=${cfg.font_family} ${cfg.font_size}pt, ghostty-vt=${tv}, lsp-completions=${comps.len()}, blood-tokens=${toks[0u64].len()})\n"
+                let lua_ok = (try { let _ = lua.eval(std.bytes.of_str("return 1 + 1").view_of(), moss.default_plugin_limits())?; true } catch { _ => false })
+                let ok_msg = "moss check: ok (theme=${theme.name}, font=${cfg.font_family} ${cfg.font_size}pt, ghostty-vt=${tv}, lsp-completions=${comps.len()}, blood-tokens=${toks[0u64].len()}, plugins-lua=${if lua_ok { "ok" } else { "err" }} api=${moss.PLUGIN_API_VERSION})\n"
                 return try { std.sys.Stdio.write_out(ok_msg)?; 0u8 } catch { _ => 1u8 }
             }
             .Gui => {

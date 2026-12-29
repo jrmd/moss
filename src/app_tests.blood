@@ -2623,3 +2623,107 @@ test "acp queues concurrent permission requests and cancels all queued rpcs on d
         assert app.acp_tabs[0u64].turns[0u64].approval_queue.len() == 0u64
     }
 }
+
+test "plugin multi-key chords: parse, dispatch, prefix cancel, and built-in precedence" {
+    provide { std.sys.Host } {
+        // 1. Parsing with default Space leader and custom comma leader.
+        assert moss.parse_plugin_key_chord("<leader>ph", " ") == ["space", "p", "h"]
+        assert moss.parse_plugin_key_chord("<leader>ph", ",") == [",", "p", "h"]
+        assert moss.parse_plugin_key_chord("<C-x>k", " ") == ["C-x", "k"]
+        assert moss.parse_plugin_key_chord("<S-x>", " ") == ["S-x"]
+        assert moss.parse_plugin_key_chord("<C-S-k>", " ") == ["C-S-k"]
+        assert moss.plugin_key_token_from_event(moss.KeyEvent { code: 88u32, text: "X", mods: moss.KeyMod { shift: true } }) == "X"
+        assert moss.format_plugin_key_seq(["space", "p"], " ") == "<leader>p"
+
+        // 2. Live plugin registration + multi-key chord execution.
+        let td = std.r#test.TempDir.with_prefix("moss-pl-chord-")?
+        defer td.close()?
+        let pdir = std.path.join(td.path(), "chord")
+        std.sys.Fs.make_dir_all(pdir)?
+        std.sys.write_text(std.path.join(pdir, "plugin.json"), """
+{
+  "id": "chord",
+  "name": "chord",
+  "version": "1.0.0",
+  "moss_api_version": "1",
+  "entry": "init.lua",
+  "permissions": ["commands", "keymaps"]
+}
+""")?
+        std.sys.write_text(std.path.join(pdir, "init.lua"), """
+moss.command.register("hi", function()
+    moss.notify("chord_fired", "info")
+end)
+moss.keymap.set("normal", "<leader>ph", "chord.hi", { desc = "Hello chord" })
+moss.keymap.set("normal", "<leader>ff", "chord.hi", { desc = "Conflicts with builtin" })
+moss.keymap.set("normal", "<C-x>k", "chord.hi", { desc = "Ctrl-x k chord" })
+""")?
+
+        let cfg = moss.default_config()
+        let app = moss.App.new(cfg, moss.load_theme("night-canopy", []), td.path())
+        assert app.plugin_mgr.load_plugin_dir(pdir, "global", "", [], moss.PluginHostCtx {}).is_ok()
+
+        let sp = moss.KeyEvent { code: moss.VIM_KEY_SPACE, text: " ", mods: moss.KeyMod.none() }
+        let kp = moss.KeyEvent { code: 112u32, text: "p", mods: moss.KeyMod.none() }
+        let kh = moss.KeyEvent { code: 104u32, text: "h", mods: moss.KeyMod.none() }
+        let kf = moss.KeyEvent { code: 102u32, text: "f", mods: moss.KeyMod.none() }
+        let kx = moss.KeyEvent { code: 120u32, text: "x", mods: moss.KeyMod { ctrl: true } }
+        let kk = moss.KeyEvent { code: 107u32, text: "k", mods: moss.KeyMod.none() }
+        let kesc = moss.KeyEvent { code: moss.VIM_KEY_ESCAPE, text: "", mods: moss.KeyMod.none() }
+        let kj = moss.KeyEvent { code: 106u32, text: "j", mods: moss.KeyMod.none() }
+
+        // Exact `<leader>ph` sequence buffers prefix, shows quiet hint, and fires plugin command.
+        app.status_msg = ""
+        let _ = app.handle_editor_key(sp)
+        assert app.vim.pending_keys == " "
+        let _ = app.handle_editor_key(kp)
+        assert app.plugin_key_seq == ["space", "p"]
+        assert app.status_msg == "keys: <leader>p"
+        let _ = app.handle_editor_key(kh)
+        assert app.plugin_key_seq.is_empty()
+        assert app.status_msg.contains("chord_fired")
+
+        // Prefix buffering + Escape cancels cleanly.
+        app.status_msg = ""
+        let _ = app.handle_editor_key(sp)
+        let _ = app.handle_editor_key(kp)
+        assert !app.plugin_key_seq.is_empty()
+        let _ = app.handle_editor_key(kesc)
+        assert app.plugin_key_seq.is_empty()
+        assert app.status_msg == ""
+
+        // Non-matching continuation key clears pending sequence without swallowing the key.
+        let _ = app.handle_editor_key(sp)
+        let _ = app.handle_editor_key(kp)
+        assert !app.plugin_key_seq.is_empty()
+        let _ = app.handle_editor_key(kj)
+        assert app.plugin_key_seq.is_empty()
+
+        // Built-in `<leader>ff` wins over conflicting plugin binding (opens file picker).
+        app.status_msg = ""
+        app.picker_active = false
+        let _ = app.handle_editor_key(sp)
+        let _ = app.handle_editor_key(kf)
+        assert app.plugin_key_seq.is_empty()
+        assert app.vim.pending_keys == " f"
+        let _ = app.handle_editor_key(kf)
+        assert app.picker_active
+        assert !app.status_msg.contains("chord_fired")
+        app.close_picker()
+
+        // `<C-x>k` sequence fires plugin command cleanly.
+        app.status_msg = ""
+        let _ = app.handle_editor_key(kx)
+        assert app.plugin_key_seq == ["C-x"]
+        let _ = app.handle_editor_key(kk)
+        assert app.plugin_key_seq.is_empty()
+        assert app.status_msg.contains("chord_fired")
+
+        // User `cfg.keymap_overrides` wins over plugin chord.
+        app.cfg.keymap_overrides = [moss.KeymapOverride { mode: "n", lhs: "<C-x>k", rhs: "custom" }]
+        app.status_msg = ""
+        let _ = app.handle_editor_key(kx)
+        assert app.plugin_key_seq.is_empty()
+        assert !app.status_msg.contains("chord_fired")
+    }
+}

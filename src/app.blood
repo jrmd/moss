@@ -65,6 +65,7 @@ pub enum PickerKind {
     AddFolder
     EditorFonts
     TerminalFonts
+    PluginPick
 }
 
 pub enum ConfirmAction {
@@ -75,6 +76,7 @@ pub enum ConfirmAction {
     CloseAll
     DeleteFile(str, bool)
     Quit
+    PluginConfirm { plugin_id: str, cb_id: u64 }
 }
 
 pub struct BufferCache {
@@ -492,6 +494,28 @@ pub struct App {
     term_line_h: f32 = 18.0
     pointer_x: f32 = 0.0
     pointer_y: f32 = 0.0
+
+    // MOSS-11 Lua plugin runtime & UI state
+    plugin_mgr: moss.PluginManager = moss.PluginManager.new()
+    plugins_want_reload: bool = true
+    plugin_pending_action: str = ""
+    plugin_pending_events: Vec<(str, str)> = []
+    plugin_pending_ft: Vec<(str, str)> = []
+    settings_lang_subtab: u64 = 0u64
+    expanded_plugin_id: str = ""
+    plugin_recs: Vec<moss.PluginRecRow> = []
+    plugins_note: str = ""
+    plugin_pick_id: str = ""
+    plugin_pick_cb: u64 = 0u64
+    plugin_pick_title: str = ""
+    plugin_pick_items: Vec<str> = []
+    plugin_pick_details: Vec<str> = []
+    plugin_pick_payloads: Vec<str> = []
+    plugin_prompt_id: str = ""
+    plugin_prompt_cb: u64 = 0u64
+    plugin_cmd_depth: u64 = 0u64
+    plugin_key_seq: Vec<str> = []
+    plugin_key_hint: str = ""
 }
 
 priv fn lang_label(lang: moss.Lang) -> str {
@@ -1671,6 +1695,7 @@ pub fn App.split_active_editor_pane(mut app: moss.App, axis: moss.SplitAxis) -> 
     app.active_pane_id = new_id
     app.term_focused = false
     app.sidebar_focused = false
+    app.clear_plugin_key_seq()
     app.hover_active = false
     app.comp_active = false
     app.load_active_pane_into_app()
@@ -1715,10 +1740,12 @@ pub fn App.focus_editor_pane(mut app: moss.App, pane_id: u64) {
     app.load_active_pane_into_app()
     app.term_focused = false
     app.sidebar_focused = false
+    app.clear_plugin_key_seq()
     app.unfocus_acp()
     app.hover_active = false
     app.comp_active = false
     app.vim.reset_pending()
+    app.clear_plugin_key_seq()
     app.dirty_frame = true
 }
 
@@ -1734,6 +1761,7 @@ pub fn App.select_tab_in_pane(mut app: moss.App, pane_id: u64, tab_idx: u64) {
         app.comp_active = false
         app.sidebar_focused = false
         app.term_focused = false
+        app.clear_plugin_key_seq()
         app.vim.reset_pending()
         app.ensure_active_tab_visible()
         app.dirty_frame = true
@@ -3625,6 +3653,7 @@ priv fn cmd_suggestions_for(query: str) -> Vec<moss.PopupItemView> {
         "project", "project add ", "project rm ", "folder add ", "folder rm ",
         "theme", "config", "update", "todos", "setf ", "eol ", "retab", "retab!",
         "set et", "set noet", "set ts=4", "relnum", "wrap", "noh", "lsp restart",
+        "plugins", "plugin reload",
     ]
     let descs: Vec<str> = [
         "Save active file", "Save all modified files", "Quit", "Force quit", "Quit all",
@@ -3638,6 +3667,7 @@ priv fn cmd_suggestions_for(query: str) -> Vec<moss.PopupItemView> {
         "Convert indent to spaces", "Convert indent to tabs", "Use spaces for indent",
         "Use tabs for indent", "Set tab width to 4", "Toggle relative line numbers",
         "Toggle soft line wrap", "Clear search highlight", "Restart LSP server",
+        "Open Plugins settings", "Reload all Lua plugins",
     ]
     let out: Vec<moss.PopupItemView> = []
     for i in 0u64..names.len() {
@@ -3705,6 +3735,8 @@ priv fn App.finish_switch_project(mut app: moss.App, proj: moss.ProjectDef) need
     if prev_root != app.project_root {
         app.reset_buffers_for_project()
         app.lsp_want_restart = true
+        app.plugins_want_reload = true
+        app.plugin_pending_events.push(("project.switch", "{\"root\":${app_json_str(app.project_root)}}"))
         app.reset_acp_for_project()
     }
     let reloaded = moss.load_config(app.project_root)
@@ -3987,6 +4019,12 @@ pub fn App.resolve_confirm(mut app: moss.App, choice: u64) needs { std.sys.Fs, s
         .Quit => {
             if should_save { app.save_dirty_matching(.None, .None) }
             app.should_quit = true
+        }
+        .PluginConfirm { plugin_id, cb_id } => {
+            let reply = if choice == 2u64 { "true" } else { "false" }
+            let ctx = app.plugin_host_ctx()
+            let _ = app.plugin_mgr.dispatch_callback(plugin_id, cb_id, reply, ctx)
+            app.drain_plugin_effects()
         }
     }
 }
@@ -4580,6 +4618,7 @@ priv fn App.move_tab_between_panes(
     app.load_active_pane_into_app()
     app.term_focused = false
     app.sidebar_focused = false
+    app.clear_plugin_key_seq()
     app.dirty_frame = true
     true
 }
@@ -4829,6 +4868,16 @@ priv fn App.submit_file_prompt(mut app: moss.App) needs { std.sys.Fs, std.sys.En
             app.status_msg = "Created project $entered"
             app.status_is_err = false
         }
+    } else if mode == "plugin_install" {
+        app.plugin_pending_action = "install:$entered"
+    } else if mode == "plugin_input" {
+        let pid = app.plugin_prompt_id.clone()
+        let cb = app.plugin_prompt_cb
+        app.plugin_prompt_id = ""
+        app.plugin_prompt_cb = 0u64
+        let ctx = app.plugin_host_ctx()
+        let _ = app.plugin_mgr.dispatch_callback(pid, cb, app_json_str(entered), ctx)
+        app.drain_plugin_effects()
     } else if mode == "new_branch" {
         if app.git_repo_root.len() > 0u64 {
             let res = moss.git_create_branch(app.git_repo_root, entered)
@@ -5243,9 +5292,11 @@ pub fn App.switch_buffer(mut app: moss.App, idx: u64) {
     app.load_active_pane_into_app()
     app.term_focused = false
     app.sidebar_focused = false
+    app.clear_plugin_key_seq()
     app.hover_active = false
     app.comp_active = false
     app.vim.reset_pending()
+    app.clear_plugin_key_seq()
     app.ensure_cache(idx)
     app.ensure_scroll_visible()
     app.ensure_active_tab_visible()
@@ -5386,6 +5437,7 @@ pub fn App.open_file_at(mut app: moss.App, raw_path: str, goto_line: u64, goto_c
     app.ensure_active_tab_visible()
     app.term_focused = false
     app.sidebar_focused = false
+    app.clear_plugin_key_seq()
     app.hover_active = false
     app.comp_active = false
     if load_err.len() > 0u64 {
@@ -5395,6 +5447,9 @@ pub fn App.open_file_at(mut app: moss.App, raw_path: str, goto_line: u64, goto_c
         app.status_msg = ""
         app.status_is_err = false
     }
+    let open_ev = "{\"path\":${app_json_str(path)},\"lang\":${app_json_str(app.buffers[app.active_buf].lang_hint)}}"
+    app.plugin_pending_events.push(("buffer.open", open_ev.clone()))
+    app.plugin_pending_ft.push((app.buffers[app.active_buf].lang_hint.clone(), open_ev))
     app.dirty_frame = true
 }
 
@@ -5430,7 +5485,7 @@ pub fn App.save_active(mut app: moss.App) -> bool needs { std.sys.Fs } {
         if lh == "blood" {
             app.ws_index.index_file(p, text)
         }
-        app.lsp_saved_paths.push(p)
+        app.lsp_saved_paths.push(p.clone())
         if app.cfg.format_on_save {
             app.lsp_want_format_on_save = true
         }
@@ -5441,6 +5496,9 @@ pub fn App.save_active(mut app: moss.App) -> bool needs { std.sys.Fs } {
         app.git_dirty = true
         app.recompute_git_diff_from_cache(app.active_buf)
         app.refresh_tree()
+        let save_ev = "{\"path\":${app_json_str(p)},\"lang\":${app_json_str(lh)}}"
+        app.plugin_mgr.emit_event("buffer.save", save_ev, app.plugin_host_ctx())
+        app.drain_plugin_effects()
         app.dirty_frame = true
         true
     } catch {
@@ -5770,10 +5828,12 @@ pub fn App.handle_code_click_in_rect(
     }
     app.term_focused = false
     app.sidebar_focused = false
+    app.clear_plugin_key_seq()
     app.unfocus_acp()
     app.hover_active = false
     app.comp_active = false
     app.vim.reset_pending()
+    app.clear_plugin_key_seq()
     let target = if app.vim.mode == moss.EditorMode.Insert || !app.cfg.vim_mode {
         app.buffers[bi].clamp_pos(raw_target)
     } else {
@@ -5964,7 +6024,7 @@ pub fn App.handle_scroll(mut app: moss.App, raw_dx: i32, raw_dy: i32, mods: u32)
     } else if app.settings_active {
         if (app.settings_cat == 2u64 || app.settings_cat == 4u64 || app.settings_cat == 5u64) && app.pointer_y >= layout.tab_bar.bottom() && app.pointer_y < layout.status_bar.y {
             let max_s = if app.settings_cat == 2u64 {
-                moss.settings_max_scroll_y(layout, 2u64)
+                moss.settings_max_scroll_y_for_view(layout, app.build_plugins_settings_view())
             } else if app.settings_cat == 5u64 {
                 let sv_tmp = moss.SettingsView {
                     category: 5u64, cfg: app.cfg.clone(), scroll_y: app.settings_scroll_y,
@@ -6288,6 +6348,8 @@ pub fn App.apply_theme_name(mut app: moss.App, name_or_path: str) needs { std.sy
     let t = moss.load_theme(name_or_path, extra)
     app.theme = t
     app.cfg.theme = name_or_path.clone()
+    app.plugin_mgr.emit_event("theme.change", "{\"theme\":${app_json_str(app.theme.name)}}", app.plugin_host_ctx())
+    app.drain_plugin_effects()
     app.status_msg = "Theme: ${theme_display_name(app.theme.name)}"
     app.status_is_err = false
     app.dirty_frame = true
@@ -6381,10 +6443,15 @@ pub fn App.reload_config_if_changed(mut app: moss.App) needs { std.sys.Fs, std.s
     let prev_wp = app.cfg.php_wordpress_stubs
     let prev_wp_path = app.cfg.php_stubs_path.clone()
     let prev_swift_path = app.cfg.swift_lsp_path.clone()
+    let prev_pl_en = app.cfg.plugins_enabled
+    let prev_pl_dis = app.cfg.disabled_plugins.clone()
     let reloaded = moss.load_config(app.project_root)
     app.cfg = reloaded
     app.theme = resolve_cfg_theme(app.cfg)
     sync_vim_from_config(mut app.vim, app.cfg)
+    if app.cfg.plugins_enabled != prev_pl_en || app.cfg.disabled_plugins != prev_pl_dis {
+        app.plugins_want_reload = true
+    }
     if app.cfg.lsp_enabled != prev_lsp_enabled
         || app.cfg.inlay_hints != prev_inlay
         || app.cfg.php_server != prev_php_srv
@@ -6408,6 +6475,7 @@ pub fn App.open_settings(mut app: moss.App) {
     app.hover_active = false
     app.term_focused = false
     app.sidebar_focused = false
+    app.clear_plugin_key_seq()
     app.acp_focused = false
     app.acp_full_search_focused = false
     app.acp_popover = moss.AcpPopover.None
@@ -6427,6 +6495,7 @@ pub fn App.toggle_settings(mut app: moss.App) {
         app.keybind_note = ""
         app.sidebar_focused = false
         app.term_focused = false
+        app.clear_plugin_key_seq()
     } else {
         app.open_settings()
     }
@@ -6637,6 +6706,111 @@ pub fn App.handle_settings_click(mut app: moss.App, px: f32, py: f32) -> bool ne
             return true
         }
     } else if app.settings_cat == 2u64 {
+        if moss.hit_settings_lang_subtab(layout, px, py) is .Some(st) {
+            app.settings_lang_subtab = st
+            app.settings_scroll_y = 0.0
+            app.dirty_frame = true
+            return true
+        }
+        if app.settings_lang_subtab == 1u64 {
+            let sv_pl = app.build_plugins_settings_view()
+            match moss.hit_settings_plugin_action(layout, sv_pl, px, py) {
+                .None => return true
+                .MasterToggle => {
+                    app.cfg.plugins_enabled = !app.cfg.plugins_enabled
+                    app.plugins_want_reload = true
+                    app.lsp_want_restart = true
+                    app.persist_config()
+                    return true
+                }
+                .InstallBtn => {
+                    app.start_file_prompt("plugin_install", "", "", "")
+                    app.plugins_note = "Enter plugin tarball URL (https://…), local .tar.gz, or directory path"
+                    app.dirty_frame = true
+                    return true
+                }
+                .OpenFolderBtn => {
+                    app.plugin_pending_action = "open_folder"
+                    return true
+                }
+                .ReloadAllBtn => {
+                    app.plugins_want_reload = true
+                    app.plugins_note = "Reloading plugins…"
+                    app.dirty_frame = true
+                    return true
+                }
+                .RowExpand(ri) => {
+                    if ri < sv_pl.plugins.len() {
+                        let pid = sv_pl.plugins[ri].id.clone()
+                        app.expanded_plugin_id = if app.expanded_plugin_id == pid { "" } else { pid }
+                        app.dirty_frame = true
+                    }
+                    return true
+                }
+                .PluginToggle(ri) => {
+                    if ri < sv_pl.plugins.len() {
+                        let pid = sv_pl.plugins[ri].id.clone()
+                        let was_on = !app.cfg.disabled_plugins.contains(pid)
+                        if was_on {
+                            app.cfg.disabled_plugins.push(pid.clone())
+                            let _ = app.plugin_mgr.disable_plugin(pid.clone())
+                            app.clear_plugin_key_seq()
+                            app.plugins_note = "Disabled $pid"
+                        } else {
+                            let kept: Vec<str> = []
+                            for d in app.cfg.disabled_plugins {
+                                if d != pid { kept.push(d.clone()) }
+                            }
+                            app.cfg.disabled_plugins = kept
+                            app.plugin_pending_action = "enable:$pid"
+                        }
+                        app.lsp_want_restart = true
+                        app.persist_config()
+                    }
+                    return true
+                }
+                .PluginReload(ri) => {
+                    if ri < sv_pl.plugins.len() {
+                        let pid = sv_pl.plugins[ri].id.clone()
+                        app.plugin_pending_action = "reload:$pid"
+                    }
+                    return true
+                }
+                .ApproveTrust(ri) => {
+                    if ri < sv_pl.plugins.len() {
+                        let pid = sv_pl.plugins[ri].id.clone()
+                        app.plugin_pending_action = "approve:$pid"
+                    }
+                    return true
+                }
+                .RevokeTrust(ri) => {
+                    if ri < sv_pl.plugins.len() {
+                        let pid = sv_pl.plugins[ri].id.clone()
+                        app.plugin_pending_action = "revoke:$pid"
+                    }
+                    return true
+                }
+                .RemovePlugin(ri) => {
+                    if ri < sv_pl.plugins.len() {
+                        let pid = sv_pl.plugins[ri].id.clone()
+                        app.plugin_pending_action = "remove:$pid"
+                    }
+                    return true
+                }
+                .RecInstall(ri) => {
+                    if ri < app.plugin_recs.len() {
+                        let rec = app.plugin_recs[ri]
+                        if !rec.source.is_empty() {
+                            app.plugin_pending_action = "install_rec:${rec.source}|${rec.sha256}"
+                        } else {
+                            app.plugins_note = "Recommendation '${rec.id}' has no tarball URL"
+                        }
+                        app.dirty_frame = true
+                    }
+                    return true
+                }
+            }
+        }
         if moss.hit_settings_row_scrolled(layout, 2u64, app.settings_scroll_y, px, py) is .Some((row, _)) {
             if row == 0u64 {
                 app.cfg.lsp_enabled = !app.cfg.lsp_enabled
@@ -6974,6 +7148,7 @@ pub fn App.open_picker(mut app: moss.App, kind: moss.PickerKind) needs { std.sys
     app.picker_selected = 0u64
     app.comp_active = false
     app.hover_active = false
+    app.clear_plugin_key_seq()
     app.ws_dropdown_open = false
     app.git_branch_dropdown_open = false
     app.git_commit_focused = false
@@ -7152,12 +7327,26 @@ pub fn App.refresh_picker_items(mut app: moss.App) needs { std.sys.Fs, std.sys.E
                 "Change End of Line Sequence", "Find Files", "Grep Project",
                 "Document Symbols", "Workspace Symbols", "Todos (Comment Tags)", "Toggle Relative Numbers",
                 "Format Document", "Lint Document", "Code Action / Quick Fix", "Toggle Inlay Hints", "Restart Language Servers", "Install Missing Language Tools", "Restart Blood LSP", "Install CLI (moss)", "Check for Updates",
+                "Manage Plugins", "Reload Plugins",
             ]
             for i in 0..cmds.len() {
                 let c = cmds[i].clone()
                 if q_low.len() > 0u64 && !std.text.lower(c).contains(q_low) { continue }
                 app.picker_items.push(moss.PopupItemView { label: c.clone(), detail: "command", selected: app.picker_items.len() == 0u64 })
                 app.picker_paths.push(c)
+                app.picker_lines.push(0u64)
+                app.picker_cols.push(0u64)
+            }
+            for c in app.plugin_mgr.commands {
+                let label = if c.title.is_empty() { c.full_id.clone() } else { c.title.clone() }
+                if q_low.len() > 0u64 && !std.text.lower(label).contains(q_low) && !std.text.lower(c.full_id).contains(q_low) { continue }
+                app.picker_items.push(moss.PopupItemView {
+                    label
+                    detail: c.full_id.clone()
+                    badge: "plugin"
+                    selected: app.picker_items.len() == 0u64
+                })
+                app.picker_paths.push("plugin:${c.full_id}")
                 app.picker_lines.push(0u64)
                 app.picker_cols.push(0u64)
             }
@@ -7417,6 +7606,30 @@ pub fn App.refresh_picker_items(mut app: moss.App) needs { std.sys.Fs, std.sys.E
                 app.picker_cols.push(0u64)
             }
         }
+        .PluginPick => {
+            for i in 0u64..app.plugin_pick_items.len() {
+                let it = app.plugin_pick_items[i]
+                let det = if i < app.plugin_pick_details.len() && !app.plugin_pick_details[i].is_empty() {
+                    app.plugin_pick_details[i].clone()
+                } else {
+                    app.plugin_pick_id.clone()
+                }
+                let pay = if i < app.plugin_pick_payloads.len() {
+                    app.plugin_pick_payloads[i].clone()
+                } else {
+                    app_json_str(it)
+                }
+                if q_low.len() > 0u64 && !std.text.lower(it).contains(q_low) && !std.text.lower(det).contains(q_low) { continue }
+                app.picker_items.push(moss.PopupItemView {
+                    label: it.clone()
+                    detail: det
+                    selected: app.picker_items.len() == 0u64
+                })
+                app.picker_paths.push(pay)
+                app.picker_lines.push(0u64)
+                app.picker_cols.push(0u64)
+            }
+        }
     }
     if app.picker_selected >= app.picker_items.len() {
         app.picker_selected = 0u64
@@ -7502,6 +7715,21 @@ pub fn App.accept_picker(mut app: moss.App) needs { std.sys.Fs, std.sys.Env, std
             else if val == "Install Missing Language Tools" { app.open_install_sheet_for_active() }
             else if val == "Install CLI (moss)" { app.cli_want_install = true }
             else if val == "Check for Updates" { let _ = app.apply_action(.CheckForUpdates) }
+            else if val == "Manage Plugins" {
+                app.open_settings()
+                app.settings_cat = 2u64
+                app.settings_lang_subtab = 1u64
+                app.settings_scroll_y = 0.0
+            }
+            else if val == "Reload Plugins" {
+                app.plugins_want_reload = true
+                app.status_msg = "Reloading plugins…"
+                app.status_is_err = false
+            }
+            else if val.starts_with("plugin:") {
+                let full_id = moss.str_slice(val, 7u64, val.len())
+                app.run_plugin_command_from_ui(full_id, "null")
+            }
             app.dirty_frame = true
         }
         .Languages => {
@@ -7576,6 +7804,23 @@ pub fn App.accept_picker(mut app: moss.App) needs { std.sys.Fs, std.sys.Env, std
             app.status_msg = "Terminal font: $disp"
             app.status_is_err = false
         }
+        .PluginPick => {
+            let pid = app.plugin_pick_id.clone()
+            let cb = app.plugin_pick_cb
+            app.plugin_pick_id = ""
+            app.plugin_pick_cb = 0u64
+            app.plugin_pick_items = []
+            app.plugin_pick_details = []
+            app.plugin_pick_payloads = []
+            app.plugin_pick_title = ""
+            let payload_json = if val.starts_with("{") || val.starts_with("[") || val.starts_with("\"") {
+                val
+            } else {
+                app_json_str(val)
+            }
+            let _ = app.plugin_mgr.dispatch_callback(pid, cb, payload_json, app.plugin_host_ctx())
+            app.drain_plugin_effects()
+        }
     }
 }
 
@@ -7597,6 +7842,7 @@ priv fn picker_title(kind: moss.PickerKind) -> str {
         .AddFolder => "Add Folder to Project"
         .EditorFonts => "Editor Font Family"
         .TerminalFonts => "Terminal Font Family"
+        .PluginPick => "Select"
     }
 }
 
@@ -7732,7 +7978,11 @@ priv fn App.close_buffer_at(mut app: moss.App, idx: u64, force: bool) {
     }
     let closing_path = app.buffers[idx].path.clone()
     if closing_path.len() > 0u64 && app.buffers[idx].lang_hint == "blood" {
-        app.lsp_closed_paths.push(closing_path)
+        app.lsp_closed_paths.push(closing_path.clone())
+    }
+    if closing_path.len() > 0u64 {
+        app.plugin_mgr.emit_event("buffer.close", "{\"path\":${app_json_str(closing_path)}}", app.plugin_host_ctx())
+        app.drain_plugin_effects()
     }
     if app.buffers.len() > 1u64 {
         let removed = try {
@@ -7789,7 +8039,7 @@ pub fn App.apply_action(mut app: moss.App, action: moss.EditorAction) -> Option<
                         saved_n += 1u64
                         if app.buffers[i].lang_hint == "blood" {
                             app.ws_index.index_file(p, text)
-                            app.lsp_saved_paths.push(p)
+                            app.lsp_saved_paths.push(p.clone())
                         }
                     }
                 }
@@ -8357,6 +8607,16 @@ pub fn App.handle_editor_key(mut app: moss.App, ev: moss.KeyEvent) -> Option<str
         app.handle_sidebar_key(ev)
         return .None
     }
+    // Intercept `:plugins` and `:plugin reload` Ex commands cleanly.
+    if app.file_prompt_mode.is_empty() && app.vim.mode == moss.EditorMode.Command && ev.code == moss.VIM_KEY_ENTER {
+        if app.try_handle_plugin_ex_command(app.vim.cmd_buf.clone()) {
+            app.vim.mode = if app.cfg.vim_mode { moss.EditorMode.Normal } else { moss.EditorMode.Insert }
+            app.vim.cmd_buf = ""
+            app.vim.cmd_cursor = 0u64
+            app.dirty_frame = true
+            return .None
+        }
+    }
     // Live `:` command popover suggestions navigation & Tab completion.
     if app.file_prompt_mode.is_empty() && app.vim.mode == moss.EditorMode.Command {
         let sugs = cmd_suggestions_for(app.vim.cmd_buf)
@@ -8424,6 +8684,13 @@ pub fn App.handle_editor_key(mut app: moss.App, ev: moss.KeyEvent) -> Option<str
         }
     }
 
+    // Cancel an in-progress plugin multi-key chord on Escape before closing hover cards.
+    if !app.plugin_key_seq.is_empty() && ev.code == moss.VIM_KEY_ESCAPE {
+        app.clear_plugin_key_seq()
+        app.dirty_frame = true
+        return .None
+    }
+
     // Dismiss hover card on Escape.
     if app.hover_active && ev.code == moss.VIM_KEY_ESCAPE && app.vim.mode == moss.EditorMode.Normal {
         app.hover_active = false
@@ -8438,9 +8705,18 @@ pub fn App.handle_editor_key(mut app: moss.App, ev: moss.KeyEvent) -> Option<str
         app.vim.vim_mode = true
     }
     let bi = app.active_buf
+    let before_mode = app.vim.mode
     let before_ver = app.buffers[bi].edit_version
     let before_cursor = app.buffers[bi].cursor
+    if app.vim.mode == moss.EditorMode.Normal || app.vim.mode == moss.EditorMode.Insert || app.vim.mode == moss.EditorMode.Visual {
+        if app.try_handle_plugin_keymap(ev) {
+            return .None
+        }
+    }
     let actions = moss.handle_key(mut app.vim, mut app.buffers[bi], ev)
+    if app.vim.mode != before_mode {
+        app.clear_plugin_key_seq()
+    }
     let clip: Option<str> = .None
     for i in 0..actions.len() {
         let out = app.apply_action(actions[i])
@@ -8864,6 +9140,10 @@ pub fn render_app_frame(mut app: moss.App, win_w: f32, win_h: f32) -> moss.DrawL
             keybind_note: app.keybind_note.clone()
             kb_width_labels: app.kb_width_labels.clone()
             kb_width_vals: app.kb_width_vals.clone()
+            lang_subtab: app.settings_lang_subtab
+            plugins: app.build_plugin_list_rows()
+            plugin_recs: app.plugin_recs.clone()
+            plugins_note: app.plugins_note.clone()
         })
     } else {
         .None
@@ -8946,6 +9226,13 @@ pub fn render_app_frame(mut app: moss.App, win_w: f32, win_h: f32) -> moss.DrawL
                 title: app.confirm_title.clone()
                 message: app.confirm_msg.clone()
                 primary_label: "Move to Trash"
+                discard_label: ""
+                cancel_label: "Cancel"
+            })
+            .PluginConfirm { .. } => .Some(moss.ConfirmModalView {
+                title: app.confirm_title.clone()
+                message: app.confirm_msg.clone()
+                primary_label: "OK"
                 discard_label: ""
                 cancel_label: "Cancel"
             })
@@ -9240,6 +9527,7 @@ pub fn render_app_frame(mut app: moss.App, win_w: f32, win_h: f32) -> moss.DrawL
         logo_image_id: app.logo_image_id
         icon_atlas_id: app.icon_atlas_id
         icon_atlas_mask: app.icon_atlas_mask
+        status_items: app.build_plugin_status_views()
     }
 
     moss.build_frame(layout, m, app.theme, scene, CODE_FACE_SLOT.to_u32(), UI_FACE_SLOT.to_u32())
@@ -9332,13 +9620,13 @@ pub fn App.open_install_sheet_for_active(mut app: moss.App) needs { std.sys.Fs }
         }
     }
     let lk = active_buffer_lang_key(app)
-    if moss.lsp_server_spec_for_lang(lk, app.cfg) is .Some(sp) {
+    if moss.lsp_server_spec_for_lang_with_plugins(lk, app.cfg, app.plugin_lsp_specs_for_source(false).view_of(), app.plugin_lsp_specs_for_source(true).view_of()) is .Some(sp) {
         let wp_hint = lk == "php" && app.cfg.php_wordpress_stubs
         app.install_sheet = .Some(moss.install_sheet_for_tool(sp.server_id, wp_hint))
         app.dirty_frame = true
         return
     }
-    if moss.formatter_spec_for_lang(lk, app.project_root, app.cfg) is .Some(fsp) {
+    if moss.formatter_spec_for_lang_with_plugins(lk, app.project_root, app.cfg, app.plugin_formatter_specs_for_source(false).view_of(), app.plugin_formatter_specs_for_source(true).view_of()) is .Some(fsp) {
         app.install_sheet = .Some(moss.install_sheet_for_tool(fsp.binary, false))
         app.dirty_frame = true
         return
@@ -9361,7 +9649,7 @@ priv fn refresh_js_tool_summaries(mut app: moss.App) needs { std.sys.Fs } {
         }
         app.js_linters_summary = ls
     }
-    if moss.formatter_spec_for_lang("typescript", root, app.cfg) is .Some(fsp) {
+    if moss.formatter_spec_for_lang_with_plugins("typescript", root, app.cfg, app.plugin_formatter_specs_for_source(false).view_of(), app.plugin_formatter_specs_for_source(true).view_of()) is .Some(fsp) {
         app.js_formatter_summary = fsp.display_name.clone()
     } else {
         app.js_formatter_summary = "none"
@@ -9419,14 +9707,14 @@ pub fn App.queue_missing_tool_install(mut app: moss.App) needs { std.sys.Fs } {
         }
     }
     let lk = active_buffer_lang_key(app)
-    if moss.lsp_server_spec_for_lang(lk, app.cfg) is .Some(sp) {
+    if moss.lsp_server_spec_for_lang_with_plugins(lk, app.cfg, app.plugin_lsp_specs_for_source(false).view_of(), app.plugin_lsp_specs_for_source(true).view_of()) is .Some(sp) {
         if sp.install_cmd.len() > 0u64 {
             app.lsp_want_install_cmd = sp.install_cmd.clone()
             app.dirty_frame = true
             return
         }
     }
-    if moss.formatter_spec_for_lang(lk, app.project_root, app.cfg) is .Some(fsp) {
+    if moss.formatter_spec_for_lang_with_plugins(lk, app.project_root, app.cfg, app.plugin_formatter_specs_for_source(false).view_of(), app.plugin_formatter_specs_for_source(true).view_of()) is .Some(fsp) {
         if fsp.install_cmd.len() > 0u64 {
             app.lsp_want_install_cmd = fsp.install_cmd.clone()
             app.dirty_frame = true
@@ -9447,7 +9735,7 @@ priv fn run_formatter_for_active(mut app: moss.App, is_on_save: bool) needs { st
     let cwd = if app.project_root.len() > 0u64 { app.project_root.clone() } else { "." }
     let orig_text = app.buffers[bi].to_text()
 
-    if moss.formatter_spec_for_lang(lk, cwd, app.cfg) is .Some(fsp) {
+    if moss.formatter_spec_for_lang_with_plugins(lk, cwd, app.cfg, app.plugin_formatter_specs_for_source(false).view_of(), app.plugin_formatter_specs_for_source(true).view_of()) is .Some(fsp) {
         let inv = moss.resolve_formatter_invocation(fsp)
         if inv is .Some((bin_path, _args)) {
             let formatted = moss.run_external_formatter(fsp, bin_path, file_path, cwd, orig_text, 2_000_000_000u64)
@@ -9544,12 +9832,12 @@ priv fn bridge_remove_doc(mut bridge: moss.LspBridge, path: str) {
 }
 
 /// Processes a single incoming JSON-RPC message from the active language server into `app` and `bridge`.
-pub fn process_lsp_message(mut app: moss.App, mut bridge: moss.LspBridge, msg: str) needs { std.sys.Fs } {
+pub fn process_lsp_message(mut app: moss.App, mut bridge: moss.LspBridge, msg: str) needs { std.sys.Fs, std.sys.Env } {
     // Handle server -> client requests (essential for intelephense WP stubs & sourcekit-lsp!)
     if moss.is_server_request_raw(msg) is .Some((id_raw, method)) {
         if method == "workspace/configuration" {
             let wp = moss.detect_wordpress_project(bridge.root)
-            bridge.pending_replies.push(moss.build_workspace_config_reply_raw(id_raw, bridge.lang, bridge.root, app.cfg, wp))
+            bridge.pending_replies.push(moss.resolve_workspace_config_reply_with_packs(id_raw, bridge.lang, bridge.root, app.cfg, wp, app.plugin_stub_packs().view_of()))
         } else {
             bridge.pending_replies.push(moss.build_empty_result_reply(id_raw))
         }
@@ -9846,7 +10134,7 @@ priv fn try_start_lsp(
 ) -> Option<moss.BloodLspProcess> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
     if !app.cfg.lsp_enabled || bridge.failed { return .None }
     let lang_key = active_buffer_lang_key(app)
-    let .Some(spec) = moss.lsp_server_spec_for_lang(lang_key, app.cfg) else {
+    let .Some(spec) = moss.lsp_server_spec_for_lang_with_plugins(lang_key, app.cfg, app.plugin_lsp_specs_for_source(false).view_of(), app.plugin_lsp_specs_for_source(true).view_of()) else {
         app.lsp_status = ""
         return .None
     }
@@ -9927,7 +10215,7 @@ priv fn try_start_lsp(
     let init_id = proc.alloc_id()
     let init_opts = if lang_key == "php" && spec.server_id == "intelephense" {
         let wp = app.cfg.php_wordpress_stubs && moss.detect_wordpress_project(root)
-        let extra = moss.resolve_php_stubs_paths(root, app.cfg)
+        let extra = moss.resolve_php_stubs_paths_with_packs(root, app.cfg, app.plugin_stub_packs().view_of())
         moss.build_intelephense_init_options("/tmp/moss-intelephense", wp, extra.view_of())
     } else if lang_key == "typescript" || lang_key == "javascript" {
         moss.build_tsserver_init_options(root)
@@ -11714,6 +12002,7 @@ pub fn run_gui(args: moss.CliArgs) -> u8 needs { std.sys.Host, std.os.Libc, ui.W
             refresh_cli_status(mut app)
             app.dirty_frame = true
         }
+        app.service_plugins_tick()
         if app.picker_active && app.picker_kind == moss.PickerKind.Files && app.all_files_dirty {
             app.all_files_dirty = false
             if app.resolve_rg_bin() is .Some(rg_bin) {
@@ -12339,6 +12628,13 @@ pub fn run_gui(args: moss.CliArgs) -> u8 needs { std.sys.Host, std.os.Libc, ui.W
                             discard_label: ""
                             cancel_label: "Cancel"
                         }
+                        .PluginConfirm { .. } => moss.ConfirmModalView {
+                            title: app.confirm_title.clone()
+                            message: app.confirm_msg.clone()
+                            primary_label: "OK"
+                            discard_label: ""
+                            cancel_label: "Cancel"
+                        }
                         _ => moss.ConfirmModalView {
                             title: app.confirm_title.clone()
                             message: app.confirm_msg.clone()
@@ -12749,6 +13045,8 @@ pub fn run_gui(args: moss.CliArgs) -> u8 needs { std.sys.Host, std.os.Libc, ui.W
                         } else if !is_welcome && moss.hit_status_eol(layout, px, py, meta_st) {
                             app.unfocus_acp()
                             app.open_picker(.LineEndings)
+                        } else if !is_welcome && app.handle_status_plugin_click(layout, meta_st, px, py) {
+                            app.dirty_frame = true
                         }
                     } else if !app.settings_active && !is_welcome && !is_split && layout.breadcrumb.contains(px, py) {
                         app.term_focused = false
@@ -15735,6 +16033,7 @@ pub fn App.handle_acp_click(mut app: moss.App, layout: moss.EditorLayout, px: f3
     }
     app.term_focused = false
     app.sidebar_focused = false
+    app.clear_plugin_key_seq()
     if moss.hit_acp_divider(layout, px, py) {
         app.acp_resizing = true
         return true
@@ -16633,4 +16932,878 @@ pub fn App.handle_acp_key(mut app: moss.App, kev: moss.KeyEvent) -> bool needs {
         return true
     }
     is_full
+}
+
+// ============================================================================
+// MOSS-11: Lua Plugin Runtime ↔ App Bridge Helpers
+// ============================================================================
+
+priv fn app_json_str(s: str) -> str {
+    let b = std.bytes.Bytes.new()
+    std.json.push_str(mut b, s)
+    b.to_str() catch { std.Malformed { .. } => "\"\"" }
+}
+
+priv fn app_plugin_host_config_json(cfg: moss.Config) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"theme\":")
+    std.json.push_str(mut b, cfg.theme)
+    b.push_str(",\"font_family\":")
+    std.json.push_str(mut b, cfg.font_family)
+    b.push_str(",\"tab_width\":")
+    b.push_u64(cfg.tab_width)
+    b.push_str(",\"blood_tab_width\":")
+    b.push_u64(cfg.blood_tab_width)
+    b.push_str(",\"expand_tab\":")
+    b.push_str(if cfg.expand_tab { "true" } else { "false" })
+    b.push_str(",\"vim_mode\":")
+    b.push_str(if cfg.vim_mode { "true" } else { "false" })
+    b.push_str(",\"format_on_save\":")
+    b.push_str(if cfg.format_on_save { "true" } else { "false" })
+    b.push_str(",\"php_server\":")
+    std.json.push_str(mut b, cfg.php_server)
+    b.push_str(",\"php_wordpress_stubs\":")
+    b.push_str(if cfg.php_wordpress_stubs { "true" } else { "false" })
+    b.push_byte(125u8)
+    b.to_str() catch { std.Malformed { .. } => "{}" }
+}
+
+priv fn App.plugin_host_ctx(app: moss.App) -> moss.PluginHostCtx {
+    let buf_snap = if app.active_buf < app.buffers.len() {
+        let b = app.buffers[app.active_buf]
+        moss.PluginBufferSnapshot {
+            path: b.path.clone()
+            lang: b.lang_hint.clone()
+            text: b.to_text()
+            cursor_line: b.cursor.line
+            cursor_col: b.cursor.col
+            dirty: b.dirty
+        }
+    } else {
+        moss.PluginBufferSnapshot {}
+    }
+    moss.PluginHostCtx {
+        config_json: moss.app_plugin_host_config_json(app.cfg)
+        buffer: buf_snap
+    }
+}
+
+priv fn App.plugin_lsp_specs_for_source(app: moss.App, from_project: bool) -> Vec<moss.LspServerSpec> {
+    let raw = app.plugin_mgr.lsps_for_source(from_project)
+    let out: Vec<moss.LspServerSpec> = []
+    for s in raw {
+        out.push(moss.LspServerSpec {
+            lang: s.lang.clone()
+            server_id: s.plugin_id.clone()
+            binary: s.command.clone()
+            args: s.args.clone()
+            markers: s.root_markers.clone()
+            display_name: "${s.plugin_id} (${s.command})"
+        })
+    }
+    move out
+}
+
+priv fn App.plugin_formatter_specs_for_source(app: moss.App, from_project: bool) -> Vec<moss.FormatterSpec> {
+    let raw = app.plugin_mgr.formatters_for_source(from_project)
+    let out: Vec<moss.FormatterSpec> = []
+    for s in raw {
+        out.push(moss.FormatterSpec {
+            lang: s.lang.clone()
+            binary: s.command.clone()
+            args: s.args.clone()
+            stdin: s.stdin
+            display_name: "${s.plugin_id} (${s.command})"
+        })
+    }
+    move out
+}
+
+priv fn App.plugin_stub_packs(app: moss.App) -> Vec<moss.PluginStubPack> {
+    let raw = app.plugin_mgr.stubs_all()
+    let out: Vec<moss.PluginStubPack> = []
+    for s in raw {
+        out.push(moss.PluginStubPack {
+            lang: s.lang.clone()
+            id: s.id.clone()
+            path: s.path.clone()
+            detect: s.detect.clone()
+            intelephense_stubs: s.intelephense_stubs.clone()
+            from_project: s.from_project
+        })
+    }
+    move out
+}
+
+priv fn App.build_plugin_list_rows(app: moss.App) -> Vec<moss.PluginListRow> {
+    let out: Vec<moss.PluginListRow> = []
+    for i in 0u64..app.plugin_mgr.plugins.len() {
+        let p = app.plugin_mgr.plugins[i]
+        let pid = p.manifest.id.clone()
+        let cmds: Vec<str> = []
+        for c in app.plugin_mgr.commands {
+            if c.plugin_id == pid { cmds.push(c.full_id.clone()) }
+        }
+        let kms: Vec<str> = []
+        for k in app.plugin_mgr.keymaps {
+            if k.plugin_id == pid { kms.push("${k.mode}:${k.lhs}") }
+        }
+        let lsps: Vec<str> = []
+        for l in app.plugin_mgr.lsps {
+            if l.plugin_id == pid { lsps.push("${l.lang}:${l.command}") }
+        }
+        let fmts: Vec<str> = []
+        for f in app.plugin_mgr.formatters {
+            if f.plugin_id == pid { fmts.push("${f.lang}:${f.command}") }
+        }
+        let stubs: Vec<str> = []
+        for s in app.plugin_mgr.stubs {
+            if s.plugin_id == pid { stubs.push(if s.id.is_empty() { s.path.clone() } else { s.id.clone() }) }
+        }
+        let trust = app.plugin_mgr.trust_for(pid)
+        out.push(moss.PluginListRow {
+            id: pid.clone()
+            name: p.manifest.name.clone()
+            version: p.manifest.version.clone()
+            description: p.manifest.description.clone()
+            source: p.source.clone()
+            enabled: p.status != moss.PluginStatus.Disabled && !app.cfg.disabled_plugins.contains(pid)
+            trusted: trust == "trusted"
+            modified: trust == "modified"
+            error: p.error.clone()
+            permissions: p.manifest.permissions.clone()
+            commands: cmds
+            keymaps: kms
+            keymap_conflicts: p.keymap_conflicts.clone()
+            lsps
+            formatters: fmts
+            stubs
+            expanded: app.expanded_plugin_id == pid
+        })
+    }
+    move out
+}
+
+priv fn App.build_plugin_status_views(app: moss.App) -> Vec<moss.PluginStatusItemView> {
+    let out: Vec<moss.PluginStatusItemView> = []
+    for it in app.plugin_mgr.status_items {
+        out.push(moss.PluginStatusItemView {
+            plugin_id: it.plugin_id.clone()
+            id: it.id.clone()
+            text: it.text.clone()
+            icon: it.icon.clone()
+            side: it.side.clone()
+            priority: it.priority
+        })
+    }
+    move out
+}
+
+priv fn App.build_plugins_settings_view(app: moss.App) -> moss.SettingsView {
+    moss.SettingsView {
+        category: 2u64
+        cfg: app.cfg.clone()
+        scroll_y: app.settings_scroll_y
+        lang_subtab: app.settings_lang_subtab
+        plugins: app.build_plugin_list_rows()
+        plugin_recs: app.plugin_recs.clone()
+        plugins_note: app.plugins_note.clone()
+    }
+}
+
+priv fn App.refresh_plugin_recs(mut app: moss.App) needs { std.sys.Fs } {
+    let out: Vec<moss.PluginRecRow> = []
+    if !app.project_root.is_empty() {
+        if moss.load_workspace_recommendations(app.project_root) is .Ok(recs) {
+            for r in recs {
+                let installed = app.plugin_mgr.find_plugin(r.id).is_some()
+                out.push(moss.PluginRecRow {
+                    id: r.id.clone()
+                    name: r.name.clone()
+                    source: r.source.clone()
+                    version: r.version.clone()
+                    sha256: r.sha256.clone()
+                    installed
+                })
+            }
+        }
+    }
+    app.plugin_recs = move out
+}
+
+priv fn App.drain_plugin_effects(mut app: moss.App) {
+    let effects = app.plugin_mgr.take_effects()
+    for eff in effects {
+        match eff {
+            .Notify { plugin_id, message, level } => {
+                app.status_msg = "[$plugin_id] $message"
+                app.status_is_err = level == "error"
+                app.dirty_frame = true
+            }
+            .Log { .. } => ()
+            .BufferInsertAtCursor { text, .. } => {
+                if app.active_buf < app.buffers.len() {
+                    let bi = app.active_buf
+                    app.buffers[bi].begin_undo_group()
+                    let cur = app.buffers[bi].cursor
+                    let next_cur = app.buffers[bi].insert_text(cur, text)
+                    app.buffers[bi].cursor = next_cur
+                    app.ensure_cache(bi)
+                    app.dirty_frame = true
+                }
+            }
+            .BufferReplaceRange { start_line, start_col, end_line, end_col, text, .. } => {
+                if app.active_buf < app.buffers.len() {
+                    let bi = app.active_buf
+                    app.buffers[bi].begin_undo_group()
+                    let r = moss.Range.new(moss.Pos.new(start_line, start_col), moss.Pos.new(end_line, end_col))
+                    let next_cur = app.buffers[bi].replace_range(r, text)
+                    app.buffers[bi].cursor = next_cur
+                    app.ensure_cache(bi)
+                    app.dirty_frame = true
+                }
+            }
+            .UiPick { plugin_id, title, items, cb_id, details, payloads_json } => {
+                app.plugin_pick_id = plugin_id.clone()
+                app.plugin_pick_cb = cb_id
+                app.plugin_pick_title = title.clone()
+                app.plugin_pick_items = items.clone()
+                app.plugin_pick_details = details.clone()
+                app.plugin_pick_payloads = payloads_json.clone()
+                app.picker_active = true
+                app.picker_kind = moss.PickerKind.PluginPick
+                app.picker_query = ""
+                app.picker_selected = 0u64
+                app.picker_items = []
+                app.picker_paths = []
+                app.picker_lines = []
+                app.picker_cols = []
+                for i in 0u64..items.len() {
+                    let it = items[i]
+                    let det = if i < details.len() && !details[i].is_empty() {
+                        details[i].clone()
+                    } else {
+                        title.clone()
+                    }
+                    let pay = if i < payloads_json.len() {
+                        payloads_json[i].clone()
+                    } else {
+                        app_json_str(it)
+                    }
+                    app.picker_items.push(moss.PopupItemView {
+                        label: it.clone()
+                        detail: det
+                        selected: app.picker_items.len() == 0u64
+                    })
+                    app.picker_paths.push(pay)
+                    app.picker_lines.push(0u64)
+                    app.picker_cols.push(0u64)
+                }
+                app.dirty_frame = true
+            }
+            .UiInput { plugin_id, title, prompt, default_value, cb_id } => {
+                app.plugin_prompt_id = plugin_id.clone()
+                app.plugin_prompt_cb = cb_id
+                app.start_file_prompt("plugin_input", "", "", default_value.clone())
+                app.status_msg = if !title.is_empty() { title.clone() } else { prompt.clone() }
+                app.status_is_err = false
+                app.dirty_frame = true
+            }
+            .UiConfirm { plugin_id, title, message, cb_id } => {
+                app.confirm_title = if title.is_empty() { "Plugin Confirmation".clone() } else { title.clone() }
+                app.confirm_msg = message.clone()
+                app.confirm_action = .Some(moss.ConfirmAction.PluginConfirm { plugin_id: plugin_id.clone(), cb_id })
+                app.dirty_frame = true
+            }
+            .UiPopup { title, lines, .. } => {
+                let body = ""
+                if !title.is_empty() {
+                    body.push(title)
+                    body.push("\n\n")
+                }
+                for i in 0u64..lines.len() {
+                    if i > 0u64 { body.push("\n") }
+                    body.push(lines[i])
+                }
+                app.hover_text = body
+                app.hover_active = true
+                app.dirty_frame = true
+            }
+            .RunCommand { full_id, args_json, .. } => {
+                if app.plugin_cmd_depth < moss.PLUGIN_MAX_RPC_DEPTH {
+                    app.plugin_cmd_depth += 1u64
+                    app.run_plugin_command_from_ui(full_id, args_json)
+                    app.plugin_cmd_depth -= 1u64
+                }
+            }
+        }
+    }
+}
+
+priv fn App.run_plugin_command_from_ui(mut app: moss.App, full_id: str, args_json: str) {
+    let ctx = app.plugin_host_ctx()
+    match app.plugin_mgr.run_command(full_id, args_json, ctx) {
+        .Ok(_) => { app.drain_plugin_effects() }
+        .Err(e) => {
+            app.status_msg = "Plugin command error: $e"
+            app.status_is_err = true
+            app.dirty_frame = true
+        }
+    }
+}
+
+priv fn App.try_handle_plugin_ex_command(mut app: moss.App, raw_cmd: str) -> bool {
+    let cmd = raw_cmd.trim()
+    if cmd == "plugins" {
+        app.open_settings()
+        app.settings_cat = 2u64
+        app.settings_lang_subtab = 1u64
+        app.settings_scroll_y = 0.0
+        return true
+    }
+    if cmd == "plugin reload" || cmd == "plugins reload" {
+        app.plugins_want_reload = true
+        app.status_msg = "Reloading plugins…"
+        app.status_is_err = false
+        return true
+    }
+    false
+}
+
+priv fn plugin_effective_leader_tok(leader: str) -> str {
+    let l = if leader.is_empty() { " " } else { leader }
+    if l == " " { return "space" }
+    std.text.ascii_lower_str(l)
+}
+
+/// Parses a Vim/Moss plugin keymap LHS (e.g. `"<leader>ph"`, `"<C-x>k"`, `"<S-x>"`)
+/// into canonical chord step tokens using `leader` for `<leader>` expansion.
+pub fn parse_plugin_key_chord(lhs: str, leader: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let leader_tok = moss.plugin_effective_leader_tok(leader)
+    let n = lhs.len()
+    let i: u64 = 0u64
+    while i < n {
+        let b = lhs.byte(i)
+        if b == 60u8 {
+            // Find matching '>'.
+            let close: u64 = n
+            for j in (i + 1u64)..n {
+                if lhs.byte(j) == 62u8 { close = j; break }
+            }
+            if close < n {
+                let inner = moss.str_slice(lhs, i + 1u64, close)
+                let low = std.text.ascii_lower_str(inner)
+                if low == "leader" {
+                    out.push(leader_tok.clone())
+                } else if low == "space" {
+                    out.push("space")
+                } else if low == "cr" || low == "enter" || low == "return" {
+                    out.push("enter")
+                } else if low == "esc" || low == "escape" {
+                    out.push("esc")
+                } else if low == "tab" {
+                    out.push("tab")
+                } else if low == "bs" || low == "backspace" {
+                    out.push("bs")
+                } else if inner.contains("-") {
+                    let parts = inner.split("-")
+                    let has_c = false
+                    let has_a = false
+                    let has_d = false
+                    let has_s = false
+                    let key_part = ""
+                    for pi in 0u64..parts.len() {
+                        let pl = std.text.ascii_lower_str(parts[pi])
+                        if pi + 1u64 < parts.len() {
+                            if pl == "c" || pl == "ctrl" || pl == "control" { has_c = true }
+                            else if pl == "a" || pl == "m" || pl == "alt" || pl == "meta" { has_a = true }
+                            else if pl == "d" || pl == "cmd" || pl == "super" { has_d = true }
+                            else if pl == "s" || pl == "shift" { has_s = true }
+                        } else {
+                            key_part = if pl == "space" { "space" }
+                                else if pl == "cr" || pl == "enter" || pl == "return" { "enter" }
+                                else if pl == "esc" || pl == "escape" { "esc" }
+                                else if pl == "tab" { "tab" }
+                                else if pl == "bs" || pl == "backspace" { "bs" }
+                                else { std.text.ascii_lower_str(parts[pi]) }
+                        }
+                    }
+                    if !key_part.is_empty() {
+                        let tok = ""
+                        if has_c { tok.push("C-") }
+                        if has_a { tok.push("A-") }
+                        if has_d { tok.push("D-") }
+                        if has_s { tok.push("S-") }
+                        tok.push(key_part)
+                        out.push(tok)
+                    }
+                } else {
+                    out.push(std.text.ascii_lower_str(inner))
+                }
+                i = close + 1u64
+                continue
+            }
+        }
+        if b == 32u8 {
+            out.push("space")
+            i += 1u64
+        } else {
+            let end = i + 1u64
+            while end < n && !lhs.is_char_boundary(end) {
+                end += 1u64
+            }
+            out.push(moss.str_slice(lhs, i, end))
+            i = end
+        }
+    }
+    move out
+}
+
+/// Converts a `KeyEvent` into its canonical chord token.
+pub fn plugin_key_token_from_event(ev: moss.KeyEvent) -> str {
+    let base = if ev.code == moss.VIM_KEY_ESCAPE { "esc" }
+        else if ev.code == moss.VIM_KEY_ENTER { "enter" }
+        else if ev.code == moss.VIM_KEY_TAB { "tab" }
+        else if ev.code == moss.VIM_KEY_BACKSPACE { "bs" }
+        else if ev.code == moss.VIM_KEY_SPACE { "space" }
+        else if !ev.text.is_empty() {
+            if ev.text == " " { "space" } else { ev.text.clone() }
+        } else {
+            ""
+        }
+    if base.is_empty() { return "" }
+    let has_mod = ev.mods.ctrl || ev.mods.alt || ev.mods.super
+    if has_mod {
+        let tok = ""
+        if ev.mods.ctrl { tok.push("C-") }
+        if ev.mods.alt { tok.push("A-") }
+        if ev.mods.super { tok.push("D-") }
+        if ev.mods.shift { tok.push("S-") }
+        tok.push(std.text.ascii_lower_str(base))
+        return tok
+    }
+    if ev.mods.shift && base.len() > 1u64 {
+        return "S-${std.text.ascii_lower_str(base)}"
+    }
+    if ev.mods.shift && base.len() == 1u64 {
+        let ch = base.byte(0u64)
+        if ch >= 65u8 && ch <= 90u8 {
+            return base
+        }
+        return "S-${std.text.ascii_lower_str(base)}"
+    }
+    base
+}
+
+priv fn plugin_chord_tok_eq(spec_tok: str, ev_tok: str) -> bool {
+    if spec_tok == ev_tok { return true }
+    // Allow `<S-x>` to match macOS uppercase Shift events (`"X"`) and vice versa.
+    if spec_tok.len() == 3u64 && spec_tok.starts_with("S-") && ev_tok.len() == 1u64 {
+        let sb = spec_tok.byte(2u64)
+        let eb = ev_tok.byte(0u64)
+        if sb >= 97u8 && sb <= 122u8 && eb >= 65u8 && eb <= 90u8 && (eb + 32u8) == sb {
+            return true
+        }
+    }
+    if ev_tok.len() == 3u64 && ev_tok.starts_with("S-") && spec_tok.len() == 1u64 {
+        let eb = ev_tok.byte(2u64)
+        let sb = spec_tok.byte(0u64)
+        if eb >= 97u8 && eb <= 122u8 && sb >= 65u8 && sb <= 90u8 && (sb + 32u8) == eb {
+            return true
+        }
+    }
+    false
+}
+
+priv fn plugin_chord_exact_match(spec: [str], seq: [str]) -> bool {
+    if spec.len() != seq.len() || spec.is_empty() { return false }
+    for i in 0u64..spec.len() {
+        if !moss.plugin_chord_tok_eq(spec[i], seq[i]) { return false }
+    }
+    true
+}
+
+priv fn plugin_chord_is_strict_prefix(spec: [str], seq: [str]) -> bool {
+    if seq.is_empty() || spec.len() <= seq.len() { return false }
+    for i in 0u64..seq.len() {
+        if !moss.plugin_chord_tok_eq(spec[i], seq[i]) { return false }
+    }
+    true
+}
+
+/// Formats buffered canonical chord tokens into a quiet status hint (e.g. `"<leader>p"`).
+pub fn format_plugin_key_seq(seq: [str], leader: str) -> str {
+    let leader_tok = moss.plugin_effective_leader_tok(leader)
+    let out = ""
+    for i in 0u64..seq.len() {
+        let t = seq[i]
+        if i == 0u64 && t == leader_tok {
+            out.push("<leader>")
+        } else if t == "space" {
+            out.push("<Space>")
+        } else if t.contains("-") {
+            out.push("<$t>")
+        } else {
+            out.push(t)
+        }
+    }
+    out
+}
+
+priv fn is_builtin_vim_leader_second_key(tok: str, leader_tok: str) -> bool {
+    if tok == leader_tok { return true }
+    tok == "/" || tok == "," || tok == "e" || tok == "-" || tok == "|"
+        || tok == "f" || tok == "c" || tok == "u" || tok == "s"
+        || tok == "b" || tok == "w" || tok == "q" || tok == "g" || tok == "a"
+}
+
+priv fn App.app_user_override_owns_seq(app: moss.App, seq: [str]) -> bool {
+    if app.cfg.keymap_overrides.is_empty() || seq.is_empty() { return false }
+    for ov in app.cfg.keymap_overrides {
+        if !moss.app_plugin_mode_matches(ov.mode, app.vim.mode) && ov.mode != "global" {
+            continue
+        }
+        let spec = moss.parse_plugin_key_chord(ov.lhs, app.cfg.leader)
+        if moss.plugin_chord_exact_match(spec.view_of(), seq) || moss.plugin_chord_is_strict_prefix(spec.view_of(), seq) {
+            return true
+        }
+    }
+    false
+}
+
+/// Clears any pending multi-key plugin chord and its quiet status hint.
+pub fn App.clear_plugin_key_seq(mut app: moss.App) {
+    if !app.plugin_key_seq.is_empty() {
+        app.plugin_key_seq = []
+    }
+    if !app.plugin_key_hint.is_empty() {
+        if app.status_msg == app.plugin_key_hint {
+            app.status_msg = ""
+        }
+        app.plugin_key_hint = ""
+    }
+}
+
+priv fn app_plugin_mode_matches(reg_mode: str, cur_mode: moss.EditorMode) -> bool {
+    let m = std.text.ascii_lower_str(reg_mode.trim())
+    if m == "*" || m == "all" { return true }
+    match cur_mode {
+        .Normal => m == "n" || m == "normal"
+        .Insert => m == "i" || m == "insert"
+        .Visual => m == "v" || m == "visual"
+        .Command => m == "c" || m == "command"
+        _ => false
+    }
+}
+
+priv fn App.find_plugin_keymap_match(app: moss.App, seq: [str]) -> (bool, bool, str, u64, str) {
+    let exact = false
+    let prefix = false
+    let pid = ""
+    let cb: u64 = 0u64
+    let cmd = ""
+    for k in app.plugin_mgr.keymaps {
+        if !moss.app_plugin_mode_matches(k.mode, app.vim.mode) { continue }
+        let spec = moss.parse_plugin_key_chord(k.lhs, app.cfg.leader)
+        if !exact && moss.plugin_chord_exact_match(spec.view_of(), seq) {
+            exact = true
+            pid = k.plugin_id.clone()
+            cb = k.cb_id
+            cmd = k.command.clone()
+        } else if moss.plugin_chord_is_strict_prefix(spec.view_of(), seq) {
+            prefix = true
+        }
+    }
+    (exact, prefix, pid, cb, cmd)
+}
+
+priv fn App.dispatch_plugin_keymap(mut app: moss.App, pid: str, cb: u64, cmd: str) {
+    if cb > 0u64 {
+        let _ = app.plugin_mgr.dispatch_callback(pid, cb, "null", app.plugin_host_ctx())
+        app.drain_plugin_effects()
+    } else if !cmd.is_empty() {
+        app.run_plugin_command_from_ui(cmd, "null")
+    }
+}
+
+priv fn App.try_handle_plugin_keymap(mut app: moss.App, ev: moss.KeyEvent) -> bool {
+    if app.plugin_mgr.keymaps.is_empty() {
+        app.clear_plugin_key_seq()
+        return false
+    }
+    let tok = moss.plugin_key_token_from_event(ev)
+    if tok.is_empty() {
+        return false
+    }
+    let eff_leader = app.vim.effective_leader()
+    let leader_tok = moss.plugin_effective_leader_tok(eff_leader)
+
+    // 1. Continue an already-buffered plugin multi-key chord.
+    if !app.plugin_key_seq.is_empty() {
+        if ev.code == moss.VIM_KEY_ESCAPE {
+            app.clear_plugin_key_seq()
+            app.dirty_frame = true
+            return true
+        }
+        let cand = app.plugin_key_seq.clone()
+        cand.push(tok)
+        if app.app_user_override_owns_seq(cand.view_of()) {
+            app.clear_plugin_key_seq()
+            return false
+        }
+        let (exact, prefix, pid, cb, cmd) = app.find_plugin_keymap_match(cand.view_of())
+        if exact && !prefix {
+            app.clear_plugin_key_seq()
+            app.dispatch_plugin_keymap(pid, cb, cmd)
+            return true
+        }
+        if prefix {
+            app.plugin_key_seq = cand.clone()
+            let hint = "keys: ${moss.format_plugin_key_seq(cand.view_of(), eff_leader)}"
+            app.plugin_key_hint = hint.clone()
+            app.status_msg = hint
+            app.status_is_err = false
+            app.dirty_frame = true
+            return true
+        }
+        if exact {
+            app.clear_plugin_key_seq()
+            app.dispatch_plugin_keymap(pid, cb, cmd)
+            return true
+        }
+        // Non-matching continuation key: clear pending chord without eating unrelated key!
+        app.clear_plugin_key_seq()
+        return false
+    }
+
+    // 2. Continuation right after Vim's `<leader>` prefix: built-in Vim `<leader>` keys always win.
+    if app.vim.mode == moss.EditorMode.Normal && app.cfg.vim_mode && app.vim.pending_keys == eff_leader {
+        if moss.is_builtin_vim_leader_second_key(tok, leader_tok) {
+            return false
+        }
+        let cand: Vec<str> = [leader_tok, tok]
+        if app.app_user_override_owns_seq(cand.view_of()) {
+            return false
+        }
+        let (exact, prefix, pid, cb, cmd) = app.find_plugin_keymap_match(cand.view_of())
+        if exact && !prefix {
+            app.vim.reset_pending()
+            app.dispatch_plugin_keymap(pid, cb, cmd)
+            return true
+        }
+        if prefix {
+            app.vim.reset_pending()
+            app.plugin_key_seq = cand.clone()
+            let hint = "keys: ${moss.format_plugin_key_seq(cand.view_of(), eff_leader)}"
+            app.plugin_key_hint = hint.clone()
+            app.status_msg = hint
+            app.status_is_err = false
+            app.dirty_frame = true
+            return true
+        }
+        if exact {
+            app.vim.reset_pending()
+            app.dispatch_plugin_keymap(pid, cb, cmd)
+            return true
+        }
+        return false
+    }
+
+    // 3. Let Vim handle bare `<leader>` in Normal mode so built-in LazyVim chords stay intact.
+    if app.vim.mode == moss.EditorMode.Normal && app.cfg.vim_mode && tok == leader_tok && app.vim.pending_keys.is_empty() {
+        return false
+    }
+
+    // 4. Non-leader plugin chords (e.g. `<C-x>k`, `<S-x>`, `<C-k>`, or custom non-Vim sequences).
+    if app.vim.mode == moss.EditorMode.Normal && app.cfg.vim_mode && !app.vim.pending_keys.is_empty() {
+        return false
+    }
+    let cand: Vec<str> = [tok]
+    if app.app_user_override_owns_seq(cand.view_of()) {
+        return false
+    }
+    let (exact, prefix, pid, cb, cmd) = app.find_plugin_keymap_match(cand.view_of())
+    if exact && !prefix {
+        app.dispatch_plugin_keymap(pid, cb, cmd)
+        return true
+    }
+    if prefix {
+        app.plugin_key_seq = cand.clone()
+        let hint = "keys: ${moss.format_plugin_key_seq(cand.view_of(), eff_leader)}"
+        app.plugin_key_hint = hint.clone()
+        app.status_msg = hint
+        app.status_is_err = false
+        app.dirty_frame = true
+        return true
+    }
+    if exact {
+        app.dispatch_plugin_keymap(pid, cb, cmd)
+        return true
+    }
+    false
+}
+
+priv fn App.handle_status_plugin_click(mut app: moss.App, layout: moss.EditorLayout, meta_st: moss.StatusView, px: f32, py: f32) -> bool {
+    if app.plugin_mgr.status_items.is_empty() { return false }
+    let scene_tmp = moss.RenderScene {
+        status: meta_st.clone()
+        show_welcome: app.is_welcome_state()
+        acp_attention: moss.acp_attention_status(app.acp_tabs.view_of())
+        status_items: app.build_plugin_status_views()
+    }
+    if moss.hit_status_plugin_item(layout, scene_tmp, px, py) is .Some((pid, iid)) {
+        let found_cb: u64 = 0u64
+        let found_cmd = ""
+        for it in app.plugin_mgr.status_items {
+            if it.plugin_id == pid && it.id == iid {
+                found_cb = it.cb_id
+                found_cmd = it.command.clone()
+                break
+            }
+        }
+        if found_cb > 0u64 {
+            let _ = app.plugin_mgr.dispatch_callback(pid, found_cb, "null", app.plugin_host_ctx())
+            app.drain_plugin_effects()
+            return true
+        }
+        if !found_cmd.is_empty() {
+            app.run_plugin_command_from_ui(found_cmd, "null")
+            return true
+        }
+    }
+    false
+}
+
+priv fn App.reload_all_plugins(mut app: moss.App) needs { std.sys.Env, std.sys.Fs, std.sys.Random } {
+    app.clear_plugin_key_seq()
+    let prev_lsp_n = app.plugin_mgr.lsps.len()
+    let prev_fmt_n = app.plugin_mgr.formatters.len()
+    let prev_stub_n = app.plugin_mgr.stubs.len()
+    app.plugin_mgr = moss.PluginManager.new()
+    if app.cfg.plugins_enabled {
+        let gdir = moss.plugins_dir()
+        let tpath = moss.plugins_trust_path()
+        let ctx = app.plugin_host_ctx()
+        app.plugin_mgr.discover_and_load(gdir, app.project_root, tpath, app.cfg.disabled_plugins.view_of(), ctx)
+        if !app.project_root.is_empty() {
+            app.plugin_mgr.emit_event("project.open", "{\"root\":${app_json_str(app.project_root)}}", ctx)
+        }
+        app.drain_plugin_effects()
+    }
+    app.refresh_plugin_recs()
+    if app.plugin_mgr.lsps.len() != prev_lsp_n
+        || app.plugin_mgr.formatters.len() != prev_fmt_n
+        || app.plugin_mgr.stubs.len() != prev_stub_n {
+        app.lsp_want_restart = true
+    }
+    app.plugins_note = if app.cfg.plugins_enabled {
+        "Loaded ${app.plugin_mgr.plugins.len()} plugin(s)"
+    } else {
+        "Plugins disabled"
+    }
+    app.dirty_frame = true
+}
+
+priv fn App.service_plugins_tick(mut app: moss.App) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    if app.plugins_want_reload {
+        app.plugins_want_reload = false
+        app.reload_all_plugins()
+    }
+    if !app.plugin_pending_action.is_empty() {
+        let act = std.mem.replace(mut app.plugin_pending_action, "")
+        let tpath = moss.plugins_trust_path()
+        let ctx = app.plugin_host_ctx()
+        if act == "open_folder" {
+            let pdir = moss.plugins_dir()
+            let _ = try { std.sys.Fs.make_dir_all(pdir)?; true } catch { _ => false }
+            let _ = try {
+                std.sys.Process.run(std.sys.Command {
+                    program: "open",
+                    args: [pdir],
+                    cwd: "",
+                    stdout: .Null,
+                    stderr: .Null,
+                    timeout_ns: 5_000_000_000u64,
+                })?
+                true
+            } catch { _ => false }
+            app.plugins_note = "Opened plugins folder"
+        } else if act.starts_with("enable:") {
+            let pid = moss.str_slice(act, 7u64, act.len())
+            match app.plugin_mgr.enable_plugin(pid, ctx) {
+                .Ok(_) => { app.plugins_note = "Enabled $pid"; app.drain_plugin_effects(); app.lsp_want_restart = true }
+                .Err(e) => { app.plugins_note = e }
+            }
+        } else if act.starts_with("reload:") {
+            let pid = moss.str_slice(act, 7u64, act.len())
+            match app.plugin_mgr.reload_plugin(pid, ctx) {
+                .Ok(_) => { app.plugins_note = "Reloaded $pid"; app.drain_plugin_effects(); app.lsp_want_restart = true }
+                .Err(e) => { app.plugins_note = e }
+            }
+        } else if act.starts_with("approve:") {
+            let pid = moss.str_slice(act, 8u64, act.len())
+            let now = std.time.format_rfc3339(std.sys.Clock.wall())
+            match app.plugin_mgr.approve_plugin(pid, now, tpath, ctx) {
+                .Ok(_) => { app.plugins_note = "Approved $pid"; app.drain_plugin_effects(); app.lsp_want_restart = true }
+                .Err(e) => { app.plugins_note = e }
+            }
+        } else if act.starts_with("revoke:") {
+            app.clear_plugin_key_seq()
+            let pid = moss.str_slice(act, 7u64, act.len())
+            match app.plugin_mgr.revoke_plugin(pid, tpath) {
+                .Ok(_) => { app.plugins_note = "Revoked trust for $pid"; app.lsp_want_restart = true }
+                .Err(e) => { app.plugins_note = e }
+            }
+        } else if act.starts_with("remove:") {
+            app.clear_plugin_key_seq()
+            let pid = moss.str_slice(act, 7u64, act.len())
+            let _ = app.plugin_mgr.unload_plugin(pid)
+            match moss.plugin_remove(pid) {
+                .Ok(_) => { app.plugins_note = "Removed $pid"; app.refresh_plugin_recs(); app.lsp_want_restart = true }
+                .Err(e) => { app.plugins_note = e }
+            }
+        } else if act.starts_with("install:") {
+            let src = moss.str_slice(act, 8u64, act.len())
+            match moss.plugin_install(src, "", false) {
+                .Ok(entry) => {
+                    app.plugins_note = "Installed ${entry.id} ${entry.version}"
+                    app.reload_all_plugins()
+                }
+                .Err(e) => { app.plugins_note = "Install failed: $e" }
+            }
+        } else if act.starts_with("install_rec:") {
+            let rest = moss.str_slice(act, 12u64, act.len())
+            let parts = rest.split("|")
+            let src = if parts.len() > 0u64 { parts[0u64].clone() } else { "" }
+            let sha = if parts.len() > 1u64 { parts[1u64].clone() } else { "" }
+            match moss.plugin_install(src, sha, false) {
+                .Ok(entry) => {
+                    app.plugins_note = "Installed ${entry.id} ${entry.version}"
+                    app.reload_all_plugins()
+                }
+                .Err(e) => { app.plugins_note = "Install failed: $e" }
+            }
+        }
+        app.dirty_frame = true
+    }
+    if !app.plugin_pending_ft.is_empty() {
+        let fts = std.mem.replace(mut app.plugin_pending_ft, [])
+        let ctx = app.plugin_host_ctx()
+        for (lang, info) in fts {
+            if !lang.is_empty() {
+                app.plugin_mgr.activate_for("on_lang:$lang", ctx)
+                app.plugin_mgr.dispatch_filetype_hooks(lang, info, ctx)
+            }
+        }
+        app.drain_plugin_effects()
+    }
+    if !app.plugin_pending_events.is_empty() {
+        let evs = std.mem.replace(mut app.plugin_pending_events, [])
+        let ctx = app.plugin_host_ctx()
+        for (ev, payload) in evs {
+            app.plugin_mgr.emit_event(ev, payload, ctx)
+        }
+        app.drain_plugin_effects()
+    }
 }
