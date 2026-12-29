@@ -1,0 +1,614 @@
+/// Declarative, bounded, zero-Lua-per-frame syntax grammars, semantic overlays,
+/// and theme discovery helpers for Moss Plugin API v2 (MOSS-92).
+namespace moss
+
+// ============================================================================
+// Public Data Structures
+// ============================================================================
+
+/// Declarative language and line-by-line lexer specification registered by a plugin.
+/// Evaluated purely in Blood with zero Lua execution per frame.
+@derive(Eq, Show)
+pub struct PluginLangSpec {
+    plugin_id: str = ""
+    id: str = ""
+    name: str = ""
+    extensions: Vec<str> = []
+    filenames: Vec<str> = []
+    comment_prefix: str = ""
+    tab_width: u64 = 2u64
+    line_comments: Vec<str> = []
+    block_comment_start: str = ""
+    block_comment_end: str = ""
+    string_delims: Vec<str> = []
+    keywords: Vec<str> = []
+    control_keywords: Vec<str> = []
+    types: Vec<str> = []
+    builtins: Vec<str> = []
+    constants: Vec<str> = []
+    operators: Vec<str> = []
+    attr_prefix: str = ""
+    number_highlight: bool = true
+    bracket_pairs: Vec<str> = []
+    indent_open: Vec<str> = []
+    indent_close: Vec<str> = []
+    from_project: bool = false
+}
+
+/// Plugin-supplied semantic token override for a single line (`[start, end)` in UTF-8 bytes).
+@derive(Eq, Show)
+pub struct PluginSyntaxOverlay {
+    plugin_id: str = ""
+    line: u64 = 0u64
+    start: u64 = 0u64
+    end: u64 = 0u64
+    kind: moss.TokenKind = moss.TokenKind.Plain
+}
+
+// ============================================================================
+// Token Kind Mapping & Language Matching
+// ============================================================================
+
+/// Maps a plugin-facing token kind name (case-insensitive) to `moss.TokenKind`.
+pub fn token_kind_from_name(name: str) -> moss.TokenKind {
+    let k = std.text.ascii_lower_str(name.trim())
+    match k {
+        "keyword" => .Keyword
+        "control" | "keyword_control" => .KeywordControl
+        "effect" | "keyword_effect" => .KeywordEffect
+        "type" => .Type
+        "trait" => .Trait
+        "function" => .Function
+        "method" => .Method
+        "variable" => .Variable
+        "parameter" => .Parameter
+        "field" => .Field
+        "variant" => .Variant
+        "string" => .String
+        "string_interp" => .StringInterp
+        "char" => .Char
+        "number" => .Number
+        "bool" => .Bool
+        "comment" => .Comment
+        "doc_comment" => .DocComment
+        "attribute" => .Attribute
+        "operator" => .Operator
+        "punctuation" => .Punctuation
+        "macro" => .Macro
+        "constant" => .Constant
+        "error" => .Error
+        "warning" => .Warning
+        _ => .Plain
+    }
+}
+
+priv fn ps_basename(path: str) -> str {
+    let n = path.len()
+    let cut: u64 = 0u64
+    for i in 0u64..n {
+        let b = path.byte(i)
+        if b == 47u8 || b == 92u8 {
+            cut = i + 1u64
+        }
+    }
+    if cut >= n { return path.clone() }
+    path[cut..n].clone()
+}
+
+priv fn ps_extension(name: str) -> str {
+    let n = name.len()
+    let dot: u64 = n
+    for i in 0u64..n {
+        if name.byte(i) == 46u8 {
+            dot = i
+        }
+    }
+    if dot == 0u64 || dot >= n { return "" }
+    std.text.ascii_lower_str(name[(dot + 1u64)..n].clone())
+}
+
+priv fn ps_strip_leading_dot(raw: str) -> str {
+    let t = raw.trim()
+    if t.starts_with(".") {
+        t[1u64..t.len()].clone()
+    } else {
+        t
+    }
+}
+
+/// Returns the index of the first matching `PluginLangSpec` for `path`.
+/// Exact filename matches (case-insensitive) take priority over extension matches.
+pub fn match_plugin_lang(path: str, langs: [moss.PluginLangSpec]) -> Option<u64> {
+    if path.trim().is_empty() || langs.is_empty() { return .None }
+    let base = ps_basename(path)
+    let lower_base = std.text.ascii_lower_str(base)
+    // Pass 1: exact filename match across all registered specs.
+    for i in 0u64..langs.len() {
+        let spec = langs[i]
+        for j in 0u64..spec.filenames.len() {
+            let fn_match = std.text.ascii_lower_str(spec.filenames[j].trim())
+            if !fn_match.is_empty() && fn_match == lower_base {
+                return .Some(i)
+            }
+        }
+    }
+    // Pass 2: extension match (accepts both `"nix"` and `".nix"`).
+    let ext = ps_extension(base)
+    if ext.is_empty() { return .None }
+    for i in 0u64..langs.len() {
+        let spec = langs[i]
+        for j in 0u64..spec.extensions.len() {
+            let e = std.text.ascii_lower_str(ps_strip_leading_dot(spec.extensions[j]))
+            if !e.is_empty() && e == ext {
+                return .Some(i)
+            }
+        }
+    }
+    .None
+}
+
+// ============================================================================
+// Linear Bounded Line Lexer
+// ============================================================================
+
+priv fn ps_is_alpha(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+}
+
+priv fn ps_is_digit(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+priv fn ps_is_hex_digit(b: u8) -> bool {
+    ps_is_digit(b) || (b >= 65u8 && b <= 70u8) || (b >= 97u8 && b <= 102u8)
+}
+
+priv fn ps_is_ident_start(b: u8) -> bool {
+    ps_is_alpha(b) || b == 95u8
+}
+
+priv fn ps_is_ident_cont(b: u8) -> bool {
+    ps_is_ident_start(b) || ps_is_digit(b)
+}
+
+priv fn ps_is_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 13u8 || b == 10u8
+}
+
+priv fn ps_char_len(line: str, pos: u64) -> u64 {
+    if pos >= line.len() { return 1u64 }
+    let b = line.byte(pos)
+    if b < 0x80u8 { return 1u64 }
+    let dec = std.text.decode_char(line, pos)
+    if dec.len == 0u64 { 1u64 } else { dec.len }
+}
+
+priv fn ps_starts_at(line: str, pos: u64, needle: str) -> bool {
+    let m = needle.len()
+    if m == 0u64 || pos + m > line.len() { return false }
+    for k in 0u64..m {
+        if line.byte(pos + k) != needle.byte(k) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn ps_find_at(line: str, start: u64, needle: str) -> Option<u64> {
+    let m = needle.len()
+    let n = line.len()
+    if m == 0u64 || start + m > n { return .None }
+    let limit = n - m + 1u64
+    for pos in start..limit {
+        if ps_starts_at(line, pos, needle) {
+            return .Some(pos)
+        }
+    }
+    .None
+}
+
+priv fn ps_list_contains(list: [str], word: str) -> bool {
+    for i in 0u64..list.len() {
+        if list[i] == word {
+            return true
+        }
+    }
+    false
+}
+
+priv fn ps_longest_match(line: str, pos: u64, list: [str]) -> u64 {
+    let best: u64 = 0u64
+    for i in 0u64..list.len() {
+        let item = list[i]
+        let len = item.len()
+        if len > best && ps_starts_at(line, pos, item) {
+            best = len
+        }
+    }
+    best
+}
+
+priv fn ps_is_common_op(b: u8) -> bool {
+    b == '=' || b == '!' || b == '<' || b == '>' ||
+    b == '+' || b == '-' || b == '*' || b == '/' ||
+    b == '%' || b == '&' || b == '|' || b == '^' ||
+    b == '~' || b == '@'
+}
+
+priv fn ps_is_punct(b: u8) -> bool {
+    b == '(' || b == ')' || b == '[' || b == ']' ||
+    b == '{' || b == '}' || b == ',' || b == ';' ||
+    b == '.' || b == ':' || b == '?'
+}
+
+/// Lexes a single line using a declarative `PluginLangSpec`.
+/// Guaranteed linear time, UTF-8 safe byte boundaries, and zero Lua execution.
+pub fn lex_plugin_line(
+    spec: moss.PluginLangSpec,
+    line: str,
+    state: moss.LexState,
+) -> (Vec<moss.SyntaxToken>, moss.LexState) {
+    let tokens: Vec<moss.SyntaxToken> = []
+    let next_state = state
+    let n = line.len()
+    let i: u64 = 0u64
+
+    // Continue an active multi-line block comment from a previous line.
+    if next_state.kind == .BlockComment {
+        if !spec.block_comment_end.is_empty() {
+            if ps_find_at(line, 0u64, spec.block_comment_end) is .Some(end_pos) {
+                let end_col = end_pos + spec.block_comment_end.len()
+                tokens.push(moss.SyntaxToken.new(0u64, end_col, .Comment))
+                i = end_col
+                next_state.kind = .None
+            } else {
+                if n > 0u64 {
+                    tokens.push(moss.SyntaxToken.new(0u64, n, .Comment))
+                }
+                return (tokens, next_state)
+            }
+        } else {
+            next_state.kind = .None
+        }
+    }
+
+    while i < n {
+        let b = line.byte(i)
+
+        // 1. Whitespace
+        if ps_is_ws(b) {
+            i += 1u64
+            continue
+        }
+
+        // 2. Block comment start (checked before line comments so e.g. `--[[` beats `--`)
+        if !spec.block_comment_start.is_empty() && ps_starts_at(line, i, spec.block_comment_start) {
+            let start_len = spec.block_comment_start.len()
+            if !spec.block_comment_end.is_empty() {
+                if ps_find_at(line, i + start_len, spec.block_comment_end) is .Some(end_pos) {
+                    let end_col = end_pos + spec.block_comment_end.len()
+                    tokens.push(moss.SyntaxToken.new(i, end_col, .Comment))
+                    i = end_col
+                    continue
+                }
+            }
+            tokens.push(moss.SyntaxToken.new(i, n, .Comment))
+            next_state.kind = .BlockComment
+            return (tokens, next_state)
+        }
+
+        // 3. Line comments
+        let lc_len = ps_longest_match(line, i, spec.line_comments.view_of())
+        if lc_len > 0u64 {
+            tokens.push(moss.SyntaxToken.new(i, n, .Comment))
+            return (tokens, next_state)
+        }
+
+        // 4. Strings with backslash escape support
+        let sd_len = ps_longest_match(line, i, spec.string_delims.view_of())
+        if sd_len > 0u64 {
+            let delim = line[i..(i + sd_len)].clone()
+            let j = i + sd_len
+            while j < n {
+                let ch = line.byte(j)
+                if ch == 92u8 && j + 1u64 < n {
+                    j += 1u64 + ps_char_len(line, j + 1u64)
+                    continue
+                }
+                if ps_starts_at(line, j, delim) {
+                    j += sd_len
+                    break
+                }
+                j += ps_char_len(line, j)
+            }
+            tokens.push(moss.SyntaxToken.new(i, j, .String))
+            i = j
+            continue
+        }
+
+        // 5. Attributes (e.g. `@derive`, `#derive`) when followed by identifier start
+        if !spec.attr_prefix.is_empty() && ps_starts_at(line, i, spec.attr_prefix) {
+            let after_pfx = i + spec.attr_prefix.len()
+            if after_pfx < n && ps_is_ident_start(line.byte(after_pfx)) {
+                let j = after_pfx + 1u64
+                while j < n && ps_is_ident_cont(line.byte(j)) {
+                    j += 1u64
+                }
+                tokens.push(moss.SyntaxToken.new(i, j, .Attribute))
+                i = j
+                continue
+            }
+        }
+
+        // 6. Numbers (decimal, hex, binary, octal, float, scientific exponent)
+        if spec.number_highlight && ps_is_digit(b) {
+            let j = i + 1u64
+            if b == 48u8 && j < n {
+                let nx = line.byte(j)
+                if nx == 120u8 || nx == 88u8 {
+                    // 0x / 0X hex
+                    j += 1u64
+                    while j < n && (ps_is_hex_digit(line.byte(j)) || line.byte(j) == 95u8) {
+                        j += 1u64
+                    }
+                    tokens.push(moss.SyntaxToken.new(i, j, .Number))
+                    i = j
+                    continue
+                }
+                if nx == 98u8 || nx == 66u8 {
+                    // 0b / 0B binary
+                    j += 1u64
+                    while j < n && (line.byte(j) == 48u8 || line.byte(j) == 49u8 || line.byte(j) == 95u8) {
+                        j += 1u64
+                    }
+                    tokens.push(moss.SyntaxToken.new(i, j, .Number))
+                    i = j
+                    continue
+                }
+                if nx == 111u8 || nx == 79u8 {
+                    // 0o / 0O octal
+                    j += 1u64
+                    while j < n && ((line.byte(j) >= 48u8 && line.byte(j) <= 55u8) || line.byte(j) == 95u8) {
+                        j += 1u64
+                    }
+                    tokens.push(moss.SyntaxToken.new(i, j, .Number))
+                    i = j
+                    continue
+                }
+            }
+            while j < n && (ps_is_digit(line.byte(j)) || line.byte(j) == 95u8) {
+                j += 1u64
+            }
+            // Fractional part only when `.` is followed by a digit (keeps `1..2` separate)
+            if j + 1u64 < n && line.byte(j) == 46u8 && ps_is_digit(line.byte(j + 1u64)) {
+                j += 2u64
+                while j < n && (ps_is_digit(line.byte(j)) || line.byte(j) == 95u8) {
+                    j += 1u64
+                }
+            }
+            // Scientific exponent (`e`/`E` + optional `+`/`-` + digit)
+            if j < n && (line.byte(j) == 101u8 || line.byte(j) == 69u8) {
+                let k = j + 1u64
+                if k < n && (line.byte(k) == 43u8 || line.byte(k) == 45u8) {
+                    k += 1u64
+                }
+                if k < n && ps_is_digit(line.byte(k)) {
+                    j = k + 1u64
+                    while j < n && (ps_is_digit(line.byte(j)) || line.byte(j) == 95u8) {
+                        j += 1u64
+                    }
+                }
+            }
+            tokens.push(moss.SyntaxToken.new(i, j, .Number))
+            i = j
+            continue
+        }
+
+        // 7. Identifiers, keywords, types, builtins, constants, and `ident(` calls
+        if ps_is_ident_start(b) {
+            let j = i + 1u64
+            while j < n && ps_is_ident_cont(line.byte(j)) {
+                j += 1u64
+            }
+            let word = line[i..j].clone()
+            let kind = moss.TokenKind.Plain
+            if ps_list_contains(spec.control_keywords.view_of(), word) {
+                kind = .KeywordControl
+            } else if ps_list_contains(spec.keywords.view_of(), word) {
+                kind = .Keyword
+            } else if ps_list_contains(spec.types.view_of(), word) {
+                kind = .Type
+            } else if ps_list_contains(spec.constants.view_of(), word) {
+                kind = .Constant
+            } else if ps_list_contains(spec.builtins.view_of(), word) {
+                kind = .Function
+            } else {
+                let k = j
+                while k < n && (line.byte(k) == 32u8 || line.byte(k) == 9u8) {
+                    k += 1u64
+                }
+                if k < n && line.byte(k) == 40u8 {
+                    kind = .Function
+                }
+            }
+            if kind != .Plain {
+                tokens.push(moss.SyntaxToken.new(i, j, kind))
+            }
+            i = j
+            continue
+        }
+
+        // 8. Declared operators (longest match first)
+        let op_len = ps_longest_match(line, i, spec.operators.view_of())
+        if op_len > 0u64 {
+            tokens.push(moss.SyntaxToken.new(i, i + op_len, .Operator))
+            i += op_len
+            continue
+        }
+
+        // 9. Fallback single-byte operators & punctuation
+        if ps_is_common_op(b) {
+            tokens.push(moss.SyntaxToken.new(i, i + 1u64, .Operator))
+            i += 1u64
+            continue
+        }
+        if ps_is_punct(b) {
+            tokens.push(moss.SyntaxToken.new(i, i + 1u64, .Punctuation))
+            i += 1u64
+            continue
+        }
+
+        // 10. Any other ASCII or multi-byte UTF-8 code point
+        i += ps_char_len(line, i)
+    }
+
+    (tokens, next_state)
+}
+
+// ============================================================================
+// Semantic Overlay Merging (Clamped, Strictly Non-Overlapping)
+// ============================================================================
+
+priv fn ps_sort_tokens(mut toks: Vec<moss.SyntaxToken>) {
+    toks.sort_by { a, b =>
+        if a.start < b.start { return .Less }
+        if a.start > b.start { return .Greater }
+        if a.end < b.end { return .Less }
+        if a.end > b.end { return .Greater }
+        .Equal
+    }
+}
+
+priv fn ps_carve_span(
+    spans: Vec<moss.SyntaxToken>,
+    cut_s: u64,
+    cut_e: u64,
+) -> Vec<moss.SyntaxToken> {
+    let out: Vec<moss.SyntaxToken> = []
+    for i in 0u64..spans.len() {
+        let t = spans[i]
+        if t.end <= cut_s || t.start >= cut_e {
+            out.push(t)
+        } else {
+            if t.start < cut_s {
+                out.push(moss.SyntaxToken.new(t.start, cut_s, t.kind))
+            }
+            if t.end > cut_e {
+                out.push(moss.SyntaxToken.new(cut_e, t.end, t.kind))
+            }
+        }
+    }
+    out
+}
+
+/// Merges plugin semantic overlays for `line` over `base` tokens.
+/// Clamps all spans to `[0, line_len]`, resolves overlapping overlays with
+/// last-writer-wins semantics, splits base tokens cleanly around overlays, and
+/// returns a sorted, strictly non-overlapping token list.
+pub fn merge_syntax_overlays(
+    base: [moss.SyntaxToken],
+    overlays: [moss.PluginSyntaxOverlay],
+    line: u64,
+    line_len: u64,
+) -> Vec<moss.SyntaxToken> {
+    if line_len == 0u64 { return [] }
+
+    // 1. Resolve matching overlays into strictly non-overlapping clamped spans (last-writer-wins).
+    let resolved: Vec<moss.SyntaxToken> = []
+    for i in 0u64..overlays.len() {
+        let ov = overlays[i]
+        if ov.line != line { continue }
+        let s = if ov.start > line_len { line_len } else { ov.start }
+        let e = if ov.end > line_len { line_len } else { ov.end }
+        if s >= e { continue }
+        resolved = ps_carve_span(resolved, s, e)
+        resolved.push(moss.SyntaxToken.new(s, e, ov.kind))
+    }
+    ps_sort_tokens(mut resolved)
+
+    // 2. Clamp base tokens and carve away every resolved overlay interval.
+    let out: Vec<moss.SyntaxToken> = []
+    for i in 0u64..base.len() {
+        let bt = base[i]
+        let bs = if bt.start > line_len { line_len } else { bt.start }
+        let be = if bt.end > line_len { line_len } else { bt.end }
+        if bs >= be { continue }
+        let pieces: Vec<moss.SyntaxToken> = [moss.SyntaxToken.new(bs, be, bt.kind)]
+        for j in 0u64..resolved.len() {
+            let r = resolved[j]
+            if r.end <= bs { continue }
+            if r.start >= be { break }
+            pieces = ps_carve_span(pieces, r.start, r.end)
+        }
+        for p in pieces {
+            out.push(p)
+        }
+    }
+
+    // 3. Add overlay tokens and sort into final non-overlapping order.
+    for j in 0u64..resolved.len() {
+        out.push(resolved[j])
+    }
+    ps_sort_tokens(mut out)
+    out
+}
+
+// ============================================================================
+// Theme Path Discovery (Confined to Plugin Root)
+// ============================================================================
+
+priv fn ps_is_safe_relative_path(rel: str) -> bool {
+    if rel.is_empty() { return false }
+    if rel.byte(0u64) == 47u8 { return false }
+    for i in 0u64..rel.len() {
+        let b = rel.byte(i)
+        if b == 0u8 || b == 92u8 { return false }
+    }
+    let parts = rel.split("/")
+    for p in parts {
+        if p.is_empty() || p == ".." || p.starts_with(".") { return false }
+    }
+    true
+}
+
+priv fn ps_path_inside_root(root_norm: str, candidate_norm: str) -> bool {
+    if root_norm.is_empty() || candidate_norm.is_empty() { return false }
+    let r = if root_norm.len() > 1u64 && root_norm.ends_with("/") {
+        root_norm[0u64..(root_norm.len() - 1u64)].clone()
+    } else {
+        root_norm.clone()
+    }
+    if candidate_norm == r { return true }
+    if r == "/" { return candidate_norm.starts_with("/") }
+    let prefix = r.clone()
+    prefix.push("/")
+    candidate_norm.starts_with(prefix)
+}
+
+/// Validates and resolves plugin theme paths confined inside `plugin_dir`.
+/// Accepts only safe relative `.json` / `.jsonc` paths (no absolute paths,
+/// backslashes, NUL bytes, `..`, or dot-prefixed segments) with trailing-`/`
+/// root-prefix boundary enforcement. Callers performing disk reads should also
+/// verify symlink realpath confinement before opening.
+pub fn discover_plugin_themes(plugin_dir: str, rel_paths: [str]) -> Vec<str> {
+    let dir = plugin_dir.trim()
+    if dir.is_empty() || rel_paths.is_empty() { return [] }
+    let root_norm = std.path.normalize(dir)
+    if root_norm.is_empty() { return [] }
+
+    let out: Vec<str> = []
+    for i in 0u64..rel_paths.len() {
+        let rel = rel_paths[i].trim()
+        if !ps_is_safe_relative_path(rel) { continue }
+        let lower_rel = std.text.ascii_lower_str(rel)
+        if !lower_rel.ends_with(".json") && !lower_rel.ends_with(".jsonc") {
+            continue
+        }
+        let joined = std.path.normalize(std.path.join(root_norm, rel))
+        if !ps_path_inside_root(root_norm, joined) { continue }
+        if !out.contains(joined) {
+            out.push(joined)
+        }
+    }
+    out
+}

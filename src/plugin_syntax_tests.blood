@@ -1,0 +1,225 @@
+/// Unit tests for `src/plugin_syntax.blood` (MOSS-92).
+namespace moss
+
+fn ps_tok_text(line: str, tok: moss.SyntaxToken) -> str {
+    line[tok.start..tok.end].clone()
+}
+
+fn ps_nix_spec() -> moss.PluginLangSpec {
+    moss.PluginLangSpec {
+        plugin_id: "nix-lang"
+        id: "nix"
+        name: "Nix"
+        extensions: [".nix"]
+        filenames: ["flake.nix", "default.nix"]
+        comment_prefix: "#"
+        tab_width: 2u64
+        line_comments: ["#"]
+        block_comment_start: "/*"
+        block_comment_end: "*/"
+        string_delims: ["''", "\""]
+        keywords: ["let", "in", "inherit", "rec", "with", "assert", "or"]
+        control_keywords: ["if", "then", "else"]
+        types: ["Derivation", "AttrSet"]
+        builtins: ["import", "mapAttrs"]
+        constants: ["true", "false", "null"]
+        operators: ["==", "!=", "->", "//", "++", "="]
+        attr_prefix: "@"
+        number_highlight: true
+        bracket_pairs: ["{}", "[]", "()"]
+        indent_open: ["{", "["]
+        indent_close: ["}", "]"]
+    }
+}
+
+fn ps_find_token(tokens: [moss.SyntaxToken], line: str, text: str) -> Option<moss.TokenKind> {
+    for i in 0u64..tokens.len() {
+        let t = tokens[i]
+        if ps_tok_text(line, t) == text {
+            return .Some(t.kind)
+        }
+    }
+    .None
+}
+
+fn ps_assert_non_overlapping(tokens: [moss.SyntaxToken], line_len: u64) {
+    let prev_end: u64 = 0u64
+    for i in 0u64..tokens.len() {
+        let t = tokens[i]
+        assert t.start < t.end
+        assert t.end <= line_len
+        assert t.start >= prev_end
+        prev_end = t.end
+    }
+}
+
+test "plugin_syntax token_kind_from_name maps all standard names" {
+    assert moss.token_kind_from_name("keyword") == .Keyword
+    assert moss.token_kind_from_name("CONTROL") == .KeywordControl
+    assert moss.token_kind_from_name("effect") == .KeywordEffect
+    assert moss.token_kind_from_name("type") == .Type
+    assert moss.token_kind_from_name("trait") == .Trait
+    assert moss.token_kind_from_name("function") == .Function
+    assert moss.token_kind_from_name("method") == .Method
+    assert moss.token_kind_from_name("variable") == .Variable
+    assert moss.token_kind_from_name("parameter") == .Parameter
+    assert moss.token_kind_from_name("field") == .Field
+    assert moss.token_kind_from_name("variant") == .Variant
+    assert moss.token_kind_from_name("string") == .String
+    assert moss.token_kind_from_name("string_interp") == .StringInterp
+    assert moss.token_kind_from_name("char") == .Char
+    assert moss.token_kind_from_name("number") == .Number
+    assert moss.token_kind_from_name("bool") == .Bool
+    assert moss.token_kind_from_name("comment") == .Comment
+    assert moss.token_kind_from_name("doc_comment") == .DocComment
+    assert moss.token_kind_from_name("attribute") == .Attribute
+    assert moss.token_kind_from_name("operator") == .Operator
+    assert moss.token_kind_from_name("punctuation") == .Punctuation
+    assert moss.token_kind_from_name("macro") == .Macro
+    assert moss.token_kind_from_name("constant") == .Constant
+    assert moss.token_kind_from_name("error") == .Error
+    assert moss.token_kind_from_name("warning") == .Warning
+    assert moss.token_kind_from_name("unknown-kind") == .Plain
+}
+
+test "plugin_syntax match_plugin_lang checks filenames then extensions" {
+    let generic = moss.PluginLangSpec {
+        plugin_id: "generic-nix"
+        id: "gnix"
+        extensions: ["nix"]
+        filenames: []
+    }
+    let flake = moss.PluginLangSpec {
+        plugin_id: "flake-special"
+        id: "flake"
+        extensions: [".flk"]
+        filenames: ["flake.nix", "Justfile"]
+    }
+    let langs: Vec<moss.PluginLangSpec> = [generic, flake]
+
+    // Filename match (index 1) beats earlier extension match (index 0)
+    assert moss.match_plugin_lang("/repo/Flake.NIX", langs.view_of()) == .Some(1u64)
+    assert moss.match_plugin_lang("/repo/justfile", langs.view_of()) == .Some(1u64)
+    // Extension match handles both leading-dot and bare forms
+    assert moss.match_plugin_lang("/repo/shell.nix", langs.view_of()) == .Some(0u64)
+    assert moss.match_plugin_lang("/repo/test.flk", langs.view_of()) == .Some(1u64)
+    assert moss.match_plugin_lang("/repo/main.rs", langs.view_of()).is_none()
+    assert moss.match_plugin_lang("", langs.view_of()).is_none()
+}
+
+test "plugin_syntax lex_plugin_line handles tokens comments strings numbers attrs and calls" {
+    let spec = ps_nix_spec()
+    let st0 = moss.LexState.initial()
+
+    let line1 = "let x: Derivation = if true then @meta import (\"hi \\\"🚀\\\"\") else 0xFF + 3.14 # trailing"
+    let (toks1, st1) = moss.lex_plugin_line(spec, line1, st0)
+    ps_assert_non_overlapping(toks1.view_of(), line1.len())
+    assert st1.kind == .None
+    assert ps_find_token(toks1.view_of(), line1, "let") == .Some(.Keyword)
+    assert ps_find_token(toks1.view_of(), line1, "Derivation") == .Some(.Type)
+    assert ps_find_token(toks1.view_of(), line1, "if") == .Some(.KeywordControl)
+    assert ps_find_token(toks1.view_of(), line1, "true") == .Some(.Constant)
+    assert ps_find_token(toks1.view_of(), line1, "then") == .Some(.KeywordControl)
+    assert ps_find_token(toks1.view_of(), line1, "@meta") == .Some(.Attribute)
+    assert ps_find_token(toks1.view_of(), line1, "import") == .Some(.Function)
+    assert ps_find_token(toks1.view_of(), line1, "\"hi \\\"🚀\\\"\"") == .Some(.String)
+    assert ps_find_token(toks1.view_of(), line1, "0xFF") == .Some(.Number)
+    assert ps_find_token(toks1.view_of(), line1, "3.14") == .Some(.Number)
+    assert ps_find_token(toks1.view_of(), line1, "# trailing") == .Some(.Comment)
+
+    // Function call detection via lookahead `ident(` and multi-char operator `->`
+    let line2 = "myFunc (a) -> ''multi''"
+    let (toks2, st2) = moss.lex_plugin_line(spec, line2, st0)
+    ps_assert_non_overlapping(toks2.view_of(), line2.len())
+    assert st2.kind == .None
+    assert ps_find_token(toks2.view_of(), line2, "myFunc") == .Some(.Function)
+    assert ps_find_token(toks2.view_of(), line2, "->") == .Some(.Operator)
+    assert ps_find_token(toks2.view_of(), line2, "''multi''") == .Some(.String)
+
+    // Multi-line block comment propagation across lines
+    let b1 = "let a = 1 /* start"
+    let (bt1, bs1) = moss.lex_plugin_line(spec, b1, st0)
+    ps_assert_non_overlapping(bt1.view_of(), b1.len())
+    assert bs1.kind == .BlockComment
+    assert ps_find_token(bt1.view_of(), b1, "/* start") == .Some(.Comment)
+
+    let b2 = "still inside comment"
+    let (bt2, bs2) = moss.lex_plugin_line(spec, b2, bs1)
+    assert bs2.kind == .BlockComment
+    assert bt2.len() == 1u64 && bt2[0u64].kind == .Comment && bt2[0u64].start == 0u64 && bt2[0u64].end == b2.len()
+
+    let b3 = "end */ let b = 2"
+    let (bt3, bs3) = moss.lex_plugin_line(spec, b3, bs2)
+    ps_assert_non_overlapping(bt3.view_of(), b3.len())
+    assert bs3.kind == .None
+    assert ps_find_token(bt3.view_of(), b3, "end */") == .Some(.Comment)
+    assert ps_find_token(bt3.view_of(), b3, "let") == .Some(.Keyword)
+    assert ps_find_token(bt3.view_of(), b3, "2") == .Some(.Number)
+
+    // Block comment prefix beats line comment prefix (e.g. Lua `--[[` vs `--`)
+    let lua_spec = moss.PluginLangSpec {
+        id: "lua"
+        line_comments: ["--"]
+        block_comment_start: "--[["
+        block_comment_end: "]]"
+    }
+    let lua_line = "--[[ block ]] foo()"
+    let (lt, ls) = moss.lex_plugin_line(lua_spec, lua_line, st0)
+    assert ls.kind == .None
+    assert ps_find_token(lt.view_of(), lua_line, "--[[ block ]]") == .Some(.Comment)
+    assert ps_find_token(lt.view_of(), lua_line, "foo") == .Some(.Function)
+}
+
+test "plugin_syntax merge_syntax_overlays splits clamps and stays non-overlapping" {
+    let base: Vec<moss.SyntaxToken> = [
+        moss.SyntaxToken.new(0u64, 10u64, .Keyword),
+        moss.SyntaxToken.new(12u64, 20u64, .String),
+    ]
+    let overlays: Vec<moss.PluginSyntaxOverlay> = [
+        // Splits first base token `[0,10)` into `[0,3)`, overlay `[3,7)`, `[7,10)`
+        moss.PluginSyntaxOverlay { plugin_id: "p1", line: 2u64, start: 3u64, end: 7u64, kind: .Error },
+        // Overlaps previous overlay (last-writer-wins on `[5,7)`)
+        moss.PluginSyntaxOverlay { plugin_id: "p2", line: 2u64, start: 5u64, end: 7u64, kind: .Warning },
+        // Out-of-bounds end gets clamped to line_len (18)
+        moss.PluginSyntaxOverlay { plugin_id: "p2", line: 2u64, start: 15u64, end: 50u64, kind: .Macro },
+        // Completely past line_len -> dropped
+        moss.PluginSyntaxOverlay { plugin_id: "p2", line: 2u64, start: 25u64, end: 30u64, kind: .Macro },
+        // Different line -> ignored
+        moss.PluginSyntaxOverlay { plugin_id: "p2", line: 9u64, start: 0u64, end: 10u64, kind: .Attribute },
+    ]
+    let merged = moss.merge_syntax_overlays(base.view_of(), overlays.view_of(), 2u64, 18u64)
+    ps_assert_non_overlapping(merged.view_of(), 18u64)
+    assert merged.len() == 6u64
+    assert merged[0u64] == moss.SyntaxToken.new(0u64, 3u64, .Keyword)
+    assert merged[1u64] == moss.SyntaxToken.new(3u64, 5u64, .Error)
+    assert merged[2u64] == moss.SyntaxToken.new(5u64, 7u64, .Warning)
+    assert merged[3u64] == moss.SyntaxToken.new(7u64, 10u64, .Keyword)
+    assert merged[4u64] == moss.SyntaxToken.new(12u64, 15u64, .String)
+    assert merged[5u64] == moss.SyntaxToken.new(15u64, 18u64, .Macro)
+
+    // Empty line returns empty slice
+    assert moss.merge_syntax_overlays(base.view_of(), overlays.view_of(), 2u64, 0u64).is_empty()
+}
+
+test "plugin_syntax discover_plugin_themes confines paths safely" {
+    let rels: Vec<str> = [
+        "themes/night.json",
+        "themes/soft.JSONC",
+        "themes/night.json",       // duplicate
+        "../outside.json",         // traversal
+        "themes/../../evil.json",  // nested traversal
+        "/etc/passwd.json",        // absolute
+        ".hidden/secret.json",     // dot segment
+        "themes/.dot.json",        // dot file
+        "themes/win\\path.json",   // backslash
+        "themes/readme.md",        // non-json
+        "",                        // empty
+    ]
+    let found = moss.discover_plugin_themes("/Users/dev/.config/moss/plugins/my-theme", rels.view_of())
+    assert found.len() == 2u64
+    assert found[0u64] == "/Users/dev/.config/moss/plugins/my-theme/themes/night.json"
+    assert found[1u64] == "/Users/dev/.config/moss/plugins/my-theme/themes/soft.JSONC"
+
+    // Empty plugin_dir returns empty
+    assert moss.discover_plugin_themes("", rels.view_of()).is_empty()
+}
