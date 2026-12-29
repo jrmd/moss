@@ -66,6 +66,7 @@ pub enum PickerKind {
     EditorFonts
     TerminalFonts
     PluginPick
+    CodeActions
 }
 
 pub enum ConfirmAction {
@@ -201,6 +202,7 @@ pub struct App {
     // Hover popup state
     hover_text: str = ""
     hover_active: bool = false
+    hover_is_diag: bool = false
 
     // Settings tab state
     settings_active: bool = false
@@ -520,6 +522,14 @@ pub struct App {
     plugin_cmd_depth: u64 = 0u64
     plugin_key_seq: Vec<str> = []
     plugin_key_hint: str = ""
+    plugin_progress: str = ""
+    active_plugin_panel: str = ""
+    plugin_code_actions: Vec<moss.BloodCodeAction> = []
+    plugin_task_queue: Vec<(str, str, u64)> = []
+    plugin_http_queue: Vec<(str, str, str, str, u64)> = []
+    plugin_fs_write_queue: Vec<(str, str, str)> = []
+    plugin_store_dirty: bool = false
+    plugin_theme_paths: Vec<str> = []
 }
 
 priv fn lang_label(lang: moss.Lang) -> str {
@@ -3219,7 +3229,33 @@ pub fn App.ensure_cache(mut app: moss.App, bi: u64) {
         && app.buf_caches[bi].tokens.len() == app.buffers[bi].line_count() {
         return
     }
-    let toks = moss.lex_lines(lang, app.buffers[bi].lines.view_of())
+    let toks: Vec<Vec<moss.SyntaxToken>> = if lang == moss.Lang.Plain && !app.plugin_mgr.langs.is_empty() {
+        let pspecs = app.plugin_lang_specs()
+        if moss.match_plugin_lang(app.buffers[bi].path, pspecs.view_of()) is .Some(pi) {
+            let pspec = pspecs[pi]
+            let lines_out: Vec<Vec<moss.SyntaxToken>> = []
+            let st = moss.LexState {}
+            for ln in 0u64..app.buffers[bi].line_count() {
+                let (lt, next_st) = moss.lex_plugin_line(pspec, app.buffers[bi].line(ln), st)
+                lines_out.push(lt)
+                st = next_st
+            }
+            lines_out
+        } else {
+            moss.lex_lines(lang, app.buffers[bi].lines.view_of())
+        }
+    } else {
+        moss.lex_lines(lang, app.buffers[bi].lines.view_of())
+    }
+    // Apply any plugin syntax overlays registered for this buffer path (bounded, non-overlapping).
+    let buf_path = app.buffers[bi].path.clone()
+    let ovs = app.plugin_overlays_for_path(buf_path)
+    if !ovs.is_empty() {
+        for ln in 0u64..toks.len() {
+            let l_len = app.buffers[bi].line(ln).len()
+            toks[ln] = moss.merge_syntax_overlays(toks[ln].view_of(), ovs.view_of(), ln, l_len)
+        }
+    }
     let tags = moss.scan_buffer_comment_tags(app.buffers[bi].path, app.buffers[bi].lines.view_of(), toks.view_of())
     app.buf_caches[bi] = moss.BufferCache {
         edit_version: buf_ver
@@ -5552,6 +5588,25 @@ pub fn App.handle_sidebar_click(mut app: moss.App, px: f32, py: f32) -> bool nee
         app.dirty_frame = true
         return true
     }
+    if app.sidebar_tab >= 3u64 && !app.active_plugin_panel.is_empty() {
+        let panels = app.build_plugin_panel_views()
+        for pn in panels {
+            if pn.id == app.active_plugin_panel || "${pn.plugin_id}.${pn.id}" == app.active_plugin_panel {
+                let p_h = if layout.sidebar.h > 36.0 { layout.sidebar.h - 36.0 } else { 0.0 }
+                let p_area = moss.Rect.new(layout.sidebar.x, layout.sidebar.y + 36.0, layout.sidebar.w, p_h)
+                if moss.hit_plugin_panel_item(p_area, pn.clone(), 0.0, px, py) is .Some(item_id) {
+                    let payload = "{\"panel_id\":${app_json_str(pn.id)},\"plugin_id\":${app_json_str(pn.plugin_id)},\"item_id\":${app_json_str(item_id)}}"
+                    app.plugin_mgr.emit_event("panel.click", payload, app.plugin_host_ctx())
+                    app.drain_plugin_effects()
+                    app.dirty_frame = true
+                    return true
+                }
+                break
+            }
+        }
+        app.dirty_frame = true
+        return true
+    }
     if app.sidebar_tab == 2u64 {
         app.term_focused = false
         if app.git_status.is_repo {
@@ -7001,7 +7056,117 @@ priv fn word_prefix_len_before(line: str, col: u64) -> u64 {
     }
 }
 
-/// Recomputes autocomplete suggestions for the active buffer cursor (local Blood index or live LSP).
+priv fn parse_plugin_completion_kind(raw: str) -> moss.CompletionKind {
+    let k = std.text.lower(raw.trim())
+    if k == "function" || k == "func" || k == "fn" { .Function }
+    else if k == "method" { .Method }
+    else if k == "variable" || k == "var" { .Variable }
+    else if k == "parameter" || k == "param" { .Parameter }
+    else if k == "field" || k == "property" { .Field }
+    else if k == "type" || k == "class" || k == "struct" || k == "interface" { .Type }
+    else if k == "trait" { .Trait }
+    else if k == "enum" { .Enum }
+    else if k == "variant" || k == "enummember" { .Variant }
+    else if k == "module" { .Module }
+    else if k == "keyword" { .Keyword }
+    else if k == "snippet" { .Snippet }
+    else if k == "constant" || k == "const" { .Constant }
+    else if k == "attribute" || k == "attr" { .Attribute }
+    else { .Text }
+}
+
+priv fn push_unique_completion_item(mut items: Vec<moss.CompletionItem>, cand: moss.CompletionItem) {
+    for i in 0u64..items.len() {
+        if items[i].label == cand.label { return }
+    }
+    items.push(cand.clone())
+}
+
+priv fn parse_plugin_completion_reply(raw_json: str, mut out: Vec<moss.CompletionItem>) {
+    let trimmed = raw_json.trim()
+    if trimmed.is_empty() || trimmed == "null" { return }
+    let rb = std.bytes.of_str(trimmed)
+    let cur = std.json.Cursor.new(rb.view_of())
+    let kind = try { cur.kind()? } catch { std.json.Bad { .. } => { return } }
+    let list_cur = match kind {
+        .Array => cur
+        .Object => {
+            let .Some(fv) = try { cur.opt_field("items")? } catch { std.json.Bad { .. } => .None } else { return }
+            let fk = try { fv.kind()? } catch { std.json.Bad { .. } => { return } }
+            if fk != std.json.Kind.Array { return }
+            fv
+        }
+        _ => { return }
+    }
+    loop {
+        let next = try { list_cur.next_elem()? } catch { std.json.Bad { .. } => { break } }
+        let .Some(el) = next else { break }
+        let ek = try { el.kind()? } catch { std.json.Bad { .. } => { continue } }
+        if ek == std.json.Kind.Str {
+            let label = try { el.as_str()? } catch { std.json.Bad { .. } => "" }
+            if !label.is_empty() {
+                push_unique_completion_item(mut out, moss.CompletionItem {
+                    label: label.clone()
+                    detail: "plugin"
+                    insert_text: label
+                })
+            }
+            continue
+        }
+        if ek != std.json.Kind.Object { continue }
+        let label = try { el.str_or("label", "")? } catch { std.json.Bad { .. } => "" }
+        if label.is_empty() { continue }
+        let detail = try { el.str_or("detail", "")? } catch { std.json.Bad { .. } => "" }
+        let insert_raw = try { el.str_or("insert_text", "")? } catch { std.json.Bad { .. } => "" }
+        let insert_text = if insert_raw.is_empty() { label.clone() } else { insert_raw }
+        let kind_s = try { el.str_or("kind", "")? } catch { std.json.Bad { .. } => "" }
+        let doc = try { el.str_or("doc", "")? } catch { std.json.Bad { .. } => "" }
+        push_unique_completion_item(mut out, moss.CompletionItem {
+            label
+            detail
+            insert_text
+            kind: parse_plugin_completion_kind(kind_s)
+            doc
+        })
+    }
+}
+
+priv fn App.collect_plugin_completions(mut app: moss.App, lang_key: str, path: str, pos: moss.Pos, prefix: str) -> Vec<moss.CompletionItem> {
+    let out: Vec<moss.CompletionItem> = []
+    if app.plugin_mgr.complete_providers.is_empty() { return out }
+    let req_json = "{\"path\":${app_json_str(path)},\"line\":${pos.line},\"col\":${pos.col},\"prefix\":${app_json_str(prefix)}}"
+    let replies = app.plugin_mgr.dispatch_completions(lang_key, req_json, app.plugin_host_ctx())
+    app.drain_plugin_effects()
+    for rj in replies {
+        parse_plugin_completion_reply(rj, mut out)
+    }
+    move out
+}
+
+priv fn extract_plugin_hover_text(raw_json: str) -> str {
+    let trimmed = raw_json.trim()
+    if trimmed.is_empty() || trimmed == "null" { return "" }
+    let rb = std.bytes.of_str(trimmed)
+    let cur = std.json.Cursor.new(rb.view_of())
+    let kind = try { cur.kind()? } catch { std.json.Bad { .. } => { return trimmed.clone() } }
+    match kind {
+        .Str => try { cur.as_str()? } catch { std.json.Bad { .. } => "" }
+        .Object => {
+            let t = try { cur.str_or("text", "")? } catch { std.json.Bad { .. } => "" }
+            if !t.is_empty() { return t }
+            let rb2 = std.bytes.of_str(trimmed)
+            let cur2 = std.json.Cursor.new(rb2.view_of())
+            let c = try { cur2.str_or("contents", "")? } catch { std.json.Bad { .. } => "" }
+            if !c.is_empty() { return c }
+            let rb3 = std.bytes.of_str(trimmed)
+            let cur3 = std.json.Cursor.new(rb3.view_of())
+            try { cur3.str_or("markdown", "")? } catch { std.json.Bad { .. } => "" }
+        }
+        _ => ""
+    }
+}
+
+/// Recomputes autocomplete suggestions for the active buffer cursor (local Blood index, live LSP, or plugins).
 pub fn App.trigger_completion(mut app: moss.App) {
     if app.active_buf >= app.buffers.len() { return }
     let bi = app.active_buf
@@ -7010,9 +7175,18 @@ pub fn App.trigger_completion(mut app: moss.App) {
     let path = app.buffers[bi].path.clone()
     let line = app.buffers[bi].line(pos.line)
     app.comp_prefix_len = word_prefix_len_before(line, pos.col)
+    let pstart = if pos.col >= app.comp_prefix_len { pos.col - app.comp_prefix_len } else { 0u64 }
+    let pend = if pos.col <= line.len() { pos.col } else { line.len() }
+    let prefix = if pstart < pend { moss.str_slice(line, pstart, pend) } else { "" }
     let lh = app.buffers[bi].lang_hint.clone()
+    let lk = active_buffer_lang_key(app)
+    let eff_lang = if !lh.is_empty() && lk == "plain" { lh.clone() } else { lk }
+    let plugin_items = app.collect_plugin_completions(eff_lang, path.clone(), pos, prefix)
     if lh == "blood" {
         let items = moss.complete(app.ws_index, path, text, pos, 40u64)
+        for pi in plugin_items {
+            push_unique_completion_item(mut items, pi.clone())
+        }
         if items.len() == 0u64 {
             app.comp_items = []
             app.comp_active = false
@@ -7022,11 +7196,19 @@ pub fn App.trigger_completion(mut app: moss.App) {
             app.comp_selected = 0u64
             app.comp_active = true
         }
-    } else if app.lsp_status.len() > 0u64 && !app.lsp_status.contains("missing") && !app.lsp_status.contains("failed") && !app.lsp_status.contains("idle") {
-        app.lsp_want_comp = true
     } else {
-        app.comp_items = []
-        app.comp_active = false
+        let lsp_live_comp = app.lsp_status.len() > 0u64 && !app.lsp_status.contains("missing") && !app.lsp_status.contains("failed") && !app.lsp_status.contains("idle")
+        if lsp_live_comp {
+            app.lsp_want_comp = true
+        }
+        if plugin_items.len() > 0u64 {
+            app.comp_items = move plugin_items
+            app.comp_selected = 0u64
+            app.comp_active = true
+        } else if !lsp_live_comp {
+            app.comp_items = []
+            app.comp_active = false
+        }
     }
     app.dirty_frame = true
 }
@@ -7242,6 +7424,30 @@ pub fn App.refresh_picker_items(mut app: moss.App) needs { std.sys.Fs, std.sys.E
                     swatches: theme_swatches(n)
                 })
                 app.picker_paths.push(n)
+                app.picker_lines.push(0u64)
+                app.picker_cols.push(0u64)
+            }
+            for tp in app.plugin_theme_paths {
+                let base = moss.buf_basename(tp)
+                let stem = if base.ends_with(".jsonc") && base.len() > 6u64 {
+                    moss.str_slice(base, 0u64, base.len() - 6u64)
+                } else if base.ends_with(".json") && base.len() > 5u64 {
+                    moss.str_slice(base, 0u64, base.len() - 5u64)
+                } else {
+                    base.clone()
+                }
+                let disp = theme_display_name(stem)
+                if q_low.len() > 0u64 && !std.text.lower(stem).contains(q_low) && !std.text.lower(disp).contains(q_low) && !std.text.lower(tp).contains(q_low) { continue }
+                let is_active = tp == app.cfg.theme || tp == app.cfg.theme_path || stem == app.theme.name
+                let detail = if is_active { "Active · Plugin theme" } else { "Plugin theme" }
+                app.picker_items.push(moss.PopupItemView {
+                    label: disp
+                    detail
+                    selected: app.picker_items.len() == 0u64
+                    active: is_active
+                    swatches: []
+                })
+                app.picker_paths.push(tp.clone())
                 app.picker_lines.push(0u64)
                 app.picker_cols.push(0u64)
             }
@@ -7634,6 +7840,23 @@ pub fn App.refresh_picker_items(mut app: moss.App) needs { std.sys.Fs, std.sys.E
                 app.picker_cols.push(0u64)
             }
         }
+        .CodeActions => {
+            for i in 0u64..app.plugin_pick_items.len() {
+                let it = app.plugin_pick_items[i]
+                let det = if i < app.plugin_pick_details.len() { app.plugin_pick_details[i].clone() } else { "" }
+                let pay = if i < app.plugin_pick_payloads.len() { app.plugin_pick_payloads[i].clone() } else { "fix" }
+                if q_low.len() > 0u64 && !std.text.lower(it).contains(q_low) && !std.text.lower(det).contains(q_low) { continue }
+                app.picker_items.push(moss.PopupItemView {
+                    label: it.clone()
+                    detail: det
+                    badge: pay.clone()
+                    selected: app.picker_items.len() == 0u64
+                })
+                app.picker_paths.push("$i")
+                app.picker_lines.push(0u64)
+                app.picker_cols.push(0u64)
+            }
+        }
     }
     if app.picker_selected >= app.picker_items.len() {
         app.picker_selected = 0u64
@@ -7825,6 +8048,31 @@ pub fn App.accept_picker(mut app: moss.App) needs { std.sys.Fs, std.sys.Env, std
             let _ = app.plugin_mgr.dispatch_callback(pid, cb, payload_json, app.plugin_host_ctx())
             app.drain_plugin_effects()
         }
+        .CodeActions => {
+            let ci = std.num.parse_u64(val) ?? 0u64
+            let badge = if ci < app.plugin_pick_payloads.len() { app.plugin_pick_payloads[ci].clone() } else { "" }
+            let detail = if ci < app.plugin_pick_details.len() { app.plugin_pick_details[ci].clone() } else { "" }
+            if badge == "agent" {
+                app.open_fix_with_agent_for_cursor()
+            } else if ci < app.plugin_code_actions.len() && app.active_buf < app.buffers.len() {
+                let act = app.plugin_code_actions[ci]
+                let bi = app.active_buf
+                if !act.edits.is_empty() {
+                    app.buffers[bi].begin_undo_group()
+                    let updated = moss.apply_text_edits(app.buffers[bi].lines.clone(), act.edits.clone())
+                    app.buffers[bi].lines = move updated
+                    app.buffers[bi].edit_version += 1u64
+                    app.buffers[bi].dirty = true
+                    app.ensure_cache(bi)
+                    app.status_msg = "Applied: ${act.title}"
+                    app.status_is_err = false
+                }
+            } else if badge == "plugin" && !detail.is_empty() {
+                app.status_msg = "Code action: $detail"
+                app.status_is_err = false
+            }
+            app.dirty_frame = true
+        }
     }
 }
 
@@ -7847,6 +8095,7 @@ priv fn picker_title(kind: moss.PickerKind) -> str {
         .EditorFonts => "Editor Font Family"
         .TerminalFonts => "Terminal Font Family"
         .PluginPick => "Select"
+        .CodeActions => "Code Actions"
     }
 }
 
@@ -8138,14 +8387,39 @@ pub fn App.apply_action(mut app: moss.App, action: moss.EditorAction) -> Option<
         }
         .Hover => {
             if app.active_buf < app.buffers.len() {
+                let bi = app.active_buf
+                let b_path = app.buffers[bi].path.clone()
+                let b_text = app.buffers[bi].to_text()
+                let b_cursor = app.buffers[bi].cursor
+                let lh = app.buffers[bi].lang_hint.clone()
+                let lk = active_buffer_lang_key(app)
+                let eff_lang = if !lh.is_empty() && lk == "plain" { lh.clone() } else { lk }
+                let plugin_hover = ""
+                if !app.plugin_mgr.hover_providers.is_empty() {
+                    let req_json = "{\"path\":${app_json_str(b_path)},\"line\":${b_cursor.line},\"col\":${b_cursor.col}}"
+                    if app.plugin_mgr.dispatch_hover(eff_lang, req_json, app.plugin_host_ctx()) is .Some(raw_h) {
+                        plugin_hover = extract_plugin_hover_text(raw_h)
+                    }
+                    app.drain_plugin_effects()
+                }
                 let lsp_live = app.lsp_status.len() > 0u64 && !app.lsp_status.contains("fallback") && !app.lsp_status.contains("missing") && !app.lsp_status.contains("idle") && !app.lsp_status.contains("failed")
                 if lsp_live {
                     app.lsp_want_hover = true
-                } else {
-                    let bi = app.active_buf
-                    if moss.fallback_hover(app.ws_index, app.buffers[bi].path, app.buffers[bi].to_text(), app.buffers[bi].cursor) is .Some(info) {
-                        app.hover_text = info
+                    if !plugin_hover.is_empty() {
+                        app.hover_text = plugin_hover
                         app.hover_active = true
+                        app.hover_is_diag = false
+                    }
+                } else {
+                    let fb = moss.fallback_hover(app.ws_index, b_path, b_text, b_cursor)
+                    if fb is .Some(info) {
+                        app.hover_text = if plugin_hover.is_empty() { info } else { "$info\n\n$plugin_hover" }
+                        app.hover_active = true
+                        app.hover_is_diag = false
+                    } else if !plugin_hover.is_empty() {
+                        app.hover_text = plugin_hover
+                        app.hover_active = true
+                        app.hover_is_diag = false
                     } else {
                         app.status_msg = "No hover info"
                         app.status_is_err = false
@@ -8221,6 +8495,7 @@ pub fn App.apply_action(mut app: moss.App, action: moss.EditorAction) -> Option<
                 if found.len() > 0u64 {
                     app.hover_text = found
                     app.hover_active = true
+                    app.hover_is_diag = true
                 } else {
                     app.status_msg = "No diagnostics on this line"
                 }
@@ -8453,27 +8728,7 @@ pub fn App.apply_action(mut app: moss.App, action: moss.EditorAction) -> Option<
             app.format_status_ticks = 90u64
         }
         .CodeAction => {
-            if app.active_buf < app.buffers.len() && active_buffer_lang_key(app) == "blood" {
-                let bi = app.active_buf
-                let b = app.buffers[bi]
-                let rng = moss.Range.new(b.cursor, b.cursor)
-                let actions = moss.compute_code_actions(b.path, b.to_text(), rng, b.diagnostics.view_of())
-                if actions.len() > 0u64 && actions[0u64].edits.len() > 0u64 {
-                    let act = actions[0u64]
-                    let updated = moss.apply_text_edits(app.buffers[bi].lines.clone(), act.edits.clone())
-                    app.buffers[bi].lines = move updated
-                    app.buffers[bi].edit_version += 1u64
-                    app.buffers[bi].dirty = true
-                    app.ensure_cache(bi)
-                    app.status_msg = "Applied: ${act.title}"
-                    app.status_is_err = false
-                } else {
-                    app.status_msg = "No code actions available"
-                    app.status_is_err = false
-                }
-            } else {
-                app.lsp_want_code_action = true
-            }
+            app.open_code_actions_popover()
         }
         .RunCheck => {
             if active_buffer_lang_key(app) == "blood" {
@@ -9077,7 +9332,7 @@ pub fn render_app_frame(mut app: moss.App, win_w: f32, win_h: f32) -> moss.DrawL
         }
         let ax = hover_code_area.x + 16.0 + (cur_vis_f - app.scroll_col.to_f32()) * m.cell_w
         let ay = hover_code_area.y + 20.0 + (vis_row + 1u64).to_f32() * m.line_h + 6.0
-        .Some(moss.HoverView { text: app.hover_text.clone(), anchor_x: ax, anchor_y: ay })
+        .Some(moss.HoverView { text: app.hover_text.clone(), anchor_x: ax, anchor_y: ay, has_fix_with_agent: app.hover_is_diag })
     } else {
         .None
     }
@@ -9532,6 +9787,12 @@ pub fn render_app_frame(mut app: moss.App, win_w: f32, win_h: f32) -> moss.DrawL
         icon_atlas_id: app.icon_atlas_id
         icon_atlas_mask: app.icon_atlas_mask
         status_items: app.build_plugin_status_views()
+        plugin_gutter_signs: app.build_plugin_gutter_signs()
+        plugin_highlights: app.build_plugin_highlights()
+        plugin_progress: app.plugin_progress.clone()
+        actionable_diag_lines: app.build_actionable_diag_lines()
+        plugin_panels: app.build_plugin_panel_views()
+        active_plugin_panel: app.active_plugin_panel.clone()
     }
 
     moss.build_frame(layout, m, app.theme, scene, CODE_FACE_SLOT.to_u32(), UI_FACE_SLOT.to_u32())
@@ -12769,6 +13030,23 @@ pub fn run_gui(args: moss.CliArgs) -> u8 needs { std.sys.Host, std.os.Libc, ui.W
                             app.dirty_frame = true
                         }
                     }
+                    if !consumed && app.hover_active && app.hover_is_diag && !app.settings_active {
+                        let (_, hv_code_area) = app.active_editor_pane_and_code_rects()
+                        let hv_cur = if app.active_buf < app.buffers.len() { app.buffers[app.active_buf].cursor } else { moss.Pos.zero() }
+                        let hv_vis_row = if hv_cur.line >= app.scroll_line { hv_cur.line - app.scroll_line } else { 0u64 }
+                        let hv_vis_f = if app.active_buf < app.buffers.len() {
+                            visual_col_for_byte(app.buffers[app.active_buf].line(hv_cur.line), hv_cur.col)
+                        } else { hv_cur.col.to_f32() }
+                        let hv_ax = hv_code_area.x + 16.0 + (hv_vis_f - app.scroll_col.to_f32()) * m.cell_w
+                        let hv_ay = hv_code_area.y + 20.0 + (hv_vis_row + 1u64).to_f32() * m.line_h + 6.0
+                        let hv = moss.HoverView { text: app.hover_text.clone(), anchor_x: hv_ax, anchor_y: hv_ay, has_fix_with_agent: true }
+                        if moss.hit_diag_fix_with_agent(m, hv, px, py) {
+                            app.hover_active = false
+                            app.hover_is_diag = false
+                            app.open_fix_with_agent_for_cursor()
+                            consumed = true
+                        }
+                    }
                     if consumed {
                     } else if app.lsp_popover_open {
                         let meta_st = active_meta_status(app)
@@ -13326,6 +13604,9 @@ pub fn run_gui(args: moss.CliArgs) -> u8 needs { std.sys.Host, std.os.Libc, ui.W
                                 consumed_global = true
                             } else if aid == "command_list" {
                                 app.open_picker(.Commands)
+                                consumed_global = true
+                            } else if aid == "code_action" {
+                                app.open_code_actions_popover()
                                 consumed_global = true
                             } else if aid == "find" {
                                 app.close_picker()
@@ -14516,7 +14797,25 @@ pub fn App.refresh_acp_skills(mut app: moss.App) needs { std.sys.Env, std.sys.Fs
         all[0].clone()
     }
     let local = moss.discover_skills(app.project_root, prov, app.cfg.acp_disabled_skills.view_of())
-    app.acp_skills = moss.merge_acp_skills(local.view_of(), app.acp_live_skills.view_of())
+    let merged = moss.merge_acp_skills(local.view_of(), app.acp_live_skills.view_of())
+    for p in app.plugin_mgr.plugins {
+        if !p.manifest.skills.is_empty() {
+            let paths = moss.discover_plugin_skills(p.dir, p.manifest.skills.view_of())
+            for sp in paths {
+                let sname = moss.buf_basename(std.path.parent(sp) catch { _ => sp.clone() })
+                if !app.cfg.acp_disabled_skills.contains(sname) {
+                    merged.push(moss.AcpSkillInfo {
+                        name: sname.clone(),
+                        description: "Provided by plugin ${p.manifest.name}",
+                        path: sp.clone(),
+                        source: "plugin:${p.manifest.id}",
+                        enabled: true,
+                    })
+                }
+            }
+        }
+    }
+    app.acp_skills = merged
 }
 
 pub fn App.refresh_acp_mcps(mut app: moss.App) needs { std.sys.Fs } {
@@ -18006,7 +18305,24 @@ priv fn App.drain_plugin_effects(mut app: moss.App) {
                 }
                 app.hover_text = body
                 app.hover_active = true
+                app.hover_is_diag = false
                 app.dirty_frame = true
+            }
+            .UiOpenVirtual { plugin_id, id, title, lang, content } => {
+                app.open_virtual_buffer("moss://$plugin_id/$id", title, lang, content)
+            }
+            .UiProgress { title, message, .. } => {
+                app.plugin_progress = if message.is_empty() { title.clone() } else if title.is_empty() { message.clone() } else { "$title: $message" }
+                app.dirty_frame = true
+            }
+            .FsWrite { plugin_id, rel_path, content } => {
+                app.plugin_fs_write_queue.push((plugin_id.clone(), rel_path.clone(), content.clone()))
+            }
+            .TaskRun { plugin_id, task_id, cb_id } => {
+                app.plugin_task_queue.push((plugin_id.clone(), task_id.clone(), cb_id))
+            }
+            .HttpRequest { plugin_id, method, url, body, cb_id } => {
+                app.plugin_http_queue.push((plugin_id.clone(), method.clone(), url.clone(), body.clone(), cb_id))
             }
             .RunCommand { full_id, args_json, .. } => {
                 if app.plugin_cmd_depth < moss.PLUGIN_MAX_RPC_DEPTH {
@@ -18044,6 +18360,21 @@ priv fn App.try_handle_plugin_ex_command(mut app: moss.App, raw_cmd: str) -> boo
         app.plugins_want_reload = true
         app.status_msg = "Reloading plugins…"
         app.status_is_err = false
+        return true
+    }
+    if cmd.starts_with("plugin log ") || cmd.starts_with("plugins log ") {
+        let prefix_len = if cmd.starts_with("plugins log ") { 12u64 } else { 11u64 }
+        let pid = moss.str_slice(cmd, prefix_len, cmd.len()).trim()
+        let logs = app.plugin_mgr.get_plugin_logs(pid)
+        let body = if logs.is_empty() { "No log output for plugin '$pid'.".clone() } else {
+            let s = ""
+            for i in 0u64..logs.len() {
+                if i > 0u64 { s.push("\n") }
+                s.push(logs[i])
+            }
+            s
+        }
+        app.open_virtual_buffer("moss://logs/$pid", "Logs: $pid", "plain", body)
         return true
     }
     false
@@ -18430,6 +18761,12 @@ priv fn App.handle_status_plugin_click(mut app: moss.App, layout: moss.EditorLay
         show_welcome: app.is_welcome_state()
         acp_attention: moss.acp_attention_status(app.acp_tabs.view_of())
         status_items: app.build_plugin_status_views()
+        plugin_gutter_signs: app.build_plugin_gutter_signs()
+        plugin_highlights: app.build_plugin_highlights()
+        plugin_progress: app.plugin_progress.clone()
+        actionable_diag_lines: app.build_actionable_diag_lines()
+        plugin_panels: app.build_plugin_panel_views()
+        active_plugin_panel: app.active_plugin_panel.clone()
     }
     if moss.hit_status_plugin_item(layout, scene_tmp, px, py) is .Some((pid, iid)) {
         let found_cb: u64 = 0u64
@@ -18465,6 +18802,8 @@ priv fn App.reload_all_plugins(mut app: moss.App) needs { std.sys.Env, std.sys.F
         let tpath = moss.plugins_trust_path()
         let ctx = app.plugin_host_ctx()
         app.plugin_mgr.discover_and_load(gdir, app.project_root, tpath, app.cfg.disabled_plugins.view_of(), ctx)
+        app.plugin_mgr.load_stores(moss.plugin_data_dir())
+        app.plugin_theme_paths = app.discover_safe_plugin_themes()
         if !app.project_root.is_empty() {
             app.plugin_mgr.emit_event("project.open", "{\"root\":${app_json_str(app.project_root)}}", ctx)
         }
@@ -18585,4 +18924,421 @@ priv fn App.service_plugins_tick(mut app: moss.App) needs { std.sys.Env, std.sys
         }
         app.drain_plugin_effects()
     }
+    if !app.plugin_fs_write_queue.is_empty() {
+        let writes = std.mem.replace(mut app.plugin_fs_write_queue, [])
+        for (pid, rel, content) in writes {
+            if app.plugin_mgr.trust_for(pid) != "trusted" { continue }
+            if moss.plugin_fs_write_in(app.project_root, rel, content) is .Err(e) {
+                app.plugins_note = "[$pid] fs.write denied: $e"
+            }
+        }
+    }
+    if !app.plugin_task_queue.is_empty() {
+        let tasks = std.mem.replace(mut app.plugin_task_queue, [])
+        let ctx = app.plugin_host_ctx()
+        for (pid, tid, cb_id) in tasks {
+            if app.plugin_mgr.trust_for(pid) != "trusted" { continue }
+            let spec_opt: Option<moss.PluginTaskContrib> = .None
+            if app.plugin_mgr.find_plugin(pid) is .Some(lp) {
+                for tk in lp.manifest.tasks {
+                    if tk.id == tid { spec_opt = .Some(tk.clone()); break }
+                }
+            }
+            if spec_opt is .Some(spec) {
+                let reply = match moss.plugin_task_run_in(spec, app.project_root) {
+                    .Ok((code, stdout, stderr)) => "{\"ok\":${if code == 0i32 { "true" } else { "false" }},\"code\":$code,\"stdout\":${app_json_str(stdout)},\"stderr\":${app_json_str(stderr)}}",
+                    .Err(e) => "{\"ok\":false,\"error\":${app_json_str(e)}}",
+                }
+                if cb_id > 0u64 {
+                    let _ = app.plugin_mgr.dispatch_callback(pid, cb_id, reply, ctx)
+                    app.drain_plugin_effects()
+                }
+            }
+        }
+    }
+    if !app.plugin_http_queue.is_empty() {
+        let reqs = std.mem.replace(mut app.plugin_http_queue, [])
+        let ctx = app.plugin_host_ctx()
+        for (pid, method, url, body, cb_id) in reqs {
+            if app.plugin_mgr.trust_for(pid) != "trusted" { continue }
+            let perms: Vec<str> = if app.plugin_mgr.find_plugin(pid) is .Some(lp) {
+                lp.manifest.permissions.clone()
+            } else { [] }
+            let reply = match moss.plugin_http_request_in(method, url, body, perms.view_of()) {
+                .Ok(text) => "{\"ok\":true,\"body\":${app_json_str(text)}}",
+                .Err(e) => "{\"ok\":false,\"error\":${app_json_str(e)}}",
+            }
+            if cb_id > 0u64 {
+                let _ = app.plugin_mgr.dispatch_callback(pid, cb_id, reply, ctx)
+                app.drain_plugin_effects()
+            }
+        }
+    }
+    if app.plugin_mgr.stores_dirty && !app.plugin_mgr.stores.keys_view().is_empty() {
+        let _ = app.plugin_mgr.save_stores(moss.plugin_data_dir())
+    }
+}
+
+// ============================================================================
+// MOSS-92..101: Plugin API v2 Helpers (Code Actions, Fix with Agent, Syntax, Decorations)
+// ============================================================================
+
+priv fn app_hex_digit(b: u8) -> u32 {
+    if b >= 48u8 && b <= 57u8 { (b - 48u8).to_u32() }
+    else if b >= 97u8 && b <= 102u8 { (b - 87u8).to_u32() }
+    else if b >= 65u8 && b <= 70u8 { (b - 55u8).to_u32() }
+    else { 0u32 }
+}
+
+priv fn app_parse_hex_rgba(s: str, fallback: u32) -> u32 {
+    let raw = s.trim()
+    let h = if raw.starts_with("#") { raw[1u64..raw.len()].clone() } else { raw }
+    if h.len() == 6u64 {
+        let r = (app_hex_digit(h.byte(0u64)) << 4u32) | app_hex_digit(h.byte(1u64))
+        let g = (app_hex_digit(h.byte(2u64)) << 4u32) | app_hex_digit(h.byte(3u64))
+        let b = (app_hex_digit(h.byte(4u64)) << 4u32) | app_hex_digit(h.byte(5u64))
+        return moss.rgba(r.to_u8(), g.to_u8(), b.to_u8(), 255u8)
+    }
+    fallback
+}
+
+priv fn App.plugin_lang_specs(app: moss.App) -> Vec<moss.PluginLangSpec> {
+    let out: Vec<moss.PluginLangSpec> = []
+    for l in app.plugin_mgr.langs {
+        out.push(moss.PluginLangSpec {
+            plugin_id: l.plugin_id.clone()
+            id: l.id.clone()
+            name: l.name.clone()
+            extensions: l.extensions.clone()
+            filenames: l.filenames.clone()
+            comment_prefix: l.comment_prefix.clone()
+            tab_width: l.tab_width
+            line_comments: l.line_comments.clone()
+            block_comment_start: l.block_comment_start.clone()
+            block_comment_end: l.block_comment_end.clone()
+            string_delims: l.string_delims.clone()
+            keywords: l.keywords.clone()
+            control_keywords: l.control_keywords.clone()
+            types: l.types.clone()
+            builtins: l.builtins.clone()
+            constants: l.constants.clone()
+            operators: l.operators.clone()
+            attr_prefix: l.attr_prefix.clone()
+            number_highlight: l.number_highlight
+            bracket_pairs: l.bracket_pairs.clone()
+            indent_open: l.indent_open.clone()
+            indent_close: l.indent_close.clone()
+            from_project: l.from_project
+        })
+    }
+    move out
+}
+
+priv fn App.plugin_overlays_for_path(app: moss.App, path: str) -> Vec<moss.PluginSyntaxOverlay> {
+    let out: Vec<moss.PluginSyntaxOverlay> = []
+    if app.plugin_mgr.overlays.is_empty() { return out }
+    let base = moss.buf_basename(path)
+    for o in app.plugin_mgr.overlays {
+        if o.path == path || o.path == base || o.path == "*" {
+            out.push(moss.PluginSyntaxOverlay {
+                plugin_id: o.plugin_id.clone()
+                line: o.line
+                start: o.start
+                end: o.end
+                kind: moss.token_kind_from_name(o.kind)
+            })
+        }
+    }
+    move out
+}
+
+priv fn App.build_plugin_gutter_signs(app: moss.App) -> Vec<moss.PluginGutterSign> {
+    let out: Vec<moss.PluginGutterSign> = []
+    if app.active_buf >= app.buffers.len() || app.plugin_mgr.decorations.is_empty() { return out }
+    let p = app.buffers[app.active_buf].path.clone()
+    let base = moss.buf_basename(p)
+    for d in app.plugin_mgr.decorations {
+        if d.kind == "gutter" && (d.path == p || d.path == base || d.path == "*") {
+            out.push(moss.PluginGutterSign {
+                line: d.line
+                glyph: d.glyph.clone()
+                color: app_parse_hex_rgba(d.color, app.theme.accent)
+                tooltip: d.text.clone()
+            })
+        }
+    }
+    move out
+}
+
+priv fn App.build_plugin_highlights(app: moss.App) -> Vec<moss.PluginRangeHighlight> {
+    let out: Vec<moss.PluginRangeHighlight> = []
+    if app.active_buf >= app.buffers.len() || app.plugin_mgr.decorations.is_empty() { return out }
+    let p = app.buffers[app.active_buf].path.clone()
+    let base = moss.buf_basename(p)
+    for d in app.plugin_mgr.decorations {
+        if d.kind == "highlight" && (d.path == p || d.path == base || d.path == "*") {
+            let c = app_parse_hex_rgba(d.color, app.theme.accent)
+            out.push(moss.PluginRangeHighlight {
+                line: d.line
+                start_col: d.col
+                end_col: d.end_col
+                bg_color: moss.blend_rgba(app.theme.bg, c, 0.16)
+                swatch_color: c
+                has_swatch: d.swatch
+            })
+        }
+    }
+    move out
+}
+
+priv fn App.build_actionable_diag_lines(app: moss.App) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if app.active_buf >= app.buffers.len() { return out }
+    let b = app.buffers[app.active_buf]
+    for d in b.diagnostics {
+        if !out.contains(d.range.start.line) {
+            out.push(d.range.start.line)
+        }
+    }
+    for pd in app.plugin_mgr.diagnostics {
+        if (pd.path == b.path || pd.path == moss.buf_basename(b.path)) && !out.contains(pd.line) {
+            out.push(pd.line)
+        }
+    }
+    move out
+}
+
+priv fn App.build_plugin_panel_views(app: moss.App) -> Vec<moss.PluginPanelView> {
+    let out: Vec<moss.PluginPanelView> = []
+    for pn in app.plugin_mgr.panels {
+        let items: Vec<moss.PluginPanelItemView> = []
+        let raw_bytes = std.bytes.of_str(pn.items_json)
+        let cur = std.json.Cursor.new(raw_bytes.view_of())
+        loop {
+            let next = try { cur.next_elem()? } catch { std.json.Bad { .. } => { break } }
+            let .Some(el) = next else { break }
+            let id = try { el.str_or("id", "")? } catch { std.json.Bad { .. } => "" }
+            let label = try { el.str_or("label", id)? } catch { std.json.Bad { .. } => id.clone() }
+            let detail = try { el.str_or("detail", "")? } catch { std.json.Bad { .. } => "" }
+            let icon = try { el.str_or("icon", "")? } catch { std.json.Bad { .. } => "" }
+            let badge = try { el.str_or("badge", "")? } catch { std.json.Bad { .. } => "" }
+            let depth = try { el.u64_or("depth", 0u64)? } catch { std.json.Bad { .. } => 0u64 }
+            let expandable = try { el.bool_or("expandable", false)? } catch { std.json.Bad { .. } => false }
+            let expanded = try { el.bool_or("expanded", false)? } catch { std.json.Bad { .. } => false }
+            if !label.is_empty() {
+                items.push(moss.PluginPanelItemView { id, label, detail, icon, badge, depth, expandable, expanded })
+            }
+        }
+        out.push(moss.PluginPanelView {
+            plugin_id: pn.plugin_id.clone()
+            id: pn.id.clone()
+            title: pn.title.clone()
+            items
+        })
+    }
+    move out
+}
+
+/// Opens or replaces a virtual read-only scratch buffer tab (e.g. `moss://logs/<id>` or plugin reports).
+pub fn App.open_virtual_buffer(mut app: moss.App, vpath: str, title: str, lang: str, content: str) {
+    for i in 0u64..app.buffers.len() {
+        if app.buffers[i].path == vpath {
+            app.buffers[i].lines = moss.split_lines_preserve_empty(content)
+            app.buffers[i].edit_version += 1u64
+            app.buffers[i].dirty = false
+            app.switch_buffer(i)
+            app.ensure_cache(i)
+            return
+        }
+    }
+    let b = moss.Buffer.new_empty()
+    b.path = vpath.clone()
+    b.title = title.clone()
+    b.lang_hint = lang.clone()
+    b.lines = moss.split_lines_preserve_empty(content)
+    b.dirty = false
+    let c = moss.BufferCache { edit_version: b.edit_version, lang: moss.Lang.Plain, tokens: [] }
+    app.buffers.push(move b)
+    app.buf_caches.push(move c)
+    let ni = app.buffers.len() - 1u64
+    app.switch_buffer(ni)
+    app.ensure_cache(ni)
+}
+
+/// Opens the native `⌘.` Code Actions popover merging built-in, plugin, and `Fix with Agent…` actions.
+pub fn App.open_code_actions_popover(mut app: moss.App) {
+    if app.active_buf >= app.buffers.len() { return }
+    let bi = app.active_buf
+    let b_path = app.buffers[bi].path.clone()
+    let b_cursor = app.buffers[bi].cursor
+    let b_text = app.buffers[bi].to_text()
+    let rng = moss.Range.new(b_cursor, b_cursor)
+    let labels: Vec<str> = []
+    let details: Vec<str> = []
+    let badges: Vec<str> = []
+    let built_in_actions: Vec<moss.BloodCodeAction> = []
+
+    // 1. Built-in Blood quick fixes / refactors.
+    if active_buffer_lang_key(app) == "blood" {
+        let cas = moss.compute_code_actions(b_path, b_text, rng, app.buffers[bi].diagnostics.view_of())
+        for a in cas {
+            labels.push(a.title.clone())
+            details.push("blood")
+            badges.push("fix")
+            built_in_actions.push(a.clone())
+        }
+    }
+
+    // 2. Always check whether a diagnostic overlaps the cursor line (MOSS-101) before draining effects.
+    let has_diag_on_line = false
+    for d in app.buffers[bi].diagnostics {
+        if d.range.start.line <= b_cursor.line && d.range.end.line >= b_cursor.line {
+            has_diag_on_line = true
+            break
+        }
+    }
+    if !has_diag_on_line {
+        let b_base = moss.buf_basename(b_path)
+        for pd in app.plugin_mgr.diagnostics {
+            if pd.line == b_cursor.line && (pd.path == b_path || pd.path == b_base) {
+                has_diag_on_line = true
+                break
+            }
+        }
+    }
+
+    // 3. Plugin-registered code action providers (MOSS-94).
+    let lk = active_buffer_lang_key(app)
+    let req_json = "{\"path\":${app_json_str(b_path)},\"line\":${b_cursor.line},\"col\":${b_cursor.col}}"
+    let p_replies = app.plugin_mgr.dispatch_code_actions(lk, req_json, app.plugin_host_ctx())
+    app.drain_plugin_effects()
+    for rj in p_replies {
+        let rb = std.bytes.of_str(rj)
+        let cur = std.json.Cursor.new(rb.view_of())
+        loop {
+            let next = try { cur.next_elem()? } catch { std.json.Bad { .. } => { break } }
+            let .Some(el) = next else { break }
+            let t = try { el.str_or("title", "")? } catch { std.json.Bad { .. } => "" }
+            let k = try { el.str_or("kind", "plugin")? } catch { std.json.Bad { .. } => "plugin" }
+            if !t.is_empty() {
+                labels.push(t.clone())
+                details.push(k)
+                badges.push("plugin")
+            }
+        }
+    }
+
+    if has_diag_on_line {
+        labels.push("Fix with Agent…")
+        details.push("Open ACP agent with diagnostic context")
+        badges.push("agent")
+    }
+
+    if labels.is_empty() {
+        app.status_msg = "No code actions available"
+        app.status_is_err = false
+        app.dirty_frame = true
+        return
+    }
+    app.plugin_code_actions = built_in_actions
+    app.plugin_pick_items = labels.clone()
+    app.plugin_pick_details = details.clone()
+    app.plugin_pick_payloads = badges.clone()
+    app.picker_active = true
+    app.picker_kind = moss.PickerKind.CodeActions
+    app.picker_query = ""
+    app.picker_selected = 0u64
+    app.picker_items = []
+    app.picker_paths = []
+    app.picker_lines = []
+    app.picker_cols = []
+    for i in 0u64..labels.len() {
+        app.picker_items.push(moss.PopupItemView {
+            label: labels[i].clone()
+            detail: details[i].clone()
+            badge: badges[i].clone()
+            selected: i == 0u64
+        })
+        app.picker_paths.push("$i")
+        app.picker_lines.push(0u64)
+        app.picker_cols.push(0u64)
+    }
+    app.dirty_frame = true
+}
+
+/// Pre-populates the ACP Agent drawer with structured context for the diagnostic at cursor (MOSS-101).
+pub fn App.open_fix_with_agent_for_cursor(mut app: moss.App) {
+    if app.active_buf >= app.buffers.len() { return }
+    let b = app.buffers[app.active_buf]
+    let cur_line = b.cursor.line
+    let diag_msg = ""
+    let diag_sev = "error"
+    let diag_col = b.cursor.col
+    for d in b.diagnostics {
+        if d.range.start.line <= cur_line && d.range.end.line >= cur_line {
+            diag_msg = d.message.clone()
+            diag_col = d.range.start.col
+            diag_sev = match d.severity {
+                .Error => "error"
+                .Warning => "warning"
+                _ => "info"
+            }
+            break
+        }
+    }
+    if diag_msg.is_empty() {
+        for pd in app.plugin_mgr.diagnostics {
+            if pd.line == cur_line && (pd.path == b.path || pd.path == moss.buf_basename(b.path)) {
+                diag_msg = pd.message.clone()
+                diag_sev = pd.severity.clone()
+                diag_col = pd.col
+                break
+            }
+        }
+    }
+    if diag_msg.is_empty() {
+        app.status_msg = "No diagnostic on current line"
+        app.status_is_err = false
+        app.dirty_frame = true
+        return
+    }
+    let lo = if cur_line > 3u64 { cur_line - 3u64 } else { 0u64 }
+    let hi = if cur_line + 4u64 < b.line_count() { cur_line + 4u64 } else { b.line_count() }
+    let snippet = ""
+    for ln in lo..hi {
+        snippet.push("${ln + 1u64}: ${b.line(ln)}\n")
+    }
+    let prompt = "Fix this $diag_sev at ${b.path}:${cur_line + 1u64}:${diag_col + 1u64}:\n\n> $diag_msg\n\n```\n$snippet```\n"
+    if app.acp_mode == moss.AcpViewMode.Closed {
+        app.acp_mode = moss.AcpViewMode.Drawer
+    }
+    app.settings_active = false
+    app.term_focused = false
+    app.sidebar_focused = false
+    app.acp_focused = true
+    app.acp_composer_parts = [moss.AcpPromptPart { kind: moss.AcpPromptPartKind.Text, text: prompt }]
+    app.acp_composer_cursor_seg = 0u64
+    app.acp_composer_cursor = app.acp_composer_parts[0u64].text.len()
+    app.acp_composer_reveal_caret = true
+    app.status_msg = "Prepared diagnostic context for Agent"
+    app.status_is_err = false
+    app.dirty_frame = true
+}
+
+/// Discovers path-confined plugin theme JSON files safely (verifies realpath stays inside plugin root).
+pub fn App.discover_safe_plugin_themes(app: moss.App) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    for p in app.plugin_mgr.plugins {
+        if p.status != moss.PluginStatus.Enabled || p.manifest.themes.is_empty() { continue }
+        let root_real = std.sys.Fs.resolve(p.dir) catch { std.sys.IoError { .. } => continue }
+        let prefix = if root_real.ends_with("/") { root_real.clone() } else { "$root_real/" }
+        let cands = moss.discover_plugin_themes(root_real, p.manifest.themes.view_of())
+        for c in cands {
+            let resolved = std.sys.Fs.resolve(c) catch { std.sys.IoError { .. } => continue }
+            if resolved == root_real || resolved.starts_with(prefix) {
+                if !out.contains(resolved) { out.push(resolved) }
+            }
+        }
+    }
+    move out
 }
