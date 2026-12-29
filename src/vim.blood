@@ -338,6 +338,36 @@ fn is_ctrl_slash(ev: moss.KeyEvent) -> bool {
     ev.text == "/" || ev.text == "_" || ev.code == 47u32 || ev.code == 95u32 || ev.code == 31u32
 }
 
+fn is_super_slash(ev: moss.KeyEvent) -> bool {
+    ev.mods.super && !ev.mods.ctrl && !ev.mods.alt && (ev.text == "/" || ev.code == 47u32)
+}
+
+/// Toggles line or wrap comments for the active selection (or current line when unselected).
+pub fn toggle_comment_selection_or_line(mut vim: moss.VimState, mut buf: moss.Buffer) {
+    let start_line = buf.cursor.line
+    let end_line = buf.cursor.line
+    if buf.selection_anchor is .Some(anc) {
+        let nr = moss.normalize_range(moss.Range.new(anc, buf.cursor))
+        start_line = nr.start.line
+        end_line = if !vim.is_visual() && nr.end.line > nr.start.line && nr.end.col == 0u64 {
+            nr.end.line - 1u64
+        } else {
+            nr.end.line
+        }
+    }
+    buf.toggle_comment_lines(start_line, end_line)
+    buf.cursor = if vim.vim_mode && vim.mode == moss.EditorMode.Normal {
+        buf.clamp_normal_pos(buf.cursor)
+    } else {
+        buf.clamp_pos(buf.cursor)
+    }
+    buf.preferred_col = buf.cursor.col
+    if buf.selection_anchor is .Some(anc) {
+        buf.selection_anchor = .Some(buf.clamp_pos(anc))
+    }
+    vim.reset_pending()
+}
+
 // ============================================================================
 // Surround Delimiter Helpers (`mini.surround`)
 // ============================================================================
@@ -1069,6 +1099,8 @@ fn apply_operator_range(
         actions.push(moss.EditorAction.Redraw)
     } else if op == "gc" {
         buf.toggle_comment_lines(nr.start.line, nr.end.line)
+        buf.cursor = buf.clamp_normal_pos(buf.cursor)
+        buf.preferred_col = buf.cursor.col
         actions.push(moss.EditorAction.Redraw)
     } else if op == "gsa" {
         let _ = moss.apply_surround_add(mut buf, nr, vim.surround_add_target)
@@ -1112,6 +1144,59 @@ fn paste_text(mut vim: moss.VimState, mut buf: moss.Buffer, before: bool, count:
         let end_pos = buf.insert_text(at, repeated)
         buf.cursor = buf.clamp_normal_pos(moss.Pos.new(end_pos.line, moss.prev_char_col(buf.line(end_pos.line), end_pos.col)))
     }
+    buf.preferred_col = buf.cursor.col
+    actions.push(moss.EditorAction.Redraw)
+    actions
+}
+
+fn paste_over_visual(mut vim: moss.VimState, mut buf: moss.Buffer, count: u64, keep_reg: bool) -> Vec<moss.EditorAction> {
+    let actions: Vec<moss.EditorAction> = []
+    if vim.register_unnamed.len() == 0u64 || count == 0u64 {
+        vim.mode = moss.EditorMode.Normal
+        buf.selection_anchor = .None
+        actions.push(moss.EditorAction.Redraw)
+        return actions
+    }
+    let (vr, lw) = moss.visual_range(vim, buf)
+    let reg_text = vim.register_unnamed.clone()
+    let reg_lw = vim.register_linewise
+    let repeated = if reg_lw {
+        let s = std.text.with_capacity(reg_text.len() * count + count)
+        for i in 0u64..count {
+            if i > 0u64 { s.push("\n") }
+            s.push(reg_text)
+        }
+        s
+    } else {
+        let s = std.text.with_capacity(reg_text.len() * count)
+        for _ in 0u64..count { s.push(reg_text) }
+        s
+    }
+    let replaced = buf.slice_range(vr)
+    buf.begin_undo_group()
+    if !lw && reg_lw {
+        let ins = "\n"
+        ins.push(repeated)
+        ins.push("\n")
+        let _ = buf.replace_range(vr, ins)
+        let target = vr.start.line + 1u64
+        buf.cursor = buf.clamp_normal_pos(moss.Pos.new(target, moss.first_non_ws_col(buf.line(target))))
+    } else {
+        let end_pos = buf.replace_range(vr, repeated)
+        if lw && reg_lw {
+            buf.cursor = buf.clamp_normal_pos(moss.Pos.new(vr.start.line, moss.first_non_ws_col(buf.line(vr.start.line))))
+        } else {
+            buf.cursor = buf.clamp_normal_pos(moss.Pos.new(end_pos.line, moss.prev_char_col(buf.line(end_pos.line), end_pos.col)))
+        }
+    }
+    buf.end_undo_group()
+    if !keep_reg {
+        vim.register_unnamed = replaced.clone()
+        vim.register_linewise = lw
+        actions.push(moss.EditorAction.YankClipboard(replaced))
+    }
+    buf.selection_anchor = .None
+    vim.mode = moss.EditorMode.Normal
     buf.preferred_col = buf.cursor.col
     actions.push(moss.EditorAction.Redraw)
     actions
@@ -1645,6 +1730,11 @@ fn handle_insert(mut vim: moss.VimState, mut buf: moss.Buffer, ev: moss.KeyEvent
         actions.push(moss.EditorAction.ToggleTerminal)
         return actions
     }
+    if moss.is_super_slash(ev) {
+        moss.toggle_comment_selection_or_line(mut vim, mut buf)
+        actions.push(moss.EditorAction.Redraw)
+        return actions
+    }
     if ev.mods.alt && (key == "j" || key == "k") {
         let down = key == "j"
         let _ = moss.move_lines(mut buf, buf.cursor.line, buf.cursor.line, down)
@@ -1823,14 +1913,12 @@ fn handle_insert(mut vim: moss.VimState, mut buf: moss.Buffer, ev: moss.KeyEvent
             actions.push(moss.EditorAction.Redraw)
             return actions
         }
-        if !vim.vim_mode {
-            if buf.selection_anchor is .Some(anc) {
-                let nr = moss.normalize_range(moss.Range.new(anc, buf.cursor))
-                let _ = buf.delete_range(nr)
-                buf.selection_anchor = .None
-                actions.push(moss.EditorAction.Redraw)
-                return actions
-            }
+        if buf.selection_anchor is .Some(anc) && anc != buf.cursor {
+            let nr = moss.normalize_range(moss.Range.new(anc, buf.cursor))
+            let _ = buf.delete_range(nr)
+            buf.selection_anchor = .None
+            actions.push(moss.EditorAction.Redraw)
+            return actions
         }
         let cur = buf.clamp_pos(buf.cursor)
         let s = buf.line(cur.line)
@@ -1868,14 +1956,12 @@ fn handle_insert(mut vim: moss.VimState, mut buf: moss.Buffer, ev: moss.KeyEvent
             actions.push(moss.EditorAction.Redraw)
             return actions
         }
-        if !vim.vim_mode {
-            if buf.selection_anchor is .Some(anc) {
-                let nr = moss.normalize_range(moss.Range.new(anc, buf.cursor))
-                let _ = buf.delete_range(nr)
-                buf.selection_anchor = .None
-                actions.push(moss.EditorAction.Redraw)
-                return actions
-            }
+        if buf.selection_anchor is .Some(anc) && anc != buf.cursor {
+            let nr = moss.normalize_range(moss.Range.new(anc, buf.cursor))
+            let _ = buf.delete_range(nr)
+            buf.selection_anchor = .None
+            actions.push(moss.EditorAction.Redraw)
+            return actions
         }
         let cur = buf.clamp_pos(buf.cursor)
         let s = buf.line(cur.line)
@@ -1974,12 +2060,10 @@ fn handle_insert(mut vim: moss.VimState, mut buf: moss.Buffer, ev: moss.KeyEvent
         actions.push(moss.EditorAction.Redraw)
         return actions
     }
-    if !vim.vim_mode {
-        if buf.selection_anchor is .Some(anc) {
-            let nr = moss.normalize_range(moss.Range.new(anc, buf.cursor))
-            let _ = buf.delete_range(nr)
-            buf.selection_anchor = .None
-        }
+    if buf.selection_anchor is .Some(anc) && anc != buf.cursor {
+        let nr = moss.normalize_range(moss.Range.new(anc, buf.cursor))
+        let _ = buf.delete_range(nr)
+        buf.selection_anchor = .None
     }
 
     let cur = buf.clamp_pos(buf.cursor)
@@ -2419,6 +2503,11 @@ fn handle_visual(mut vim: moss.VimState, mut buf: moss.Buffer, ev: moss.KeyEvent
         actions.push(moss.EditorAction.Redraw)
         return actions
     }
+    if moss.is_super_slash(ev) {
+        moss.toggle_comment_selection_or_line(mut vim, mut buf)
+        actions.push(moss.EditorAction.Redraw)
+        return actions
+    }
     if moss.key_is_cancel(ev) {
         vim.mode = moss.EditorMode.Normal
         vim.reset_pending()
@@ -2469,6 +2558,8 @@ fn handle_visual(mut vim: moss.VimState, mut buf: moss.Buffer, ev: moss.KeyEvent
         if key == "c" {
             let (vr, _) = moss.visual_range(vim, buf)
             buf.toggle_comment_lines(vr.start.line, vr.end.line)
+            buf.cursor = buf.clamp_normal_pos(buf.cursor)
+            buf.preferred_col = buf.cursor.col
             vim.mode = moss.EditorMode.Normal
             buf.selection_anchor = .None
             actions.push(moss.EditorAction.Redraw)
@@ -2523,6 +2614,11 @@ fn handle_visual(mut vim: moss.VimState, mut buf: moss.Buffer, ev: moss.KeyEvent
         vim.reset_pending()
         buf.selection_anchor = .None
         return actions
+    }
+    if key == "p" || key == "P" {
+        let cnt = vim.effective_count()
+        vim.reset_pending()
+        return moss.paste_over_visual(mut vim, mut buf, cnt, key == "P")
     }
     if key == ">" || key == "<" {
         let (vr, _) = moss.visual_range(vim, buf)
@@ -2827,6 +2923,11 @@ fn handle_normal(mut vim: moss.VimState, mut buf: moss.Buffer, ev: moss.KeyEvent
         actions.push(moss.EditorAction.ToggleTerminal)
         return actions
     }
+    if moss.is_super_slash(ev) {
+        moss.toggle_comment_selection_or_line(mut vim, mut buf)
+        actions.push(moss.EditorAction.Redraw)
+        return actions
+    }
     if ev.mods.ctrl && key == "h" { actions.push(moss.EditorAction.FocusPane("left")); return actions }
     if ev.mods.ctrl && key == "j" { actions.push(moss.EditorAction.FocusPane("down")); return actions }
     if ev.mods.ctrl && key == "k" { actions.push(moss.EditorAction.FocusPane("up")); return actions }
@@ -2892,6 +2993,7 @@ fn handle_normal(mut vim: moss.VimState, mut buf: moss.Buffer, ev: moss.KeyEvent
         vim.reset_pending()
         vim.mode = moss.EditorMode.Normal
         vim.search_highlighted = false
+        buf.selection_anchor = .None
         actions.push(moss.EditorAction.CancelCompletion)
         actions.push(moss.EditorAction.Redraw)
         return actions
@@ -3026,13 +3128,25 @@ fn handle_normal(mut vim: moss.VimState, mut buf: moss.Buffer, ev: moss.KeyEvent
 
     // `gc` comment operator (`gcc`, `gco`, `gcO`, `gc{motion}`)
     if vim.pending_keys == "gc" {
+        if moss.is_digit_str(key) && (vim.count > 0u64 || key != "0") {
+            vim.count = vim.count * 10u64 + moss.digit_val(key)
+            actions.push(moss.EditorAction.Redraw)
+            return actions
+        }
         if key == "c" {
             let cnt = vim.effective_count()
             let start_line = buf.cursor.line
             let end_line = std.num.min(buf.line_count() - 1u64, start_line + cnt - 1u64)
             buf.toggle_comment_lines(start_line, end_line)
+            buf.cursor = buf.clamp_normal_pos(buf.cursor)
+            buf.preferred_col = buf.cursor.col
             vim.reset_pending()
             vim.mode = moss.EditorMode.Normal
+            actions.push(moss.EditorAction.Redraw)
+            return actions
+        }
+        if key == "g" {
+            vim.pending_keys = "g"
             actions.push(moss.EditorAction.Redraw)
             return actions
         }
@@ -3071,8 +3185,15 @@ fn handle_normal(mut vim: moss.VimState, mut buf: moss.Buffer, ev: moss.KeyEvent
             actions.push(moss.EditorAction.Redraw)
             return actions
         }
+        let move_key = if moss.key_is_left(ev) { "h" }
+            else if moss.key_is_right(ev) { "l" }
+            else if moss.key_is_up(ev) { "k" }
+            else if moss.key_is_down(ev) { "j" }
+            else if moss.key_is_home(ev) { "0" }
+            else if moss.key_is_end(ev) { "$" }
+            else { key }
         let cnt = vim.effective_count()
-        if moss.apply_motion(mut vim, buf, key, cnt) is .Some((target, lw, _)) {
+        if moss.apply_motion(mut vim, buf, move_key, cnt) is .Some((target, lw, _)) {
             moss.apply_operator_range(mut vim, mut buf, op, moss.Range.new(buf.cursor, target), lw, mut actions)
         }
         vim.reset_pending()
@@ -3354,9 +3475,10 @@ fn handle_normal(mut vim: moss.VimState, mut buf: moss.Buffer, ev: moss.KeyEvent
             let end_c = cur.col
             for _ in 0u64..cnt { end_c = moss.next_char_col(s, end_c) }
             let del = buf.delete_range(moss.Range.new(cur, moss.Pos.new(cur.line, end_c)))
-            vim.register_unnamed = del
+            vim.register_unnamed = del.clone()
             vim.register_linewise = false
             buf.cursor = buf.clamp_normal_pos(cur)
+            actions.push(moss.EditorAction.YankClipboard(del))
         }
         vim.reset_pending()
         actions.push(moss.EditorAction.Redraw)
@@ -3370,8 +3492,9 @@ fn handle_normal(mut vim: moss.VimState, mut buf: moss.Buffer, ev: moss.KeyEvent
             let start_c = cur.col
             for _ in 0u64..cnt { start_c = moss.prev_char_col(s, start_c) }
             let del = buf.delete_range(moss.Range.new(moss.Pos.new(cur.line, start_c), cur))
-            vim.register_unnamed = del
+            vim.register_unnamed = del.clone()
             vim.register_linewise = false
+            actions.push(moss.EditorAction.YankClipboard(del))
         }
         vim.reset_pending()
         actions.push(moss.EditorAction.Redraw)
@@ -3386,8 +3509,9 @@ fn handle_normal(mut vim: moss.VimState, mut buf: moss.Buffer, ev: moss.KeyEvent
             let end_c = cur.col
             for _ in 0u64..cnt { end_c = moss.next_char_col(s, end_c) }
             let del = buf.delete_range(moss.Range.new(cur, moss.Pos.new(cur.line, end_c)))
-            vim.register_unnamed = del
+            vim.register_unnamed = del.clone()
             vim.register_linewise = false
+            actions.push(moss.EditorAction.YankClipboard(del))
         }
         vim.mode = moss.EditorMode.Insert
         vim.reset_pending()
@@ -3400,8 +3524,9 @@ fn handle_normal(mut vim: moss.VimState, mut buf: moss.Buffer, ev: moss.KeyEvent
         let fnw = moss.first_non_ws_col(s)
         vim.begin_insert_undo(mut buf)
         let del = buf.delete_range(moss.Range.new(moss.Pos.new(cur_l, fnw), moss.Pos.new(cur_l, s.len())))
-        vim.register_unnamed = del
+        vim.register_unnamed = del.clone()
         vim.register_linewise = false
+        actions.push(moss.EditorAction.YankClipboard(del))
         vim.mode = moss.EditorMode.Insert
         vim.reset_pending()
         actions.push(moss.EditorAction.Redraw)
