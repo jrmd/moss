@@ -391,6 +391,8 @@ pub struct App {
     acp_composer_cursor_seg: u64 = 0u64
     acp_composer_cursor: u64 = 0u64
     acp_composer_caret_w: f32 = 0.0
+    acp_composer_scroll_y: f32 = 0.0
+    acp_composer_reveal_caret: bool = false
     acp_model_search_caret_w: f32 = 0.0
     acp_composer_chips: Vec<str> = []
     acp_next_img_num: u64 = 1u64
@@ -5972,6 +5974,22 @@ pub fn App.handle_scroll(mut app: moss.App, raw_dx: i32, raw_dy: i32, mods: u32)
     let over_acp_tx = false
     if app.acp_mode != moss.AcpViewMode.Closed && app.acp_popover == moss.AcpPopover.None {
         let av_s = app.build_acp_view()
+        let comp_s = moss.active_acp_composer_rect(m, av_s.clone())
+        if moss.hit_acp_composer_input_in(comp_s, app.pointer_x, app.pointer_y) {
+            let max_cs = moss.acp_composer_max_scroll(comp_s, av_s.clone())
+            if max_cs > 0.0 {
+                let delta = if precise { dy } else { dy * 2.5 }
+                let next_cs = app.acp_composer_scroll_y + delta
+                app.acp_composer_scroll_y = if next_cs < 0.0 { 0.0 } else if next_cs > max_cs { max_cs } else { next_cs }
+                app.acp_composer_reveal_caret = false
+                app.dirty_frame = true
+                if is_end {
+                    app.scroll_accum_y = 0.0
+                    app.scroll_accum_x = 0.0
+                }
+                return 0i32
+            }
+        }
         if moss.active_acp_transcript_rect(m, av_s).contains(app.pointer_x, app.pointer_y) {
             over_acp_tx = true
         }
@@ -11696,7 +11714,8 @@ pub fn run_gui(args: moss.CliArgs) -> u8 needs { std.sys.Host, std.os.Libc, ui.W
                 for pi in 0u64..app.acp_composer_parts.len() {
                     let pt = app.acp_composer_parts[pi].clone()
                     if pt.kind == moss.AcpPromptPartKind.Text {
-                        p_ws.push(if pt.text.is_empty() { 0.0 } else { sh.measure_text(pt.text, 11.5, 0u8, "") })
+                        let has_nl = pt.text.contains("\n") || pt.text.contains("\r")
+                        p_ws.push(if pt.text.is_empty() || has_nl { 0.0 } else { sh.measure_text(pt.text, 11.5, 0u8, "") })
                     } else {
                         let lbl = match pt.kind {
                             .Skill => if pt.text.starts_with("$") { pt.text.clone() } else { let s = "$"; s.push(pt.text); s }
@@ -11710,7 +11729,8 @@ pub fn run_gui(args: moss.CliArgs) -> u8 needs { std.sys.Host, std.os.Libc, ui.W
                 app.acp_composer_part_ws = p_ws
                 if app.acp_composer_cursor_seg < app.acp_composer_parts.len() {
                     let cp = app.acp_composer_parts[app.acp_composer_cursor_seg].clone()
-                    if cp.kind == moss.AcpPromptPartKind.Text && app.acp_composer_cursor > 0u64 {
+                    let cp_has_nl = cp.text.contains("\n") || cp.text.contains("\r")
+                    if cp.kind == moss.AcpPromptPartKind.Text && !cp_has_nl && app.acp_composer_cursor > 0u64 {
                         let cur = if app.acp_composer_cursor <= cp.text.len() { app.acp_composer_cursor } else { cp.text.len() }
                         let before = cp.text[0..cp.text.floor_char_boundary(cur)]
                         app.acp_composer_caret_w = if before.is_empty() { 0.0 } else { sh.measure_text(before, 11.5, 0u8, "") }
@@ -11719,6 +11739,20 @@ pub fn run_gui(args: moss.CliArgs) -> u8 needs { std.sys.Host, std.os.Libc, ui.W
                     }
                 } else {
                     app.acp_composer_caret_w = 0.0
+                }
+                if app.acp_composer_reveal_caret || app.acp_composer_scroll_y > 0.0 {
+                    let av_c = app.build_acp_view()
+                    let m_c = app.metrics()
+                    let comp_c = moss.active_acp_composer_rect(m_c, av_c.clone())
+                    if app.acp_composer_reveal_caret {
+                        app.acp_composer_scroll_y = moss.acp_composer_scroll_for_caret(comp_c, av_c)
+                        app.acp_composer_reveal_caret = false
+                    } else {
+                        let max_cs = moss.acp_composer_max_scroll(comp_c, av_c)
+                        if app.acp_composer_scroll_y > max_cs {
+                            app.acp_composer_scroll_y = max_cs
+                        }
+                    }
                 }
                 app.acp_model_search_caret_w = if app.acp_model_search.is_empty() { 0.0 } else { sh.measure_text(app.acp_model_search, 11.0, 0u8, "") }
                 app.acp_full_search_caret_w = if app.acp_full_search.is_empty() { 0.0 } else { sh.measure_text(app.acp_full_search, 11.0, 0u8, "") }
@@ -14115,6 +14149,7 @@ pub fn App.build_acp_view(app: moss.App) -> moss.AcpDrawerView {
         composer_caret_w: app.acp_composer_caret_w
         composer_chips: app.acp_composer_chips.clone()
         composer_focused: app.acp_focused
+        composer_scroll_y: app.acp_composer_scroll_y
         pop_selected_idx: app.acp_pop_selected
         scroll_y: app.acp_scroll_y
         needs_auth_provider: ""
@@ -14167,11 +14202,13 @@ pub fn App.paste_acp_clipboard(mut app: moss.App, text_fallback: str) needs { st
             mime: "image/png"
         }
         moss.acp_comp_insert_chip(mut app.acp_composer_parts, mut app.acp_composer_cursor_seg, mut app.acp_composer_cursor, move chip)
+        app.acp_composer_reveal_caret = true
         app.dirty_frame = true
         return
     }
     if !text_fallback.is_empty() {
         moss.acp_comp_insert_text(mut app.acp_composer_parts, mut app.acp_composer_cursor_seg, mut app.acp_composer_cursor, text_fallback)
+        app.acp_composer_reveal_caret = true
         app.dirty_frame = true
     }
 }
@@ -14506,6 +14543,8 @@ pub fn App.submit_acp_prompt(mut app: moss.App) needs { std.sys.Env, std.sys.Fs 
         app.acp_composer_text = ""
         app.acp_composer_cursor_seg = 0u64
         app.acp_composer_cursor = 0u64
+        app.acp_composer_scroll_y = 0.0
+        app.acp_composer_reveal_caret = false
         app.acp_popover = moss.AcpPopover.None
         app.dirty_frame = true
         return
@@ -14550,6 +14589,8 @@ pub fn App.submit_acp_prompt(mut app: moss.App) needs { std.sys.Env, std.sys.Fs 
     app.acp_composer_cursor_seg = 0u64
     app.acp_composer_cursor = 0u64
     app.acp_composer_chips = []
+    app.acp_composer_scroll_y = 0.0
+    app.acp_composer_reveal_caret = false
     app.acp_popover = moss.AcpPopover.None
     app.acp_follow_bottom = true
     app.acp_want_spawn = true
@@ -14897,6 +14938,7 @@ priv fn App.handle_acp_composer_click(mut app: moss.App, comp: moss.Rect, av: mo
         app.acp_full_search_focused = false
         if moss.hit_acp_composer_chip_remove(comp, av.clone(), px, py) is .Some(chip_idx) {
             moss.acp_comp_remove_chip(mut app.acp_composer_parts, mut app.acp_composer_cursor_seg, mut app.acp_composer_cursor, chip_idx)
+            app.acp_composer_reveal_caret = true
             app.sync_acp_trigger_popover()
             app.dirty_frame = true
             return true
@@ -14904,6 +14946,7 @@ priv fn App.handle_acp_composer_click(mut app: moss.App, comp: moss.Rect, av: mo
         if moss.hit_acp_composer_cursor(comp, av, px, py) is .Some((seg, off)) {
             app.acp_composer_cursor_seg = seg
             app.acp_composer_cursor = off
+            app.acp_composer_reveal_caret = true
             app.sync_acp_trigger_popover()
         }
         app.dirty_frame = true
@@ -15035,6 +15078,8 @@ priv fn App.handle_acp_full_click(mut app: moss.App, px: f32, py: f32) -> bool n
                     app.acp_composer_text = qtxt.clone()
                     app.acp_composer_cursor_seg = 0u64
                     app.acp_composer_cursor = qtxt.len()
+                    app.acp_composer_scroll_y = 0.0
+                    app.acp_composer_reveal_caret = true
                     app.acp_focused = true
                     app.acp_full_search_focused = false
                 }
@@ -15400,8 +15445,8 @@ pub fn App.handle_acp_click(mut app: moss.App, layout: moss.EditorLayout, px: f3
         app.dirty_frame = true
         return true
     }
-    let comp_d = moss.acp_composer_rect(layout.acp_pane)
-    if app.handle_acp_composer_click(comp_d, av_d, px, py) {
+    let comp_d = moss.acp_composer_rect_for(layout.acp_pane, av_d.clone())
+    if app.handle_acp_composer_click(comp_d, av_d.clone(), px, py) {
         return true
     }
     // Check pending diff bar above composer (`Accept all` / `Reject`).
@@ -15421,7 +15466,7 @@ pub fn App.handle_acp_click(mut app: moss.App, layout: moss.EditorLayout, px: f3
             }
         }
         // Check interactive transcript items (thinking, tools, copy, subagents, diffs, approvals, revert).
-        let body = moss.acp_transcript_body_rect(layout.acp_pane, .Some(th_cur.clone()))
+        let body = moss.acp_transcript_body_rect_for(layout.acp_pane, av_d, .Some(th_cur.clone()))
         let thit = moss.hit_acp_transcript(body, th_cur, app.acp_scroll_y, px, py)
         if app.handle_acp_transcript_hit(thit) {
             return true
@@ -15982,6 +16027,7 @@ pub fn App.accept_acp_autocomplete(mut app: moss.App, chosen_idx: u64) {
             app.acp_composer_cursor = new_cur
         }
     }
+    app.acp_composer_reveal_caret = true
     app.acp_popover = moss.AcpPopover.None
     app.acp_pop_selected = 0u64
     app.dirty_frame = true
@@ -16104,12 +16150,14 @@ pub fn App.handle_acp_key(mut app: moss.App, kev: moss.KeyEvent) -> bool needs {
     // Cursor movement across inline text and chips.
     if kev.code == moss.VIM_KEY_LEFT {
         moss.acp_comp_move_left(app.acp_composer_parts.view_of(), mut app.acp_composer_cursor_seg, mut app.acp_composer_cursor)
+        app.acp_composer_reveal_caret = true
         app.sync_acp_trigger_popover()
         app.dirty_frame = true
         return true
     }
     if kev.code == moss.VIM_KEY_RIGHT {
         moss.acp_comp_move_right(app.acp_composer_parts.view_of(), mut app.acp_composer_cursor_seg, mut app.acp_composer_cursor)
+        app.acp_composer_reveal_caret = true
         app.sync_acp_trigger_popover()
         app.dirty_frame = true
         return true
@@ -16117,6 +16165,7 @@ pub fn App.handle_acp_key(mut app: moss.App, kev: moss.KeyEvent) -> bool needs {
     if kev.code == moss.VIM_KEY_HOME {
         app.acp_composer_cursor_seg = 0u64
         app.acp_composer_cursor = 0u64
+        app.acp_composer_reveal_caret = true
         app.sync_acp_trigger_popover()
         app.dirty_frame = true
         return true
@@ -16125,6 +16174,7 @@ pub fn App.handle_acp_key(mut app: moss.App, kev: moss.KeyEvent) -> bool needs {
         let last = app.acp_composer_parts.len() - 1u64
         app.acp_composer_cursor_seg = last
         app.acp_composer_cursor = app.acp_composer_parts[last].text.len()
+        app.acp_composer_reveal_caret = true
         app.sync_acp_trigger_popover()
         app.dirty_frame = true
         return true
@@ -16133,6 +16183,13 @@ pub fn App.handle_acp_key(mut app: moss.App, kev: moss.KeyEvent) -> bool needs {
     if kev.code == moss.VIM_KEY_ENTER {
         if app.acp_popover != moss.AcpPopover.None {
             app.acp_popover = moss.AcpPopover.None
+            app.dirty_frame = true
+            return true
+        }
+        if kev.mods.shift && !kev.mods.super && !kev.mods.ctrl && !kev.mods.alt {
+            moss.acp_comp_insert_text(mut app.acp_composer_parts, mut app.acp_composer_cursor_seg, mut app.acp_composer_cursor, "\n")
+            app.acp_composer_reveal_caret = true
+            app.sync_acp_trigger_popover()
             app.dirty_frame = true
             return true
         }
@@ -16150,6 +16207,7 @@ pub fn App.handle_acp_key(mut app: moss.App, kev: moss.KeyEvent) -> bool needs {
             app.acp_history_search = app.acp_history_search[0..cut].clone()
         } else {
             moss.acp_comp_backspace(mut app.acp_composer_parts, mut app.acp_composer_cursor_seg, mut app.acp_composer_cursor)
+            app.acp_composer_reveal_caret = true
             app.sync_acp_trigger_popover()
         }
         app.dirty_frame = true
@@ -16182,6 +16240,7 @@ pub fn App.handle_acp_key(mut app: moss.App, kev: moss.KeyEvent) -> bool needs {
             return true
         }
         moss.acp_comp_insert_text(mut app.acp_composer_parts, mut app.acp_composer_cursor_seg, mut app.acp_composer_cursor, kev.text)
+        app.acp_composer_reveal_caret = true
         app.acp_pop_selected = 0u64
         app.sync_acp_trigger_popover()
         app.dirty_frame = true
