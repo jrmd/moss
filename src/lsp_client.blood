@@ -463,6 +463,64 @@ pub fn lsp_command_override_for(lang: str, cfg: moss.Config) -> Option<str> {
     .None
 }
 
+fn find_lsp_spec_in_slice(lang: str, specs: [moss.LspServerSpec]) -> Option<moss.LspServerSpec> {
+    let raw = lsp_ascii_lower(lang.trim())
+    let key = lsp_registry_lang(lang)
+    let fallback: Option<moss.LspServerSpec> = .None
+    for i in 0..specs.len() {
+        let s = specs[i]
+        let s_raw = lsp_ascii_lower(s.lang.trim())
+        if s_raw == raw {
+            return .Some(s.clone())
+        }
+        if fallback.is_none() && lsp_registry_lang(s_raw) == key {
+            fallback = .Some(s.clone())
+        }
+    }
+    fallback
+}
+
+/// Resolves the effective `LspServerSpec` for `lang` with plugin server support.
+/// Precedence: `cfg.disabled_lsps` -> `cfg.lsp_command_overrides` ->
+/// `project_plugin_specs` (caller trust-gated) -> `plugin_specs` -> built-in default.
+pub fn lsp_server_spec_for_lang_with_plugins(
+    lang: str,
+    cfg: moss.Config,
+    plugin_specs: [moss.LspServerSpec],
+    project_plugin_specs: [moss.LspServerSpec],
+) -> Option<moss.LspServerSpec> {
+    if is_lsp_disabled(lang, cfg) { return .None }
+    let key = lsp_registry_lang(lang)
+    let base_opt: Option<moss.LspServerSpec> =
+        if find_lsp_spec_in_slice(lang, project_plugin_specs) is .Some(ps) {
+            .Some(ps)
+        } else if find_lsp_spec_in_slice(lang, plugin_specs) is .Some(gs) {
+            .Some(gs)
+        } else {
+            lsp_server_spec_for_lang(lang, cfg)
+        }
+    if lsp_command_override_for(lang, cfg) is .Some(ov_cmd) {
+        let (bin, args) = split_command_line(ov_cmd)
+        if !bin.is_empty() {
+            if base_opt is .Some(b) {
+                let out = b.clone()
+                out.binary = bin
+                out.args = args
+                return .Some(out)
+            }
+            let name = lsp_base_name(bin)
+            return .Some(moss.LspServerSpec {
+                lang: key,
+                server_id: name.clone(),
+                binary: bin,
+                args,
+                display_name: name,
+            })
+        }
+    }
+    base_opt
+}
+
 /// Splits a command string into `(binary, args)`, honoring single and double quotes.
 pub fn split_command_line(cmd: str) -> (str, Vec<str>) {
     let parts: Vec<str> = []
@@ -689,9 +747,98 @@ pub fn default_intelephense_stubs(wp_enabled: bool) -> Vec<str> {
     stubs
 }
 
-/// Resolves existing PHP/WordPress stub directories (project `vendor/php-stubs/wordpress-stubs`
-/// and expanded `cfg.php_stubs_path`).
-pub fn resolve_php_stubs_paths(root: str, cfg: moss.Config) -> Vec<str> needs { std.sys.Fs, std.sys.Env } {
+/// Plugin-registered stub pack metadata passed from `PluginManager` without circular imports.
+@derive(Eq, Show)
+pub struct PluginStubPack {
+    lang: str = "php"
+    id: str = ""
+    path: str = ""
+    detect: Vec<str> = []
+    intelephense_stubs: Vec<str> = []
+    from_project: bool = false
+}
+
+/// Checks whether a plugin stub pack applies to `root`.
+/// If `pack.detect` is empty, returns `true`. Otherwise returns `true` when any marker
+/// file/directory exists under `root` or appears in `<root>/composer.json`.
+pub fn detect_stub_pack(root: str, pack: moss.PluginStubPack) -> bool needs { std.sys.Fs } {
+    if pack.detect.is_empty() { return true }
+    if root.trim().is_empty() { return false }
+    let norm = std.path.normalize(root)
+    let composer_lower = ""
+    let composer_loaded = false
+    for i in 0..pack.detect.len() {
+        let marker = pack.detect[i].trim()
+        if marker.is_empty() { continue }
+        if marker_in_dir(norm, marker) {
+            return true
+        }
+        if !composer_loaded {
+            let composer = std.path.join(norm, "composer.json")
+            if try { std.sys.Fs.exists(composer)? } catch { _ => false } {
+                let text = try { std.sys.Fs.read_text(composer)? } catch { _ => "" }
+                composer_lower = lsp_ascii_lower(text)
+            }
+            composer_loaded = true
+        }
+        if !composer_lower.is_empty() && composer_lower.contains(lsp_ascii_lower(marker)) {
+            return true
+        }
+    }
+    false
+}
+
+/// Collects normalized existing stub paths from matching PHP plugin packs (deduplicated).
+fn collect_matching_php_pack_paths(root: str, packs: [moss.PluginStubPack]) -> Vec<str> needs { std.sys.Fs, std.sys.Env } {
+    let out: Vec<str> = []
+    for i in 0..packs.len() {
+        let pack = packs[i]
+        if lsp_registry_lang(pack.lang) != "php" { continue }
+        let raw_path = pack.path.trim()
+        if raw_path.is_empty() { continue }
+        if !detect_stub_pack(root, pack) { continue }
+        let expanded = lsp_expand_tilde(raw_path)
+        if expanded.is_empty() { continue }
+        let norm_p = std.path.normalize(expanded)
+        if !norm_p.is_empty() && !out.contains(norm_p) {
+            if try { std.sys.Fs.exists(norm_p)? } catch { _ => false } {
+                out.push(norm_p)
+            }
+        }
+    }
+    out
+}
+
+/// Merges `default_intelephense_stubs(wp_enabled)` with `pack.intelephense_stubs`
+/// from matching PHP plugin packs (deduplicated).
+pub fn merged_intelephense_stubs(
+    wp_enabled: bool,
+    packs: [moss.PluginStubPack],
+    root: str,
+) -> Vec<str> needs { std.sys.Fs } {
+    let stubs = default_intelephense_stubs(wp_enabled)
+    for i in 0..packs.len() {
+        let pack = packs[i]
+        if lsp_registry_lang(pack.lang) != "php" { continue }
+        if !detect_stub_pack(root, pack) { continue }
+        for j in 0..pack.intelephense_stubs.len() {
+            let name = pack.intelephense_stubs[j].trim()
+            if !name.is_empty() && !stubs.contains(name) {
+                stubs.push(name)
+            }
+        }
+    }
+    stubs
+}
+
+/// Resolves existing PHP/WordPress stub directories, merging project
+/// `vendor/php-stubs/wordpress-stubs`, expanded `cfg.php_stubs_path`, and every
+/// matching `php` plugin stub pack's existing `path` (deduplicated).
+pub fn resolve_php_stubs_paths_with_packs(
+    root: str,
+    cfg: moss.Config,
+    packs: [moss.PluginStubPack],
+) -> Vec<str> needs { std.sys.Fs, std.sys.Env } {
     let out: Vec<str> = []
     if !root.trim().is_empty() {
         let vendor_wp = std.path.join(std.path.normalize(root), "vendor/php-stubs/wordpress-stubs")
@@ -701,13 +848,29 @@ pub fn resolve_php_stubs_paths(root: str, cfg: moss.Config) -> Vec<str> needs { 
     }
     if !cfg.php_stubs_path.trim().is_empty() {
         let expanded = lsp_expand_tilde(cfg.php_stubs_path)
-        if !expanded.is_empty() && !out.contains(expanded) {
-            if try { std.sys.Fs.exists(expanded)? } catch { _ => false } {
-                out.push(expanded)
+        if !expanded.is_empty() {
+            let norm_exp = std.path.normalize(expanded)
+            if !norm_exp.is_empty() && !out.contains(norm_exp) {
+                if try { std.sys.Fs.exists(norm_exp)? } catch { _ => false } {
+                    out.push(norm_exp)
+                }
             }
         }
     }
+    let pack_paths = collect_matching_php_pack_paths(root, packs)
+    for i in 0..pack_paths.len() {
+        let p = pack_paths[i].clone()
+        if !out.contains(p) {
+            out.push(p)
+        }
+    }
     out
+}
+
+/// Resolves existing PHP/WordPress stub directories (project `vendor/php-stubs/wordpress-stubs`
+/// and expanded `cfg.php_stubs_path`).
+pub fn resolve_php_stubs_paths(root: str, cfg: moss.Config) -> Vec<str> needs { std.sys.Fs, std.sys.Env } {
+    resolve_php_stubs_paths_with_packs(root, cfg, [])
 }
 
 fn lsp_is_existing_file(path: str) -> bool needs { std.sys.Fs } {
@@ -1103,6 +1266,66 @@ pub fn formatter_spec_for_lang(lang: str, root: str, cfg: moss.Config) -> Option
         }
     }
     .Some(out)
+}
+
+fn find_formatter_spec_in_slice(lang: str, specs: [moss.FormatterSpec]) -> Option<moss.FormatterSpec> {
+    let raw = lsp_ascii_lower(lang.trim())
+    let key = lsp_registry_lang(lang)
+    let fallback: Option<moss.FormatterSpec> = .None
+    for i in 0..specs.len() {
+        let s = specs[i]
+        let s_raw = lsp_ascii_lower(s.lang.trim())
+        if s_raw == raw {
+            return .Some(s.clone())
+        }
+        if fallback.is_none() && lsp_registry_lang(s_raw) == key {
+            fallback = .Some(s.clone())
+        }
+    }
+    fallback
+}
+
+/// Resolves the effective `FormatterSpec` for `lang` with plugin formatter support.
+/// Precedence: `cfg.formatter_overrides` -> `project_plugin_specs` (caller trust-gated) ->
+/// `plugin_specs` -> built-in default.
+pub fn formatter_spec_for_lang_with_plugins(
+    lang: str,
+    root: str,
+    cfg: moss.Config,
+    plugin_specs: [moss.FormatterSpec],
+    project_plugin_specs: [moss.FormatterSpec],
+) -> Option<moss.FormatterSpec> needs { std.sys.Fs } {
+    let key = lsp_registry_lang(lang)
+    let base_opt: Option<moss.FormatterSpec> =
+        if find_formatter_spec_in_slice(lang, project_plugin_specs) is .Some(ps) {
+            .Some(ps)
+        } else if find_formatter_spec_in_slice(lang, plugin_specs) is .Some(gs) {
+            .Some(gs)
+        } else {
+            formatter_spec_for_lang(lang, root, cfg)
+        }
+    if formatter_override_for(lang, cfg) is .Some(ov_cmd) {
+        let (bin, args) = split_command_line(ov_cmd)
+        if !bin.is_empty() {
+            if base_opt is .Some(b) {
+                let out = b.clone()
+                out.binary = bin.clone()
+                out.args = args
+                out.display_name = lsp_base_name(bin)
+                return .Some(out)
+            }
+            return .Some(moss.FormatterSpec {
+                lang: key,
+                binary: bin.clone(),
+                args,
+                stdin: true,
+                display_name: lsp_base_name(bin),
+                install_cmd: "",
+                install_label: "",
+            })
+        }
+    }
+    base_opt
 }
 
 /// Resolves a formatter binary and effective args (with `xcrun swift format` fallback for Swift).
@@ -2287,13 +2510,16 @@ pub fn build_intelephense_init_options(
     w.finish()
 }
 
-/// Replies to a server-initiated `workspace/configuration` request with per-language settings.
-pub fn build_workspace_config_reply_raw(
+/// Replies to a server-initiated `workspace/configuration` request with per-language settings,
+/// merging extra Intelephense stub names and include paths (deduplicated).
+pub fn build_workspace_config_reply_raw_with_extras(
     id_raw: str,
     lang: str,
     root: str,
     cfg: moss.Config,
     wp_detected: bool,
+    extra_stub_names: [str],
+    extra_stub_paths: [str],
 ) -> str {
     let clean_id = if id_raw.trim().is_empty() { "null" } else { id_raw.trim() }
     let key = lsp_registry_lang(lang)
@@ -2306,22 +2532,44 @@ pub fn build_workspace_config_reply_raw(
     w.begin_object()
     if key == "php" {
         let wp_on = cfg.php_wordpress_stubs || wp_detected
+        let stubs = default_intelephense_stubs(wp_on)
+        for i in 0..extra_stub_names.len() {
+            let s = extra_stub_names[i].trim()
+            if !s.is_empty() && !stubs.contains(s) {
+                stubs.push(s)
+            }
+        }
         w.key("stubs")
         w.begin_array()
-        let stubs = default_intelephense_stubs(wp_on)
         for i in 0..stubs.len() {
             w.str(stubs[i])
         }
         w.end_array()
+        let include_paths: Vec<str> = []
+        if wp_on && !root.trim().is_empty() {
+            let vendor_wp = std.path.join(std.path.normalize(root), "vendor/php-stubs/wordpress-stubs")
+            if !include_paths.contains(vendor_wp) {
+                include_paths.push(vendor_wp)
+            }
+        }
+        if wp_on && !cfg.php_stubs_path.trim().is_empty() {
+            let cfg_p = cfg.php_stubs_path.trim()
+            if !include_paths.contains(cfg_p) {
+                include_paths.push(cfg_p)
+            }
+        }
+        for i in 0..extra_stub_paths.len() {
+            let ep = extra_stub_paths[i].trim()
+            if !ep.is_empty() && !include_paths.contains(ep) {
+                include_paths.push(ep)
+            }
+        }
         w.key("environment")
         w.begin_object()
         w.key("includePaths")
         w.begin_array()
-        if wp_on && !root.trim().is_empty() {
-            w.str(std.path.join(std.path.normalize(root), "vendor/php-stubs/wordpress-stubs"))
-        }
-        if wp_on && !cfg.php_stubs_path.trim().is_empty() {
-            w.str(cfg.php_stubs_path.trim())
+        for i in 0..include_paths.len() {
+            w.str(include_paths[i])
         }
         w.end_array()
         w.end_object()
@@ -2351,6 +2599,56 @@ pub fn build_workspace_config_reply_raw(
     w.end_array()
     w.end_object()
     w.finish()
+}
+
+/// Replies to a server-initiated `workspace/configuration` request with per-language settings.
+pub fn build_workspace_config_reply_raw(
+    id_raw: str,
+    lang: str,
+    root: str,
+    cfg: moss.Config,
+    wp_detected: bool,
+) -> str {
+    build_workspace_config_reply_raw_with_extras(id_raw, lang, root, cfg, wp_detected, [], [])
+}
+
+/// Resolves matching plugin stub packs (names and existing paths) and builds the
+/// `workspace/configuration` JSON-RPC reply.
+pub fn resolve_workspace_config_reply_with_packs(
+    id_raw: str,
+    lang: str,
+    root: str,
+    cfg: moss.Config,
+    wp_detected: bool,
+    packs: [moss.PluginStubPack],
+) -> str needs { std.sys.Fs, std.sys.Env } {
+    let key = lsp_registry_lang(lang)
+    if key != "php" {
+        return build_workspace_config_reply_raw_with_extras(id_raw, lang, root, cfg, wp_detected, [], [])
+    }
+    let wp_on = cfg.php_wordpress_stubs || wp_detected
+    let cfg_eff = cfg.clone()
+    if !cfg_eff.php_stubs_path.trim().is_empty() {
+        let expanded = lsp_expand_tilde(cfg_eff.php_stubs_path)
+        if !expanded.is_empty() {
+            cfg_eff.php_stubs_path = std.path.normalize(expanded)
+        }
+    }
+    let stub_names = merged_intelephense_stubs(wp_on, packs, root)
+    let stub_paths = if wp_on {
+        resolve_php_stubs_paths_with_packs(root, cfg_eff, packs)
+    } else {
+        collect_matching_php_pack_paths(root, packs)
+    }
+    build_workspace_config_reply_raw_with_extras(
+        id_raw,
+        lang,
+        root,
+        cfg_eff,
+        wp_detected,
+        stub_names.view_of(),
+        stub_paths.view_of(),
+    )
 }
 
 /// Replies to a server-initiated `workspace/configuration` request with a numeric `req_id`.

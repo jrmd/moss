@@ -1444,3 +1444,258 @@ test "build_lsp_child_env prepends resolved binary dir and stderr_tail captures 
     }
 }
 
+test "lsp plugin stub packs detect merging and deduplication" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("moss-packs-")?
+        defer td.close_quiet()
+        let base = td.path()
+        let wp = std.path.join(base, "wp-store")
+        let wp_vendor = std.path.normalize(std.path.join(wp, "vendor/php-stubs/wordpress-stubs"))
+        let cfg_stubs = std.path.normalize(std.path.join(base, "stubs/cfg-wp"))
+        let woo_dir = std.path.normalize(std.path.join(base, "stubs/woocommerce"))
+        let acf_dir = std.path.normalize(std.path.join(base, "stubs/acf"))
+        let cli_dir = std.path.normalize(std.path.join(base, "stubs/wp-cli"))
+        let ts_dir = std.path.normalize(std.path.join(base, "stubs/ts-ignored"))
+        let ghost_dir = std.path.normalize(std.path.join(base, "stubs/does-not-exist"))
+        std.sys.Fs.make_dir_all(wp_vendor)?
+        std.sys.Fs.make_dir_all(cfg_stubs)?
+        std.sys.Fs.make_dir_all(woo_dir)?
+        std.sys.Fs.make_dir_all(acf_dir)?
+        std.sys.Fs.make_dir_all(cli_dir)?
+        std.sys.Fs.make_dir_all(ts_dir)?
+        std.sys.Fs.make_dir_all(std.path.join(wp, "wp-content/plugins/advanced-custom-fields"))?
+        std.sys.write_text(std.path.join(wp, "composer.json"), "{\"require\":{\"wp-cli/wp-cli\":\"^2.10\"}}")?
+
+        let always_pack = moss.PluginStubPack {
+            lang: "php"
+            id: "wp-core-dup"
+            path: wp_vendor.clone()
+            detect: []
+            intelephense_stubs: ["wordpress", "Core"]
+        }
+        let woo_pack = moss.PluginStubPack {
+            lang: "php"
+            id: "woocommerce"
+            path: woo_dir.clone()
+            detect: ["wp-content/plugins/woocommerce", "woocommerce/woocommerce"]
+            intelephense_stubs: ["woocommerce"]
+        }
+        let acf_pack = moss.PluginStubPack {
+            lang: "php"
+            id: "acf"
+            path: acf_dir.clone()
+            detect: ["wp-content/plugins/advanced-custom-fields"]
+            intelephense_stubs: ["acf-pro"]
+        }
+        let cli_pack = moss.PluginStubPack {
+            lang: "php"
+            id: "wp-cli"
+            path: cli_dir.clone()
+            detect: ["wp-cli/wp-cli"]
+            intelephense_stubs: ["wp-cli", "acf-pro"]
+        }
+        let missing_dir_pack = moss.PluginStubPack {
+            lang: "php"
+            id: "ghost"
+            path: ghost_dir
+            detect: []
+            intelephense_stubs: ["ghost-stub"]
+        }
+        let non_php_pack = moss.PluginStubPack {
+            lang: "typescript"
+            id: "ts-pack"
+            path: ts_dir
+            detect: []
+            intelephense_stubs: ["should-not-appear"]
+        }
+        let packs: Vec<moss.PluginStubPack> = [always_pack.clone(), woo_pack.clone(), acf_pack, cli_pack, missing_dir_pack, non_php_pack]
+
+        // detect_stub_pack behavior
+        assert moss.detect_stub_pack(wp, always_pack)
+        assert !moss.detect_stub_pack(wp, woo_pack)
+        assert moss.detect_stub_pack(wp, packs[2u64])
+        assert moss.detect_stub_pack(wp, packs[3u64])
+        assert !moss.detect_stub_pack("", woo_pack)
+
+        // WooCommerce inactive; ACF + WP-CLI stack cleanly; duplicates and non-existent paths dropped
+        let cfg = moss.default_config()
+        cfg.php_stubs_path = cfg_stubs.clone()
+        let paths = moss.resolve_php_stubs_paths_with_packs(wp, cfg, packs.view_of())
+        assert paths.len() == 4u64
+        assert paths[0u64] == wp_vendor
+        assert paths[1u64] == cfg_stubs
+        assert paths[2u64] == acf_dir
+        assert paths[3u64] == cli_dir
+
+        // merged_intelephense_stubs stacks ACF + WP-CLI + ghost-stub (no path required for stub name) without dupes
+        let names = moss.merged_intelephense_stubs(true, packs.view_of(), wp)
+        let wp_count: u64 = 0u64
+        let acf_count: u64 = 0u64
+        for i in 0..names.len() {
+            if names[i] == "wordpress" { wp_count += 1u64 }
+            if names[i] == "acf-pro" { acf_count += 1u64 }
+        }
+        assert wp_count == 1u64
+        assert acf_count == 1u64
+        assert names.contains("wp-cli")
+        assert names.contains("ghost-stub")
+        assert !names.contains("woocommerce")
+        assert !names.contains("should-not-appear")
+
+        // Backwards-compatible wrapper ignores plugin packs
+        let base_paths = moss.resolve_php_stubs_paths(wp, cfg)
+        assert base_paths.len() == 2u64
+        assert base_paths[0u64] == wp_vendor
+        assert base_paths[1u64] == cfg_stubs
+
+        // Adding WooCommerce marker activates it cleanly alongside ACF + WP-CLI
+        std.sys.Fs.make_dir_all(std.path.join(wp, "wp-content/plugins/woocommerce"))?
+        let paths_woo = moss.resolve_php_stubs_paths_with_packs(wp, cfg, packs.view_of())
+        assert paths_woo.len() == 5u64
+        assert paths_woo.contains(woo_dir)
+        let reply = moss.resolve_workspace_config_reply_with_packs("99", "php", wp, cfg, true, packs.view_of())
+        assert reply.contains("\"id\":99")
+        assert reply.contains("\"woocommerce\"")
+        assert reply.contains("\"acf-pro\"")
+        assert reply.contains("\"wp-cli\"")
+        assert reply.contains(woo_dir)
+        assert reply.contains(acf_dir)
+        assert reply.contains(cli_dir)
+        assert !reply.contains("should-not-appear")
+    }
+}
+
+test "lsp and formatter plugin precedence and overrides" {
+    provide { std.sys.MemFs } {
+        let cfg = moss.default_config()
+        let global_lsp = moss.LspServerSpec {
+            lang: "rust"
+            server_id: "global-rust"
+            binary: "global-ra"
+            args: ["--global"]
+            display_name: "Global Rust LSP"
+        }
+        let project_lsp = moss.LspServerSpec {
+            lang: "rust"
+            server_id: "proj-rust"
+            binary: "proj-ra"
+            args: ["--project"]
+            display_name: "Project Rust LSP"
+        }
+        let custom_lsp = moss.LspServerSpec {
+            lang: "elixir"
+            server_id: "elixir-ls"
+            binary: "elixir-ls"
+            args: []
+            display_name: "ElixirLS"
+        }
+
+        // Built-in when no plugins match
+        let d_lsp = moss.lsp_server_spec_for_lang_with_plugins("rust", cfg, [], [])
+        assert d_lsp is .Some(dl) && dl.binary == "rust-analyzer"
+
+        // Global plugin beats built-in
+        let g_lsp = moss.lsp_server_spec_for_lang_with_plugins("rust", cfg, [global_lsp.clone()], [])
+        assert g_lsp is .Some(gl) && gl.server_id == "global-rust" && gl.binary == "global-ra"
+
+        // Project plugin beats global plugin and built-in
+        let p_lsp = moss.lsp_server_spec_for_lang_with_plugins("rust", cfg, [global_lsp.clone()], [project_lsp.clone()])
+        assert p_lsp is .Some(pl) && pl.server_id == "proj-rust" && pl.binary == "proj-ra"
+
+        // New language from plugin works
+        let ex_lsp = moss.lsp_server_spec_for_lang_with_plugins("elixir", cfg, [custom_lsp], [])
+        assert ex_lsp is .Some(el) && el.binary == "elixir-ls"
+
+        // cfg.lsp_command_overrides beats project plugin, global plugin, and built-in
+        let cfg_ov = cfg.clone()
+        cfg_ov.lsp_command_overrides = [
+            moss.LspCommandOverride { lang: "rust", command: "/opt/my-ra --stdio" },
+            moss.LspCommandOverride { lang: "gleam", command: "gleam lsp" },
+        ]
+        let ov_lsp = moss.lsp_server_spec_for_lang_with_plugins("rust", cfg_ov, [global_lsp.clone()], [project_lsp.clone()])
+        assert ov_lsp is .Some(ol) && ol.binary == "/opt/my-ra" && ol.args == ["--stdio"] && ol.server_id == "proj-rust"
+        let ov_new = moss.lsp_server_spec_for_lang_with_plugins("gleam", cfg_ov, [], [])
+        assert ov_new is .Some(on) && on.binary == "gleam" && on.args == ["lsp"]
+
+        // cfg.disabled_lsps beats overrides and plugins
+        let cfg_dis = cfg_ov.clone()
+        cfg_dis.disabled_lsps = ["rust"]
+        assert moss.lsp_server_spec_for_lang_with_plugins("rust", cfg_dis, [global_lsp], [project_lsp]).is_none()
+
+        // Formatter precedence: cfg.formatter_overrides > project plugin > global plugin > built-in
+        let global_fmt = moss.FormatterSpec {
+            lang: "rust"
+            binary: "global-fmt"
+            args: ["--g"]
+            stdin: true
+            display_name: "GlobalFmt"
+        }
+        let project_fmt = moss.FormatterSpec {
+            lang: "rust"
+            binary: "project-fmt"
+            args: ["--p"]
+            stdin: false
+            display_name: "ProjectFmt"
+        }
+        let d_fmt = moss.formatter_spec_for_lang_with_plugins("rust", "/proj", cfg, [], [])
+        assert d_fmt is .Some(df) && df.binary == "rustfmt"
+        let g_fmt = moss.formatter_spec_for_lang_with_plugins("rust", "/proj", cfg, [global_fmt.clone()], [])
+        assert g_fmt is .Some(gf) && gf.binary == "global-fmt"
+        let p_fmt = moss.formatter_spec_for_lang_with_plugins("rust", "/proj", cfg, [global_fmt.clone()], [project_fmt.clone()])
+        assert p_fmt is .Some(pf) && pf.binary == "project-fmt" && !pf.stdin
+
+        let cfg_fmt_ov = cfg.clone()
+        cfg_fmt_ov.formatter_overrides = [moss.FormatterOverride { lang: "rust", command: "/bin/custom-fmt --fast" }]
+        let ov_fmt = moss.formatter_spec_for_lang_with_plugins("rust", "/proj", cfg_fmt_ov, [global_fmt], [project_fmt])
+        assert ov_fmt is .Some(of) && of.binary == "/bin/custom-fmt" && of.args == ["--fast"] && of.display_name == "custom-fmt"
+    }
+}
+
+test "lsp build_workspace_config_reply_raw_with_extras json output" {
+    let cfg = moss.default_config()
+    cfg.php_wordpress_stubs = true
+    cfg.php_stubs_path = "/stubs/cfg"
+    let extra_names: Vec<str> = ["woocommerce", "wordpress", "acf-pro", "woocommerce"]
+    let extra_paths: Vec<str> = ["/stubs/woo", "/stubs/cfg", "/stubs/acf", "/stubs/woo"]
+    let reply = moss.build_workspace_config_reply_raw_with_extras(
+        "\"cfg-1\"",
+        "php",
+        "/proj/site",
+        cfg,
+        false,
+        extra_names.view_of(),
+        extra_paths.view_of(),
+    )
+    let root = std.json.Value.parse(reply)?
+    assert root.get_view("id") is .Some(idv) && idv.as_str() == .Some("cfg-1")
+    let .Some(res) = root.get_view("result") else { assert false; return }
+    let .Some(obj) = res.at_view(0u64) else { assert false; return }
+    let .Some(stubs) = obj.get_view("stubs") else { assert false; return }
+    let wp_n: u64 = 0u64
+    let woo_n: u64 = 0u64
+    let acf_n: u64 = 0u64
+    for i in 0..stubs.len() {
+        let s = stubs.at_view(i).map { move v => v.as_str() ?? "" } ?? ""
+        if s == "wordpress" { wp_n += 1u64 }
+        if s == "woocommerce" { woo_n += 1u64 }
+        if s == "acf-pro" { acf_n += 1u64 }
+    }
+    assert wp_n == 1u64
+    assert woo_n == 1u64
+    assert acf_n == 1u64
+
+    let .Some(env_obj) = obj.get_view("environment") else { assert false; return }
+    let .Some(inc) = env_obj.get_view("includePaths") else { assert false; return }
+    assert inc.len() == 4u64
+    assert inc.at_view(0u64).map { move v => v.as_str() ?? "" } == .Some("/proj/site/vendor/php-stubs/wordpress-stubs")
+    assert inc.at_view(1u64).map { move v => v.as_str() ?? "" } == .Some("/stubs/cfg")
+    assert inc.at_view(2u64).map { move v => v.as_str() ?? "" } == .Some("/stubs/woo")
+    assert inc.at_view(3u64).map { move v => v.as_str() ?? "" } == .Some("/stubs/acf")
+
+    // Pure wrapper keeps exact output when no extras provided
+    let plain = moss.build_workspace_config_reply_raw("5", "php", "/proj/site", cfg, false)
+    assert plain.contains("\"id\":5")
+    assert plain.contains("\"wordpress\"")
+    assert !plain.contains("\"woocommerce\"")
+}
+
