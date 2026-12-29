@@ -3040,3 +3040,118 @@ test "plugin status bar items render quietly, cap at 4, and hit-test cleanly" {
     scene_set.settings = .Some(moss.SettingsView { category: 2u64 })
     assert moss.hit_status_plugin_item(layout, scene_set, 500.0, layout.status_bar.y + 12.0) == .None
 }
+
+test "v2 editor decorations, actionable lightbulb, and status bar plugin_progress" {
+    let m = moss.LayoutMetrics { win_w: 1280.0, win_h: 720.0, show_sidebar: true, show_term: false }
+    let layout = moss.compute_layout(m, false, 10u64)
+    let cl0 = moss.CodeLineView { line_num: 0u64, text: "let color = \"#8FBC8F\"", is_cursor_line: true, has_error: true }
+    let cl1 = moss.CodeLineView { line_num: 1u64, text: "let next = 42", is_cursor_line: false }
+    let scene = moss.RenderScene {
+        code_lines: [cl0, cl1]
+        line_count: 2u64
+        plugin_gutter_signs: [moss.PluginGutterSign { line: 1u64, glyph: "!", color: 0x8FBC8FFFu32, tooltip: "plugin sign" }]
+        plugin_highlights: [moss.PluginRangeHighlight { line: 0u64, start_col: 13u64, end_col: 20u64, bg_color: 0x8FBC8F22u32, swatch_color: 0x8FBC8FFFu32, has_swatch: true }]
+        plugin_progress: "Indexing WP stubs…"
+        actionable_diag_lines: [0u64]
+    }
+    let dl = moss.build_frame(layout, m, sample_theme(), scene, 16u32, 0u32)
+    let raw = dl.text.to_str()?
+    assert raw.contains("Indexing WP stubs…")
+    assert raw.contains("!")
+
+    // Verify lightbulb SF Symbol icon emitted on actionable cursor line.
+    let found_bulb = false
+    for i in 0u64..dl.icons.len() {
+        let ic = dl.icons[i]
+        let ic_name = raw[ic.byte_off.to_u64()..(ic.byte_off + ic.byte_len).to_u64()]
+        if ic_name == "lightbulb" {
+            found_bulb = true
+        }
+    }
+    assert found_bulb
+    assert dl.quads.len() > 0u64
+}
+
+test "v2 diagnostic float Fix with Agent button and quick-fix picker badges" {
+    let m = moss.LayoutMetrics { win_w: 1280.0, win_h: 720.0, show_sidebar: true, show_term: false }
+    let layout = moss.compute_layout(m, false, 10u64)
+
+    let hv = moss.HoverView { text: "type mismatch: expected str", anchor_x: 200.0, anchor_y: 200.0, has_fix_with_agent: true }
+    let dl = moss.build_frame(layout, m, sample_theme(), moss.RenderScene { hover: .Some(hv.clone()) }, 16u32, 0u32)
+    let raw = dl.text.to_str()?
+    assert raw.contains("Fix with Agent")
+
+    let hit_ok = false
+    for i in 0u64..dl.runs.len() {
+        let r = dl.runs[i]
+        let txt = raw[r.byte_off.to_u64()..(r.byte_off + r.byte_len).to_u64()]
+        if txt == "Fix with Agent" {
+            let arr = std.simd.f32x4.to_array(run_rect_val(r))
+            let mx = arr[0u64] + arr[2u64] * 0.5
+            let my = arr[1u64] + arr[3u64] * 0.5
+            assert moss.hit_diag_fix_with_agent(m, hv.clone(), mx, my)
+            hit_ok = true
+        }
+    }
+    assert hit_ok
+    assert !moss.hit_diag_fix_with_agent(m, hv, 10.0, 10.0)
+    let hv_off = moss.HoverView { text: "plain hover", anchor_x: 200.0, anchor_y: 200.0, has_fix_with_agent: false }
+    assert !moss.hit_diag_fix_with_agent(m, hv_off, 380.0, 240.0)
+
+    // Code actions picker displays quiet category badges cleanly
+    let ov = moss.OverlayView {
+        title: "Code Actions"
+        items: [
+            moss.PopupItemView { label: "Import missing module", badge: "fix", selected: true },
+            moss.PopupItemView { label: "Extract helper fn", badge: "refactor" },
+            moss.PopupItemView { label: "Run wp-stubs check", badge: "plugin" },
+            moss.PopupItemView { label: "Fix with Agent…", badge: "agent" },
+        ]
+    }
+    let dl_pk = moss.build_frame(layout, m, sample_theme(), moss.RenderScene { picker: .Some(ov) }, 16u32, 0u32)
+    let raw_pk = dl_pk.text.to_str()?
+    assert raw_pk.contains("fix")
+    assert raw_pk.contains("refactor")
+    assert raw_pk.contains("plugin")
+    assert raw_pk.contains("agent")
+}
+
+test "v2 declarative plugin sidebar panel draw and hit-test" {
+    let area = moss.Rect.new(0.0, 38.0, 224.0, 400.0)
+    let panel = moss.PluginPanelView {
+        plugin_id: "todo-lens"
+        id: "lens"
+        title: "TODO Lens"
+        items: [
+            moss.PluginPanelItemView { id: "grp-1", label: "src/app.blood", badge: "2", expandable: true, expanded: true },
+            moss.PluginPanelItemView { id: "item-1", label: "TODO: wire panel", detail: "L42", depth: 1u64 },
+        ]
+    }
+    let dl = moss.DrawList.new()
+    moss.draw_plugin_panel(mut dl, area, sample_theme(), panel.clone(), 0.0, moss.FACE_UI_REGULAR)
+    let raw = dl.text.to_str()?
+    assert raw.contains("TODO Lens")
+    assert raw.contains("src/app.blood")
+    assert raw.contains("TODO: wire panel")
+    assert raw.contains("L42")
+
+    // Zero-drift hit-testing against rendered row positions
+    let hit0 = false
+    let hit1 = false
+    for i in 0u64..dl.runs.len() {
+        let r = dl.runs[i]
+        let txt = raw[r.byte_off.to_u64()..(r.byte_off + r.byte_len).to_u64()]
+        let arr = std.simd.f32x4.to_array(run_rect_val(r))
+        let mx = arr[0u64] + 10.0
+        let my = arr[1u64] + arr[3u64] * 0.5
+        if txt == "src/app.blood" {
+            assert moss.hit_plugin_panel_item(area, panel.clone(), 0.0, mx, my) == .Some("grp-1")
+            hit0 = true
+        } else if txt == "TODO: wire panel" {
+            assert moss.hit_plugin_panel_item(area, panel.clone(), 0.0, mx, my) == .Some("item-1")
+            hit1 = true
+        }
+    }
+    assert hit0 && hit1
+    assert moss.hit_plugin_panel_item(area, panel, 0.0, 20.0, 45.0) == .None
+}

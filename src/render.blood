@@ -1123,6 +1123,49 @@ pub struct HoverView {
     text: str
     anchor_x: f32 = 0.0
     anchor_y: f32 = 0.0
+    has_fix_with_agent: bool = false
+}
+
+/// Gutter sign indicator registered by a plugin (`moss.decorations.set("gutter", ...)`).
+@derive(Eq, Show)
+pub struct PluginGutterSign {
+    line: u64 = 0u64
+    glyph: str = ""
+    color: u32 = 0u32
+    tooltip: str = ""
+}
+
+/// Range highlight tint or inline color swatch chip (`moss.decorations.set("highlight", ...)`).
+@derive(Eq, Show)
+pub struct PluginRangeHighlight {
+    line: u64 = 0u64
+    start_col: u64 = 0u64
+    end_col: u64 = 0u64
+    bg_color: u32 = 0u32
+    swatch_color: u32 = 0u32
+    has_swatch: bool = false
+}
+
+/// Single row inside a plugin-registered declarative sidebar panel (`moss.ui.panel.update`).
+@derive(Eq, Show)
+pub struct PluginPanelItemView {
+    id: str = ""
+    label: str = ""
+    detail: str = ""
+    icon: str = ""
+    badge: str = ""
+    depth: u64 = 0u64
+    expandable: bool = false
+    expanded: bool = false
+}
+
+/// Declarative sidebar panel registered by a plugin (`moss.ui.panel.register`).
+@derive(Eq, Show)
+pub struct PluginPanelView {
+    plugin_id: str = ""
+    id: str = ""
+    title: str = ""
+    items: Vec<moss.PluginPanelItemView> = []
 }
 
 @derive(Eq, Show)
@@ -1277,6 +1320,12 @@ pub struct RenderScene {
     acp_attention: Option<(moss.AcpThreadStatus, str)> = .None
     sig_help: Option<moss.SignatureHelpView> = .None
     status_items: Vec<moss.PluginStatusItemView> = []
+    plugin_gutter_signs: Vec<moss.PluginGutterSign> = []
+    plugin_highlights: Vec<moss.PluginRangeHighlight> = []
+    plugin_progress: str = ""
+    actionable_diag_lines: Vec<u64> = []
+    plugin_panels: Vec<moss.PluginPanelView> = []
+    active_plugin_panel: str = ""
 }
 
 // ============================================================================
@@ -4318,6 +4367,9 @@ priv fn draw_code_region(
     code_face: u32,
     nerd_face: u32,
     code_nerd_fallback: [u32],
+    plugin_gutter_signs: [moss.PluginGutterSign],
+    plugin_highlights: [moss.PluginRangeHighlight],
+    actionable_diag_lines: [u64],
 ) {
     if ep.w <= 0.0 || ep.h <= 0.0 { return }
 
@@ -4375,10 +4427,34 @@ priv fn draw_code_region(
                 }
 
                 if line_numbers && gutter.w > 0.0 {
-                    if lv.has_error || lv.has_warn {
+                    let is_actionable = lv.is_cursor_line && {
+                        let found = false
+                        for ai in 0u64..actionable_diag_lines.len() {
+                            if actionable_diag_lines[ai] == lv.line_num {
+                                found = true
+                                break
+                            }
+                        }
+                        found
+                    }
+                    if is_actionable {
+                        dl.icon(moss.Rect.new(gutter.x + 9.0, ry + (line_h - 11.0) * 0.5, 11.0, 11.0), gutter_clip, "lightbulb", 9.5, 1u8, theme.diag_warning, false)
+                    } else if lv.has_error || lv.has_warn {
                         let dcol = if lv.has_error { theme.diag_error } else { theme.diag_warning }
                         let dot = moss.Rect.new(gutter.x + 12.0, ry + (line_h - 6.0) * 0.5, 6.0, 6.0)
                         dl.quad(dot, dcol, 0u32, 0.0, 3.0, gutter_clip)
+                    } else {
+                        for si in 0u64..plugin_gutter_signs.len() {
+                            let gs = plugin_gutter_signs[si]
+                            if gs.line != lv.line_num { continue }
+                            let gcol = if gs.color != 0u32 { gs.color } else { theme.accent }
+                            if gs.glyph.len() > 0u64 {
+                                dl.text_run(moss.Rect.new(gutter.x + 9.0, ry, 14.0, line_h), gutter_clip, gs.glyph, 10.0, code_face, gcol)
+                            } else {
+                                dl.quad(moss.Rect.new(gutter.x + 12.0, ry + (line_h - 6.0) * 0.5, 6.0, 6.0), gcol, 0u32, 0.0, 3.0, gutter_clip)
+                            }
+                            break
+                        }
                     }
                     let shown_num = if relative_numbers && !lv.is_cursor_line {
                         if lv.line_num > cursor.line { lv.line_num - cursor.line } else { cursor.line - lv.line_num }
@@ -4451,6 +4527,35 @@ priv fn draw_code_region(
                 let uex = line_x_for_byte_end(code_x0, seg_text, cb - seg_start, cell_w, line_hints, hint_cell_w)
                 let uw = max_f32(uex - ux, cell_w)
                 dl.quad(moss.Rect.new(ux, ry + line_h - 4.0, uw, 2.0), diag_color(theme, sev), 0u32, 0.0, 1.0, code_clip)
+            }
+
+            for hi in 0u64..plugin_highlights.len() {
+                let ph = plugin_highlights[hi]
+                if ph.line != lv.line_num { continue }
+                if ph.bg_color != 0u32 && ph.end_col > ph.start_col && ph.end_col > seg_start && ph.start_col < seg_end {
+                    let ha = if ph.start_col > seg_start { ph.start_col } else { seg_start }
+                    let hb = if ph.end_col < seg_end { ph.end_col } else { seg_end }
+                    let hx = line_x_for_byte(code_x0, seg_text, ha - seg_start, cell_w, line_hints, hint_cell_w)
+                    let hex = line_x_for_byte_end(code_x0, seg_text, hb - seg_start, cell_w, line_hints, hint_cell_w)
+                    let hw = max_f32(hex - hx, cell_w * 0.5)
+                    dl.quad(moss.Rect.new(hx, ry + 1.0, hw, max_f32(line_h - 2.0, 1.0)), ph.bg_color, 0u32, 0.0, 2.0, code_clip)
+                }
+                if ph.has_swatch {
+                    let in_seg = if !wrap {
+                        true
+                    } else if is_last_seg {
+                        ph.start_col >= seg_start
+                    } else {
+                        ph.start_col >= seg_start && ph.start_col < seg_end
+                    }
+                    if in_seg {
+                        let local_c = if wrap && ph.start_col > seg_end { seg_end - seg_start } else if wrap { ph.start_col - seg_start } else { ph.start_col }
+                        let sx = line_x_for_byte(code_x0, seg_text, local_c, cell_w, line_hints, hint_cell_w)
+                        let chip_x = if sx - 9.0 >= code_clip.x { sx - 9.0 } else { sx }
+                        let chip_y = ry + (line_h - 7.0) * 0.5
+                        dl.quad(moss.Rect.new(chip_x, chip_y, 7.0, 7.0), ph.swatch_color, color_with_alpha(theme.fg_gutter, 140u8), 1.0, 2.0, code_clip)
+                    }
+                }
             }
 
             draw_code_segment_text(
@@ -4562,6 +4667,9 @@ priv fn draw_editor(
         code_face,
         scene.nerd_face,
         scene.code_nerd_fallback.view_of(),
+        scene.plugin_gutter_signs.view_of(),
+        scene.plugin_highlights.view_of(),
+        scene.actionable_diag_lines.view_of(),
     )
 }
 
@@ -4655,6 +4763,9 @@ priv fn draw_editor_pane(
         return
     }
 
+    let empty_gs: Vec<moss.PluginGutterSign> = []
+    let empty_ph: Vec<moss.PluginRangeHighlight> = []
+    let empty_ad: Vec<u64> = []
     draw_code_region(
         mut dl,
         moss.Rect.new(r.x, code_area.y, r.w, code_area.h),
@@ -4678,6 +4789,9 @@ priv fn draw_editor_pane(
         code_face,
         scene.nerd_face,
         scene.code_nerd_fallback.view_of(),
+        if pane.focused { scene.plugin_gutter_signs.view_of() } else { empty_gs.view_of() },
+        if pane.focused { scene.plugin_highlights.view_of() } else { empty_ph.view_of() },
+        if pane.focused { scene.actionable_diag_lines.view_of() } else { empty_ad.view_of() },
     )
 }
 
@@ -5083,6 +5197,14 @@ priv fn draw_status_bar(
             let sp_w = sp_str.len().to_f32() * 6.8 + 12.0
             dl.text_run(moss.Rect.new(lx, sb.y, sp_w, sb.h), sb, sp_str, 10.5, moss.FACE_UI_REGULAR, theme.fg_gutter)
             lx += sp_w
+        }
+        if scene.plugin_progress.len() > 0u64 {
+            let pg_w = clamp_f32(est_ui_text_w(scene.plugin_progress, 10.5) + 18.0, 48.0, 220.0)
+            if lx + pg_w < sb.right() - 260.0 {
+                dl.quad(moss.Rect.new(lx + 4.0, sb.y + (sb.h - 4.5) * 0.5, 4.5, 4.5), theme.accent, 0u32, 0.0, 2.25, sb)
+                dl.text_run(moss.Rect.new(lx + 12.0, sb.y, max_f32(pg_w - 12.0, 0.0), sb.h), sb, scene.plugin_progress, 10.5, moss.FACE_UI_REGULAR, theme.fg_muted)
+                lx += pg_w + 8.0
+            }
         }
     }
 
@@ -5734,6 +5856,48 @@ priv fn draw_hunk_peek(
     }
 }
 
+priv fn hover_visible_lines(hv: moss.HoverView) -> Vec<str> {
+    let raw_lines = hv.text.lines()
+    let lines: Vec<str> = []
+    for li in 0..raw_lines.len() {
+        let trimmed = raw_lines[li].trim()
+        if trimmed.starts_with("```") { continue }
+        lines.push(raw_lines[li].clone())
+    }
+    move lines
+}
+
+priv fn hover_box_and_fix_rect(m: moss.LayoutMetrics, hv: moss.HoverView) -> (moss.Rect, moss.Rect) {
+    let lines = hover_visible_lines(hv)
+    if lines.len() == 0u64 { return (moss.Rect.zero(), moss.Rect.zero()) }
+    let shown = if lines.len() < 10u64 { lines.len() } else { 10u64 }
+    let max_cols: u64 = 16u64
+    for i in 0..shown {
+        if lines[i].len() > max_cols { max_cols = lines[i].len() }
+    }
+    let min_w: f32 = if hv.has_fix_with_agent { 260.0 } else { 180.0 }
+    let hw = min_f32(max_f32(max_cols.to_f32() * max_f32(m.cell_w, 6.2) + 46.0, min_w), min_f32(560.0, max_f32(m.win_w - 24.0, 180.0)))
+    let row_h = max_f32(m.line_h - 4.0, 18.0)
+    let ftr_h: f32 = if hv.has_fix_with_agent { 28.0 } else { 22.0 }
+    let hh = shown.to_f32() * row_h + 14.0 + ftr_h
+    let hx = clamp_f32(hv.anchor_x, 8.0, max_f32(m.win_w - hw - 8.0, 8.0))
+    let hy = clamp_f32(hv.anchor_y, 8.0, max_f32(m.win_h - hh - 36.0, 8.0))
+    let box_r = moss.Rect.new(hx, hy, hw, hh)
+    let fix_r = if hv.has_fix_with_agent {
+        moss.Rect.new(box_r.right() - 114.0, box_r.bottom() - ftr_h + 4.0, 104.0, 20.0)
+    } else {
+        moss.Rect.zero()
+    }
+    (box_r, fix_r)
+}
+
+/// Hit-tests the inline `Fix with Agent` button inside a diagnostic/hover float.
+pub fn hit_diag_fix_with_agent(m: moss.LayoutMetrics, hv: moss.HoverView, x: f32, y: f32) -> bool {
+    if !hv.has_fix_with_agent || hv.text.is_empty() { return false }
+    let (_, fix_r) = hover_box_and_fix_rect(m, hv)
+    fix_r.w > 0.0 && fix_r.contains(x, y)
+}
+
 priv fn draw_hover(
     mut dl: moss.DrawList,
     m: moss.LayoutMetrics,
@@ -5744,26 +5908,14 @@ priv fn draw_hover(
 ) {
     if hv.text.len() == 0u64 { return }
     let full = moss.Rect.new(0.0, 0.0, m.win_w, m.win_h)
-    let raw_lines = hv.text.lines()
-    let lines: Vec<str> = []
-    for li in 0..raw_lines.len() {
-        let trimmed = raw_lines[li].trim()
-        if trimmed.starts_with("```") { continue }
-        lines.push(raw_lines[li].clone())
-    }
+    let lines = hover_visible_lines(hv)
     if lines.len() == 0u64 { return }
     let shown = if lines.len() < 10u64 { lines.len() } else { 10u64 }
-    let max_cols: u64 = 16u64
-    for i in 0..shown {
-        if lines[i].len() > max_cols { max_cols = lines[i].len() }
-    }
     let hint_str = "gd def  ·  K hover"
-    let hw = min_f32(max_cols.to_f32() * max_f32(m.cell_w, 6.2) + 46.0, min_f32(560.0, max_f32(m.win_w - 24.0, 180.0)))
     let row_h = max_f32(m.line_h - 4.0, 18.0)
-    let hh = shown.to_f32() * row_h + 14.0 + 22.0
-    let hx = clamp_f32(hv.anchor_x, 8.0, max_f32(m.win_w - hw - 8.0, 8.0))
-    let hy = clamp_f32(hv.anchor_y, 8.0, max_f32(m.win_h - hh - 36.0, 8.0))
-    let box_r = moss.Rect.new(hx, hy, hw, hh)
+    let ftr_h: f32 = if hv.has_fix_with_agent { 28.0 } else { 22.0 }
+    let (box_r, fix_r) = hover_box_and_fix_rect(m, hv)
+    if box_r.w <= 0.0 { return }
     dl.quad_overlay(box_r, px.bg_surface, px.border_strong, 1.0, 8.0, 18.0, 8.0, 0.40, full)
     dl.quad_overlay(moss.Rect.new(box_r.x + 12.0, box_r.y + 15.0, 6.0, 6.0), theme.diag_warning, 0u32, 0.0, 3.0, 0.0, 0.0, 0.0, box_r)
     for i in 0..shown {
@@ -5771,9 +5923,15 @@ priv fn draw_hover(
         let rx = if i == 0u64 { box_r.x + 26.0 } else { box_r.x + 14.0 }
         dl.text_run_overlay(moss.Rect.new(rx, ry, max_f32(box_r.right() - rx - 12.0, 0.0), row_h), box_r, lines[i], max_f32(m.font_size - 2.0, 11.0), code_face, if i == 0u64 { theme.fg } else { theme.fg_muted })
     }
-    let fy = box_r.bottom() - 22.0
+    let fy = box_r.bottom() - ftr_h
     rect_ov(mut dl, moss.Rect.new(box_r.x + 10.0, fy, max_f32(box_r.w - 20.0, 0.0), 1.0), theme.border, box_r)
-    dl.text_run_overlay(moss.Rect.new(box_r.x + 12.0, fy + 1.0, max_f32(box_r.w - 24.0, 0.0), 20.0), box_r, hint_str, 10.5, moss.FACE_UI_MEDIUM, theme.fg_gutter)
+    let hint_w = if fix_r.w > 0.0 { max_f32(fix_r.x - (box_r.x + 18.0), 40.0) } else { max_f32(box_r.w - 24.0, 0.0) }
+    dl.text_run_overlay(moss.Rect.new(box_r.x + 12.0, fy + 1.0, hint_w, ftr_h - 2.0), box_r, hint_str, 10.5, moss.FACE_UI_MEDIUM, theme.fg_gutter)
+    if fix_r.w > 0.0 {
+        dl.quad_overlay(fix_r, theme.bg_cursor_line, px.border_strong, 1.0, 4.0, 0.0, 0.0, 0.0, box_r)
+        dl.icon(moss.Rect.new(fix_r.x + 7.0, fix_r.y + 5.0, 10.0, 10.0), fix_r, "sparkles", 9.0, 1u8, theme.accent, true)
+        dl.text_run_overlay(moss.Rect.new(fix_r.x + 20.0, fix_r.y, max_f32(fix_r.w - 24.0, 0.0), fix_r.h), fix_r, "Fix with Agent", 10.5, moss.FACE_UI_MEDIUM, theme.accent)
+    }
 }
 
 priv fn draw_completion(
@@ -5991,6 +6149,19 @@ priv fn draw_picker(
             let tx = pr.x + max_f32((pr.w - tw) * 0.5, 2.0)
             dl.text_run_overlay(moss.Rect.new(tx, pr.y, pr.w - 4.0, pr.h), pr, tlbl, 9.5, code_face, tcol)
             cx += 58.0
+        } else if item.badge == "fix" || item.badge == "refactor" || item.badge == "plugin" || item.badge == "agent" {
+            let (bcol, bw): (u32, f32) = match item.badge {
+                "fix" => (theme.accent, 34.0)
+                "refactor" => (theme.syn_type, 56.0)
+                "plugin" => (theme.syn_function, 48.0)
+                _ => (theme.accent, 48.0)
+            }
+            let pr = moss.Rect.new(cx, row_r.y + (row_r.h - 18.0) * 0.5, bw, 18.0)
+            dl.quad_overlay(pr, color_with_alpha(bcol, if item.badge == "agent" { 48u8 } else { 36u8 }), 0u32, 0.0, 3.0, 0.0, 0.0, 0.0, row_r)
+            let tw = item.badge.len().to_f32() * 6.0 + 4.0
+            let tx = pr.x + max_f32((pr.w - tw) * 0.5, 4.0)
+            dl.text_run_overlay(moss.Rect.new(tx, pr.y, pr.w - 4.0, pr.h), pr, item.badge, 9.5, code_face, bcol)
+            cx += bw + 10.0
         } else if item.badge.len() > 0u64 {
             let (sym, scol) = file_icon_for_name(theme, item.label, is_sel)
             dl.icon(moss.Rect.new(cx, row_r.y + (row_r.h - 12.0) * 0.5, 12.0, 12.0), row_r, sym, 11.0, 0u8, scol, true)
@@ -11615,4 +11786,87 @@ pub fn hit_status_plugin_item(
         }
     }
     .None
+}
+
+// ============================================================================
+// MOSS-95: Declarative Plugin Sidebar Panel
+// ============================================================================
+
+priv const PLUGIN_PANEL_HDR_H: f32 = 30.0
+priv const PLUGIN_PANEL_ROW_H: f32 = 26.0
+
+/// Renders a quiet hairline plugin sidebar panel (`moss.ui.panel.register`/`update`).
+pub fn draw_plugin_panel(
+    mut dl: moss.DrawList,
+    area: moss.Rect,
+    theme: moss.Theme,
+    panel: moss.PluginPanelView,
+    scroll_y: f32,
+    code_face: u32,
+) {
+    if area.w <= 0.0 || area.h <= 0.0 { return }
+    dl.rect(area, theme.bg_sidebar, area)
+    let hdr = moss.Rect.new(area.x, area.y, area.w, min_f32(PLUGIN_PANEL_HDR_H, area.h))
+    let title = if panel.title.len() > 0u64 { panel.title } else { panel.id }
+    dl.text_run(moss.Rect.new(hdr.x + 12.0, hdr.y, max_f32(hdr.w - 52.0, 20.0), hdr.h), hdr, title, 11.0, moss.FACE_UI_SEMIBOLD, theme.fg_muted)
+    if panel.items.len() > 0u64 {
+        let cnt = u64_to_str(panel.items.len())
+        dl.text_run(moss.Rect.new(hdr.right() - 34.0, hdr.y, 24.0, hdr.h), hdr, cnt, 10.0, code_face, theme.fg_gutter)
+    }
+    dl.rect(moss.Rect.new(hdr.x, hdr.bottom() - 1.0, hdr.w, 1.0), theme.border, area)
+
+    let body = moss.Rect.new(area.x, hdr.bottom(), area.w, max_f32(area.bottom() - hdr.bottom(), 0.0))
+    if body.h <= 0.0 { return }
+    if panel.items.is_empty() {
+        dl.text_run(moss.Rect.new(body.x + 12.0, body.y + 8.0, max_f32(body.w - 24.0, 0.0), PLUGIN_PANEL_ROW_H), body, "No items", 11.5, moss.FACE_UI_REGULAR, theme.fg_gutter)
+        return
+    }
+    let y0 = body.y + 4.0 - max_f32(scroll_y, 0.0)
+    for i in 0u64..panel.items.len() {
+        let item = panel.items[i].clone()
+        let ry = y0 + i.to_f32() * PLUGIN_PANEL_ROW_H
+        if ry + PLUGIN_PANEL_ROW_H < body.y { continue }
+        if ry > body.bottom() { break }
+        let rr = moss.Rect.new(body.x, ry, body.w, PLUGIN_PANEL_ROW_H)
+        let indent = item.depth.to_f32() * 14.0
+        let cx = rr.x + 10.0 + indent
+        if item.expandable {
+            let chev = if item.expanded { "chevron.down" } else { "chevron.right" }
+            dl.icon(moss.Rect.new(cx, rr.y + (rr.h - 10.0) * 0.5, 10.0, 10.0), body, chev, 8.5, 1u8, theme.fg_gutter, false)
+            cx += 14.0
+        }
+        if item.icon.len() > 0u64 {
+            dl.icon(moss.Rect.new(cx, rr.y + (rr.h - 11.0) * 0.5, 11.0, 11.0), body, item.icon, 9.5, 1u8, theme.fg_gutter, false)
+            cx += 16.0
+        }
+        let right_reserve: f32 = 10.0
+        if item.badge.len() > 0u64 {
+            let bw = min_f32(item.badge.len().to_f32() * 6.4 + 8.0, 64.0)
+            dl.text_run(moss.Rect.new(rr.right() - bw - 8.0, rr.y, bw, rr.h), body, item.badge, 10.0, code_face, theme.fg_gutter)
+            right_reserve = bw + 14.0
+        } else if item.detail.len() > 0u64 {
+            let dw = min_f32(est_ui_text_w(item.detail, 10.5) + 6.0, rr.w * 0.36)
+            dl.text_run(moss.Rect.new(rr.right() - dw - 8.0, rr.y, dw, rr.h), body, item.detail, 10.5, moss.FACE_UI_REGULAR, theme.fg_gutter)
+            right_reserve = dw + 14.0
+        }
+        dl.text_run(moss.Rect.new(cx, rr.y, max_f32(rr.right() - cx - right_reserve, 20.0), rr.h), body, item.label, 12.0, moss.FACE_UI_REGULAR, theme.fg_muted)
+    }
+}
+
+/// Zero-drift hit-tester for rows inside a declarative plugin sidebar panel; returns `Some(item.id)`.
+pub fn hit_plugin_panel_item(
+    area: moss.Rect,
+    panel: moss.PluginPanelView,
+    scroll_y: f32,
+    x: f32,
+    y: f32,
+) -> Option<str> {
+    if area.w <= 0.0 || area.h <= PLUGIN_PANEL_HDR_H { return .None }
+    let body = moss.Rect.new(area.x, area.y + PLUGIN_PANEL_HDR_H, area.w, area.h - PLUGIN_PANEL_HDR_H)
+    if !body.contains(x, y) || panel.items.is_empty() { return .None }
+    let y0 = body.y + 4.0 - max_f32(scroll_y, 0.0)
+    if y < y0 { return .None }
+    let idx = ((y - y0) / PLUGIN_PANEL_ROW_H).to_u64()
+    if idx >= panel.items.len() { return .None }
+    .Some(panel.items[idx].id.clone())
 }
