@@ -1,0 +1,545 @@
+/// Rebindable global keybinding registry, chord normalization/formatting,
+/// and conflict-safe override management persisted in `cfg.keymap_overrides` (`mode: "global"`).
+namespace moss
+
+pub const KEYBIND_MODE_GLOBAL: str = "global"
+pub const KEYBIND_CAPTURE_LEADER: str = "__leader__"
+
+@derive(Eq, Show)
+pub struct KeybindDef {
+    pub id: str
+    pub section: str
+    pub label: str
+    pub default_chord: str
+    pub aliases: Vec<str> = []
+}
+
+@derive(Eq, Show)
+pub struct KeybindRow {
+    pub id: str
+    pub label: str
+    pub is_section: bool = false
+    pub rebindable: bool = false
+    pub is_leader: bool = false
+    pub chord: str = ""
+    pub display_chord: str = ""
+    pub is_custom: bool = false
+    pub aliases: Vec<str> = []
+}
+
+priv fn ascii_lower_str(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b >= 65u8 && b <= 90u8 {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? s
+}
+
+priv fn ascii_upper_str(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b >= 97u8 && b <= 122u8 {
+            out.push_byte(b - 32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? s
+}
+
+priv fn key_name_from_event(ev: moss.KeyEvent) -> str {
+    match ev.code {
+        9u32 => "tab"
+        13u32 => "enter"
+        27u32 => "escape"
+        31u32 => if ev.mods.ctrl { "/" } else { "" }
+        32u32 => "space"
+        127u32 => "backspace"
+        63232u32 => "up"
+        63233u32 => "down"
+        63234u32 => "left"
+        63235u32 => "right"
+        63272u32 => "delete"
+        63273u32 => "home"
+        63275u32 => "end"
+        63276u32 => "pageup"
+        63277u32 => "pagedown"
+        _ => {
+            if ev.code > 32u32 && ev.code < 127u32 {
+                let b = ev.code.to_u8()
+                let lb = if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+                let bs = std.bytes.Bytes.with_capacity(1u64)
+                bs.push_byte(lb)
+                bs.to_str() ?? ""
+            } else if ev.text.len() == 1u64 {
+                let b = ev.text.byte(0u64)
+                if b == 32u8 {
+                    "space"
+                } else if b > 32u8 && b < 127u8 {
+                    ascii_lower_str(ev.text)
+                } else {
+                    ""
+                }
+            } else {
+                ""
+            }
+        }
+    }
+}
+
+priv fn normalize_chord_key(raw: str) -> str {
+    let k = ascii_lower_str(raw.trim())
+    match k {
+        "return" => "enter"
+        "esc" => "escape"
+        "del" => "delete"
+        "bs" => "backspace"
+        "pgup" => "pageup"
+        "pgdn" => "pagedown"
+        "plus" => "+"
+        "minus" => "-"
+        "comma" => ","
+        _ => k
+    }
+}
+
+/// Normalizes a chord string into canonical modifier order `ctrl+alt+shift+cmd+<key>`.
+/// Returns `""` if empty or missing a key token.
+pub fn normalize_chord(raw: str) -> str {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() { return "" }
+    let ctrl = false
+    let alt = false
+    let shift = false
+    let cmd = false
+    let key = ""
+
+    // Special case: chord ending with "++" (e.g. "cmd++").
+    let work = trimmed
+    let trailing_plus = false
+    if work.ends_with("++") {
+        trailing_plus = true
+        work = moss.str_slice(work, 0u64, work.len() - 1u64)
+    }
+    let parts = work.split("+")
+    for i in 0u64..parts.len() {
+        let tok = ascii_lower_str(parts[i].trim())
+        if tok.is_empty() { continue }
+        if tok == "ctrl" || tok == "control" {
+            ctrl = true
+        } else if tok == "alt" || tok == "opt" || tok == "option" {
+            alt = true
+        } else if tok == "shift" {
+            shift = true
+        } else if tok == "cmd" || tok == "super" || tok == "meta" || tok == "command" {
+            cmd = true
+        } else {
+            key = normalize_chord_key(tok)
+        }
+    }
+    if trailing_plus {
+        key = "+"
+    }
+    if key.is_empty() { return "" }
+    let out = ""
+    if ctrl { out.push("ctrl+") }
+    if alt { out.push("alt+") }
+    if shift { out.push("shift+") }
+    if cmd { out.push("cmd+") }
+    out.push(key)
+    out
+}
+
+/// Converts a `KeyEvent` into canonical chord form (`ctrl+alt+shift+cmd+<key>`).
+/// Returns `""` for IME-only commits or unrecognized keys.
+pub fn chord_from_event(ev: moss.KeyEvent) -> str {
+    let key = key_name_from_event(ev)
+    if key.is_empty() { return "" }
+    let out = ""
+    if ev.mods.ctrl { out.push("ctrl+") }
+    if ev.mods.alt { out.push("alt+") }
+    if ev.mods.shift { out.push("shift+") }
+    if ev.mods.super { out.push("cmd+") }
+    out.push(key)
+    out
+}
+
+/// Returns true when the event includes at least one non-Shift modifier (`⌘`, `⌃`, or `⌥`).
+pub fn has_chord_modifier(ev: moss.KeyEvent) -> bool {
+    ev.mods.super || ev.mods.ctrl || ev.mods.alt
+}
+
+/// Formats a canonical chord string into macOS keycap glyphs (e.g. `"cmd+shift+p"` → `"⌘⇧P"`).
+pub fn format_chord_display(raw: str) -> str {
+    let norm = moss.normalize_chord(raw)
+    if norm.is_empty() { return "Unbound" }
+    let out = ""
+    let has_ctrl = false
+    let has_alt = false
+    let has_shift = false
+    let has_cmd = false
+    let key = ""
+    let trailing_plus = norm.ends_with("++")
+    let work = if trailing_plus { moss.str_slice(norm, 0u64, norm.len() - 1u64) } else { norm }
+    let parts = work.split("+")
+    for i in 0u64..parts.len() {
+        let tok = parts[i].clone()
+        if tok == "ctrl" {
+            has_ctrl = true
+        } else if tok == "alt" {
+            has_alt = true
+        } else if tok == "shift" {
+            has_shift = true
+        } else if tok == "cmd" {
+            has_cmd = true
+        } else if tok.len() > 0u64 {
+            key = tok
+        }
+    }
+    if trailing_plus {
+        key = "+"
+    }
+    if has_ctrl { out.push("⌃") }
+    if has_alt { out.push("⌥") }
+    if has_cmd { out.push("⌘") }
+    if has_shift { out.push("⇧") }
+    let key_disp = match key {
+        "enter" => "↩"
+        "tab" => "Tab"
+        "escape" => "Esc"
+        "backspace" => "⌫"
+        "delete" => "⌦"
+        "space" => "Space"
+        "up" => "↑"
+        "down" => "↓"
+        "left" => "←"
+        "right" => "→"
+        "home" => "Home"
+        "end" => "End"
+        "pageup" => "PgUp"
+        "pagedown" => "PgDn"
+        _ => if key.len() == 1u64 { ascii_upper_str(key) } else { key }
+    }
+    out.push(key_disp)
+    out
+}
+
+/// Canonical list of all rebindable global shortcuts dispatched by `moss`.
+pub fn global_keybind_defs() -> Vec<moss.KeybindDef> {
+    [
+        // General
+        moss.KeybindDef { id: "command_palette", section: "General", label: "Command palette / files", default_chord: "cmd+k", aliases: ["⌘P"] },
+        moss.KeybindDef { id: "command_list", section: "General", label: "Command list", default_chord: "shift+cmd+p", aliases: [] },
+        moss.KeybindDef { id: "settings", section: "General", label: "Settings", default_chord: "cmd+,", aliases: [] },
+        moss.KeybindDef { id: "toggle_sidebar", section: "General", label: "Toggle sidebar", default_chord: "cmd+b", aliases: ["<leader>e"] },
+
+        // Files & buffers
+        moss.KeybindDef { id: "save", section: "Files & buffers", label: "Save file", default_chord: "cmd+s", aliases: [":w"] },
+        moss.KeybindDef { id: "close_tab", section: "Files & buffers", label: "Close tab", default_chord: "cmd+w", aliases: [":bd"] },
+
+        // Navigation & search
+        moss.KeybindDef { id: "find", section: "Navigation & search", label: "Find in file", default_chord: "cmd+f", aliases: ["/", "?"] },
+
+        // Editing
+        moss.KeybindDef { id: "undo", section: "Editing", label: "Undo", default_chord: "cmd+z", aliases: ["u"] },
+        moss.KeybindDef { id: "redo", section: "Editing", label: "Redo", default_chord: "shift+cmd+z", aliases: ["⌃R"] },
+        moss.KeybindDef { id: "cut", section: "Editing", label: "Cut", default_chord: "cmd+x", aliases: [] },
+        moss.KeybindDef { id: "copy", section: "Editing", label: "Copy", default_chord: "cmd+c", aliases: [] },
+        moss.KeybindDef { id: "paste", section: "Editing", label: "Paste", default_chord: "cmd+v", aliases: [] },
+        moss.KeybindDef { id: "select_all", section: "Editing", label: "Select all", default_chord: "cmd+a", aliases: [] },
+        moss.KeybindDef { id: "toggle_comment", section: "Editing", label: "Toggle line comment", default_chord: "cmd+/", aliases: ["gcc"] },
+        moss.KeybindDef { id: "add_next_occurrence", section: "Editing", label: "Add next occurrence", default_chord: "cmd+d", aliases: [] },
+
+        // LSP & terminal
+        moss.KeybindDef { id: "toggle_terminal", section: "LSP & terminal", label: "Toggle / Focus terminal", default_chord: "cmd+j", aliases: ["⌃/", "<leader>ft"] },
+        moss.KeybindDef { id: "toggle_acp", section: "LSP & terminal", label: "Toggle AI drawer", default_chord: "shift+cmd+l", aliases: ["<leader>aa"] },
+        moss.KeybindDef { id: "focus_acp", section: "LSP & terminal", label: "Focus AI drawer", default_chord: "cmd+l", aliases: [] },
+        moss.KeybindDef { id: "toggle_acp_popout", section: "LSP & terminal", label: "Pop out AI chat", default_chord: "shift+cmd+enter", aliases: ["<leader>af"] },
+
+        // Window & view
+        moss.KeybindDef { id: "new_window", section: "Window & view", label: "New window", default_chord: "shift+cmd+n", aliases: [] },
+        moss.KeybindDef { id: "open_folder", section: "Window & view", label: "Open folder", default_chord: "cmd+o", aliases: [] },
+        moss.KeybindDef { id: "zoom_in", section: "Window & view", label: "Zoom in", default_chord: "cmd+=", aliases: [] },
+        moss.KeybindDef { id: "zoom_out", section: "Window & view", label: "Zoom out", default_chord: "cmd+-", aliases: [] },
+        moss.KeybindDef { id: "zoom_reset", section: "Window & view", label: "Reset zoom", default_chord: "cmd+0", aliases: [] },
+    ]
+}
+
+/// Returns the definition for a global action id, if known.
+pub fn find_global_keybind_def(id: str) -> Option<moss.KeybindDef> {
+    let defs = moss.global_keybind_defs()
+    for i in 0u64..defs.len() {
+        if defs[i].id == id {
+            return .Some(defs[i].clone())
+        }
+    }
+    .None
+}
+
+/// Returns `(effective_chord, is_custom)` for a global action id given `cfg.keymap_overrides`.
+pub fn effective_global_chord(overrides: [moss.KeymapOverride], id: str) -> (str, bool) {
+    let def_opt = moss.find_global_keybind_def(id)
+    let def_chord = match def_opt {
+        .Some(d) => d.default_chord
+        .None => ""
+    }
+    let idx = overrides.len()
+    while idx > 0u64 {
+        idx -= 1u64
+        let ov = overrides[idx]
+        if ov.mode == KEYBIND_MODE_GLOBAL && ov.rhs == id {
+            let norm = moss.normalize_chord(ov.lhs)
+            let is_cust = norm != def_chord
+            return (norm, is_cust)
+        }
+    }
+    (def_chord, false)
+}
+
+/// Returns true if any `mode == "global"` override differs from default.
+pub fn has_custom_global_keybinds(overrides: [moss.KeymapOverride]) -> bool {
+    let defs = moss.global_keybind_defs()
+    for i in 0u64..defs.len() {
+        let (_, is_custom) = moss.effective_global_chord(overrides, defs[i].id)
+        if is_custom { return true }
+    }
+    false
+}
+
+/// Resolves a live `KeyEvent` to a global action id using `cfg.keymap_overrides` plus
+/// built-in secondary fallbacks (`⌘P`, `⌃/`, `⌘+`, `⌘_`) when unclaimed.
+pub fn resolve_global_action(overrides: [moss.KeymapOverride], ev: moss.KeyEvent) -> Option<str> {
+    let chord = moss.chord_from_event(ev)
+    if chord.is_empty() { return .None }
+    let defs = moss.global_keybind_defs()
+    // 1. Primary effective chords (exact match).
+    for i in 0u64..defs.len() {
+        let (eff, _) = moss.effective_global_chord(overrides, defs[i].id)
+        if eff.len() > 0u64 && eff == chord {
+            return .Some(defs[i].id.clone())
+        }
+    }
+    // 2. Unclaimed built-in secondary aliases for macOS parity.
+    if chord == "cmd+p" {
+        let (_, is_custom) = moss.effective_global_chord(overrides, "command_palette")
+        if !is_custom { return .Some("command_palette") }
+    } else if chord == "ctrl+/" || chord == "ctrl+_" {
+        let (_, is_custom) = moss.effective_global_chord(overrides, "toggle_terminal")
+        if !is_custom { return .Some("toggle_terminal") }
+    } else if chord == "cmd++" || chord == "cmd+shift+=" {
+        let (_, is_custom) = moss.effective_global_chord(overrides, "zoom_in")
+        if !is_custom { return .Some("zoom_in") }
+    } else if chord == "cmd+_" || chord == "cmd+shift+-" {
+        let (_, is_custom) = moss.effective_global_chord(overrides, "zoom_out")
+        if !is_custom { return .Some("zoom_out") }
+    }
+    .None
+}
+
+/// Updates `overrides` to bind `action_id` to `new_chord` (or restores default if equal).
+/// If another action currently owns `new_chord`, that other action is unbound (`lhs: ""`)
+/// and its label is returned for user feedback.
+pub fn set_global_keybind(
+    overrides: [moss.KeymapOverride],
+    action_id: str,
+    raw_chord: str,
+) -> (Vec<moss.KeymapOverride>, Option<str>) {
+    let norm = moss.normalize_chord(raw_chord)
+    let def_opt = moss.find_global_keybind_def(action_id)
+    let def_chord = match def_opt {
+        .Some(d) => d.default_chord
+        .None => ""
+    }
+    let unbound_label: Option<str> = .None
+    let next: Vec<moss.KeymapOverride> = []
+    // Preserve non-global overrides and global overrides for unaffected actions.
+    let conflict_ids: Vec<str> = []
+    if norm.len() > 0u64 {
+        let defs = moss.global_keybind_defs()
+        for i in 0u64..defs.len() {
+            if defs[i].id == action_id { continue }
+            let (eff, _) = moss.effective_global_chord(overrides, defs[i].id)
+            if eff == norm {
+                conflict_ids.push(defs[i].id.clone())
+                if unbound_label.is_none() {
+                    unbound_label = .Some(defs[i].label.clone())
+                }
+            }
+        }
+    }
+    for i in 0u64..overrides.len() {
+        let ov = overrides[i]
+        if ov.mode == KEYBIND_MODE_GLOBAL {
+            if ov.rhs == action_id || conflict_ids.contains(ov.rhs) {
+                continue
+            }
+        }
+        next.push(ov.clone())
+    }
+    for ci in 0u64..conflict_ids.len() {
+        next.push(moss.KeymapOverride { mode: KEYBIND_MODE_GLOBAL, lhs: "", rhs: conflict_ids[ci].clone() })
+    }
+    if norm != def_chord {
+        next.push(moss.KeymapOverride { mode: KEYBIND_MODE_GLOBAL, lhs: norm, rhs: action_id.clone() })
+    }
+    (next, unbound_label)
+}
+
+/// Removes any override for `action_id`, restoring its default binding.
+pub fn reset_global_keybind(overrides: [moss.KeymapOverride], action_id: str) -> Vec<moss.KeymapOverride> {
+    let next: Vec<moss.KeymapOverride> = []
+    for i in 0u64..overrides.len() {
+        let ov = overrides[i]
+        if ov.mode == KEYBIND_MODE_GLOBAL && ov.rhs == action_id {
+            continue
+        }
+        next.push(ov.clone())
+    }
+    next
+}
+
+/// Removes all `mode == "global"` overrides while preserving any other mode overrides.
+pub fn reset_all_global_keybinds(overrides: [moss.KeymapOverride]) -> Vec<moss.KeymapOverride> {
+    let next: Vec<moss.KeymapOverride> = []
+    for i in 0u64..overrides.len() {
+        let ov = overrides[i]
+        if ov.mode == KEYBIND_MODE_GLOBAL {
+            continue
+        }
+        next.push(ov.clone())
+    }
+    next
+}
+
+/// Formats `cfg.leader` for display (`" "` → `"Space"`).
+pub fn format_leader_display(leader: str) -> str {
+    if leader.is_empty() || leader == " " { "Space" } else { leader.clone() }
+}
+
+priv fn make_bind_row(def: moss.KeybindDef, overrides: [moss.KeymapOverride]) -> moss.KeybindRow {
+    let (eff, is_custom) = moss.effective_global_chord(overrides, def.id)
+    let disp = moss.format_chord_display(eff)
+    moss.KeybindRow {
+        id: def.id.clone()
+        label: def.label.clone()
+        is_section: false
+        rebindable: true
+        is_leader: false
+        chord: eff
+        display_chord: disp
+        is_custom
+        aliases: def.aliases.clone()
+    }
+}
+
+priv fn make_info_row(label: str, aliases: Vec<str>) -> moss.KeybindRow {
+    moss.KeybindRow {
+        id: ""
+        label: label.clone()
+        is_section: false
+        rebindable: false
+        is_leader: false
+        chord: ""
+        display_chord: ""
+        is_custom: false
+        aliases: aliases.clone()
+    }
+}
+
+priv fn make_section_row(label: str) -> moss.KeybindRow {
+    moss.KeybindRow {
+        id: ""
+        label: label.clone()
+        is_section: true
+        rebindable: false
+        is_leader: false
+        chord: ""
+        display_chord: ""
+        is_custom: false
+        aliases: []
+    }
+}
+
+/// Builds the full ordered list of rows rendered on Settings → Keybindings.
+/// Used identically by rendering, text-width caching, scrolling, and hit-testing (0px drift).
+pub fn build_keybind_rows(cfg: moss.Config) -> Vec<moss.KeybindRow> {
+    let ovs = cfg.keymap_overrides.view_of()
+    let defs = moss.global_keybind_defs()
+    let rows: Vec<moss.KeybindRow> = []
+
+    // General
+    rows.push(make_section_row("General"))
+    for i in 0u64..defs.len() {
+        if defs[i].section == "General" { rows.push(make_bind_row(defs[i], ovs)) }
+    }
+    rows.push(make_info_row("Switch project", ["workspace ▾", ":project"]))
+    rows.push(make_info_row("Theme picker", ["<leader>uC", ":theme"]))
+
+    // Files & buffers
+    rows.push(make_section_row("Files & buffers"))
+    for i in 0u64..defs.len() {
+        if defs[i].section == "Files & buffers" { rows.push(make_bind_row(defs[i], ovs)) }
+    }
+    rows.push(make_info_row("Save all", [":wa"]))
+    rows.push(make_info_row("Open file", [":e <path>"]))
+    rows.push(make_info_row("Next / Previous buffer", [":bn", ":bp"]))
+    rows.push(make_info_row("Buffer picker", ["<leader>,", "<leader>fb"]))
+    rows.push(make_info_row("Add project / folder", [":folder add"]))
+
+    // Navigation & search
+    rows.push(make_section_row("Navigation & search"))
+    for i in 0u64..defs.len() {
+        if defs[i].section == "Navigation & search" { rows.push(make_bind_row(defs[i], ovs)) }
+    }
+    rows.push(make_info_row("Next / Previous match", ["n", "N", ":noh"]))
+    rows.push(make_info_row("Grep project", ["<leader>/", "<leader>sg"]))
+    rows.push(make_info_row("Document / Workspace symbols", ["<leader>ss", "<leader>sS"]))
+    rows.push(make_info_row("Jump to line", [":<number>"]))
+
+    // Editing
+    rows.push(make_section_row("Editing"))
+    for i in 0u64..defs.len() {
+        if defs[i].section == "Editing" { rows.push(make_bind_row(defs[i], ovs)) }
+    }
+    rows.push(make_info_row("Indent / Dedent", ["Tab", "⇧Tab"]))
+    rows.push(make_info_row("Language / Indent / EOL", [":setf", ":retab", ":eol"]))
+
+    // LSP & terminal
+    rows.push(make_section_row("LSP & terminal"))
+    for i in 0u64..defs.len() {
+        if defs[i].section == "LSP & terminal" { rows.push(make_bind_row(defs[i], ovs)) }
+    }
+    rows.push(make_info_row("Trigger completion", ["⌃Space"]))
+    rows.push(make_info_row("Go to definition / Hover", ["gd", "K"]))
+    rows.push(make_info_row("Next / Prev / Line diag", ["]d", "[d", "<leader>cd"]))
+    if cfg.vim_mode {
+        let leader_disp = moss.format_leader_display(cfg.leader)
+        rows.push(moss.KeybindRow {
+            id: KEYBIND_CAPTURE_LEADER
+            label: "Vim leader key"
+            is_section: false
+            rebindable: true
+            is_leader: true
+            chord: cfg.leader.clone()
+            display_chord: leader_disp
+            is_custom: cfg.leader.len() > 0u64 && cfg.leader != " "
+            aliases: []
+        })
+    } else {
+        rows.push(make_info_row("Vim keybindings mode", ["Off"]))
+    }
+
+    // Window & view
+    rows.push(make_section_row("Window & view"))
+    for i in 0u64..defs.len() {
+        if defs[i].section == "Window & view" { rows.push(make_bind_row(defs[i], ovs)) }
+    }
+
+    rows
+}
