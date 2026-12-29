@@ -813,3 +813,69 @@ test "lazy tree scans one level at a time, frees collapsed subtrees, and refresh
         assert tree.loaded_dirs.contains(web_dir)
     }
 }
+
+test "config plugins_enabled disabled_plugins merge diff and round-trip" {
+    let base = moss.default_config()
+    assert base.plugins_enabled
+    assert base.disabled_plugins.is_empty()
+
+    let partial = r#"{"plugins_enabled": false, "disabled_plugins": ["hello-moss", "wp-stub-pack"]}"#
+    let merged = moss.merge_config_json(base, partial)
+    assert !merged.plugins_enabled
+    assert merged.disabled_plugins == ["hello-moss", "wp-stub-pack"]
+
+    // Wrong types are safely ignored
+    let bad = r#"{"plugins_enabled": "no", "disabled_plugins": "not-an-array"}"#
+    let merged_bad = moss.merge_config_json(base, bad)
+    assert merged_bad.plugins_enabled
+    assert merged_bad.disabled_plugins.is_empty()
+
+    // Diff includes only changed keys
+    assert moss.encode_config_diff_json(base, base) == "{}"
+    let diff = moss.encode_config_diff_json(base, merged)
+    assert diff.contains("\"plugins_enabled\":false")
+    assert diff.contains("\"disabled_plugins\":[\"hello-moss\",\"wp-stub-pack\"]")
+    assert !diff.contains("font_family")
+
+    let reapplied = moss.merge_config_json(base, diff)
+    assert !reapplied.plugins_enabled
+    assert reapplied.disabled_plugins == ["hello-moss", "wp-stub-pack"]
+
+    // Save/load round-trip
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("moss-cfg-plugins-")?
+        defer td.close_quiet()
+        let path = std.path.join(td.path(), "config.json")
+        moss.save_config(merged, path)?
+        let reloaded = moss.load_config_from_paths(path, "")
+        assert !reloaded.plugins_enabled
+        assert reloaded.disabled_plugins == ["hello-moss", "wp-stub-pack"]
+    }
+}
+
+test "plugins_dir and project_plugins_dir helpers" {
+    assert moss.project_plugins_dir("/tmp/proj") == "/tmp/proj/.moss/plugins"
+    provide { std.sys.Host } {
+        let dir = moss.plugins_dir()
+        assert dir.ends_with("moss/plugins")
+    }
+}
+
+test "cli plugin subcommand collects args verbatim" {
+    let a = moss.parse_args(["plugin", "install", "https://example.com/p.tar.gz", "--sha256", "abc"])
+    assert a.mode == .Plugin
+    assert a.unknown_flags.is_empty()
+    assert a.paths.is_empty()
+    assert a.plugin_args == ["install", "https://example.com/p.tar.gz", "--sha256", "abc"]
+
+    let a_help = moss.parse_args(["plugin", "--help"])
+    assert a_help.mode == .Plugin
+    assert a_help.unknown_flags.is_empty()
+    assert a_help.plugin_args == ["--help"]
+
+    let a_empty = moss.parse_args(["plugin"])
+    assert a_empty.mode == .Plugin
+    assert a_empty.plugin_args.is_empty()
+
+    assert moss.help_text().contains("moss plugin list|install|pack|update|remove|enable|disable|reload|init")
+}
