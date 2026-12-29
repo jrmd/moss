@@ -1,0 +1,1062 @@
+/// Built-in Blood code formatter (`moss fmt` CLI and in-editor / LSP formatter).
+///
+/// Formats Blood 0.0.26 source code with consistent indentation, normalized
+/// token spacing, collapsed blank lines, and verbatim preservation of
+/// multi-line strings (`"""..."""`), raw strings (`r"..."`, `r#"..."#`),
+/// and `//` / `///` comments.
+namespace moss
+
+/// Configuration options for the Blood formatter.
+@derive(Copy, Eq, Hash, Show)
+pub struct FormatOptions {
+    indent_width: u64 = 4u64
+    use_tabs: bool = false
+    max_blank_lines: u64 = 1u64
+    ensure_final_newline: bool = true
+}
+
+pub fn FormatOptions.default() -> moss.FormatOptions {
+    moss.FormatOptions {}
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv enum FmtTokKind {
+    Ident
+    Number
+    Str
+    Char
+    Op
+    Punct
+    Comment
+}
+
+priv struct FmtTok {
+    kind: moss.FmtTokKind
+    text: str
+    is_generic_lt: bool = false
+    is_generic_gt: bool = false
+    is_unary_minus: bool = false
+}
+
+// ============================================================================
+// Byte & Keyword Helpers
+// ============================================================================
+
+priv fn fmt_is_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r'
+}
+
+priv fn fmt_is_alpha(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_'
+}
+
+priv fn fmt_is_upper(b: u8) -> bool {
+    b >= 'A' && b <= 'Z'
+}
+
+priv fn fmt_is_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn fmt_is_alnum(b: u8) -> bool {
+    fmt_is_alpha(b) || fmt_is_digit(b)
+}
+
+priv fn fmt_match_at(s: str, pos: u64, pat: str) -> bool {
+    let n = s.len()
+    let m = pat.len()
+    if pos + m > n { return false }
+    for i in 0..m {
+        if s.byte(pos + i) != pat.byte(i) { return false }
+    }
+    true
+}
+
+priv fn fmt_is_keyword_space_before_paren(w: str) -> bool {
+    w == "if" || w == "while" || w == "loop" || w == "match" || w == "for"
+        || w == "return" || w == "break" || w == "fail" || w == "let"
+        || w == "in" || w == "is" || w == "else" || w == "mut" || w == "move"
+        || w == "view" || w == "assert" || w == "catch" || w == "defer"
+        || w == "errdefer" || w == "where" || w == "requires" || w == "ensures"
+}
+
+priv fn fmt_is_keyword_space_before_bracket(w: str) -> bool {
+    w == "return" || w == "let" || w == "in" || w == "is" || w == "if"
+        || w == "else" || w == "while" || w == "for" || w == "match"
+        || w == "mut" || w == "move" || w == "view" || w == "fail"
+        || w == "const" || w == "type" || w == "break" || w == "assert"
+}
+
+priv fn fmt_is_keyword_space_before_dot(w: str) -> bool {
+    w == "return" || w == "let" || w == "in" || w == "is" || w == "if"
+        || w == "else" || w == "while" || w == "for" || w == "match"
+        || w == "mut" || w == "move" || w == "view" || w == "fail"
+        || w == "break" || w == "assert" || w == "case" || w == "catch"
+}
+
+priv fn fmt_is_unary_prefix_keyword(w: str) -> bool {
+    w == "return" || w == "if" || w == "else" || w == "while" || w == "for"
+        || w == "in" || w == "is" || w == "match" || w == "let" || w == "fail"
+        || w == "break" || w == "assert" || w == "mut" || w == "move"
+        || w == "view" || w == "case"
+}
+
+priv fn fmt_is_generic_decl_keyword(w: str) -> bool {
+    w == "fn" || w == "struct" || w == "enum" || w == "trait" || w == "impl"
+        || w == "type" || w == "service"
+}
+
+priv fn fmt_is_type_keyword(w: str) -> bool {
+    w == "view" || w == "mut" || w == "move" || w == "dyn" || w == "fn"
+        || w == "fails" || w == "needs"
+}
+
+priv fn fmt_is_binary_op_text(t: str) -> bool {
+    t == "=" || t == "==" || t == "!=" || t == "<=" || t == ">="
+        || t == "+=" || t == "-=" || t == "*=" || t == "/=" || t == "%="
+        || t == "&=" || t == "|=" || t == "^=" || t == "<<=" || t == ">>="
+        || t == "&&" || t == "||" || t == "->" || t == "=>" || t == "??"
+        || t == "+" || t == "*" || t == "/" || t == "%" || t == "|"
+        || t == "&" || t == "^" || t == "<<" || t == ">>"
+}
+
+priv fn fmt_is_unary_prev_op(t: str) -> bool {
+    fmt_is_binary_op_text(t) || t == "-" || t == "<" || t == ">" || t == ".." || t == "..=" || t == "!"
+}
+
+priv fn fmt_is_cont_start_op(t: str) -> bool {
+    t == "||" || t == "&&" || t == "??"
+}
+
+priv fn fmt_is_cont_end_op(t: str) -> bool {
+    t == "||" || t == "&&" || t == "??" || t == "=" || t == "+" || t == "-"
+        || t == "*" || t == "/" || t == "->"
+}
+
+// ============================================================================
+// Multi-line String & Line Tokenizer
+// ============================================================================
+
+priv struct LexLineResult {
+    tokens: Vec<moss.FmtTok> = []
+    /// If non-empty, verbatim suffix starting at an unclosed multiline string on this line.
+    unclosed_tail: str = ""
+    enters_triple: bool = false
+    enters_raw: bool = false
+    raw_hashes: u64 = 0u64
+}
+
+/// Scans a double-quoted Blood string starting at the opening `"` at `start`.
+/// Handles escapes (`\"`, `\\`) and `${...}` interpolations with nested braces/strings.
+priv fn fmt_scan_dq_string(line: str, start: u64) -> u64 {
+    let n = line.len()
+    let i = start + 1u64
+    let interp_depth: u64 = 0u64
+    while i < n {
+        let c = line.byte(i)
+        if interp_depth > 0u64 {
+            if c == '"' {
+                // Nested string inside ${...}
+                i = fmt_scan_dq_string(line, i)
+                continue
+            }
+            if c == '{' {
+                interp_depth += 1u64
+                i += 1u64
+                continue
+            }
+            if c == '}' {
+                interp_depth -= 1u64
+                i += 1u64
+                continue
+            }
+            i += 1u64
+            continue
+        }
+        if c == '\\' {
+            i = if i + 2u64 <= n { i + 2u64 } else { n }
+            continue
+        }
+        if c == '$' && i + 1u64 < n && line.byte(i + 1u64) == '{' {
+            interp_depth = 1u64
+            i += 2u64
+            continue
+        }
+        if c == '"' {
+            return i + 1u64
+        }
+        i += 1u64
+    }
+    n
+}
+
+/// Scans a `"""..."""` string starting at `start` (just after opening `"""`).
+/// Returns `(next_pos, closed)`.
+priv fn fmt_scan_triple_end(line: str, start: u64) -> (u64, bool) {
+    let n = line.len()
+    let i = start
+    while i < n {
+        let c = line.byte(i)
+        if c == '\\' {
+            i = if i + 2u64 <= n { i + 2u64 } else { n }
+            continue
+        }
+        if c == '"' && i + 2u64 < n && line.byte(i + 1u64) == '"' && line.byte(i + 2u64) == '"' {
+            return (i + 3u64, true)
+        }
+        i += 1u64
+    }
+    (n, false)
+}
+
+/// Scans a raw string body starting at `start` (just after opening `r#*"`).
+/// Returns `(next_pos, closed)`.
+priv fn fmt_scan_raw_end(line: str, start: u64, hashes: u64) -> (u64, bool) {
+    let n = line.len()
+    let i = start
+    while i < n {
+        if line.byte(i) == '"' {
+            let ok = true
+            let j: u64 = 0u64
+            while j < hashes {
+                if i + 1u64 + j >= n || line.byte(i + 1u64 + j) != '#' {
+                    ok = false
+                    break
+                }
+                j += 1u64
+            }
+            if ok {
+                return (i + 1u64 + hashes, true)
+            }
+        }
+        i += 1u64
+    }
+    (n, false)
+}
+
+/// Scans a char literal `'...'` starting at `start`.
+priv fn fmt_scan_char(line: str, start: u64) -> u64 {
+    let n = line.len()
+    let i = start + 1u64
+    while i < n {
+        let c = line.byte(i)
+        if c == '\\' {
+            i = if i + 2u64 <= n { i + 2u64 } else { n }
+            continue
+        }
+        if c == '\'' {
+            return i + 1u64
+        }
+        i += 1u64
+    }
+    n
+}
+
+/// Scans a numeric literal (decimal, `0x`, `0b`, `0o`, float, optional `u8`/`u64`/`i64`/`f64` suffix).
+priv fn fmt_scan_number(line: str, start: u64) -> u64 {
+    let n = line.len()
+    let i = start
+    if line.byte(i) == '0' && i + 1u64 < n {
+        let p = line.byte(i + 1u64)
+        if p == 'x' || p == 'X' || p == 'b' || p == 'B' || p == 'o' || p == 'O' {
+            i += 2u64
+            while i < n && (fmt_is_alnum(line.byte(i)) || line.byte(i) == '_') {
+                i += 1u64
+            }
+            return i
+        }
+    }
+    while i < n && (fmt_is_digit(line.byte(i)) || line.byte(i) == '_') {
+        i += 1u64
+    }
+    if i + 1u64 < n && line.byte(i) == '.' && fmt_is_digit(line.byte(i + 1u64)) {
+        i += 1u64
+        while i < n && (fmt_is_digit(line.byte(i)) || line.byte(i) == '_') {
+            i += 1u64
+        }
+    }
+    if i < n && (line.byte(i) == 'e' || line.byte(i) == 'E') {
+        let j = i + 1u64
+        if j < n && (line.byte(j) == '+' || line.byte(j) == '-') { j += 1u64 }
+        if j < n && fmt_is_digit(line.byte(j)) {
+            i = j
+            while i < n && (fmt_is_digit(line.byte(i)) || line.byte(i) == '_') {
+                i += 1u64
+            }
+        }
+    }
+    // Optional type suffix like u8, u16, u32, u64, i8, i16, i32, i64, f16, f32, f64
+    if i < n && (line.byte(i) == 'u' || line.byte(i) == 'i' || line.byte(i) == 'f') {
+        let s = i + 1u64
+        while s < n && fmt_is_digit(line.byte(s)) { s += 1u64 }
+        if s > i + 1u64 && (s >= n || !fmt_is_alnum(line.byte(s))) {
+            i = s
+        }
+    }
+    i
+}
+
+/// Scans an operator token starting at `pos`.
+priv fn fmt_scan_op(line: str, pos: u64) -> u64 {
+    if fmt_match_at(line, pos, "..=") || fmt_match_at(line, pos, "<<=") || fmt_match_at(line, pos, ">>=") {
+        return pos + 3u64
+    }
+    if fmt_match_at(line, pos, "??") || fmt_match_at(line, pos, "..") || fmt_match_at(line, pos, "->")
+        || fmt_match_at(line, pos, "=>") || fmt_match_at(line, pos, "+=") || fmt_match_at(line, pos, "-=")
+        || fmt_match_at(line, pos, "*=") || fmt_match_at(line, pos, "/=") || fmt_match_at(line, pos, "%=")
+        || fmt_match_at(line, pos, "|=") || fmt_match_at(line, pos, "&=") || fmt_match_at(line, pos, "^=")
+        || fmt_match_at(line, pos, "==") || fmt_match_at(line, pos, "!=") || fmt_match_at(line, pos, "<=")
+        || fmt_match_at(line, pos, ">=") || fmt_match_at(line, pos, "&&") || fmt_match_at(line, pos, "||")
+        || fmt_match_at(line, pos, "<<") || fmt_match_at(line, pos, ">>") {
+        return pos + 2u64
+    }
+    pos + 1u64
+}
+
+/// Tokenizes a single Blood line (starting outside a multi-line string).
+priv fn fmt_lex_line(line: str) -> moss.LexLineResult {
+    let res = moss.LexLineResult {}
+    let n = line.len()
+    let i: u64 = 0u64
+
+    while i < n {
+        let c = line.byte(i)
+        if fmt_is_ws(c) {
+            i += 1u64
+            continue
+        }
+        // Line comment (`//` or `///`)
+        if c == '/' && i + 1u64 < n && line.byte(i + 1u64) == '/' {
+            let end = n
+            while end > i && fmt_is_ws(line.byte(end - 1u64)) { end -= 1u64 }
+            res.tokens.push(moss.FmtTok { kind: .Comment, text: line[i..end].clone() })
+            break
+        }
+        // Triple-quoted string `"""..."""`
+        if c == '"' && i + 2u64 < n && line.byte(i + 1u64) == '"' && line.byte(i + 2u64) == '"' {
+            let (end, closed) = fmt_scan_triple_end(line, i + 3u64)
+            if closed {
+                res.tokens.push(moss.FmtTok { kind: .Str, text: line[i..end].clone() })
+                i = end
+                continue
+            } else {
+                res.unclosed_tail = line[i..n].clone()
+                res.enters_triple = true
+                break
+            }
+        }
+        // Normal double-quoted string `"..."`
+        if c == '"' {
+            let end = fmt_scan_dq_string(line, i)
+            res.tokens.push(moss.FmtTok { kind: .Str, text: line[i..end].clone() })
+            i = end
+            continue
+        }
+        // Raw string `r"..."` or `r#"..."#` (NOT `r#ident`)
+        if c == 'r' {
+            let j = i + 1u64
+            let hashes: u64 = 0u64
+            while j < n && line.byte(j) == '#' {
+                hashes += 1u64
+                j += 1u64
+            }
+            if j < n && line.byte(j) == '"' {
+                let (end, closed) = fmt_scan_raw_end(line, j + 1u64, hashes)
+                if closed {
+                    res.tokens.push(moss.FmtTok { kind: .Str, text: line[i..end].clone() })
+                    i = end
+                    continue
+                } else {
+                    res.unclosed_tail = line[i..n].clone()
+                    res.enters_raw = true
+                    res.raw_hashes = hashes
+                    break
+                }
+            }
+            // Raw identifier `r#ident`
+            if hashes == 1u64 && j < n && fmt_is_alpha(line.byte(j)) {
+                let end = j + 1u64
+                while end < n && fmt_is_alnum(line.byte(end)) { end += 1u64 }
+                res.tokens.push(moss.FmtTok { kind: .Ident, text: line[i..end].clone() })
+                i = end
+                continue
+            }
+        }
+        // Char literal `'...'`
+        if c == '\'' {
+            let end = fmt_scan_char(line, i)
+            res.tokens.push(moss.FmtTok { kind: .Char, text: line[i..end].clone() })
+            i = end
+            continue
+        }
+        // Number literal
+        if fmt_is_digit(c) {
+            let end = fmt_scan_number(line, i)
+            res.tokens.push(moss.FmtTok { kind: .Number, text: line[i..end].clone() })
+            i = end
+            continue
+        }
+        // Identifier or keyword
+        if fmt_is_alpha(c) {
+            let end = i + 1u64
+            while end < n && fmt_is_alnum(line.byte(end)) { end += 1u64 }
+            res.tokens.push(moss.FmtTok { kind: .Ident, text: line[i..end].clone() })
+            i = end
+            continue
+        }
+        // Punctuation vs Operator
+        if c == '(' || c == ')' || c == '[' || c == ']' || c == '{' || c == '}'
+            || c == ',' || c == ':' || c == ';' || c == '@' {
+            res.tokens.push(moss.FmtTok { kind: .Punct, text: line[i..(i + 1u64)].clone() })
+            i += 1u64
+            continue
+        }
+        if c == '.' {
+            if i + 1u64 < n && line.byte(i + 1u64) == '.' {
+                let end = fmt_scan_op(line, i)
+                res.tokens.push(moss.FmtTok { kind: .Op, text: line[i..end].clone() })
+                i = end
+                continue
+            }
+            res.tokens.push(moss.FmtTok { kind: .Punct, text: "." })
+            i += 1u64
+            continue
+        }
+        // Operators
+        let end = fmt_scan_op(line, i)
+        res.tokens.push(moss.FmtTok { kind: .Op, text: line[i..end].clone() })
+        i = end
+    }
+
+    res
+}
+
+// ============================================================================
+// Token Classification (Generics `<T>` & Unary `-`)
+// ============================================================================
+
+/// Returns true if `tok` can legally appear inside a generic type argument/param list.
+priv fn fmt_tok_allowed_in_generic(tok: moss.FmtTok) -> bool {
+    match tok.kind {
+        .Ident => true
+        .Number => true
+        .Punct => tok.text == "." || tok.text == "," || tok.text == ":" || tok.text == "(" || tok.text == ")" || tok.text == "[" || tok.text == "]" || tok.text == ";"
+        .Op => tok.text == "<" || tok.text == ">" || tok.text == ">>" || tok.text == "->" || tok.text == "+"
+        _ => false
+    }
+}
+
+/// Checks if the `<` at `lt_idx` opens a generic parameter/argument list, and if so,
+/// returns the index of the matching `>` (or `>>` when closing 2 levels).
+priv fn fmt_match_generic_angle(toks: [moss.FmtTok], lt_idx: u64) -> Option<u64> {
+    if lt_idx == 0u64 { return .None }
+    let prev = toks[lt_idx - 1u64]
+    let valid_head = match prev.kind {
+        .Ident => {
+            if prev.text.len() > 0u64 && fmt_is_upper(prev.text.byte(0u64)) {
+                true
+            } else if fmt_is_generic_decl_keyword(prev.text) {
+                true
+            } else if lt_idx >= 2u64 && toks[lt_idx - 2u64].kind == .Ident && fmt_is_generic_decl_keyword(toks[lt_idx - 2u64].text) {
+                true
+            } else if lt_idx >= 2u64 && toks[lt_idx - 2u64].kind == .Punct && toks[lt_idx - 2u64].text == "." {
+                // Method turbofish like `Vec.new<T>()` or `std.json.encode<T>(...)`
+                true
+            } else {
+                false
+            }
+        }
+        _ => false
+    }
+    if !valid_head { return .None }
+
+    let n = toks.len()
+    let depth: u64 = 1u64
+    let i = lt_idx + 1u64
+    if i >= n { return .None }
+    // Disallow empty `<>`
+    if toks[i].kind == .Op && (toks[i].text == ">" || toks[i].text == ">>") { return .None }
+
+    while i < n {
+        let tk = toks[i]
+        if !fmt_tok_allowed_in_generic(tk) {
+            return .None
+        }
+        if tk.kind == .Op && tk.text == "<" {
+            depth += 1u64
+        } else if tk.kind == .Op && tk.text == ">" {
+            depth -= 1u64
+            if depth == 0u64 {
+                if i + 1u64 < n {
+                    let nxt = toks[i + 1u64]
+                    if nxt.kind == .Number || nxt.kind == .Str || nxt.kind == .Char {
+                        return .None
+                    }
+                    if nxt.kind == .Ident {
+                        let w = nxt.text
+                        if w != "where" && w != "needs" && w != "fails" && w != "for" && w != "is" && w != "in" && !fmt_is_type_keyword(w) {
+                            return .None
+                        }
+                    }
+                }
+                return .Some(i)
+            }
+        } else if tk.kind == .Op && tk.text == ">>" {
+            if depth < 2u64 { return .None }
+            depth -= 2u64
+            if depth == 0u64 {
+                if i + 1u64 < n {
+                    let nxt = toks[i + 1u64]
+                    if nxt.kind == .Number || nxt.kind == .Str || nxt.kind == .Char {
+                        return .None
+                    }
+                    if nxt.kind == .Ident {
+                        let w = nxt.text
+                        if w != "where" && w != "needs" && w != "fails" && w != "for" && w != "is" && w != "in" && !fmt_is_type_keyword(w) {
+                            return .None
+                        }
+                    }
+                }
+                return .Some(i)
+            }
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Splits `>>` tokens inside generic parameter/argument lists into two `>` tokens.
+priv fn fmt_split_generic_shifts(move toks: Vec<moss.FmtTok>) -> Vec<moss.FmtTok> {
+    let n = toks.len()
+    let split_mask = Vec.filled<bool>(n, false)
+    let any_split = false
+    for i in 0..n {
+        if toks[i].kind == .Op && toks[i].text == "<" {
+            if fmt_match_generic_angle(toks.view_of(), i) is .Some(gt_idx) {
+                for j in (i + 1u64)..(gt_idx + 1u64) {
+                    if toks[j].kind == .Op && toks[j].text == ">>" {
+                        split_mask[j] = true
+                        any_split = true
+                    }
+                }
+            }
+        }
+    }
+    if !any_split { return toks }
+    let out: Vec<moss.FmtTok> = []
+    for i in 0..n {
+        if split_mask[i] {
+            out.push(moss.FmtTok { kind: .Op, text: ">" })
+            out.push(moss.FmtTok { kind: .Op, text: ">" })
+        } else {
+            out.push(toks[i].clone())
+        }
+    }
+    out
+}
+
+/// Annotates `is_generic_lt`, `is_generic_gt`, and `is_unary_minus` on a line's tokens.
+priv fn fmt_annotate_tokens(mut toks: Vec<moss.FmtTok>) {
+    let n = toks.len()
+    // 1. Mark generics
+    for i in 0..n {
+        if toks[i].kind == .Op && toks[i].text == "<" {
+            if fmt_match_generic_angle(toks.view_of(), i) is .Some(gt_idx) {
+                toks[i].is_generic_lt = true
+                toks[gt_idx].is_generic_gt = true
+            }
+        }
+    }
+    // 2. Mark unary minus
+    for i in 0..n {
+        if toks[i].kind == .Op && toks[i].text == "-" {
+            if i == 0u64 {
+                toks[i].is_unary_minus = true
+            } else {
+                let prev = toks[i - 1u64]
+                let is_unary = match prev.kind {
+                    .Punct => prev.text == "(" || prev.text == "[" || prev.text == "{" || prev.text == "," || prev.text == ";" || prev.text == ":"
+                    .Op => fmt_is_unary_prev_op(prev.text)
+                    .Ident => fmt_is_unary_prefix_keyword(prev.text)
+                    _ => false
+                }
+                toks[i].is_unary_minus = is_unary
+            }
+        }
+    }
+}
+
+// ============================================================================
+// Token Spacing Rules
+// ============================================================================
+
+/// Returns true if a single space should be placed between `prev` and `curr`.
+priv fn fmt_needs_space(prev: moss.FmtTok, curr: moss.FmtTok) -> bool {
+    // Comment at end of code line always gets a space before it
+    if curr.kind == .Comment { return true }
+
+    // Empty `{}` has no inner space
+    if prev.kind == .Punct && prev.text == "{" && curr.kind == .Punct && curr.text == "}" {
+        return false
+    }
+
+    // Never space before `,`, `;`, `)`, `]`, `:`
+    if curr.kind == .Punct && (curr.text == "," || curr.text == ";" || curr.text == ")" || curr.text == "]" || curr.text == ":") {
+        return false
+    }
+    // Never space before postfix `?`
+    if curr.kind == .Op && curr.text == "?" {
+        return false
+    }
+
+    // Never space after `(`, `[`, `@`
+    if prev.kind == .Punct && (prev.text == "(" || prev.text == "[" || prev.text == "@") {
+        return false
+    }
+    // Never space after unary `!`, `~`, or unary `-`
+    if prev.kind == .Op && (prev.text == "!" || prev.text == "~" || prev.is_unary_minus) {
+        return false
+    }
+
+    // Generics `<` and `>`
+    if curr.is_generic_lt { return false }
+    if prev.is_generic_lt { return false }
+    if curr.is_generic_gt { return false }
+    if prev.is_generic_gt {
+        // Space after `>` unless followed by `(`, `[`, `.`, `,`, `;`, `)`, `]`, `>`, `?`, `:`
+        if curr.kind == .Punct && (curr.text == "(" || curr.text == "[" || curr.text == "." || curr.text == "," || curr.text == ";" || curr.text == ")" || curr.text == "]" || curr.text == ":") {
+            return false
+        }
+        if curr.kind == .Op && (curr.text == "?" || curr.is_generic_gt) {
+            return false
+        }
+        return true
+    }
+
+    // Range `..` and `..=`
+    if curr.kind == .Op && (curr.text == ".." || curr.text == "..=") {
+        if prev.kind == .Punct && (prev.text == "{" || prev.text == ",") {
+            return true
+        }
+        return false
+    }
+    if prev.kind == .Op && (prev.text == ".." || prev.text == "..=") {
+        if curr.kind == .Punct && curr.text == "}" {
+            return true
+        }
+        return false
+    }
+
+    // Dot `.`
+    if prev.kind == .Punct && prev.text == "." {
+        return false
+    }
+    if curr.kind == .Punct && curr.text == "." {
+        if prev.kind == .Ident && fmt_is_keyword_space_before_dot(prev.text) {
+            return true
+        }
+        if prev.kind == .Op {
+            return true
+        }
+        if prev.kind == .Punct && (prev.text == "," || prev.text == ":" || prev.text == ";" || prev.text == "{") {
+            return true
+        }
+        return false
+    }
+
+    // Space after `,`, `;`, `:`
+    if prev.kind == .Punct && (prev.text == "," || prev.text == ";" || prev.text == ":") {
+        return true
+    }
+
+    // Inline braces `{ ... }`
+    if prev.kind == .Punct && prev.text == "{" {
+        return true
+    }
+    if curr.kind == .Punct && curr.text == "}" {
+        return true
+    }
+    if curr.kind == .Punct && curr.text == "{" {
+        if prev.kind == .Punct && (prev.text == "(" || prev.text == "[" || prev.text == "{") {
+            return false
+        }
+        return true
+    }
+    if prev.kind == .Punct && prev.text == "}" {
+        if curr.kind == .Punct && (curr.text == "," || curr.text == ";" || curr.text == ")" || curr.text == "]" || curr.text == "." || curr.text == "}") {
+            return false
+        }
+        if curr.kind == .Op && curr.text == "?" {
+            return false
+        }
+        return true
+    }
+
+    // Opening `(`
+    if curr.kind == .Punct && curr.text == "(" {
+        if prev.kind == .Ident {
+            return fmt_is_keyword_space_before_paren(prev.text)
+        }
+        if prev.kind == .Op { return true }
+        if prev.kind == .Punct && (prev.text == "," || prev.text == ":" || prev.text == ";" || prev.text == "{") {
+            return true
+        }
+        return false
+    }
+
+    // Opening `[`
+    if curr.kind == .Punct && curr.text == "[" {
+        if prev.kind == .Ident {
+            return fmt_is_keyword_space_before_bracket(prev.text)
+        }
+        if prev.kind == .Op { return true }
+        if prev.kind == .Punct && (prev.text == "," || prev.text == ":" || prev.text == ";" || prev.text == "{") {
+            return true
+        }
+        return false
+    }
+
+    // Unary `!` / `~` / unary `-`: space before it unless preceded by `(`, `[`, `.`, `!`, `~`
+    if curr.kind == .Op && (curr.text == "!" || curr.text == "~" || curr.is_unary_minus) {
+        if prev.kind == .Punct && (prev.text == "(" || prev.text == "[") {
+            return false
+        }
+        if prev.kind == .Op && (prev.text == "!" || prev.text == "~") {
+            return false
+        }
+        return true
+    }
+
+    // Binary & comparison & arrow operators
+    if prev.kind == .Op || curr.kind == .Op {
+        // Postfix `?` followed by `.` or `)` or `]` or `,` or `;` already handled above;
+        // `?` followed by binary op or `{` gets a space.
+        if prev.kind == .Op && prev.text == "?" {
+            if curr.kind == .Punct && (curr.text == "." || curr.text == ")" || curr.text == "]" || curr.text == "," || curr.text == ";") {
+                return false
+            }
+            return true
+        }
+        return true
+    }
+
+    // `)` or `]` followed by Ident, Number, Str, Char
+    if prev.kind == .Punct && (prev.text == ")" || prev.text == "]") {
+        return true
+    }
+
+    // Adjacent atoms (Ident/Number/Str/Char)
+    true
+}
+
+/// Renders a line's annotated tokens into a formatted code string (without leading indent).
+priv fn fmt_render_tokens(toks: [moss.FmtTok], unclosed_tail: str) -> str {
+    let out = ""
+    let n = toks.len()
+    for i in 0..n {
+        if i > 0u64 && fmt_needs_space(toks[i - 1u64], toks[i]) {
+            out.push(" ")
+        }
+        out.push(toks[i].text)
+    }
+    if !unclosed_tail.is_empty() {
+        if n > 0u64 {
+            let fake_str = moss.FmtTok { kind: .Str, text: "\"" }
+            if fmt_needs_space(toks[n - 1u64], fake_str) {
+                out.push(" ")
+            }
+        }
+        out.push(unclosed_tail)
+    }
+    out
+}
+
+// ============================================================================
+// Indentation & Delimiter Depth Tracking
+// ============================================================================
+
+priv fn fmt_make_indent(level: u64, opts: moss.FormatOptions) -> str {
+    if level == 0u64 { return "" }
+    let out = ""
+    if opts.use_tabs {
+        for _ in 0..level { out.push("\t") }
+    } else {
+        let total = level * opts.indent_width
+        for _ in 0..total { out.push(" ") }
+    }
+    out
+}
+
+/// Counts leading closing delimiters (`}`, `)`, `]`) before any other token on the line.
+priv fn fmt_leading_closers(toks: [moss.FmtTok]) -> u64 {
+    let count: u64 = 0u64
+    for i in 0..toks.len() {
+        let tk = toks[i]
+        if tk.kind == .Punct && (tk.text == "}" || tk.text == ")" || tk.text == "]") {
+            count += 1u64
+        } else {
+            break
+        }
+    }
+    count
+}
+
+/// Computes `(opens_after_leading_closers, extra_closers_after_leading)` for delimiter depth update.
+/// Specifically, updates `depth` across all tokens after the leading closers.
+priv fn fmt_update_depth(cur_depth: u64, toks: [moss.FmtTok]) -> u64 {
+    let d = cur_depth
+    for i in 0..toks.len() {
+        let tk = toks[i]
+        if tk.kind == .Punct {
+            if tk.text == "{" || tk.text == "(" || tk.text == "[" {
+                d += 1u64
+            } else if tk.text == "}" || tk.text == ")" || tk.text == "]" {
+                if d > 0u64 { d -= 1u64 }
+            }
+        }
+    }
+    d
+}
+
+/// Returns the last non-comment token on a line, if any.
+priv fn fmt_last_code_tok(toks: [moss.FmtTok]) -> Option<moss.FmtTok> {
+    let i = toks.len()
+    while i > 0u64 {
+        i -= 1u64
+        if toks[i].kind != .Comment {
+            return .Some(toks[i].clone())
+        }
+    }
+    .None
+}
+
+/// Splits source text into lines, normalizing CRLF (`\r\n`) and lone `\r` to LF.
+priv fn fmt_split_lines(src: str) -> Vec<str> {
+    let lines: Vec<str> = []
+    let n = src.len()
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        let c = src.byte(i)
+        if c == '\n' {
+            let end = if i > start && src.byte(i - 1u64) == '\r' { i - 1u64 } else { i }
+            lines.push(src[start..end].clone())
+            i += 1u64
+            start = i
+            continue
+        }
+        if c == '\r' {
+            lines.push(src[start..i].clone())
+            if i + 1u64 < n && src.byte(i + 1u64) == '\n' {
+                i += 2u64
+            } else {
+                i += 1u64
+            }
+            start = i
+            continue
+        }
+        i += 1u64
+    }
+    if start < n {
+        lines.push(src[start..n].clone())
+    }
+    lines
+}
+
+priv fn fmt_is_blank_line(line: str) -> bool {
+    for i in 0..line.len() {
+        if !fmt_is_ws(line.byte(i)) { return false }
+    }
+    true
+}
+
+// ============================================================================
+// Public Formatter Entry Points
+// ============================================================================
+
+/// Formats Blood source code with the given `FormatOptions`.
+pub fn format_blood_with(src: str, opts: moss.FormatOptions) -> str {
+    if src.is_empty() { return "" }
+
+    let raw_lines = fmt_split_lines(src)
+    let out_lines: Vec<str> = []
+
+    let depth: u64 = 0u64
+    let in_triple = false
+    let in_raw = false
+    let raw_hashes: u64 = 0u64
+    let blank_run: u64 = 0u64
+    let prev_opened_block = false
+    let prev_ended_with_cont_op = false
+
+    for li in 0..raw_lines.len() {
+        let line = raw_lines[li]
+
+        // 1. Inside an open multi-line string: preserve line completely verbatim!
+        if in_triple || in_raw {
+            out_lines.push(line.clone())
+            let (end_pos, closed) = if in_triple {
+                fmt_scan_triple_end(line, 0u64)
+            } else {
+                fmt_scan_raw_end(line, 0u64, raw_hashes)
+            }
+            if closed {
+                in_triple = false
+                in_raw = false
+                raw_hashes = 0u64
+                // Update delimiter depth from any code trailing the closing delimiter
+                if end_pos < line.len() {
+                    let tail_lex = fmt_lex_line(line[end_pos..line.len()].clone())
+                    depth = fmt_update_depth(depth, tail_lex.tokens.view_of())
+                    if tail_lex.enters_triple { in_triple = true }
+                    if tail_lex.enters_raw {
+                        in_raw = true
+                        raw_hashes = tail_lex.raw_hashes
+                    }
+                    prev_opened_block = false
+                    prev_ended_with_cont_op = false
+                    if fmt_last_code_tok(tail_lex.tokens.view_of()) is .Some(last_tk) {
+                        if last_tk.kind == .Punct && (last_tk.text == "{" || last_tk.text == "(" || last_tk.text == "[") {
+                            prev_opened_block = true
+                        } else if last_tk.kind == .Op && fmt_is_cont_end_op(last_tk.text) {
+                            prev_ended_with_cont_op = true
+                        }
+                    }
+                } else {
+                    prev_opened_block = false
+                    prev_ended_with_cont_op = false
+                }
+            }
+            blank_run = 0u64
+            continue
+        }
+
+        // 2. Blank line handling
+        if fmt_is_blank_line(line) {
+            if out_lines.is_empty() || prev_opened_block {
+                // Strip leading blank lines and blank lines right after `{` / `(` / `[`
+                continue
+            }
+            blank_run += 1u64
+            if blank_run <= opts.max_blank_lines {
+                out_lines.push("")
+            }
+            continue
+        }
+
+        // 3. Normal code / comment line
+        let lexed = fmt_lex_line(line)
+        let toks = fmt_split_generic_shifts(move lexed.tokens)
+        fmt_annotate_tokens(mut toks)
+
+        let lead_close = fmt_leading_closers(toks.view_of())
+
+        // Strip trailing blank line immediately before a closing `}` / `)` / `]`
+        if lead_close > 0u64 {
+            while !out_lines.is_empty() && out_lines[out_lines.len() - 1u64].is_empty() {
+                let _ = out_lines.pop() catch { NotFound { .. } => "" }
+            }
+        }
+        blank_run = 0u64
+
+        // Compute indent level for this line
+        let line_depth = if depth >= lead_close { depth - lead_close } else { 0u64 }
+        let is_cont_line = false
+        if lead_close == 0u64 && !toks.is_empty() {
+            let first = toks[0u64]
+            if first.kind == .Op && fmt_is_cont_start_op(first.text) {
+                is_cont_line = true
+            } else if prev_ended_with_cont_op && first.kind != .Comment {
+                is_cont_line = true
+            }
+        }
+        let eff_depth = if is_cont_line { line_depth + 1u64 } else { line_depth }
+
+        let indent = fmt_make_indent(eff_depth, opts)
+        let body = fmt_render_tokens(toks.view_of(), lexed.unclosed_tail)
+        let full = ""
+        full.push(indent)
+        full.push(body)
+        out_lines.push(full)
+
+        // Update state for next line
+        depth = fmt_update_depth(depth, toks.view_of())
+        if lexed.enters_triple {
+            in_triple = true
+        } else if lexed.enters_raw {
+            in_raw = true
+            raw_hashes = lexed.raw_hashes
+        }
+
+        prev_opened_block = false
+        prev_ended_with_cont_op = false
+        if !lexed.enters_triple && !lexed.enters_raw {
+            if fmt_last_code_tok(toks.view_of()) is .Some(last_tk) {
+                if last_tk.kind == .Punct && (last_tk.text == "{" || last_tk.text == "(" || last_tk.text == "[") {
+                    prev_opened_block = true
+                } else if last_tk.kind == .Op && fmt_is_cont_end_op(last_tk.text) {
+                    prev_ended_with_cont_op = true
+                }
+            }
+        }
+    }
+
+    // Strip trailing blank lines at EOF
+    while !out_lines.is_empty() && out_lines[out_lines.len() - 1u64].is_empty() {
+        let _ = out_lines.pop() catch { NotFound { .. } => "" }
+    }
+
+    if out_lines.is_empty() {
+        return ""
+    }
+
+    let out = std.text.join(out_lines, "\n")
+    if opts.ensure_final_newline {
+        out.push("\n")
+    }
+    out
+}
+
+/// Formats Blood source code using default Blood formatting options (4-space indent, LF, trailing newline).
+pub fn format_blood(src: str) -> str {
+    moss.format_blood_with(src, moss.FormatOptions.default())
+}
+
+// ============================================================================
+// Directory / File Discovery for `moss fmt` CLI
+// ============================================================================
+
+priv fn fmt_should_skip_dir(name: str) -> bool {
+    name == ".git" || name == "build" || name == "target" || name == "node_modules"
+        || name == ".blood" || name == ".wrangler" || name == "vendor"
+}
+
+/// Recursively collects `.blood` files under `path` (or returns `[path]` if it is a file).
+pub fn collect_blood_files(path: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let entries = std.sys.Fs.list(path) catch {
+        std.sys.IoError { .. } => {
+            if (std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false }) {
+                out.push(path.clone())
+            }
+            return out
+        }
+    }
+    for i in 0..entries.len() {
+        let e = entries[i]
+        let name = e.name
+        if name.is_empty() || name.starts_with(".") { continue }
+        let child = std.path.join(path, name)
+        if e.kind == .Dir {
+            if fmt_should_skip_dir(name) { continue }
+            let sub = moss.collect_blood_files(child)
+            for j in 0..sub.len() {
+                out.push(sub[j].clone())
+            }
+        } else if name.ends_with(".blood") {
+            out.push(child)
+        }
+    }
+    out.sort()
+    out
+}

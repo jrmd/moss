@@ -221,6 +221,185 @@ priv fn run_plugin_cli(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.s
     2u8
 }
 
+priv fn print_fmt_help() -> u8 needs { std.sys.Stdio } {
+    let text = """
+Usage: moss fmt [OPTIONS] [PATH...]
+
+Format Blood (.blood) source files in-place, or read from stdin when no path (or `-`) is given.
+
+Options:
+  -c, --check           Check if files are formatted; exit 1 if any need changes
+  --stdout              Write formatted output to stdout instead of modifying files
+  --stdin               Read source from stdin and write formatted output to stdout
+  --indent <n>          Spaces per indent level (default: 4)
+  --tabs                Indent with tabs instead of spaces
+  -h, --help            Print this help message and exit
+"""
+    try { std.sys.Stdio.write_out("$text\n")?; 0u8 } catch { std.sys.IoError { .. } => 1u8 }
+}
+
+priv fn fmt_parse_u64(raw: str) -> Option<u64> {
+    let t = raw.trim()
+    if t.is_empty() { return .None }
+    try { .Some(std.num.parse_u64(t)?) } catch {
+        Malformed { .. } => .None
+        std.Overflow { .. } => .None
+    }
+}
+
+priv fn run_fmt_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let opts = moss.FormatOptions.default()
+    let check_only = false
+    let to_stdout = false
+    let force_stdin = false
+    let paths: Vec<str> = []
+    let after_dd = false
+
+    let i: u64 = 0u64
+    let n = args.len()
+    while i < n {
+        let a = args[i]
+        if !after_dd {
+            if a == "--" {
+                after_dd = true
+                i += 1u64
+                continue
+            }
+            if a == "-h" || a == "--help" {
+                return moss.print_fmt_help()
+            }
+            if a == "-c" || a == "--check" {
+                check_only = true
+                i += 1u64
+                continue
+            }
+            if a == "--stdout" {
+                to_stdout = true
+                i += 1u64
+                continue
+            }
+            if a == "--stdin" {
+                force_stdin = true
+                i += 1u64
+                continue
+            }
+            if a == "--tabs" {
+                opts.use_tabs = true
+                i += 1u64
+                continue
+            }
+            if a == "--indent" {
+                if i + 1u64 >= n {
+                    std.sys.Stdio.eprintln("moss fmt: --indent requires a number")
+                    return 2u8
+                }
+                let .Some(w) = fmt_parse_u64(args[i + 1u64]) else {
+                    std.sys.Stdio.eprintln("moss fmt: invalid --indent value '${args[i + 1u64]}'")
+                    return 2u8
+                }
+                if w == 0u64 || w > 16u64 {
+                    std.sys.Stdio.eprintln("moss fmt: --indent must be between 1 and 16")
+                    return 2u8
+                }
+                opts.indent_width = w
+                i += 2u64
+                continue
+            }
+            if a.starts_with("--indent=") {
+                let raw = a[9u64..a.len()].clone()
+                let .Some(w) = fmt_parse_u64(raw) else {
+                    std.sys.Stdio.eprintln("moss fmt: invalid --indent value '$raw'")
+                    return 2u8
+                }
+                if w == 0u64 || w > 16u64 {
+                    std.sys.Stdio.eprintln("moss fmt: --indent must be between 1 and 16")
+                    return 2u8
+                }
+                opts.indent_width = w
+                i += 1u64
+                continue
+            }
+            if a == "-" {
+                force_stdin = true
+                i += 1u64
+                continue
+            }
+            if a.starts_with("-") && a.len() > 1u64 {
+                std.sys.Stdio.eprintln("moss fmt: unknown option '$a' (try 'moss fmt --help')")
+                return 2u8
+            }
+        }
+        paths.push(a.clone())
+        i += 1u64
+    }
+
+    if force_stdin || paths.is_empty() {
+        let raw_bytes = std.sys.Stdio.read_all_bytes(std.u64.MAX) catch {
+            e => {
+                std.sys.Stdio.eprintln("moss fmt: failed to read stdin: ${std.text.show(e)}")
+                return 1u8
+            }
+        }
+        let src = raw_bytes.to_str() catch {
+            _ => {
+                std.sys.Stdio.eprintln("moss fmt: stdin is not valid UTF-8")
+                return 1u8
+            }
+        }
+        let formatted = moss.format_blood_with(src, opts)
+        if check_only {
+            return if formatted == src { 0u8 } else { 1u8 }
+        }
+        return try { std.sys.Stdio.write_out(formatted)?; 0u8 } catch { std.sys.IoError { .. } => 1u8 }
+    }
+
+    let files: Vec<str> = []
+    for pi in 0..paths.len() {
+        let p = paths[pi]
+        let exists = std.sys.Fs.exists(p) catch { std.sys.IoError { .. } => false }
+        if !exists {
+            std.sys.Stdio.eprintln("moss fmt: path not found: $p")
+            return 2u8
+        }
+        let found = moss.collect_blood_files(p)
+        for fi in 0..found.len() {
+            files.push(found[fi].clone())
+        }
+    }
+
+    let unformatted: u64 = 0u64
+    for fi in 0..files.len() {
+        let fp = files[fi]
+        let src = std.sys.Fs.read_text(fp) catch {
+            _ => {
+                std.sys.Stdio.eprintln("moss fmt: failed to read $fp")
+                return 1u8
+            }
+        }
+        let formatted = moss.format_blood_with(src, opts)
+        if to_stdout {
+            let ok = try { std.sys.Stdio.write_out(formatted)?; true } catch { std.sys.IoError { .. } => false }
+            if !ok { return 1u8 }
+        } else if check_only {
+            if formatted != src {
+                unformatted += 1u64
+                let _ = try { std.sys.Stdio.write_out("$fp\n")?; true } catch { std.sys.IoError { .. } => false }
+            }
+        } else if formatted != src {
+            let ok = try { std.sys.write_text(fp, formatted)?; true } catch { std.sys.IoError { .. } => false }
+            if !ok {
+                std.sys.Stdio.eprintln("moss fmt: failed to write $fp")
+                return 1u8
+            }
+        }
+    }
+
+    if check_only && unformatted > 0u64 {
+        return 1u8
+    }
+    0u8
+}
+
 pub fn main() -> u8 {
     provide { std.sys.Host, std.os.Libc, std.sys.FsSys, ui.WindowHost, moss.GhosttyTermSys, moss.MossIconSys, moss.MossFontSys, moss.MossCliSys, moss.MossWindowSys, moss.MossUpdaterSys, std.mem.Arena } {
         let args = moss.parse_env_args()
@@ -242,6 +421,9 @@ pub fn main() -> u8 {
             .Plugin => {
                 return moss.run_plugin_cli(args.plugin_args.view_of())
             }
+            .Fmt => {
+                return moss.run_fmt_cli(args.fmt_args.view_of())
+            }
             .Check => {
                 let cwd = std.sys.Env.var("PWD") ?? "."
                 let root = if args.cwd.len() > 0u64 { args.cwd.clone() } else { cwd }
@@ -253,7 +435,8 @@ pub fn main() -> u8 {
                 let comps = moss.complete(idx, "check.blood", "let s: str = \"hi\"\ns.", moss.Pos.new(1u64, 2u64), 5u64)
                 let toks = moss.lex_lines(moss.Lang.Blood, ["pub fn main() -> u8"])
                 let lua_ok = (try { let _ = lua.eval(std.bytes.of_str("return 1 + 1").view_of(), moss.default_plugin_limits())?; true } catch { _ => false })
-                let ok_msg = "moss check: ok (theme=${theme.name}, font=${cfg.font_family} ${cfg.font_size}pt, ghostty-vt=${tv}, lsp-completions=${comps.len()}, blood-tokens=${toks[0u64].len()}, plugins-lua=${if lua_ok { "ok" } else { "err" }} api=${moss.PLUGIN_API_VERSION})\n"
+                let fmt_ok = moss.format_blood("pub fn f()->u8{\n1u8\n}\n") == "pub fn f() -> u8 {\n    1u8\n}\n"
+                let ok_msg = "moss check: ok (theme=${theme.name}, font=${cfg.font_family} ${cfg.font_size}pt, ghostty-vt=${tv}, lsp-completions=${comps.len()}, blood-tokens=${toks[0u64].len()}, blood-fmt=${if fmt_ok { "ok" } else { "err" }}, plugins-lua=${if lua_ok { "ok" } else { "err" }} api=${moss.PLUGIN_API_VERSION})\n"
                 return try { std.sys.Stdio.write_out(ok_msg)?; 0u8 } catch { _ => 1u8 }
             }
             .Gui => {
