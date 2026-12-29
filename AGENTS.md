@@ -2,7 +2,7 @@
 
 ## Working Style
 - **Fix small gaps now, not as follow-ups.** When verification or review finds a small mismatch or missing wiring in the current task, fix it in place before wrapping up.
-- **Commit incrementally.** Make clean, atomic commits as logical slices pass tests, using explicit file paths (`git add <files>`, never `git add -A`). Verify binaries (`moss`) stay ignored.
+- **Commit incrementally.** Commit each logical slice immediately after its tests/checks pass (e.g. core module + tests, CLI wiring, UI/LSP integration) — never batch an entire multi-part feature into one final commit. Use Conventional Commits (`feat(scope): ...`, `fix(scope): ...`, `docs(scope): ...`), stage explicit file paths (`git add <files>`, never `git add -A`), and verify binaries (`moss`) stay ignored.
 - **Run commands directly.** Execute builds, tests, releases, and deploys yourself instead of handing shell commands back to the user — including when a subagent/worker permission prompt times out (retry directly from the main turn unless the user explicitly declines).
 - **Keep `moss-site` in sync.** When shipping user-facing features or releases, also update `/Users/jerome/Work/moss-site` Docs (`src/data/docs.ts`) and Release Notes (`src/components/ReleaseNotes.tsx`). For full release steps, activate the `moss-release` skill.
 
