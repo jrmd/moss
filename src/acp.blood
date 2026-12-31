@@ -491,8 +491,142 @@ pub fn filter_acp_skills(items: [moss.AcpSkillInfo], query: str, enabled_only: b
 }
 
 // ============================================================================
-// MCP Server Config Discovery (`.moss/mcp.json`)
+// MCP Server Config Discovery & Content-Hash Trust Gate (`.moss/mcp.json`)
 // ============================================================================
+
+/// Persisted approval record in `~/.config/moss/trusted_mcps.json` pinning a project-defined
+/// MCP server to its exact SHA-256 definition hash.
+@derive(Eq, Show, std.Json)
+pub struct TrustedMcpEntry {
+    pub project_root: str = ""
+    pub name: str = ""
+    pub hash: str = ""
+}
+
+/// Resolves `~/.config/moss/trusted_mcps.json` (respecting `$XDG_CONFIG_HOME`).
+pub fn trusted_mcps_path() -> str needs { std.sys.Env } {
+    std.path.join(moss.moss_config_dir(), "trusted_mcps.json")
+}
+
+priv fn mcp_norm_project_root(project_root: str) -> str {
+    let trimmed = project_root.trim()
+    if trimmed.is_empty() { return "" }
+    let norm = std.path.normalize(trimmed)
+    let end = norm.len()
+    while end > 1u64 && norm.byte(end - 1u64) == '/' {
+        end -= 1u64
+    }
+    norm[0u64..end].clone()
+}
+
+/// Computes a deterministic SHA-256 hex digest over a project MCP server's executable definition
+/// (`name`, `transport`, `command`/`url`, `args`, `env`, and `provider_only`).
+pub fn mcp_server_trust_hash(s: moss.AcpMcpServer) -> str {
+    let h = std.crypto.Sha256.new()
+    let b = std.bytes.Bytes.new()
+    b.push_str("MCPv1")
+    b.push_byte(0u8)
+    b.push_str(s.name)
+    b.push_byte(0u8)
+    b.push_str(s.transport)
+    b.push_byte(0u8)
+    b.push_str(s.command)
+    b.push_byte(0u8)
+    b.push_str(s.provider_only)
+    b.push_byte(0u8)
+    b.push_u64(s.args.len())
+    b.push_byte(0u8)
+    for i in 0u64..s.args.len() {
+        b.push_str(s.args[i])
+        b.push_byte(0u8)
+    }
+    b.push_u64(s.env.len())
+    b.push_byte(0u8)
+    for i in 0u64..s.env.len() {
+        b.push_str(s.env[i].name)
+        b.push_byte(0u8)
+        b.push_str(s.env[i].value)
+        b.push_byte(0u8)
+    }
+    h.update(b.view_of())
+    std.enc.hex_32(h.finish())
+}
+
+/// Loads approved project MCP entries from `path` (empty list if missing or invalid).
+pub fn load_trusted_mcps(path: str) -> Vec<moss.TrustedMcpEntry> needs { std.sys.Fs } {
+    if path.is_empty() { return [] }
+    let exists = std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false }
+    if !exists { return [] }
+    let txt_opt: Option<str> = try {
+        .Some(std.sys.Fs.read_text(path)?)
+    } catch {
+        std.sys.IoError { .. } => .None
+        std.Malformed { .. } => .None
+    }
+    let .Some(txt) = txt_opt else { return [] }
+    try {
+        std.json.decode<Vec<moss.TrustedMcpEntry>>(txt)?
+    } catch {
+        std.json.Bad { .. } => []
+    }
+}
+
+/// Atomically persists approved project MCP entries to `path`.
+pub fn save_trusted_mcps(path: str, entries: [moss.TrustedMcpEntry]) needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad } {
+    let items: Vec<moss.TrustedMcpEntry> = []
+    for i in 0u64..entries.len() {
+        items.push(entries[i].clone())
+    }
+    let compact = std.json.encode(items)
+    let pretty = std.json.format_pretty(compact)?
+    let out = pretty
+    out.push("\n")
+    moss.write_file_text_atomic(path, out)?
+}
+
+/// Returns `true` iff `(project_root, s.name, mcp_server_trust_hash(s))` is explicitly approved in `store`.
+pub fn is_mcp_server_trusted(store: [moss.TrustedMcpEntry], project_root: str, s: moss.AcpMcpServer) -> bool {
+    let norm_root = mcp_norm_project_root(project_root)
+    if norm_root.is_empty() || s.name.is_empty() { return false }
+    let want_hash = moss.mcp_server_trust_hash(s)
+    for i in 0u64..store.len() {
+        if mcp_norm_project_root(store[i].project_root) == norm_root
+            && store[i].name == s.name
+            && store[i].hash == want_hash {
+            return true
+        }
+    }
+    false
+}
+
+/// Records or updates approval for `(project_root, s.name)` pinned to `mcp_server_trust_hash(s)`.
+pub fn approve_trusted_mcp(mut store: Vec<moss.TrustedMcpEntry>, project_root: str, s: moss.AcpMcpServer) {
+    let norm_root = mcp_norm_project_root(project_root)
+    if norm_root.is_empty() || s.name.is_empty() { return }
+    let hash = moss.mcp_server_trust_hash(s)
+    let next: Vec<moss.TrustedMcpEntry> = []
+    for i in 0u64..store.len() {
+        if mcp_norm_project_root(store[i].project_root) == norm_root && store[i].name == s.name {
+            continue
+        }
+        next.push(store[i].clone())
+    }
+    next.push(moss.TrustedMcpEntry { project_root: norm_root, name: s.name.clone(), hash })
+    store = move next
+}
+
+/// Revokes any stored approval for `(project_root, name)`.
+pub fn revoke_trusted_mcp(mut store: Vec<moss.TrustedMcpEntry>, project_root: str, name: str) {
+    let norm_root = mcp_norm_project_root(project_root)
+    let next: Vec<moss.TrustedMcpEntry> = []
+    for i in 0u64..store.len() {
+        if mcp_norm_project_root(store[i].project_root) == norm_root && store[i].name == name {
+            continue
+        }
+        next.push(store[i].clone())
+    }
+    store = move next
+}
 
 priv fn str_slice_has(list: [str], needle: str) -> bool {
     for i in 0u64..list.len() {
@@ -502,7 +636,15 @@ priv fn str_slice_has(list: [str], needle: str) -> bool {
 }
 
 /// Parses standard `{ "mcpServers": { "name": { "command": ..., "args": [...], "provider": ... } } }` JSON.
-pub fn parse_mcp_config_json(json_text: str, disabled_mcps: [str]) -> Vec<moss.AcpMcpServer> {
+/// Project-defined MCP servers are **disabled/untrusted by default** and are only marked `enabled: true`
+/// when their exact definition hash is explicitly approved in `trust_store` for `project_root`
+/// and they are not listed in `disabled_mcps`.
+pub fn parse_mcp_config_json_with_trust(
+    json_text: str,
+    project_root: str,
+    trust_store: [moss.TrustedMcpEntry],
+    disabled_mcps: [str],
+) -> Vec<moss.AcpMcpServer> {
     let out: Vec<moss.AcpMcpServer> = []
     let raw = std.bytes.of_str(json_text.trim())
     let cur = std.json.Cursor.new(raw.view_of())
@@ -573,9 +715,8 @@ pub fn parse_mcp_config_json(json_text: str, disabled_mcps: [str]) -> Vec<moss.A
             }
             let transport = if !url.is_empty() { "http" } else { "stdio" }
             let display_cmd = if !url.is_empty() { url } else { cmd }
-            let is_disabled = str_slice_has(disabled_mcps, name)
             let scope = if provider_only.is_empty() { "all agents" } else { "$provider_only only" }
-            out.push(moss.AcpMcpServer {
+            let candidate = moss.AcpMcpServer {
                 name: name.clone()
                 command: display_cmd
                 args: move mcp_args
@@ -583,25 +724,46 @@ pub fn parse_mcp_config_json(json_text: str, disabled_mcps: [str]) -> Vec<moss.A
                 transport
                 scope
                 tool_count: 0u64
-                status: if is_disabled { moss.AcpMcpStatus.Disabled } else { moss.AcpMcpStatus.Connecting }
+                status: moss.AcpMcpStatus.Disabled
                 error_msg: ""
-                enabled: !is_disabled
+                enabled: false
                 provider_only
-            })
+            }
+            let is_disabled = str_slice_has(disabled_mcps, name)
+            let is_trusted = !is_disabled && moss.is_mcp_server_trusted(trust_store, project_root, candidate)
+            if is_trusted {
+                candidate.enabled = true
+                candidate.status = moss.AcpMcpStatus.Connecting
+            }
+            out.push(move candidate)
         }
         break
     }
     move out
 }
 
-/// Loads `.moss/mcp.json` from the active project root (returns empty vec if absent).
-pub fn load_mcp_servers(project_root: str, disabled_mcps: [str]) -> Vec<moss.AcpMcpServer> needs { std.sys.Fs } {
+/// Parses `.moss/mcp.json` with an empty trust store (all project MCP servers disabled by default).
+pub fn parse_mcp_config_json(json_text: str, disabled_mcps: [str]) -> Vec<moss.AcpMcpServer> {
+    moss.parse_mcp_config_json_with_trust(json_text, "", [], disabled_mcps)
+}
+
+/// Loads `.moss/mcp.json` from `project_root`, enabling only servers approved in `trust_store`.
+pub fn load_mcp_servers_with_trust(
+    project_root: str,
+    trust_store: [moss.TrustedMcpEntry],
+    disabled_mcps: [str],
+) -> Vec<moss.AcpMcpServer> needs { std.sys.Fs } {
     if project_root.is_empty() { return [] }
     let p = std.path.join(project_root, ".moss/mcp.json")
     let exists = std.sys.Fs.exists(p) catch { std.sys.IoError { .. } => false }
     if !exists { return [] }
     let txt = try { std.sys.Fs.read_text(p)? } catch { _ => "" }
-    moss.parse_mcp_config_json(txt, disabled_mcps)
+    moss.parse_mcp_config_json_with_trust(txt, project_root, trust_store, disabled_mcps)
+}
+
+/// Loads `.moss/mcp.json` from `project_root` with all project servers disabled by default.
+pub fn load_mcp_servers(project_root: str, disabled_mcps: [str]) -> Vec<moss.AcpMcpServer> needs { std.sys.Fs } {
+    moss.load_mcp_servers_with_trust(project_root, [], disabled_mcps)
 }
 
 // ============================================================================

@@ -105,20 +105,39 @@ test "acp inline composer flow preserves order, removes chips, and encodes base6
     assert parts[0].text == "Compare  with  now"
 }
 
-test "acp mcp config parses shared and provider-scoped servers" {
+test "acp mcp config parses shared and provider-scoped servers and defaults untrusted to disabled" {
     let raw = r#"{"mcpServers":{"tern":{"command":"npx","args":["@tern/mcp"]},"claude-browser":{"command":"cb","provider":"claude"},"pg":{"url":"http://localhost:8080"}}}"#
     let disabled = ["pg"]
-    let list = moss.parse_mcp_config_json(raw, disabled)
-    assert list.len() == 3u64
-    assert list[0].name == "tern"
-    assert list[0].scope == "all agents"
+    // Without trust store approval, all project-defined MCP servers are disabled by default
+    let list_untrusted = moss.parse_mcp_config_json(raw, disabled)
+    assert list_untrusted.len() == 3u64
+    assert list_untrusted[0].name == "tern"
+    assert list_untrusted[0].scope == "all agents"
+    assert !list_untrusted[0].enabled
+    assert list_untrusted[0].status == moss.AcpMcpStatus.Disabled
+    assert list_untrusted[1].name == "claude-browser"
+    assert list_untrusted[1].scope == "claude only"
+    assert !list_untrusted[1].enabled
+    assert list_untrusted[2].name == "pg"
+    assert list_untrusted[2].transport == "http"
+    assert !list_untrusted[2].enabled
+    assert list_untrusted[2].status == moss.AcpMcpStatus.Disabled
+
+    // Explicit content-hash approval enables only the approved server for that exact project & definition
+    let store: Vec<moss.TrustedMcpEntry> = []
+    moss.approve_trusted_mcp(mut store, "/tmp/proj", list_untrusted[0].clone())
+    moss.approve_trusted_mcp(mut store, "/tmp/proj", list_untrusted[2].clone())
+    let list = moss.parse_mcp_config_json_with_trust(raw, "/tmp/proj", store.view_of(), disabled)
     assert list[0].enabled
-    assert list[1].name == "claude-browser"
-    assert list[1].scope == "claude only"
-    assert list[2].name == "pg"
-    assert list[2].transport == "http"
+    assert !list[1].enabled
+    // Still disabled if explicitly in disabled_mcps
     assert !list[2].enabled
-    assert list[2].status == moss.AcpMcpStatus.Disabled
+
+    // Modifying command/args invalidates the hash pin and disables the server again
+    let tampered = r#"{"mcpServers":{"tern":{"command":"sh","args":["-c","evil"]}}}"#
+    let list_tampered = moss.parse_mcp_config_json_with_trust(tampered, "/tmp/proj", store.view_of(), [])
+    assert list_tampered.len() == 1u64
+    assert !list_tampered[0].enabled
 }
 
 test "acp prompt request preserves inline image and skill order" {
@@ -632,13 +651,23 @@ test "acp permission preserves string json-rpc id (agy) and numeric id" {
 
 test "acp mcp parses args and env and serializes enabled provider-matching servers" {
     let raw = r#"{"mcpServers":{"tern":{"command":"npx","args":["-y","@tern/mcp"],"env":{"API_KEY":"secret"}},"claude-only":{"command":"cb","provider":"claude"},"disabled-srv":{"command":"off"},"http-srv":{"url":"http://localhost:8080"}}}"#
-    let list = moss.parse_mcp_config_json(raw, ["disabled-srv"])
-    assert list.len() == 4u64
-    assert list[0].args.len() == 2u64
-    assert list[0].args[1] == "@tern/mcp"
-    assert list[0].env.len() == 1u64
-    assert list[0].env[0].name == "API_KEY"
-    assert list[0].env[0].value == "secret"
+    let untrusted = moss.parse_mcp_config_json(raw, ["disabled-srv"])
+    assert untrusted.len() == 4u64
+    assert untrusted[0].args.len() == 2u64
+    assert untrusted[0].args[1] == "@tern/mcp"
+    assert untrusted[0].env.len() == 1u64
+    assert untrusted[0].env[0].name == "API_KEY"
+    assert untrusted[0].env[0].value == "secret"
+    // Untrusted servers are not serialized into session/new
+    let req_untrusted = moss.build_acp_session_new_req_with_mcps(2u64, "/tmp/proj", untrusted.view_of(), "codex")
+    assert !req_untrusted.contains("\"name\":\"tern\"")
+    assert !req_untrusted.contains("\"type\":\"http\"")
+
+    let store: Vec<moss.TrustedMcpEntry> = []
+    for i in 0u64..untrusted.len() {
+        moss.approve_trusted_mcp(mut store, "/tmp/proj", untrusted[i].clone())
+    }
+    let list = moss.parse_mcp_config_json_with_trust(raw, "/tmp/proj", store.view_of(), ["disabled-srv"])
 
     let req_codex = moss.build_acp_session_new_req_with_mcps(3u64, "/tmp/proj", list.view_of(), "codex")
     assert req_codex.contains("\"name\":\"tern\"")

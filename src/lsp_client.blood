@@ -1239,8 +1239,8 @@ fn is_prettier_lang(key: str) -> bool {
 }
 
 /// Resolves the effective `FormatterSpec` for `lang`, honoring `cfg.formatter_overrides`
-/// first, auto-detecting `oxfmt` vs `prettier` for JS/TS/web files, and preferring
-/// `<root>/vendor/bin/pint` for PHP.
+/// first and auto-detecting `oxfmt` vs `prettier` for JS/TS/web files.
+/// Never auto-executes untrusted project-local `node_modules/.bin/*` or `vendor/bin/*` binaries.
 pub fn formatter_spec_for_lang(lang: str, root: str, cfg: moss.Config) -> Option<moss.FormatterSpec> needs { std.sys.Fs } {
     let key = lsp_registry_lang(lang)
     let ov_opt = formatter_override_for(lang, cfg)
@@ -1263,43 +1263,33 @@ pub fn formatter_spec_for_lang(lang: str, root: str, cfg: moss.Config) -> Option
             ".oxfmtrc.json", ".oxfmtrc.jsonc",
             "oxfmt.config.ts", "oxfmt.config.js", "oxfmt.config.mjs",
         ]
-        let local_oxfmt = resolve_local_node_bin(root, "oxfmt")
         let use_oxfmt = has_any_file(root, oxfmt_configs) ||
-            package_json_mentions(root, "oxfmt") ||
-            local_oxfmt.is_some()
+            package_json_mentions(root, "oxfmt")
         if use_oxfmt {
             return .Some(moss.FormatterSpec {
                 lang: key.clone(),
-                binary: local_oxfmt ?? "oxfmt",
+                binary: "oxfmt",
                 args: ["--stdin-filepath", "{file}"],
                 stdin: true,
                 display_name: "oxfmt",
-                install_cmd: "npm install -D oxfmt",
+                install_cmd: "npm install -g oxfmt",
                 install_label: "Install via npm",
             })
         }
-        let local_prettier = resolve_local_node_bin(root, "prettier")
         return .Some(moss.FormatterSpec {
             lang: key.clone(),
-            binary: local_prettier ?? "prettier",
+            binary: "prettier",
             args: ["--stdin-filepath", "{file}"],
             stdin: true,
             display_name: "Prettier",
-            install_cmd: "npm install -D prettier",
+            install_cmd: "npm install -g prettier",
             install_label: "Install via npm",
         })
     }
     let spec_opt: Option<moss.FormatterSpec> = if key == "php" {
-        let pint_bin = "pint"
-        if !root.trim().is_empty() {
-            let local_pint = std.path.join(std.path.normalize(root), "vendor/bin/pint")
-            if try { std.sys.Fs.exists(local_pint)? } catch { _ => false } {
-                pint_bin = local_pint
-            }
-        }
         .Some(moss.FormatterSpec {
             lang: "php",
-            binary: pint_bin,
+            binary: "pint",
             args: ["--quiet", "{file}"],
             stdin: false,
             display_name: "Laravel Pint",
@@ -1635,18 +1625,16 @@ pub fn detect_linters_for_lang(lang: str, root: str, cfg: moss.Config) -> Vec<mo
             ".oxlintrc.json", ".oxlintrc.jsonc",
             "oxlint.config.ts", "oxlint.config.js", "oxlint.config.mjs",
         ]
-        let local_oxlint = resolve_local_node_bin(root, "oxlint")
         let use_oxlint = has_any_file(root, oxlint_configs) ||
-            package_json_mentions(root, "oxlint") ||
-            local_oxlint.is_some()
+            package_json_mentions(root, "oxlint")
         if use_oxlint {
             out.push(moss.LinterSpec {
                 lang: key.clone(),
                 linter_id: "oxlint",
-                binary: local_oxlint ?? "oxlint",
+                binary: "oxlint",
                 args: ["--format", "json", "{file}"],
                 display_name: "oxlint",
-                install_cmd: "npm install -D oxlint",
+                install_cmd: "npm install -g oxlint",
                 install_label: "Install via npm",
                 docs_url: "https://oxc.rs/docs/guide/usage/linter.html",
             })
@@ -1657,18 +1645,16 @@ pub fn detect_linters_for_lang(lang: str, root: str, cfg: moss.Config) -> Vec<mo
             ".eslintrc", ".eslintrc.js", ".eslintrc.cjs",
             ".eslintrc.json", ".eslintrc.yml", ".eslintrc.yaml",
         ]
-        let local_eslint = resolve_local_node_bin(root, "eslint")
         let use_eslint = has_any_file(root, eslint_configs) ||
-            package_json_mentions(root, "eslint") ||
-            local_eslint.is_some()
+            package_json_mentions(root, "eslint")
         if use_eslint {
             out.push(moss.LinterSpec {
                 lang: key.clone(),
                 linter_id: "eslint",
-                binary: local_eslint ?? "eslint",
+                binary: "eslint",
                 args: ["--format", "json", "{file}"],
                 display_name: "ESLint",
-                install_cmd: "npm install -D eslint",
+                install_cmd: "npm install -g eslint",
                 install_label: "Install via npm",
                 docs_url: "https://eslint.org",
             })
@@ -2549,20 +2535,17 @@ pub fn build_initialize_req(id: u64, root_path: str) -> str {
     build_initialize_req_with_opts(id, root_path, "blood", "")
 }
 
-/// Resolves a valid `typescript/lib` directory containing `tsserver.js` for `root`
-/// (checks workspace `node_modules`, common `web/` subdir, and mise/nvm global installs).
-pub fn find_tsserver_lib(root: str) -> Option<str> needs { std.sys.Fs, std.sys.Env } {
-    if !root.trim().is_empty() {
-        let nr = std.path.normalize(root)
-        let candidates: [str; 3] = [
-            std.path.join(nr, "node_modules/typescript/lib"),
-            std.path.join(nr, "web/node_modules/typescript/lib"),
-            std.path.join(nr, "frontend/node_modules/typescript/lib"),
-        ]
-        for i in 0..3 {
-            if lsp_is_existing_file(std.path.join(candidates[i], "tsserver.js")) {
-                return .Some(candidates[i].clone())
-            }
+/// Resolves a valid `typescript/lib` directory containing `tsserver.js` from trusted global
+/// Node installs (never from untrusted workspace `node_modules/`).
+pub fn find_tsserver_lib(_root: str) -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+    let sys_candidates: [str; 3] = [
+        "/opt/homebrew/lib/node_modules/typescript/lib",
+        "/usr/local/lib/node_modules/typescript/lib",
+        "/usr/lib/node_modules/typescript/lib",
+    ]
+    for i in 0..3 {
+        if lsp_is_existing_file(std.path.join(sys_candidates[i], "tsserver.js")) {
+            return .Some(sys_candidates[i].clone())
         }
     }
     let home = std.sys.Env.var("HOME") ?? ""
