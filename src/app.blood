@@ -47,6 +47,10 @@ pub extern service MossWindowSys {
 // Pure View/Editor State (non-linear so tests & render helpers stay headless)
 // ============================================================================
 
+pub const STATUS_MSG_HOLD_MS: u64 = 3500u64
+pub const STATUS_MSG_ERR_HOLD_MS: u64 = 4500u64
+pub const STATUS_MSG_FADE_MS: u64 = 700u64
+
 @derive(Copy, Eq, Show)
 pub enum PickerKind {
     Files
@@ -487,6 +491,10 @@ pub struct App {
     lsp_closed_paths: Vec<str> = []
     status_msg: str = ""
     status_is_err: bool = false
+    status_msg_tracked: str = ""
+    status_msg_tracked_err: bool = false
+    status_msg_since_ms: u64 = 0u64
+    status_msg_alpha: f32 = 1.0
     should_quit: bool = false
     dirty_frame: bool = true
     logo_image_id: u32 = 0u32
@@ -883,6 +891,68 @@ priv fn App.default_term_cwd(app: moss.App) -> str {
     } else {
         ""
     }
+}
+
+/// Tracks transient status-bar message age, smoothly fades opacity out after a hold period,
+/// and clears `app.status_msg` once invisible. Returns `true` while actively fading so the
+/// event loop keeps a 60fps cadence until the fade completes.
+pub fn App.tick_status_msg(mut app: moss.App, now_ms: u64) -> bool {
+    if app.status_msg.is_empty() {
+        app.status_msg_tracked = ""
+        app.status_msg_tracked_err = false
+        app.status_msg_since_ms = 0u64
+        app.status_msg_alpha = 1.0
+        return false
+    }
+    if !app.plugin_key_hint.is_empty() && app.status_msg == app.plugin_key_hint {
+        app.status_msg_tracked = app.status_msg.clone()
+        app.status_msg_tracked_err = app.status_is_err
+        app.status_msg_since_ms = now_ms
+        if app.status_msg_alpha != 1.0 {
+            app.status_msg_alpha = 1.0
+            app.dirty_frame = true
+        }
+        return false
+    }
+    if app.status_msg != app.status_msg_tracked || app.status_is_err != app.status_msg_tracked_err {
+        app.status_msg_tracked = app.status_msg.clone()
+        app.status_msg_tracked_err = app.status_is_err
+        app.status_msg_since_ms = now_ms
+        if app.status_msg_alpha != 1.0 {
+            app.status_msg_alpha = 1.0
+            app.dirty_frame = true
+        }
+        return false
+    }
+    let elapsed = if now_ms > app.status_msg_since_ms { now_ms - app.status_msg_since_ms } else { 0u64 }
+    let hold_ms = if app.status_is_err { moss.STATUS_MSG_ERR_HOLD_MS } else { moss.STATUS_MSG_HOLD_MS }
+    if elapsed < hold_ms {
+        if app.status_msg_alpha != 1.0 {
+            app.status_msg_alpha = 1.0
+            app.dirty_frame = true
+        }
+        return false
+    }
+    let fade_elapsed = elapsed - hold_ms
+    if fade_elapsed >= moss.STATUS_MSG_FADE_MS {
+        app.status_msg = ""
+        app.status_is_err = false
+        app.status_msg_tracked = ""
+        app.status_msg_tracked_err = false
+        app.status_msg_since_ms = 0u64
+        app.status_msg_alpha = 1.0
+        app.dirty_frame = true
+        return false
+    }
+    let t = fade_elapsed.to_f32() / moss.STATUS_MSG_FADE_MS.to_f32()
+    let smooth = t * t * (3.0 - 2.0 * t)
+    let next_alpha = 1.0 - smooth
+    let clamped = if next_alpha < 0.0 { 0.0 } else if next_alpha > 1.0 { 1.0 } else { next_alpha }
+    if clamped != app.status_msg_alpha {
+        app.status_msg_alpha = clamped
+        app.dirty_frame = true
+    }
+    true
 }
 
 priv fn App.ensure_term_tab_exists(mut app: moss.App) {
@@ -9657,6 +9727,7 @@ pub fn render_app_frame_into(mut app: moss.App, win_w: f32, win_h: f32, mut dl: 
         pending_keys: app.vim.pending_keys.clone()
         message: app.status_msg.clone()
         is_error_msg: app.status_is_err
+        message_alpha: app.status_msg_alpha
         format_status: app.format_status.clone()
         format_is_err: app.format_is_err
         cmd_prefix
@@ -13060,6 +13131,8 @@ pub fn run_gui(args: moss.CliArgs) -> u8 needs { std.sys.Host, std.os.Libc, ui.W
             register_editor_font(mut sh, mut app)
         }
 
+        let status_msg_fading = app.tick_status_msg(std.sys.Clock.now() / 1_000_000u64)
+
         if app.dirty_frame {
             if app.show_term {
                 refresh_visible_term_leaves(mut app, sh, mut term_handle_ids, mut term_panes)
@@ -13231,6 +13304,7 @@ pub fn run_gui(args: moss.CliArgs) -> u8 needs { std.sys.Host, std.os.Libc, ui.W
             || app.term_div_drag_node.is_some()
             || app.editor_div_drag_node.is_some()
             || any_acp_streaming
+            || status_msg_fading
             || plugin_async_jobs.len_linear() > 0u64
             || !app.plugin_task_queue.is_empty()
             || !app.plugin_http_queue.is_empty()
