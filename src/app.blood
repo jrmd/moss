@@ -307,6 +307,8 @@ pub struct App {
     term_pending_spawns: Vec<moss.PendingTermSpawn> = []
     term_pending_closes: Vec<u64> = []
     term_pending_sends: Vec<(u64, str)> = []
+    term_pending_unsafe_paste: str = ""
+    term_pending_unsafe_paste_leaf: u64 = 0u64
     term_menu_open: bool = false
     term_menu_selected: Option<u64> = .None
     term_menu_items: Vec<moss.DropdownItemView> = []
@@ -12709,7 +12711,9 @@ priv fn paste_to_term_leaf(
     mut panes: Vec<moss.TerminalPane>,
     target_id: u64,
     text: str,
-) needs { moss.GhosttyTermSys } {
+    allow_unsafe: bool,
+) -> i32 needs { moss.GhosttyTermSys } {
+    let rc: i32 = 0i32
     let next_ids: Vec<u64> = []
     let next_panes: Vec<moss.TerminalPane> = Vec.new_linear<moss.TerminalPane>()
     while panes.len_linear() > 0u64 {
@@ -12717,7 +12721,7 @@ priv fn paste_to_term_leaf(
             let p = panes.pop_linear()?
             let id = try { pane_ids.pop()? } catch { _ => 0u64 }
             if id == target_id {
-                let _ = p.paste(text)
+                rc = if allow_unsafe { p.paste_unsafe(text) } else { p.paste(text) }
             }
             next_ids.push(id)
             next_panes.push_linear(move p)
@@ -12726,6 +12730,7 @@ priv fn paste_to_term_leaf(
     let old_p = std.mem.replace(mut panes, move next_panes)
     old_p.drain_with { move p => p.close() }
     pane_ids = move next_ids
+    rc
 }
 
 priv fn scroll_term_leaf(
@@ -15523,7 +15528,23 @@ pub fn run_gui(args: moss.CliArgs) -> u8 needs { std.sys.Host, std.os.Libc, ui.W
                                 } else if app.term_focused && !app.picker_active {
                                     let clip = sh.clipboard_read() ?? ""
                                     if app.active_term_leaf_id() is .Some(lid) {
-                                        paste_to_term_leaf(mut term_handle_ids, mut term_panes, lid, clip)
+                                        let confirmed = !clip.is_empty()
+                                            && app.term_pending_unsafe_paste == clip
+                                            && app.term_pending_unsafe_paste_leaf == lid
+                                        let rc = paste_to_term_leaf(mut term_handle_ids, mut term_panes, lid, clip, confirmed)
+                                        if rc == 1i32 {
+                                            app.term_pending_unsafe_paste = clip.clone()
+                                            app.term_pending_unsafe_paste_leaf = lid
+                                            app.status_msg = "Unsafe paste blocked (contains newlines or escape sequence) — press Cmd+V again to confirm"
+                                            app.status_is_err = true
+                                        } else {
+                                            app.term_pending_unsafe_paste = ""
+                                            app.term_pending_unsafe_paste_leaf = 0u64
+                                            if confirmed {
+                                                app.status_msg = "Pasted into terminal"
+                                                app.status_is_err = false
+                                            }
+                                        }
                                         app.dirty_frame = true
                                     }
                                     consumed_global = true
@@ -15655,6 +15676,16 @@ pub fn run_gui(args: moss.CliArgs) -> u8 needs { std.sys.Host, std.os.Libc, ui.W
                                 app.dirty_frame = true
                             }
                         } else if app.term_focused && !app.picker_active {
+                            if !app.term_pending_unsafe_paste.is_empty() {
+                                app.term_pending_unsafe_paste = ""
+                                app.term_pending_unsafe_paste_leaf = 0u64
+                                if kev.code == moss.VIM_KEY_ESCAPE {
+                                    app.status_msg = "Cancelled unsafe paste"
+                                    app.status_is_err = false
+                                    app.dirty_frame = true
+                                    continue
+                                }
+                            }
                             let plain_ctrl = kev.mods.ctrl && !kev.mods.alt && !kev.mods.shift && !kev.mods.super
                             let nav_dir = if plain_ctrl && kev.text == "h" { "left" }
                                 else if plain_ctrl && kev.text == "j" { "down" }
