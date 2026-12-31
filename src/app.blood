@@ -829,6 +829,7 @@ priv fn term_leaf_exists(app: moss.App, leaf_id: u64) -> bool {
 
 priv fn App.clear_all_drags(mut app: moss.App) {
     app.editor_dragging = false
+    app.scrollbar_dragging = false
     app.term_drawer_dragging = false
     app.term_div_drag_node = .None
     app.editor_div_drag_node = .None
@@ -2326,20 +2327,7 @@ pub fn App.ensure_git_diff_for_buf(mut app: moss.App, bi: u64) needs { std.sys.P
 
 /// Pure cache-only recomputation of a buffer's inline diff against an already-cached `HEAD` snapshot.
 priv fn App.recompute_git_diff_from_cache(mut app: moss.App, bi: u64) {
-    if bi >= app.buffers.len() { return }
-    let path = app.buffers[bi].path.clone()
-    if path.is_empty() { return }
-    for i in 0u64..app.git_head_paths.len() {
-        if app.git_head_paths[i] == path {
-            let diff = if app.git_head_found[i] {
-                moss.compute_file_diff(app.git_head_texts[i], app.buffers[bi].to_text())
-            } else {
-                moss.FileDiff {}
-            }
-            app.store_git_diff_cache(path, app.buffers[bi].edit_version, move diff)
-            return
-        }
-    }
+    moss.app_recompute_git_diff_fast(mut app, bi)
 }
 
 /// Pure cache read returning the latest computed [[moss.FileDiff]] for `path`, if cached.
@@ -2462,7 +2450,7 @@ pub fn App.check_open_buffers_disk_changes(mut app: moss.App) needs { std.sys.Fs
     }
 }
 
-pub fn App.handle_disk_banner_action(mut app: moss.App, act: str) needs { std.sys.Fs } {
+pub fn App.handle_disk_banner_action(mut app: moss.App, act: str) needs { std.sys.Fs, std.sys.Env } {
     if app.active_buf >= app.buffers.len() { return }
     let bi = app.active_buf
     let p = app.buffers[bi].path.clone()
@@ -3280,48 +3268,7 @@ pub fn App.new(cfg: moss.Config, theme: moss.Theme, project_root: str) -> moss.A
 
 /// Ensures syntax cache for buffer index `bi` matches its `edit_version`.
 pub fn App.ensure_cache(mut app: moss.App, bi: u64) {
-    if bi >= app.buffers.len() || bi >= app.buf_caches.len() { return }
-    let buf_ver = app.buffers[bi].edit_version
-    let lang = moss.lang_from_name(app.buffers[bi].lang_hint) ?? moss.detect_lang(app.buffers[bi].path)
-    if app.buf_caches[bi].edit_version == buf_ver
-        && app.buf_caches[bi].lang == lang
-        && app.buf_caches[bi].tokens.len() == app.buffers[bi].line_count() {
-        return
-    }
-    let toks: Vec<Vec<moss.SyntaxToken>> = if lang == moss.Lang.Plain && !app.plugin_mgr.langs.is_empty() {
-        let pspecs = app.plugin_lang_specs()
-        if moss.match_plugin_lang(app.buffers[bi].path, pspecs.view_of()) is .Some(pi) {
-            let pspec = pspecs[pi]
-            let lines_out: Vec<Vec<moss.SyntaxToken>> = []
-            let st = moss.LexState {}
-            for ln in 0u64..app.buffers[bi].line_count() {
-                let (lt, next_st) = moss.lex_plugin_line(pspec, app.buffers[bi].line(ln), st)
-                lines_out.push(lt)
-                st = next_st
-            }
-            lines_out
-        } else {
-            moss.lex_lines(lang, app.buffers[bi].lines.view_of())
-        }
-    } else {
-        moss.lex_lines(lang, app.buffers[bi].lines.view_of())
-    }
-    // Apply any plugin syntax overlays registered for this buffer path (bounded, non-overlapping).
-    let buf_path = app.buffers[bi].path.clone()
-    let ovs = app.plugin_overlays_for_path(buf_path)
-    if !ovs.is_empty() {
-        for ln in 0u64..toks.len() {
-            let l_len = app.buffers[bi].line(ln).len()
-            toks[ln] = moss.merge_syntax_overlays(toks[ln].view_of(), ovs.view_of(), ln, l_len)
-        }
-    }
-    let tags = moss.scan_buffer_comment_tags(app.buffers[bi].path, app.buffers[bi].lines.view_of(), toks.view_of())
-    app.buf_caches[bi] = moss.BufferCache {
-        edit_version: buf_ver
-        lang
-        tokens: move toks
-        tags: move tags
-    }
+    moss.app_ensure_cache_incremental(mut app, bi)
 }
 
 priv fn ws_todos_roots(app: moss.App) -> Vec<str> {
@@ -3434,6 +3381,31 @@ priv fn count_tag_kind(mut counts: [u64; 4], kind: moss.CommentTagKind) {
         .Hack => counts[2u64] += 1u64
         .Note => counts[3u64] += 1u64
     }
+}
+
+/// Lightweight badge-count computation for comment tags without cloning `CommentTag` lists.
+priv fn count_merged_todos_for_app(app: moss.App) -> [u64; 4] {
+    let active_path = if app.active_buf < app.buffers.len() { app.buffers[app.active_buf].path.clone() } else { "" }
+    let counts: [u64; 4] = [0u64, 0u64, 0u64, 0u64]
+    let open_paths: Vec<str> = []
+
+    for bi in 0u64..app.buffers.len() {
+        let bp = app.buffers[bi].path
+        if bp.len() > 0u64 { open_paths.push(bp.clone()) }
+        if bi < app.buf_caches.len() {
+            for ti in 0u64..app.buf_caches[bi].tags.len() {
+                count_tag_kind(mut counts, app.buf_caches[bi].tags[ti].kind)
+            }
+        }
+    }
+    for wi in 0u64..app.ws_todos.len() {
+        let wp = app.ws_todos[wi].path
+        if open_paths.contains(wp) || (active_path.len() > 0u64 && wp == active_path) {
+            continue
+        }
+        count_tag_kind(mut counts, app.ws_todos[wi].kind)
+    }
+    counts
 }
 
 /// Combines live open-buffer tags with cached workspace tags (open buffers override disk copies).
@@ -3587,6 +3559,7 @@ pub fn App.capture_session(app: moss.App) -> moss.SessionState {
     } else {
         ""
     }
+    let (split_tree_json, pane_tabs_json) = moss.app_serialize_split_session(app)
     moss.SessionState {
         project_name: app.active_project_name.clone()
         roots: app.project_roots.clone()
@@ -3595,6 +3568,8 @@ pub fn App.capture_session(app: moss.App) -> moss.SessionState {
         show_sidebar: app.show_sidebar
         show_term: app.show_term
         term_h: app.term_h
+        split_tree_json
+        pane_tabs_json
     }
 }
 
@@ -3672,6 +3647,9 @@ pub fn App.restore_session(mut app: moss.App, sess: moss.SessionState) -> bool n
                 break
             }
         }
+    }
+    if !sess.split_tree_json.trim().is_empty() {
+        let _ = moss.app_restore_split_session(mut app, sess.split_tree_json, sess.pane_tabs_json)
     }
     app.dirty_frame = true
     true
@@ -3976,21 +3954,13 @@ priv fn App.dirty_count_matching(app: moss.App, keep_idx: Option<u64>, only_righ
     n
 }
 
-priv fn App.save_dirty_matching(mut app: moss.App, keep_idx: Option<u64>, only_right_of: Option<u64>) needs { std.sys.Fs } {
-    for i in 0u64..app.buffers.len() {
-        let affected = if keep_idx is .Some(k) {
-            i != k
-        } else if only_right_of is .Some(r) {
-            i > r
-        } else {
-            true
-        }
-        if affected && app.buffers[i].dirty && app.buffers[i].path.len() > 0u64 {
-            let p = app.buffers[i].path.clone()
-            let txt = app.buffers[i].to_text()
-            let ok = try { moss.write_file_text(p, txt)?; true } catch { _ => false }
-            if ok { app.buffers[i].dirty = false }
-        }
+priv fn App.save_dirty_matching(mut app: moss.App, keep_idx: Option<u64>, only_right_of: Option<u64>) -> bool needs { std.sys.Fs, std.sys.Env } {
+    if keep_idx is .Some(k) {
+        moss.app_save_dirty_matching_safe(mut app, "others", k)
+    } else if only_right_of is .Some(r) {
+        moss.app_save_dirty_matching_safe(mut app, "right", r)
+    } else {
+        moss.app_save_dirty_matching_safe(mut app, "all", 0u64)
     }
 }
 
@@ -4087,26 +4057,26 @@ pub fn App.resolve_confirm(mut app: moss.App, choice: u64) needs { std.sys.Fs, s
     let should_save = choice == 2u64
     match act {
         .SwitchProject(proj) => {
-            if should_save { app.save_dirty_matching(.None, .None) }
+            if should_save && !app.save_dirty_matching(.None, .None) { return }
             app.finish_switch_project(proj)
         }
         .CloseBuffer(idx) => {
             if should_save && idx < app.buffers.len() {
                 app.active_buf = idx
-                let _ = app.save_active()
+                if !app.save_active() { return }
             }
             app.close_buffer_at(idx, true)
         }
         .CloseOthers(k) => {
-            if should_save { app.save_dirty_matching(.Some(k), .None) }
+            if should_save && !app.save_dirty_matching(.Some(k), .None) { return }
             app.close_buffers_by_pred(.Some(k), .None, false)
         }
         .CloseRight(r) => {
-            if should_save { app.save_dirty_matching(.None, .Some(r)) }
+            if should_save && !app.save_dirty_matching(.None, .Some(r)) { return }
             app.close_buffers_by_pred(.None, .Some(r), false)
         }
         .CloseAll => {
-            if should_save { app.save_dirty_matching(.None, .None) }
+            if should_save && !app.save_dirty_matching(.None, .None) { return }
             app.close_buffers_by_pred(.None, .None, true)
         }
         .DeleteFile(path, is_dir) => {
@@ -4116,7 +4086,7 @@ pub fn App.resolve_confirm(mut app: moss.App, choice: u64) needs { std.sys.Fs, s
             }
         }
         .Quit => {
-            if should_save { app.save_dirty_matching(.None, .None) }
+            if should_save && !app.save_dirty_matching(.None, .None) { return }
             app.should_quit = true
         }
         .PluginConfirm { plugin_id, cb_id } => {
@@ -5446,32 +5416,24 @@ pub fn App.open_file_at(mut app: moss.App, raw_path: str, goto_line: u64, goto_c
             return
         }
     }
+    let text = match moss.app_check_file_openable_text(path) {
+        .Ok(t) => t
+        .Err(reason) => {
+            app.status_msg = reason
+            app.status_is_err = true
+            app.dirty_frame = true
+            return
+        }
+    }
     if app.acp_mode == moss.AcpViewMode.FullScreen {
         app.acp_mode = moss.AcpViewMode.Closed
     }
     app.unfocus_acp()
-    let load_err = ""
-    let text = try {
-        moss.read_file_text(path)?
-    } catch {
-        std.sys.IoError { .. } => {
-            if std.sys.Fs.exists(path) catch { _ => false } {
-                load_err = "Open failed: I/O error"
-            }
-            ""
-        }
-        std.Malformed { .. } => {
-            load_err = "Open failed: invalid UTF-8"
-            ""
-        }
-    }
     let buf = moss.Buffer.from_text(path, text)
-    if load_err.is_empty() {
-        let (ok_st, st_mt, st_ln) = file_disk_sig(path)
-        if ok_st {
-            buf.disk_mtime_ns = st_mt
-            buf.disk_len = st_ln
-        }
+    let (ok_st, st_mt, st_ln) = file_disk_sig(path)
+    if ok_st {
+        buf.disk_mtime_ns = st_mt
+        buf.disk_len = st_ln
     }
     let ec = moss.load_editorconfig(path)
     if ec.indent_style is .Some(st) {
@@ -5497,10 +5459,7 @@ pub fn App.open_file_at(mut app: moss.App, raw_path: str, goto_line: u64, goto_c
     if buf.lang_hint == "blood" && text.len() > 0u64 {
         app.ws_index.index_file(path, text)
     }
-    let lang = moss.lang_from_name(buf.lang_hint) ?? moss.detect_lang(path)
-    let toks = moss.lex_lines(lang, buf.lines.view_of())
-    let tags = moss.scan_buffer_comment_tags(path, buf.lines.view_of(), toks.view_of())
-    let cache = moss.BufferCache { edit_version: buf.edit_version, lang, tokens: move toks, tags: move tags }
+    let cache = moss.BufferCache {}
     // Save outgoing tab's cursor & scroll before replacing or appending a new buffer.
     app.sync_active_pane_from_app()
     // Replace single untouched empty untitled buffer.
@@ -5533,19 +5492,15 @@ pub fn App.open_file_at(mut app: moss.App, raw_path: str, goto_line: u64, goto_c
         app.on_buffer_opened_in_pane(app.active_buf)
     }
     app.ensure_scroll_visible()
+    app.ensure_cache(app.active_buf)
     app.ensure_active_tab_visible()
     app.term_focused = false
     app.sidebar_focused = false
     app.clear_plugin_key_seq()
     app.hover_active = false
     app.comp_active = false
-    if load_err.len() > 0u64 {
-        app.status_msg = load_err
-        app.status_is_err = true
-    } else {
-        app.status_msg = ""
-        app.status_is_err = false
-    }
+    app.status_msg = ""
+    app.status_is_err = false
     let open_ev = "{\"path\":${app_json_str(path)},\"lang\":${app_json_str(app.buffers[app.active_buf].lang_hint)}}"
     app.plugin_pending_events.push(("buffer.open", open_ev.clone()))
     app.plugin_pending_ft.push((app.buffers[app.active_buf].lang_hint.clone(), open_ev))
@@ -5553,76 +5508,54 @@ pub fn App.open_file_at(mut app: moss.App, raw_path: str, goto_line: u64, goto_c
 }
 
 /// Saves the active buffer to disk.
-pub fn App.save_active(mut app: moss.App) -> bool needs { std.sys.Fs } {
+pub fn App.save_active(mut app: moss.App) -> bool needs { std.sys.Fs, std.sys.Env } {
     app.save_active_inner(true)
 }
 
 /// Saves the active buffer to disk without running format-on-save.
-pub fn App.save_active_without_format(mut app: moss.App) -> bool needs { std.sys.Fs } {
+pub fn App.save_active_without_format(mut app: moss.App) -> bool needs { std.sys.Fs, std.sys.Env } {
     app.save_active_inner(false)
 }
 
-priv fn App.save_active_inner(mut app: moss.App, allow_format: bool) -> bool needs { std.sys.Fs } {
+priv fn App.save_active_inner(mut app: moss.App, allow_format: bool) -> bool needs { std.sys.Fs, std.sys.Env } {
     if app.active_buf >= app.buffers.len() { return false }
-    let p = app.buffers[app.active_buf].path.clone()
+    let bi = app.active_buf
+    let p = app.buffers[bi].path.clone()
     if p.is_empty() {
         app.status_msg = "No file name — use :w <path>"
         app.status_is_err = true
         app.dirty_frame = true
         return false
     }
-    let raw_text = app.buffers[app.active_buf].to_text()
-    let trim_ws = app.buffers[app.active_buf].trim_trailing_ws ?? false
-    let final_nl = app.buffers[app.active_buf].insert_final_newline ?? false
-    let text = if trim_ws || final_nl {
-        moss.apply_save_whitespace(raw_text, app.buffers[app.active_buf].line_ending, trim_ws, final_nl)
-    } else {
-        raw_text
+    let apply_format = allow_format && app.cfg.format_on_save
+    if !moss.app_save_buffer_safe(mut app, bi, apply_format) {
+        return false
     }
-    try {
-        moss.write_file_text(p, text)?
-        if trim_ws || final_nl {
-            app.buffers[app.active_buf].lines = moss.split_lines_preserve_empty(text)
-            app.buffers[app.active_buf].edit_version += 1u64
-        }
-        app.buffers[app.active_buf].dirty = false
-        app.stamp_buffer_disk_sig(app.active_buf)
-        app.status_msg = if !allow_format && app.cfg.format_on_save {
-            "Saved ${moss.buf_basename(p)} (unformatted)"
-        } else {
-            "Saved ${moss.buf_basename(p)}"
-        }
-        app.status_is_err = false
-        let lh = app.buffers[app.active_buf].lang_hint.clone()
-        if lh == "blood" {
-            app.ws_index.index_file(p, text)
-        }
-        app.lsp_saved_paths.push(p.clone())
-        if allow_format && app.cfg.format_on_save {
-            app.lsp_want_format_on_save = true
-        } else if !allow_format {
-            app.lsp_want_format_on_save = false
-        }
-        if app.cfg.lint_on_save {
-            app.want_lint_on_save = true
-        }
-        app.ws_todos_dirty = true
-        app.git_dirty = true
-        app.recompute_git_diff_from_cache(app.active_buf)
-        app.refresh_tree()
-        let save_ev = "{\"path\":${app_json_str(p)},\"lang\":${app_json_str(lh)}}"
-        app.plugin_mgr.emit_event("buffer.save", save_ev, app.plugin_host_ctx())
-        app.drain_plugin_effects()
-        app.dirty_frame = true
-        true
-    } catch {
-        e => {
-            app.status_msg = "Save failed: $e"
-            app.status_is_err = true
-            app.dirty_frame = true
-            false
-        }
+    if !allow_format && app.cfg.format_on_save {
+        app.status_msg = "Saved ${moss.buf_basename(p)} (unformatted)"
     }
+    let lh = app.buffers[bi].lang_hint.clone()
+    if lh == "blood" {
+        app.ws_index.index_file(p, app.buffers[bi].to_text())
+    }
+    app.lsp_saved_paths.push(p.clone())
+    if allow_format && app.cfg.format_on_save {
+        app.lsp_want_format_on_save = true
+    } else if !allow_format {
+        app.lsp_want_format_on_save = false
+    }
+    if app.cfg.lint_on_save {
+        app.want_lint_on_save = true
+    }
+    app.ws_todos_dirty = true
+    app.git_dirty = true
+    app.recompute_git_diff_from_cache(bi)
+    app.refresh_tree()
+    let save_ev = "{\"path\":${app_json_str(p)},\"lang\":${app_json_str(lh)}}"
+    app.plugin_mgr.emit_event("buffer.save", save_ev, app.plugin_host_ctx())
+    app.drain_plugin_effects()
+    app.dirty_frame = true
+    true
 }
 
 pub fn App.clamp_tree_scroll(mut app: moss.App) {
@@ -5644,7 +5577,7 @@ pub fn App.handle_sidebar_click(mut app: moss.App, px: f32, py: f32) -> bool nee
     if !layout.sidebar.contains(px, py) { return false }
     app.unfocus_acp()
     let sb_todo_total = if py < layout.sidebar.y + 36.0 {
-        let (_, _, tc) = merged_todos_for_app(app)
+        let tc = count_merged_todos_for_app(app)
         tc[0u64] + tc[1u64] + tc[2u64] + tc[3u64]
     } else { 0u64 }
     if moss.hit_sidebar_tab_3(layout, px, py, app.sidebar_tab_widths, app.sidebar_changes_tab_w, sb_todo_total, app.git_status.total_changes()) is .Some(tab_i) {
@@ -5774,17 +5707,13 @@ pub fn App.handle_sidebar_click(mut app: moss.App, px: f32, py: f32) -> bool nee
                         app.status_is_err = !res.ok
                         app.refresh_git_status()
                     } else if action == "discard" {
-                        let res = moss.git_discard_file(app.git_repo_root, entry.rel_path)
-                        if res.ok {
-                            app.reload_open_buffer_from_disk(entry.path)
+                        let is_untracked = entry.status == moss.GitFileStatus.Untracked
+                        if moss.app_discard_git_entry_safe(mut app, entry.rel_path, is_untracked) {
+                            if !is_untracked {
+                                app.reload_open_buffer_from_disk(entry.path)
+                            }
                             app.invalidate_git_heads()
-                            app.status_msg = "Discarded changes in ${moss.buf_basename(entry.path)}"
-                            app.status_is_err = false
-                        } else {
-                            app.status_msg = res.message
-                            app.status_is_err = true
                         }
-                        app.refresh_git_status()
                     }
                     app.dirty_frame = true
                 }
@@ -5902,6 +5831,7 @@ pub fn App.handle_code_click_in_rect(
     py: f32,
     shift: bool,
     alt: bool,
+    now_ms: u64 = 0u64,
 ) -> bool {
     if app.active_buf >= app.buffers.len() { return false }
     let bi = app.active_buf
@@ -5994,6 +5924,11 @@ pub fn App.handle_code_click_in_rect(
         app.editor_drag_anchor = anc
     } else {
         app.buffers[bi].clear_extra_cursors()
+        if now_ms > 0u64 && moss.app_handle_editor_multi_click(mut app, bi, target, now_ms) {
+            app.editor_dragging = false
+            app.dirty_frame = true
+            return true
+        }
         app.buffers[bi].selection_anchor = .None
         if app.vim.mode == moss.EditorMode.Visual
             || app.vim.mode == moss.EditorMode.VisualLine
@@ -6010,9 +5945,9 @@ pub fn App.handle_code_click_in_rect(
 }
 
 /// Moves the cursor on a code-area click with optional Shift-select and Option+Click multi-cursor.
-pub fn App.handle_code_click_mods(mut app: moss.App, px: f32, py: f32, shift: bool, alt: bool) -> bool {
+pub fn App.handle_code_click_mods(mut app: moss.App, px: f32, py: f32, shift: bool, alt: bool, now_ms: u64 = 0u64) -> bool {
     let (pane_rect, code_rect) = app.active_editor_pane_and_code_rects()
-    app.handle_code_click_in_rect(pane_rect, code_rect, px, py, shift, alt)
+    app.handle_code_click_in_rect(pane_rect, code_rect, px, py, shift, alt, now_ms)
 }
 
 /// Updates selection while click-dragging inside the editor code area.
@@ -6404,36 +6339,7 @@ pub fn App.ensure_scroll_visible(mut app: moss.App) {
         if vis_lines > 0u64 {
             let eff_w = max_f32_app(code_rect.w - ruler_w, 0.0)
             let max_cols = moss.code_area_cols(eff_w, cw)
-            let half = vis_lines / 2u64
-            let so = if app.cfg.scrolloff < half { app.cfg.scrolloff } else { half }
-            if cur < app.scroll_line + so {
-                app.scroll_line = if cur > so { cur - so } else { 0u64 }
-            } else {
-                let lc = app.buffers[bi].line_count()
-                let cur_col = app.buffers[bi].cursor.col
-                let cur_segs = moss.wrap_line_segments(app.buffers[bi].line(cur), max_cols)
-                let cur_seg_idx: u64 = 0u64
-                for si in 0u64..cur_segs.len() {
-                    let (s0, s1) = cur_segs[si]
-                    if cur_col >= s0 && (cur_col < s1 || si + 1u64 == cur_segs.len()) {
-                        cur_seg_idx = si
-                        break
-                    }
-                }
-                while app.scroll_line < cur && app.scroll_line < lc {
-                    let rows_used: u64 = 0u64
-                    let ln = app.scroll_line
-                    while ln < cur && rows_used < vis_lines {
-                        rows_used += moss.wrap_line_segments(app.buffers[bi].line(ln), max_cols).len()
-                        ln += 1u64
-                    }
-                    let cursor_row_end = rows_used + cur_seg_idx + 1u64
-                    if cursor_row_end + so <= vis_lines {
-                        break
-                    }
-                    app.scroll_line += 1u64
-                }
-            }
+            moss.app_ensure_scroll_visible_fast(mut app, bi, vis_lines, max_cols)
         }
         return
     }
@@ -6750,7 +6656,7 @@ pub fn App.handle_keybind_capture(mut app: moss.App, kev: moss.KeyEvent) -> bool
     true
 }
 
-pub fn App.handle_settings_click(mut app: moss.App, px: f32, py: f32) -> bool needs { std.sys.Fs, std.sys.Env } {
+pub fn App.handle_settings_click(mut app: moss.App, px: f32, py: f32) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
     if !app.settings_active { return false }
     let m = app.metrics()
     let layout = moss.compute_layout(m, app.is_cmd_bar_visible(), active_line_count(app))
@@ -7396,7 +7302,7 @@ priv fn list_dirs_in(dir: str, filter_low: str, show_hidden: bool, max_items: u6
     move out
 }
 
-pub fn App.open_picker(mut app: moss.App, kind: moss.PickerKind) needs { std.sys.Fs, std.sys.Env } {
+pub fn App.open_picker(mut app: moss.App, kind: moss.PickerKind) needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
     app.clear_all_drags()
     app.picker_active = true
     app.picker_kind = kind
@@ -7430,7 +7336,7 @@ pub fn App.close_picker(mut app: moss.App) {
     app.dirty_frame = true
 }
 
-pub fn App.refresh_picker_items(mut app: moss.App) needs { std.sys.Fs, std.sys.Env } {
+pub fn App.refresh_picker_items(mut app: moss.App) needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
     app.picker_items = []
     app.picker_paths = []
     app.picker_lines = []
@@ -7451,7 +7357,7 @@ pub fn App.refresh_picker_items(mut app: moss.App) needs { std.sys.Fs, std.sys.E
         }
         .Grep => {
             if q.len() >= 2u64 {
-                let hits = moss.grep_project(app.project_root, q, true, 32u64)
+                let hits = moss.grep_project_smart_rg(app.project_root, q, true, 32u64)
                 for i in 0..hits.len() {
                     let h = hits[i]
                     app.picker_items.push(moss.PopupItemView {
@@ -8355,19 +8261,10 @@ pub fn App.apply_action(mut app: moss.App, action: moss.EditorAction) -> Option<
             for i in 0..app.buffers.len() {
                 if app.buffers[i].dirty && app.buffers[i].path.len() > 0u64 {
                     let p = app.buffers[i].path.clone()
-                    let raw_text = app.buffers[i].to_text()
-                    let trim_ws = app.buffers[i].trim_trailing_ws ?? false
-                    let final_nl = app.buffers[i].insert_final_newline ?? false
-                    let text = if trim_ws || final_nl {
-                        moss.apply_save_whitespace(raw_text, app.buffers[i].line_ending, trim_ws, final_nl)
-                    } else {
-                        raw_text
-                    }
-                    let ok = try { moss.write_file_text(p, text)?; app.buffers[i].dirty = false; true } catch { _ => false }
-                    if ok {
+                    if moss.app_save_buffer_safe(mut app, i, app.cfg.format_on_save) {
                         saved_n += 1u64
                         if app.buffers[i].lang_hint == "blood" {
-                            app.ws_index.index_file(p, text)
+                            app.ws_index.index_file(p, app.buffers[i].to_text())
                             app.lsp_saved_paths.push(p.clone())
                         }
                     }
@@ -8838,6 +8735,35 @@ pub fn App.apply_action(mut app: moss.App, action: moss.EditorAction) -> Option<
                 app.status_is_err = false
             }
         }
+        .ScrollCursorCenter => {
+            if app.active_buf < app.buffers.len() {
+                let m = app.metrics()
+                let (_, code_rect) = app.active_editor_pane_and_code_rects()
+                let lh = if m.line_h > 8.0 { m.line_h } else { 20.0 }
+                let vis_lines = (max_f32_app(code_rect.h - 24.0, 0.0) / lh).to_u64()
+                let cur = app.buffers[app.active_buf].cursor.line
+                let half = vis_lines / 2u64
+                app.scroll_line = if cur > half { cur - half } else { 0u64 }
+                app.sync_active_pane_from_app()
+            }
+        }
+        .ScrollCursorTop => {
+            if app.active_buf < app.buffers.len() {
+                app.scroll_line = app.buffers[app.active_buf].cursor.line
+                app.sync_active_pane_from_app()
+            }
+        }
+        .ScrollCursorBottom => {
+            if app.active_buf < app.buffers.len() {
+                let m = app.metrics()
+                let (_, code_rect) = app.active_editor_pane_and_code_rects()
+                let lh = if m.line_h > 8.0 { m.line_h } else { 20.0 }
+                let vis_lines = (max_f32_app(code_rect.h - 24.0, 0.0) / lh).to_u64()
+                let cur = app.buffers[app.active_buf].cursor.line
+                app.scroll_line = if cur + 1u64 > vis_lines { cur + 1u64 - vis_lines } else { 0u64 }
+                app.sync_active_pane_from_app()
+            }
+        }
         _ => ()
     }
     app.dirty_frame = true
@@ -8913,6 +8839,10 @@ pub fn App.handle_editor_key(mut app: moss.App, ev: moss.KeyEvent) -> Option<str
     }
     if app.picker_active {
         app.handle_picker_key(ev)
+        return .None
+    }
+    if app.find_replace.open {
+        let _ = moss.app_handle_find_replace_key(mut app, ev)
         return .None
     }
     // Inline file/folder/rename prompt and command/search bar take priority over sidebar focus.
@@ -9039,6 +8969,13 @@ pub fn App.handle_editor_key(mut app: moss.App, ev: moss.KeyEvent) -> Option<str
     } else {
         app.vim.vim_mode = true
     }
+    let m_vp = app.metrics()
+    let (_, code_rect_vp) = app.active_editor_pane_and_code_rects()
+    let lh_vp = if m_vp.line_h > 8.0 { m_vp.line_h } else { 20.0 }
+    let vis_vp = (max_f32_app(code_rect_vp.h - 24.0, 0.0) / lh_vp).to_u64()
+    if vis_vp > 0u64 {
+        app.vim.viewport_lines = vis_vp
+    }
     let bi = app.active_buf
     let before_mode = app.vim.mode
     let before_ver = app.buffers[bi].edit_version
@@ -9053,7 +8990,11 @@ pub fn App.handle_editor_key(mut app: moss.App, ev: moss.KeyEvent) -> Option<str
         app.clear_plugin_key_seq()
     }
     let clip: Option<str> = .None
+    let did_explicit_scroll = false
     for i in 0..actions.len() {
+        if actions[i] is .ScrollCursorCenter || actions[i] is .ScrollCursorTop || actions[i] is .ScrollCursorBottom {
+            did_explicit_scroll = true
+        }
         let out = app.apply_action(actions[i])
         if out is .Some(t) { clip = .Some(t) }
     }
@@ -9100,7 +9041,9 @@ pub fn App.handle_editor_key(mut app: moss.App, ev: moss.KeyEvent) -> Option<str
             }
         }
     }
-    app.ensure_scroll_visible()
+    if !did_explicit_scroll {
+        app.ensure_scroll_visible()
+    }
     app.dirty_frame = true
     move clip
 }
@@ -9188,7 +9131,7 @@ priv fn active_meta_status(app: moss.App) -> moss.StatusView {
             }
         }
     }
-    let (_, _, st_counts) = merged_todos_for_app(app)
+    let st_counts = count_merged_todos_for_app(app)
     moss.StatusView {
         mode: if app.term_focused { moss.EditorMode.Terminal } else { app.vim.mode }
         lang: lang_label(lang)
@@ -9310,7 +9253,7 @@ priv fn build_code_line_views(
             .Some(ref_diff) => moss.mark_for_line(ref_diff.marks.view_of(), ln)
             .None => .None
         }
-        out.push(moss.CodeLineView {
+        let lv = moss.CodeLineView {
             line_num: ln
             text
             tokens: move toks
@@ -9324,13 +9267,22 @@ priv fn build_code_line_views(
             tag_hits: move line_tags
             inlay_hints: move line_hints
             git_mark: line_git_mark
-        })
+        }
+        moss.app_populate_code_line_overlays(app, bi, ln, mut lv)
+        out.push(move lv)
     }
     move out
 }
 
 /// Builds the complete `DrawList` for the current `App` state (also callable headlessly in tests).
 pub fn render_app_frame(mut app: moss.App, win_w: f32, win_h: f32) -> moss.DrawList {
+    let dl = moss.DrawList.new()
+    moss.render_app_frame_into(mut app, win_w, win_h, mut dl)
+    move dl
+}
+
+/// Builds the complete `DrawList` in-place into `dl`, reusing its backing buffers across frames.
+pub fn render_app_frame_into(mut app: moss.App, win_w: f32, win_h: f32, mut dl: moss.DrawList) {
     app.win_w = win_w
     app.win_h = win_h
     let m = app.metrics()
@@ -9484,10 +9436,19 @@ pub fn render_app_frame(mut app: moss.App, win_w: f32, win_h: f32) -> moss.DrawL
         .None
     }
 
-    let (raw_todo_cur, raw_todo_ws, todo_counts) = merged_todos_for_app(app)
+    let todo_counts: [u64; 4] = [0u64, 0u64, 0u64, 0u64]
+    let todo_file_items: Vec<moss.CommentTag> = []
+    let todo_ws_items: Vec<moss.CommentTag> = []
+    if app.sidebar_tab == 1u64 {
+        let (raw_todo_cur, raw_todo_ws, tc) = merged_todos_for_app(app)
+        todo_counts = tc
+        todo_file_items = filter_todos(raw_todo_cur.view_of(), app.todo_filter)
+        todo_ws_items = filter_todos(raw_todo_ws.view_of(), app.todo_filter)
+    } else {
+        todo_counts = count_merged_todos_for_app(app)
+    }
+    app.cached_todo_counts = todo_counts
     let todo_total = todo_counts[0u64] + todo_counts[1u64] + todo_counts[2u64] + todo_counts[3u64]
-    let todo_file_items = filter_todos(raw_todo_cur.view_of(), app.todo_filter)
-    let todo_ws_items = filter_todos(raw_todo_ws.view_of(), app.todo_filter)
     let todo_ruler_tags: Vec<(u64, moss.CommentTagKind)> = []
     if app.active_buf < app.buf_caches.len() {
         for rti in 0u64..app.buf_caches[app.active_buf].tags.len() {
@@ -9621,7 +9582,8 @@ pub fn render_app_frame(mut app: moss.App, win_w: f32, win_h: f32) -> moss.DrawL
             let p_lc = if p_bi < app.buffers.len() { app.buffers[p_bi].line_count() } else { 1u64 }
             let (_, _, p_code) = moss.pane_sub_rects(lr.rect, p_lc, m.cell_w, true)
             let lh = if m.line_h > 8.0 { m.line_h } else { 20.0 }
-            let p_vis = (max_f32_app(p_code.h - 24.0, 0.0) / lh).to_u64() + 2u64
+            let p_vis_exact = (max_f32_app(p_code.h - 24.0, 0.0) / lh).to_u64()
+            let p_vis = p_vis_exact + 2u64
             let p_clamped_cur = if p_bi < app.buffers.len() { app.buffers[p_bi].clamp_pos(p_cur) } else { moss.Pos.zero() }
             let p_lines = build_code_line_views(mut app, p_bi, p_scroll_l, p_vis, p_clamped_cur, is_foc)
             let p_ruler: Vec<(u64, moss.CommentTagKind)> = []
@@ -9642,6 +9604,8 @@ pub fn render_app_frame(mut app: moss.App, win_w: f32, win_h: f32) -> moss.DrawL
                 line_count: p_lc
                 scroll_line: p_scroll_l
                 scroll_col: p_scroll_c
+                vis_lines: p_vis_exact
+                tab_width: moss.app_effective_tab_width(app, p_bi)
                 cursor: p_clamped_cur
                 todo_ruler_tags: move p_ruler
                 active_path: p_path
@@ -9732,7 +9696,11 @@ pub fn render_app_frame(mut app: moss.App, win_w: f32, win_h: f32) -> moss.DrawL
         .None
     }
 
-    let git_view = app.build_git_sidebar_view()
+    let git_view = if app.sidebar_tab == 2u64 {
+        app.build_git_sidebar_view()
+    } else {
+        moss.GitSidebarView {}
+    }
     let branch_dropdown_view = app.build_branch_dropdown_view(layout)
     let hunk_peek_view = app.hunk_peek.clone()
 
@@ -9768,6 +9736,27 @@ pub fn render_app_frame(mut app: moss.App, win_w: f32, win_h: f32) -> moss.DrawL
         .None
     }
 
+    let eff_lh = if m.line_h > 8.0 { m.line_h } else { 20.0 }
+    let vis_lines = (max_f32_app(layout.code_area.h - 24.0, 0.0) / eff_lh).to_u64()
+    let search_match_label = if app.vim.search_highlighted && app.vim.search_matches.len() > 0u64 {
+        let count = app.vim.search_matches.len()
+        let idx = if app.find_replace.open && app.find_replace.match_index < count {
+            app.find_replace.match_index
+        } else {
+            let cur_m: u64 = 0u64
+            for mi in 0u64..count {
+                if app.vim.search_matches[mi].start == cur_pos {
+                    cur_m = mi
+                    break
+                }
+            }
+            cur_m
+        }
+        "${idx + 1u64}/${count}"
+    } else {
+        ""
+    }
+    let plugin_panels = app.build_plugin_panel_views()
     let scene = moss.RenderScene {
         tabs: move tabs
         tab_scroll_x: app.tab_scroll_x
@@ -9797,6 +9786,12 @@ pub fn render_app_frame(mut app: moss.App, win_w: f32, win_h: f32) -> moss.DrawL
         line_count
         scroll_line: app.scroll_line
         scroll_col: app.scroll_col
+        vis_lines
+        tab_width: moss.app_effective_tab_width(app, app.active_buf)
+        indent_guides: app.cfg.indent_guides
+        column_ruler: app.cfg.column_ruler
+        search_match_label
+        find_replace: app.find_replace.clone()
         cursor: cur_pos
         completion: move comp_ov
         picker: move picker_ov
@@ -9809,7 +9804,7 @@ pub fn render_app_frame(mut app: moss.App, win_w: f32, win_h: f32) -> moss.DrawL
         tab_drag: move tab_drag_view
         lsp_servers: app.lsp_servers.clone()
         lsp_popover_open: app.lsp_popover_open
-        acp: if app.acp_mode != moss.AcpViewMode.Closed || app.acp_tabs.len() > 0u64 { .Some(app.build_acp_view()) } else { .None }
+        acp: if app.acp_mode != moss.AcpViewMode.Closed { .Some(app.build_acp_view()) } else { .None }
         acp_attention: moss.acp_attention_status(app.acp_tabs.view_of())
         sig_help: app.sig_help.clone()
         inlay_hints_enabled: app.cfg.inlay_hints
@@ -9867,11 +9862,11 @@ pub fn render_app_frame(mut app: moss.App, win_w: f32, win_h: f32) -> moss.DrawL
         plugin_highlights: app.build_plugin_highlights()
         plugin_progress: app.plugin_progress.clone()
         actionable_diag_lines: app.build_actionable_diag_lines()
-        plugin_panels: app.build_plugin_panel_views()
+        plugin_panels: move plugin_panels
         active_plugin_panel: app.active_plugin_panel.clone()
     }
 
-    moss.build_frame(layout, m, app.theme, scene, CODE_FACE_SLOT.to_u32(), UI_FACE_SLOT.to_u32())
+    moss.build_frame_into(layout, m, app.theme, scene, CODE_FACE_SLOT.to_u32(), UI_FACE_SLOT.to_u32(), mut dl)
 }
 
 // ============================================================================
@@ -11166,10 +11161,12 @@ priv fn register_editor_font(mut sh: ui.Window, mut app: moss.App) needs { std.s
     }
 }
 
-priv fn maybe_record_nerd_fallback(
+priv fn maybe_record_nerd_fallback_cached(
     active_cstr: std.ffi.CStr,
     nerd_cstr: std.ffi.CStr,
     cp: u32,
+    cache_key: u32,
+    mut cache: Map<u32, bool>,
     mut seen: Vec<u32>,
     mut out: Vec<u32>,
 ) needs { moss.MossFontSys } {
@@ -11178,8 +11175,16 @@ priv fn maybe_record_nerd_fallback(
         if seen[i] == cp { return }
     }
     seen.push(cp)
-    if moss.MossFontSys.font_has_glyph(active_cstr, cp) == 0i32
-        && moss.MossFontSys.font_has_glyph(nerd_cstr, cp) == 1i32 {
+    let needs_fb = match cache.lookup(cache_key) {
+        .Some(v) => v
+        .None => {
+            let v = moss.MossFontSys.font_has_glyph(active_cstr, cp) == 0i32
+                && moss.MossFontSys.font_has_glyph(nerd_cstr, cp) == 1i32
+            cache.insert(cache_key, v)
+            v
+        }
+    }
+    if needs_fb {
         out.push(cp)
     }
 }
@@ -11190,40 +11195,66 @@ priv fn sync_nerd_fallbacks(mut app: moss.App) needs { moss.MossFontSys, std.mem
     if !app.nerd_face_ready || app.nerd_font_path.len() == 0u64 { return }
     let .Ok(nerd_cstr) = try { std.ffi.CStr.from_str(app.nerd_font_path)? } else { return }
 
+    let eff_term = if app.cfg.terminal_font_family.trim().len() > 0u64 {
+        app.cfg.terminal_font_family.trim()
+    } else {
+        app.cfg.font_family.clone()
+    }
+    let font_cache_sig = "${app.cfg.font_family}|${eff_term}"
+    if app.nerd_glyph_cache_font != font_cache_sig {
+        app.nerd_glyph_cache.clear()
+        app.nerd_glyph_cache_font = font_cache_sig
+    }
+
     if app.active_buf < app.buffers.len() {
         let code_spec = app.cfg.font_family.clone()
         if try { std.ffi.CStr.from_str(code_spec)? } is .Ok(code_cstr) {
             let b = app.buffers[app.active_buf]
             let layout = app_layout(app)
             let max_vis = if app.line_h > 0.0 { (layout.editor_pane.h / app.line_h).to_u64() + 2u64 } else { 40u64 }
+            let cw = if app.cell_w > 4.0 { app.cell_w } else { 8.0 }
+            let vis_cols = (max_f32_app(layout.code_area.w, 320.0) / cw).to_u64() + 16u64
             let start = app.scroll_line
             let stop = if start + max_vis < b.line_count() { start + max_vis } else { b.line_count() }
             let seen_code: Vec<u32> = []
             for ln in start..stop {
                 let line = b.line(ln)
-                if !moss.has_nerd_symbol_candidate(line) { continue }
-                for cp: u32 in line.chars() {
-                    maybe_record_nerd_fallback(code_cstr, nerd_cstr, cp, mut seen_code, mut app.code_nerd_fallback)
+                let slice_s = if app.cfg.wrap {
+                    let cap_bytes = vis_cols * 16u64
+                    if line.len() > cap_bytes {
+                        let e = line.floor_char_boundary(cap_bytes)
+                        moss.str_slice(line, 0u64, e)
+                    } else {
+                        line
+                    }
+                } else {
+                    let raw_start = if app.scroll_col < line.len() { app.scroll_col } else { line.len() }
+                    let s0 = line.floor_char_boundary(raw_start)
+                    let max_end = s0 + vis_cols * 4u64 + 256u64
+                    let s1 = if max_end < line.len() { line.floor_char_boundary(max_end) } else { line.len() }
+                    if s0 == 0u64 && s1 == line.len() { line } else { moss.str_slice(line, s0, s1) }
+                }
+                if !moss.has_nerd_symbol_candidate(slice_s) { continue }
+                for cp: u32 in slice_s.chars() {
+                    maybe_record_nerd_fallback_cached(code_cstr, nerd_cstr, cp, cp, mut app.nerd_glyph_cache, mut seen_code, mut app.code_nerd_fallback)
                 }
             }
         }
     }
 
     if app.show_term {
-        let eff_term = if app.cfg.terminal_font_family.trim().len() > 0u64 {
-            app.cfg.terminal_font_family.trim()
-        } else {
-            app.cfg.font_family.clone()
-        }
         if try { std.ffi.CStr.from_str(eff_term)? } is .Ok(term_cstr) {
             let seen_term: Vec<u32> = []
-            if app.term_leaves_meta.len() > 0u64 {
-                for mi in 0u64..app.term_leaves_meta.len() {
-                    if app.term_leaves_meta[mi].snap is .Some(snap) {
-                        for idx in 0u64..snap.cells.len() {
-                            let cp = snap.cells[idx].cp
-                            if cp < 0x23FBu32 { continue }
-                            maybe_record_nerd_fallback(term_cstr, nerd_cstr, cp, mut seen_term, mut app.term_nerd_fallback)
+            if app.active_term_tab < app.term_tabs.len() {
+                let vis_lids = app.term_tabs[app.active_term_tab].tree.leaf_ids()
+                for li in 0u64..vis_lids.len() {
+                    if app.term_leaf_meta_idx(vis_lids[li]) is .Some(mi) {
+                        if app.term_leaves_meta[mi].snap is .Some(snap) {
+                            for idx in 0u64..snap.cells.len() {
+                                let cp = snap.cells[idx].cp
+                                if cp < 0x23FBu32 { continue }
+                                maybe_record_nerd_fallback_cached(term_cstr, nerd_cstr, cp, cp | 0x80000000u32, mut app.nerd_glyph_cache, mut seen_term, mut app.term_nerd_fallback)
+                            }
                         }
                     }
                 }
@@ -11231,7 +11262,7 @@ priv fn sync_nerd_fallbacks(mut app: moss.App) needs { moss.MossFontSys, std.mem
                 for idx in 0u64..snap.cells.len() {
                     let cp = snap.cells[idx].cp
                     if cp < 0x23FBu32 { continue }
-                    maybe_record_nerd_fallback(term_cstr, nerd_cstr, cp, mut seen_term, mut app.term_nerd_fallback)
+                    maybe_record_nerd_fallback_cached(term_cstr, nerd_cstr, cp, cp | 0x80000000u32, mut app.nerd_glyph_cache, mut seen_term, mut app.term_nerd_fallback)
                 }
             }
         }
@@ -11606,6 +11637,31 @@ priv fn apply_theme_all_term_panes(
     pane_ids = move next_ids
 }
 
+priv fn term_leaf_mouse_tracking(
+    mut pane_ids: Vec<u64>,
+    mut panes: Vec<moss.TerminalPane>,
+    target_id: u64,
+) -> bool needs { moss.GhosttyTermSys } {
+    let enabled = false
+    let next_ids: Vec<u64> = []
+    let next_panes: Vec<moss.TerminalPane> = Vec.new_linear<moss.TerminalPane>()
+    while panes.len_linear() > 0u64 {
+        try {
+            let p = panes.pop_linear()?
+            let id = try { pane_ids.pop()? } catch { _ => 0u64 }
+            if id == target_id {
+                enabled = p.mouse_tracking_enabled()
+            }
+            next_ids.push(id)
+            next_panes.push_linear(move p)
+        } catch { std.NotFound { .. } => break }
+    }
+    let old_p = std.mem.replace(mut panes, move next_panes)
+    old_p.drain_with { move p => p.close() }
+    pane_ids = move next_ids
+    enabled
+}
+
 priv fn send_str_to_term_leaf(
     mut pane_ids: Vec<u64>,
     mut panes: Vec<moss.TerminalPane>,
@@ -11769,28 +11825,57 @@ priv fn refresh_visible_term_leaves(
             }
             if leaf_r_opt is .Some(lr) {
                 let (tc, tr) = moss.term_leaf_grid_size(lr, app.metrics())
+                let size_changed = false
                 if tc > 0u32 && tr > 0u32 {
+                    if app.term_leaf_meta_idx(id) is .Some(mi_sz) {
+                        if app.term_leaves_meta[mi_sz].snap is .Some(prev_s) {
+                            if prev_s.cols != tc || prev_s.rows != tr {
+                                size_changed = true
+                            }
+                        } else {
+                            size_changed = true
+                        }
+                    }
                     p.resize_px(tc, tr, cw_px, ch_px)
                 }
                 let (_, new_off, _) = p.scrollbar()
-                let snap = p.snapshot()
-                let tt = p.title()
-                let tp = p.pwd()
-                p.mark_clean()
-                if app.term_leaf_meta_idx(id) is .Some(mi) {
-                    let had_snap = app.term_leaves_meta[mi].snap.is_some()
-                    let old_off = app.term_leaves_meta[mi].sb_offset
-                    let sb_delta = new_off.to_i64() - old_off.to_i64()
-                    if had_snap && sb_delta != 0i64 {
-                        app.shift_term_selection_for_scroll(id, sb_delta)
+                let needs_snap = p.is_dirty() || size_changed
+                if !needs_snap {
+                    if app.term_leaf_meta_idx(id) is .Some(mi_chk) {
+                        let had_snap = app.term_leaves_meta[mi_chk].snap.is_some()
+                        let off_changed = new_off != app.term_leaves_meta[mi_chk].sb_offset
+                        let eof_mismatch = match app.term_leaves_meta[mi_chk].snap {
+                            .Some(prev_s) => app.term_leaves_meta[mi_chk].eof && prev_s.alive
+                            .None => true
+                        }
+                        if !had_snap || off_changed || eof_mismatch {
+                            needs_snap = true
+                        }
                     }
-                    app.term_leaves_meta[mi].sb_offset = new_off
-                    if app.term_leaves_meta[mi].eof {
-                        snap.alive = false
+                }
+                if needs_snap {
+                    let snap = p.snapshot()
+                    let tt = p.title()
+                    let tp = p.pwd()
+                    p.mark_clean()
+                    if app.term_leaf_meta_idx(id) is .Some(mi) {
+                        let had_snap = app.term_leaves_meta[mi].snap.is_some()
+                        let old_off = app.term_leaves_meta[mi].sb_offset
+                        let sb_delta = new_off.to_i64() - old_off.to_i64()
+                        if had_snap && sb_delta != 0i64 {
+                            app.shift_term_selection_for_scroll(id, sb_delta)
+                        }
+                        app.term_leaves_meta[mi].sb_offset = new_off
+                        if app.term_leaves_meta[mi].eof {
+                            snap.alive = false
+                        }
+                        app.term_leaves_meta[mi].snap = .Some(move snap)
+                        if tt.len() > 0u64 && tt != app.term_leaves_meta[mi].title {
+                            app.term_leaves_meta[mi].title = tt
+                            app.term_leaves_meta[mi].title_w = 0.0
+                        }
+                        if tp.len() > 0u64 { app.term_leaves_meta[mi].cwd = tp }
                     }
-                    app.term_leaves_meta[mi].snap = .Some(move snap)
-                    if tt.len() > 0u64 { app.term_leaves_meta[mi].title = tt }
-                    if tp.len() > 0u64 { app.term_leaves_meta[mi].cwd = tp }
                 }
             }
             next_ids.push(id)
@@ -11805,16 +11890,18 @@ priv fn refresh_visible_term_leaves(
         let lid = app.term_tabs[i].active_leaf
         let ctitle = app.term_tabs[i].custom_title.clone()
         if app.term_leaf_meta_idx(lid) is .Some(mi) {
-            let alive = app.term_leaves_meta[mi].alive
-            let base_t = if ctitle.len() > 0u64 {
-                ctitle
-            } else if app.term_leaves_meta[mi].title.len() > 0u64 {
-                app.term_leaves_meta[mi].title.clone()
-            } else {
-                "zsh"
+            if !(app.term_leaves_meta[mi].title_w > 0.0) {
+                let alive = app.term_leaves_meta[mi].alive
+                let base_t = if ctitle.len() > 0u64 {
+                    ctitle
+                } else if app.term_leaves_meta[mi].title.len() > 0u64 {
+                    app.term_leaves_meta[mi].title.clone()
+                } else {
+                    "zsh"
+                }
+                let eff_tt = if !alive { "$base_t [exited]" } else { base_t }
+                app.term_leaves_meta[mi].title_w = sh.measure_text(eff_tt, 11.5, 1u8, "")
             }
-            let eff_tt = if !alive { "$base_t [exited]" } else { base_t }
-            app.term_leaves_meta[mi].title_w = sh.measure_text(eff_tt, 11.5, 1u8, "")
         }
     }
     app.sync_active_term_compat()
@@ -11848,6 +11935,9 @@ priv fn sync_register_from_copy(mut app: moss.App, txt: str) {
 
 priv fn copy_active_selection_or_line(app: moss.App) -> str {
     if app.active_buf >= app.buffers.len() { return "" }
+    if moss.app_multi_cursor_copy(app) is .Some(mc_txt) {
+        return mc_txt
+    }
     let b = app.buffers[app.active_buf]
     if selection_byte_range(b, app.vim.mode) is .Some(rng) {
         return b.slice_range(rng)
@@ -11870,6 +11960,15 @@ priv fn line_delete_range(b: moss.Buffer, start_line: u64, end_line: u64) -> mos
 priv fn cut_active_selection_or_line(mut app: moss.App) -> str {
     if app.active_buf >= app.buffers.len() { return "" }
     let bi = app.active_buf
+    if moss.app_multi_cursor_cut(mut app) is .Some(mc_txt) {
+        app.vim.register_unnamed = mc_txt.clone()
+        app.vim.register_linewise = false
+        app.hover_active = false
+        app.ensure_cache(bi)
+        app.ensure_scroll_visible()
+        app.dirty_frame = true
+        return mc_txt
+    }
     let txt = copy_active_selection_or_line(app)
     let rest_mode = if app.cfg.vim_mode { moss.EditorMode.Normal } else { moss.EditorMode.Insert }
     if selection_byte_range(app.buffers[bi], app.vim.mode) is .Some(rng) {
@@ -11941,17 +12040,32 @@ priv fn select_all_active(mut app: moss.App) {
     app.dirty_frame = true
 }
 
-priv fn handle_paste_text(mut app: moss.App, clip: str) needs { std.sys.Fs, std.sys.Env } {
+priv fn handle_paste_text(mut app: moss.App, clip: str) needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
     if clip.len() == 0u64 { return }
     if app.picker_active {
         app.picker_query.push(clip)
         app.refresh_picker_items()
         app.dirty_frame = true
+    } else if app.find_replace.open {
+        let single_line = clip.replace("\r\n", " ").replace("\n", " ")
+        if app.find_replace.focus_replace {
+            app.find_replace.replace_text.push(single_line)
+            app.dirty_frame = true
+        } else {
+            app.find_replace.query.push(single_line)
+            moss.app_recompute_find_matches(mut app)
+        }
     } else if app.is_cmd_bar_visible() {
         app.vim.cmd_buf.push(clip)
         app.dirty_frame = true
     } else if app.active_buf < app.buffers.len() {
         let bi = app.active_buf
+        if moss.app_multi_cursor_paste(mut app, clip) {
+            app.ensure_cache(bi)
+            app.ensure_scroll_visible()
+            app.dirty_frame = true
+            return
+        }
         if selection_byte_range(app.buffers[bi], app.vim.mode) is .Some(rng) {
             let was_visual = app.vim.mode == moss.EditorMode.Visual
                 || app.vim.mode == moss.EditorMode.VisualLine
@@ -12288,6 +12402,13 @@ pub fn run_gui(args: moss.CliArgs) -> u8 needs { std.sys.Host, std.os.Libc, ui.W
             }
         }
     }
+    if !args.new_window {
+        let restored_bk = moss.app_restore_hot_exit_backups(mut app)
+        if restored_bk > 0u64 {
+            app.status_msg = "Restored $restored_bk unsaved buffer(s) from backup"
+            app.status_is_err = false
+        }
+    }
 
     let ui_theme = if app.theme.is_light { ui.tokens.Theme.Light } else { ui.tokens.Theme.Dark }
     let sh = ui.Window.open(
@@ -12340,9 +12461,14 @@ pub fn run_gui(args: moss.CliArgs) -> u8 needs { std.sys.Host, std.os.Libc, ui.W
     let lsp_skipped_langs: Vec<str> = []
     let fs_watches: Vec<watch.Watch> = Vec.new_linear<watch.Watch>()
     let fs_watched_roots: Vec<str> = app.project_roots.clone()
+    let plugin_async_jobs: Vec<moss.PluginAsyncJob> = Vec.new_linear<moss.PluginAsyncJob>()
+    let frame_dl = moss.DrawList.new()
+    let term_mouse_down_leaf: Option<u64> = .None
+    let term_mouse_down_btn: u64 = 0u64
     rebuild_fs_watcher(mut fs_watches, fs_watched_roots.view_of(), home)
     refresh_js_tool_summaries(mut app)
     defer {
+        plugin_async_jobs.drain_with { move j => j.stop() }
         fs_watches.drain_with { move w => w.close() }
         term_wakes.drain_with { move w => w.close() }
         term_panes.drain_with { move pane => pane.close() }
@@ -12393,7 +12519,7 @@ pub fn run_gui(args: moss.CliArgs) -> u8 needs { std.sys.Host, std.os.Libc, ui.W
             refresh_cli_status(mut app)
             app.dirty_frame = true
         }
-        app.service_plugins_tick()
+        app.service_plugins_tick_async(mut plugin_async_jobs, std.sys.Clock.now() / 1_000_000u64)
         if app.picker_active && app.picker_kind == moss.PickerKind.Files && app.all_files_dirty {
             app.all_files_dirty = false
             if app.resolve_rg_bin() is .Some(rg_bin) {
@@ -12708,8 +12834,8 @@ pub fn run_gui(args: moss.CliArgs) -> u8 needs { std.sys.Host, std.os.Libc, ui.W
                 }
             }
             sync_nerd_fallbacks(mut app)
-            let dl = moss.render_app_frame(mut app, app.win_w, app.win_h)
-            present_draw_list(sh, dl)
+            moss.render_app_frame_into(mut app, app.win_w, app.win_h, mut frame_dl)
+            present_draw_list(sh, frame_dl)
             app.dirty_frame = false
             // Refresh workspace TODOs after presenting so startup shows the first frame immediately.
             if app.ws_todos_dirty && app.project_roots.len() > 0u64 {
@@ -12719,7 +12845,31 @@ pub fn run_gui(args: moss.CliArgs) -> u8 needs { std.sys.Host, std.os.Libc, ui.W
             }
         }
 
-        let n = sh.poll(16u64, mut evs)
+        let any_acp_streaming = false
+        for ati in 0u64..app.acp_tabs.len() {
+            if app.acp_tabs[ati].status == moss.AcpThreadStatus.Streaming {
+                any_acp_streaming = true
+                break
+            }
+        }
+        let is_active_loop = app.dirty_frame
+            || app.editor_dragging
+            || app.scrollbar_dragging
+            || app.term_drawer_dragging
+            || app.term_sel_dragging
+            || app.acp_resizing
+            || app.tab_drag_active
+            || app.drag_active
+            || app.term_div_drag_node.is_some()
+            || app.editor_div_drag_node.is_some()
+            || any_acp_streaming
+            || plugin_async_jobs.len_linear() > 0u64
+            || !app.plugin_task_queue.is_empty()
+            || !app.plugin_http_queue.is_empty()
+            || !app.acp_pending_send_tabs.is_empty()
+            || !app.acp_probe_queue.is_empty()
+        let poll_wait_ms: u64 = if is_active_loop { 16u64 } else { 64u64 }
+        let n = sh.poll(poll_wait_ms, mut evs)
         for i in 0..n {
             let ev = evs[i]
             if ev.kind == ui.engine.EV_QUIT {
@@ -12863,6 +13013,20 @@ pub fn run_gui(args: moss.CliArgs) -> u8 needs { std.sys.Host, std.os.Libc, ui.W
                                 }
                             }
                         }
+                    } else if app.scrollbar_dragging {
+                        if app.active_buf < app.buffers.len() {
+                            let m_sb = app.metrics()
+                            let (_, sb_code_rect) = app.active_editor_pane_and_code_rects()
+                            let lh_sb = if m_sb.line_h > 8.0 { m_sb.line_h } else { 20.0 }
+                            let vis_sb = (max_f32_app(sb_code_rect.h - 24.0, 0.0) / lh_sb).to_u64()
+                            let tot_sb = app.buffers[app.active_buf].line_count()
+                            let next_sl = moss.editor_scrollbar_line_for_y(sb_code_rect, tot_sb, vis_sb, app.pointer_y)
+                            if next_sl != app.scroll_line {
+                                app.scroll_line = next_sl
+                                app.sync_active_pane_from_app()
+                                app.dirty_frame = true
+                            }
+                        }
                     } else if app.tab_drag_pending || app.tab_drag_active {
                         app.update_tab_drag(app.pointer_x, app.pointer_y)
                     } else if app.editor_dragging {
@@ -12900,6 +13064,7 @@ pub fn run_gui(args: moss.CliArgs) -> u8 needs { std.sys.Host, std.os.Libc, ui.W
                 app.pointer_x = ux
                 app.pointer_y = uy
                 let had_drag = app.editor_dragging
+                    || app.scrollbar_dragging
                     || app.term_drawer_dragging
                     || app.term_sel_dragging
                     || app.acp_resizing
@@ -12911,6 +13076,28 @@ pub fn run_gui(args: moss.CliArgs) -> u8 needs { std.sys.Host, std.os.Libc, ui.W
                 app.term_div_drag_node = .None
                 app.editor_div_drag_node = .None
                 app.editor_dragging = false
+                app.scrollbar_dragging = false
+                if term_mouse_down_leaf is .Some(mlid) {
+                    if app.active_term_tab < app.term_tabs.len() {
+                        let m_up = app.metrics()
+                        let tbounds_up = term_drawer_bounds(app_layout(app))
+                        if app.term_tabs[app.active_term_tab].tree.leaf_rect(tbounds_up, 40.0, 1.0, mlid) is .Some(lrect_up) {
+                            let grid_up = moss.term_leaf_grid(lrect_up)
+                            let (cols_u, rows_u) = if app.term_leaf_meta_idx(mlid) is .Some(mi) {
+                                match app.term_leaves_meta[mi].snap {
+                                    .Some(s) => (s.cols, s.rows)
+                                    .None => moss.term_leaf_grid_size(lrect_up, m_up)
+                                }
+                            } else {
+                                moss.term_leaf_grid_size(lrect_up, m_up)
+                            }
+                            let (col_u, row_u) = moss.term_cell_at_point(grid_up, m_up, ux, uy, cols_u, rows_u)
+                            let seq = moss.encode_sgr_mouse(term_mouse_down_btn, col_u.to_u64() + 1u64, row_u.to_u64() + 1u64, false)
+                            let _ = send_str_to_term_leaf(mut term_handle_ids, mut term_panes, mlid, seq)
+                        }
+                    }
+                    term_mouse_down_leaf = .None
+                }
                 if app.tab_drag_active {
                     let _ = app.finish_tab_drag()
                 } else {
@@ -12968,13 +13155,18 @@ pub fn run_gui(args: moss.CliArgs) -> u8 needs { std.sys.Host, std.os.Libc, ui.W
                                 app.close_hunk_peek()
                             }
                         } else if act == "stage" {
-                            if app.active_buf < app.buffers.len()
-                                && app.buffers[app.active_buf].path.len() > 0u64
-                                && app.buffers[app.active_buf].dirty {
-                                let _ = app.save_active()
+                            let hp_path = app.hunk_peek_path.clone()
+                            let hp_line = hp.line
+                            if !hp_path.is_empty() {
+                                if app.active_buf < app.buffers.len()
+                                    && app.buffers[app.active_buf].path == hp_path
+                                    && app.buffers[app.active_buf].dirty {
+                                    let _ = app.save_active()
+                                }
+                                let _ = moss.app_stage_hunk_at_line(mut app, hp_path, hp_line)
+                            } else {
+                                app.close_hunk_peek()
                             }
-                            let _ = app.stage_active_file()
-                            app.close_hunk_peek()
                         }
                     } else {
                         app.close_hunk_peek()
@@ -13198,20 +13390,7 @@ pub fn run_gui(args: moss.CliArgs) -> u8 needs { std.sys.Host, std.os.Libc, ui.W
                             } else {
                                 app.open_sidebar_ctx_menu(px, py, app.project_root.clone(), true, true)
                             }
-                        } else if !app.settings_active && !is_welcome && app.active_buf < app.buffers.len()
-                        && (app.buffers[app.active_buf].disk_conflict || app.buffers[app.active_buf].disk_deleted)
-                        && moss.disk_banner_rect(layout).contains(px, py) {
-                        let db_hit = moss.DiskBannerView {
-                            path: app.buffers[app.active_buf].path.clone()
-                            deleted: app.buffers[app.active_buf].disk_deleted
-                        }
-                        let dact = moss.hit_disk_banner(layout, db_hit, px, py)
-                        if !dact.is_empty() {
-                            app.handle_disk_banner_action(dact)
-                        }
-                        // Consume entire banner rect so clicks on background never leak into code underneath.
-                        app.dirty_frame = true
-                    } else if !app.settings_active && is_split && layout.editor_pane.contains(px, py) {
+                        } else if !app.settings_active && is_split && layout.editor_pane.contains(px, py) {
                             if app.editor_split_tree.leaf_at(layout.editor_pane, 80.0, 1.0, px, py) is .Some(pid) {
                                 app.focus_editor_pane(pid)
                                 if app.editor_split_tree.leaf_rect(layout.editor_pane, 80.0, 1.0, pid) is .Some(pr) {
@@ -13372,41 +13551,53 @@ pub fn run_gui(args: moss.CliArgs) -> u8 needs { std.sys.Host, std.os.Libc, ui.W
                                         moss.term_leaf_grid_size(lrect, m)
                                     }
                                     let (col, row) = moss.term_cell_at_point(grid, m, px, py, cols, rows)
-                                    let is_dbl = app.term_last_click_leaf == lid
-                                        && app.term_last_click_col == col
-                                        && app.term_last_click_row == row
-                                        && app.term_last_click_ns > 0u64
-                                        && ev.t_ns >= app.term_last_click_ns
-                                        && (ev.t_ns - app.term_last_click_ns) <= 350_000_000u64
-                                    app.term_last_click_ns = ev.t_ns
-                                    app.term_last_click_col = col
-                                    app.term_last_click_row = row
-                                    app.term_last_click_leaf = lid
-                                    if is_dbl {
-                                        let (wc0, wc1) = if app.term_leaf_meta_idx(lid) is .Some(mi) {
-                                            match app.term_leaves_meta[mi].snap {
-                                                .Some(s) => moss.term_word_bounds_at(s, col, row)
-                                                .None => (col, col)
-                                            }
-                                        } else {
-                                            (col, col)
-                                        }
-                                        app.term_sel_leaf = lid
-                                        app.term_sel_anchor_col = wc0
-                                        app.term_sel_anchor_row = row.to_i64()
-                                        app.term_sel_head_col = wc1
-                                        app.term_sel_head_row = row.to_i64()
-                                        app.term_sel_active = true
+                                    let mouse_tracked = term_handle_ids.contains(lid)
+                                        && term_leaf_mouse_tracking(mut term_handle_ids, mut term_panes, lid)
+                                    if mouse_tracked {
+                                        let mbtn: u64 = if btn == ui.Button.Middle { 1u64 } else if btn == ui.Button.Right { 2u64 } else { 0u64 }
+                                        let seq = moss.encode_sgr_mouse(mbtn, col.to_u64() + 1u64, row.to_u64() + 1u64, true)
+                                        let _ = send_str_to_term_leaf(mut term_handle_ids, mut term_panes, lid, seq)
+                                        term_mouse_down_leaf = .Some(lid)
+                                        term_mouse_down_btn = mbtn
                                         app.term_sel_dragging = false
-                                        app.term_last_click_ns = 0u64
-                                    } else {
-                                        app.term_sel_leaf = lid
-                                        app.term_sel_anchor_col = col
-                                        app.term_sel_anchor_row = row.to_i64()
-                                        app.term_sel_head_col = col
-                                        app.term_sel_head_row = row.to_i64()
-                                        app.term_sel_dragging = true
                                         app.term_sel_active = false
+                                    } else {
+                                        let is_dbl = app.term_last_click_leaf == lid
+                                            && app.term_last_click_col == col
+                                            && app.term_last_click_row == row
+                                            && app.term_last_click_ns > 0u64
+                                            && ev.t_ns >= app.term_last_click_ns
+                                            && (ev.t_ns - app.term_last_click_ns) <= 350_000_000u64
+                                        app.term_last_click_ns = ev.t_ns
+                                        app.term_last_click_col = col
+                                        app.term_last_click_row = row
+                                        app.term_last_click_leaf = lid
+                                        if is_dbl {
+                                            let (wc0, wc1) = if app.term_leaf_meta_idx(lid) is .Some(mi) {
+                                                match app.term_leaves_meta[mi].snap {
+                                                    .Some(s) => moss.term_word_bounds_at(s, col, row)
+                                                    .None => (col, col)
+                                                }
+                                            } else {
+                                                (col, col)
+                                            }
+                                            app.term_sel_leaf = lid
+                                            app.term_sel_anchor_col = wc0
+                                            app.term_sel_anchor_row = row.to_i64()
+                                            app.term_sel_head_col = wc1
+                                            app.term_sel_head_row = row.to_i64()
+                                            app.term_sel_active = true
+                                            app.term_sel_dragging = false
+                                            app.term_last_click_ns = 0u64
+                                        } else {
+                                            app.term_sel_leaf = lid
+                                            app.term_sel_anchor_col = col
+                                            app.term_sel_anchor_row = row.to_i64()
+                                            app.term_sel_head_col = col
+                                            app.term_sel_head_row = row.to_i64()
+                                            app.term_sel_dragging = true
+                                            app.term_sel_active = false
+                                        }
                                     }
                                 }
                             }
@@ -13477,6 +13668,14 @@ pub fn run_gui(args: moss.CliArgs) -> u8 needs { std.sys.Host, std.os.Libc, ui.W
                             else if wi == 4u64 { app.toggle_settings() }
                         }
                         app.dirty_frame = true
+                    } else if !app.settings_active && app.find_replace.open && {
+                        let (_, fr_cr) = app.active_editor_pane_and_code_rects()
+                        moss.find_replace_bar_rect(fr_cr, app.find_replace.clone()).contains(px, py)
+                    } {
+                        let (_, fr_code_rect) = app.active_editor_pane_and_code_rects()
+                        let fr_hit = moss.hit_find_replace_bar(fr_code_rect, app.find_replace.clone(), px, py)
+                        let _ = moss.app_handle_find_replace_hit(mut app, fr_hit)
+                        app.dirty_frame = true
                     } else if !app.settings_active && !is_welcome && app.active_buf < app.buffers.len()
                         && (app.buffers[app.active_buf].disk_conflict || app.buffers[app.active_buf].disk_deleted)
                         && moss.disk_banner_rect(layout).contains(px, py) {
@@ -13529,14 +13728,24 @@ pub fn run_gui(args: moss.CliArgs) -> u8 needs { std.sys.Host, std.os.Libc, ui.W
                                         let (_, p_code) = app.active_editor_pane_and_code_rects()
                                         let p_lc = if app.active_buf < app.buffers.len() { app.buffers[app.active_buf].line_count() } else { 1u64 }
                                         let (_, p_gutter, _) = moss.pane_sub_rects(pr, p_lc, m.cell_w, true)
+                                        let lh_p = if m.line_h > 8.0 { m.line_h } else { 20.0 }
+                                        let vis_p = (max_f32_app(p_code.h - 24.0, 0.0) / lh_p).to_u64()
+                                        let p_has_ruler = app.active_buf < app.buf_caches.len() && app.buf_caches[app.active_buf].tags.len() > 0u64 && pr.w > 120.0
+                                        let (p_sb_track, _) = moss.editor_scrollbar_rect(p_code, p_lc, app.scroll_line, vis_p, p_has_ruler)
                                         let gutter_handled = false
-                                        if moss.hit_diff_gutter_line(p_gutter, p_code, m, app.scroll_line, px, py) is .Some(gline) {
+                                        if p_sb_track.w > 0.0 && p_sb_track.contains(px, py) {
+                                            app.scrollbar_dragging = true
+                                            app.scroll_line = moss.editor_scrollbar_line_for_y(p_code, p_lc, vis_p, py)
+                                            app.sync_active_pane_from_app()
+                                            gutter_handled = true
+                                        } else if moss.hit_diff_gutter_line(p_gutter, p_code, m, app.scroll_line, px, py) is .Some(gline) {
                                             gutter_handled = app.open_hunk_peek_for_line(pr, p_code, gline)
                                         }
                                         if !gutter_handled {
                                             let shift_held = (ev.mods & 2u32) != 0u32
                                             let alt_held = (ev.mods & 4u32) != 0u32
-                                            let _ = app.handle_code_click_in_rect(pr, p_code, px, py, shift_held, alt_held)
+                                            let click_ms = ev.t_ns / 1_000_000u64
+                                            let _ = app.handle_code_click_in_rect(pr, p_code, px, py, shift_held, alt_held, click_ms)
                                         }
                                     }
                                 }
@@ -13545,13 +13754,28 @@ pub fn run_gui(args: moss.CliArgs) -> u8 needs { std.sys.Host, std.os.Libc, ui.W
                         app.dirty_frame = true
                     } else if !app.settings_active {
                         let gutter_handled = false
-                        if !is_welcome && moss.hit_diff_gutter_line(layout.gutter, layout.code_area, m, app.scroll_line, px, py) is .Some(gline) {
+                        if !is_welcome && app.active_buf < app.buffers.len() {
+                            let s_lc = app.buffers[app.active_buf].line_count()
+                            let lh_s = if m.line_h > 8.0 { m.line_h } else { 20.0 }
+                            let vis_s = (max_f32_app(layout.code_area.h - 24.0, 0.0) / lh_s).to_u64()
+                            let s_has_ruler = app.active_buf < app.buf_caches.len() && app.buf_caches[app.active_buf].tags.len() > 0u64 && layout.editor_pane.w > 120.0
+                            let (s_sb_track, _) = moss.editor_scrollbar_rect(layout.code_area, s_lc, app.scroll_line, vis_s, s_has_ruler)
+                            if s_sb_track.w > 0.0 && s_sb_track.contains(px, py) {
+                                app.scrollbar_dragging = true
+                                app.scroll_line = moss.editor_scrollbar_line_for_y(layout.code_area, s_lc, vis_s, py)
+                                app.sync_active_pane_from_app()
+                                app.dirty_frame = true
+                                gutter_handled = true
+                            }
+                        }
+                        if !gutter_handled && !is_welcome && moss.hit_diff_gutter_line(layout.gutter, layout.code_area, m, app.scroll_line, px, py) is .Some(gline) {
                             gutter_handled = app.open_hunk_peek_for_line(layout.editor_pane, layout.code_area, gline)
                         }
                         if !gutter_handled {
                             let shift_held = (ev.mods & 2u32) != 0u32
                             let alt_held = (ev.mods & 4u32) != 0u32
-                            let _ = app.handle_code_click_mods(px, py, shift_held, alt_held)
+                            let click_ms = ev.t_ns / 1_000_000u64
+                            let _ = app.handle_code_click_mods(px, py, shift_held, alt_held, click_ms)
                         }
                     }
                 }
@@ -13594,31 +13818,58 @@ pub fn run_gui(args: moss.CliArgs) -> u8 needs { std.sys.Host, std.os.Libc, ui.W
                     }
                     if target_lid_opt is .Some(lid) {
                         if term_handle_ids.contains(lid) {
-                            let (sb_delta, new_off) = scroll_term_leaf(mut term_handle_ids, mut term_panes, lid, term_delta)
-                            if app.term_leaf_meta_idx(lid) is .Some(mi) {
-                                app.term_leaves_meta[mi].sb_offset = new_off
-                            }
-                            app.shift_term_selection_for_scroll(lid, sb_delta)
-                            if app.term_sel_dragging && app.term_sel_leaf == lid && app.active_term_tab < app.term_tabs.len() {
-                                let m = app.metrics()
-                                let tbounds = term_drawer_bounds(app_layout(app))
-                                if app.term_tabs[app.active_term_tab].tree.leaf_rect(tbounds, 40.0, 1.0, lid) is .Some(lrect) {
-                                    let grid = moss.term_leaf_grid(lrect)
-                                    let (cols, rows) = if app.term_leaf_meta_idx(lid) is .Some(mi) {
-                                        match app.term_leaves_meta[mi].snap {
-                                            .Some(s) => (s.cols, s.rows)
-                                            .None => moss.term_leaf_grid_size(lrect, m)
+                            if term_leaf_mouse_tracking(mut term_handle_ids, mut term_panes, lid) {
+                                let wbtn: u64 = if term_delta < 0i32 { 64u64 } else { 65u64 }
+                                let steps_raw: u64 = if term_delta < 0i32 { (0i32 - term_delta).to_u64() } else { term_delta.to_u64() }
+                                let steps = if steps_raw > 5u64 { 5u64 } else if steps_raw == 0u64 { 1u64 } else { steps_raw }
+                                let (col_w, row_w): (u32, u32) = if app.active_term_tab < app.term_tabs.len() {
+                                    let m_w = app.metrics()
+                                    let tbounds_w = term_drawer_bounds(app_layout(app))
+                                    if app.term_tabs[app.active_term_tab].tree.leaf_rect(tbounds_w, 40.0, 1.0, lid) is .Some(lrect_w) {
+                                        let grid_w = moss.term_leaf_grid(lrect_w)
+                                        let (cols_w, rows_w) = if app.term_leaf_meta_idx(lid) is .Some(mi) {
+                                            match app.term_leaves_meta[mi].snap {
+                                                .Some(s) => (s.cols, s.rows)
+                                                .None => moss.term_leaf_grid_size(lrect_w, m_w)
+                                            }
+                                        } else {
+                                            moss.term_leaf_grid_size(lrect_w, m_w)
                                         }
-                                    } else {
-                                        moss.term_leaf_grid_size(lrect, m)
-                                    }
-                                    let (col, row) = moss.term_cell_at_point(grid, m, app.pointer_x, app.pointer_y, cols, rows)
-                                    app.term_sel_head_col = col
-                                    app.term_sel_head_row = row.to_i64()
-                                    app.term_sel_active = true
+                                        moss.term_cell_at_point(grid_w, m_w, app.pointer_x, app.pointer_y, cols_w, rows_w)
+                                    } else { (0u32, 0u32) }
+                                } else { (0u32, 0u32) }
+                                let seq = moss.encode_sgr_mouse(wbtn, col_w.to_u64() + 1u64, row_w.to_u64() + 1u64, true)
+                                for _ in 0u64..steps {
+                                    let _ = send_str_to_term_leaf(mut term_handle_ids, mut term_panes, lid, seq.clone())
                                 }
+                                app.dirty_frame = true
+                            } else {
+                                let (sb_delta, new_off) = scroll_term_leaf(mut term_handle_ids, mut term_panes, lid, term_delta)
+                                if app.term_leaf_meta_idx(lid) is .Some(mi) {
+                                    app.term_leaves_meta[mi].sb_offset = new_off
+                                }
+                                app.shift_term_selection_for_scroll(lid, sb_delta)
+                                if app.term_sel_dragging && app.term_sel_leaf == lid && app.active_term_tab < app.term_tabs.len() {
+                                    let m = app.metrics()
+                                    let tbounds = term_drawer_bounds(app_layout(app))
+                                    if app.term_tabs[app.active_term_tab].tree.leaf_rect(tbounds, 40.0, 1.0, lid) is .Some(lrect) {
+                                        let grid = moss.term_leaf_grid(lrect)
+                                        let (cols, rows) = if app.term_leaf_meta_idx(lid) is .Some(mi) {
+                                            match app.term_leaves_meta[mi].snap {
+                                                .Some(s) => (s.cols, s.rows)
+                                                .None => moss.term_leaf_grid_size(lrect, m)
+                                            }
+                                        } else {
+                                            moss.term_leaf_grid_size(lrect, m)
+                                        }
+                                        let (col, row) = moss.term_cell_at_point(grid, m, app.pointer_x, app.pointer_y, cols, rows)
+                                        app.term_sel_head_col = col
+                                        app.term_sel_head_row = row.to_i64()
+                                        app.term_sel_active = true
+                                    }
+                                }
+                                app.dirty_frame = true
                             }
-                            app.dirty_frame = true
                         }
                     }
                 }
@@ -13719,10 +13970,17 @@ pub fn run_gui(args: moss.CliArgs) -> u8 needs { std.sys.Host, std.os.Libc, ui.W
                                 app.term_focused = false
                                 app.sidebar_focused = false
                                 app.unfocus_acp()
-                                app.vim.mode = moss.EditorMode.SearchFwd
-                                app.vim.cmd_buf = ""
-                                app.vim.cmd_cursor = 0u64
-                                app.dirty_frame = true
+                                moss.app_open_find_replace(mut app, false)
+                                consumed_global = true
+                            } else if aid == "find_replace" {
+                                app.close_picker()
+                                app.settings_active = false
+                                app.keybind_capture_id = ""
+                                app.keybind_note = ""
+                                app.term_focused = false
+                                app.sidebar_focused = false
+                                app.unfocus_acp()
+                                moss.app_open_find_replace(mut app, true)
                                 consumed_global = true
                             } else if aid == "save" {
                                 if !app.settings_active && !app.sidebar_focused && !app.picker_active && !app.git_commit_focused {
@@ -13833,6 +14091,8 @@ pub fn run_gui(args: moss.CliArgs) -> u8 needs { std.sys.Host, std.os.Libc, ui.W
                             }
                         }
                         if consumed_global {
+                        } else if app.find_replace.open && !app.settings_active && !app.picker_active && !app.term_focused {
+                            let _ = moss.app_handle_find_replace_key(mut app, kev)
                         } else if editor_input_ok && kev.mods.super && kev.mods.alt && !kev.mods.shift && (kev.code == moss.VIM_KEY_UP || kev.code == moss.VIM_KEY_DOWN) {
                             if app.active_buf < app.buffers.len() {
                                 if app.buffers[app.active_buf].add_cursor_vertical(kev.code == moss.VIM_KEY_DOWN) {
@@ -13915,7 +14175,7 @@ pub fn run_gui(args: moss.CliArgs) -> u8 needs { std.sys.Host, std.os.Libc, ui.W
         }
         app.git_poll_ticks += 1u64
         let git_due_dirty = app.git_dirty && (app.git_poll_ticks >= 15u64 || !app.git_status.is_repo)
-        let git_due_periodic = app.git_poll_ticks >= 180u64 && app.git_repo_root.len() > 0u64
+        let git_due_periodic = app.git_poll_ticks >= 600u64 && app.git_repo_root.len() > 0u64
         if (git_due_dirty || git_due_periodic) && !app.editor_dragging && !app.drag_active {
             app.git_poll_ticks = 0u64
             let prev_git = app.git_status.clone()
@@ -13924,12 +14184,25 @@ pub fn run_gui(args: moss.CliArgs) -> u8 needs { std.sys.Host, std.os.Libc, ui.W
                 app.dirty_frame = true
             }
         }
-        app.todos_poll_ticks += 1u64
-        if app.todos_poll_ticks >= 120u64 && !app.editor_dragging && !app.drag_active {
-            app.todos_poll_ticks = 0u64
-            if app.poll_ws_todos_auto() {
-                app.dirty_frame = true
+        if app.ws_todos_dirty {
+            app.todos_poll_ticks += 1u64
+            if app.todos_poll_ticks >= 120u64 && !app.editor_dragging && !app.drag_active {
+                app.todos_poll_ticks = 0u64
+                if app.poll_ws_todos_auto() {
+                    app.dirty_frame = true
+                }
             }
+        } else {
+            app.todos_poll_ticks = 0u64
+        }
+        if dirty_buffer_count(app.buffers.view_of()) > 0u64 {
+            app.backup_dirty_ticks += 1u64
+            if app.backup_dirty_ticks >= 600u64 && !app.editor_dragging && !app.drag_active {
+                app.backup_dirty_ticks = 0u64
+                moss.app_save_hot_exit_backups(app)
+            }
+        } else {
+            app.backup_dirty_ticks = 0u64
         }
         if app.cfg.auto_save && app.active_buf < app.buffers.len() && app.buffers[app.active_buf].dirty && app.buffers[app.active_buf].path.len() > 0u64 {
             app.auto_save_idle_ticks += 1u64
@@ -14143,7 +14416,7 @@ pub fn run_gui(args: moss.CliArgs) -> u8 needs { std.sys.Host, std.os.Libc, ui.W
         old_drained.drain_with { move p => p.stop() }
         lsp_bridges = move next_bridges
         if claimed_ipc {
-            let reqs = moss.ipc_poll_requests(ipc_dir)
+            let reqs = moss.ipc_poll_requests_with_fallback(ipc_dir, mut app.ipc_last_mtime_ns, mut app.ipc_ticks_since_scan, 15u64)
             for r in 0..reqs.len() {
                 let req = reqs[r]
                 if req.theme.trim().len() > 0u64 {
@@ -14511,6 +14784,9 @@ pub fn run_gui(args: moss.CliArgs) -> u8 needs { std.sys.Host, std.os.Libc, ui.W
     }
     if !args.new_window {
         app.save_session_file()
+        if dirty_buffer_count(app.buffers.view_of()) == 0u64 {
+            moss.clear_dirty_backups(app.project_root)
+        }
     }
     acp_procs.drain_with { move p => p.stop() }
     lsp_procs.drain_with { move p => p.stop() }
@@ -15206,14 +15482,15 @@ pub fn App.build_acp_view(app: moss.App) -> moss.AcpDrawerView {
     let idxs = moss.acp_filter_history_indices(app.acp_history.view_of(), active_q)
     for k in 0u64..idxs.len() {
         let hi = idxs[k]
-        let th = app.acp_history[hi].clone()
-        let (_, a, r) = moss.acp_pending_diff_totals(th.clone())
-        let pname = if moss.acp_find_provider(app.acp_providers.view_of(), th.provider_id) is .Some(p) { p.name } else { th.provider_id }
+        let (_, a, r) = moss.acp_pending_diff_totals(app.acp_history[hi])
+        let th_id = app.acp_history[hi].id.clone()
+        let th_pid = app.acp_history[hi].provider_id.clone()
+        let pname = if moss.acp_find_provider(app.acp_providers.view_of(), th_pid) is .Some(p) { p.name } else { th_pid.clone() }
         let is_open = false
         let is_active = false
         let is_streaming = false
         for ti in 0u64..app.acp_tabs.len() {
-            if app.acp_tabs[ti].id == th.id {
+            if app.acp_tabs[ti].id == th_id {
                 is_open = true
                 is_active = ti == app.acp_active_tab
                 is_streaming = app.acp_tabs[ti].status == moss.AcpThreadStatus.Streaming
@@ -15221,16 +15498,16 @@ pub fn App.build_acp_view(app: moss.App) -> moss.AcpDrawerView {
             }
         }
         hist_meta.push(moss.AcpHistoryMeta {
-            id: th.id.clone()
-            title: th.title.clone()
+            id: th_id
+            title: app.acp_history[hi].title.clone()
             provider_name: pname
-            provider_id: th.provider_id.clone()
-            updated_label: moss.acp_relative_time_label(th.updated_at, app.acp_now_unix_secs)
-            files_changed: moss.acp_thread_files_changed(th.clone())
+            provider_id: th_pid
+            updated_label: moss.acp_relative_time_label(app.acp_history[hi].updated_at, app.acp_now_unix_secs)
+            files_changed: moss.acp_thread_files_changed(app.acp_history[hi])
             added: a
             removed: r
-            updated_at: th.updated_at
-            turn_count: th.turns.len()
+            updated_at: app.acp_history[hi].updated_at
+            turn_count: app.acp_history[hi].turns.len()
             history_idx: hi
             is_open
             is_active
@@ -15300,6 +15577,12 @@ pub fn App.build_acp_view(app: moss.App) -> moss.AcpDrawerView {
         composer_scroll_y: app.acp_composer_scroll_y
         pop_selected_idx: app.acp_pop_selected
         scroll_y: app.acp_scroll_y
+        tasks_scroll: app.acp_tasks_scroll
+        mcp_scroll: app.acp_mcp_scroll
+        history_scroll: app.acp_history_scroll
+        sidebar_scroll: app.acp_sidebar_scroll
+        expanded_thinking: app.acp_expanded_thinking.clone()
+        approval_diff_expanded: app.acp_approval_diff_expanded
         needs_auth_provider: auth_prov
         needs_auth_cmd: auth_cmd
         missing_provider_name: missing_name
@@ -18155,6 +18438,9 @@ priv fn app_plugin_host_config_json(cfg: moss.Config) -> str {
 }
 
 priv fn App.plugin_host_ctx(app: moss.App) -> moss.PluginHostCtx {
+    if app.plugin_mgr.plugins.is_empty() {
+        return moss.PluginHostCtx {}
+    }
     let buf_snap = if app.active_buf < app.buffers.len() {
         let b = app.buffers[app.active_buf]
         moss.PluginBufferSnapshot {
@@ -18931,7 +19217,101 @@ priv fn App.reload_all_plugins(mut app: moss.App) needs { std.sys.Env, std.sys.F
     app.dirty_frame = true
 }
 
-priv fn App.service_plugins_tick(mut app: moss.App) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+/// Non-blocking GUI plugin service tick: handles reload/events/fs writes, then spawns
+/// queued plugin tasks and HTTPS requests via `PluginAsyncJob` and polls in-flight jobs
+/// without blocking the GUI event loop.
+priv fn App.service_plugins_tick_async(
+    mut app: moss.App,
+    mut async_jobs: Vec<moss.PluginAsyncJob>,
+    now_ms: u64,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    app.service_plugins_core()
+    if !app.plugin_task_queue.is_empty() {
+        let tasks = std.mem.replace(mut app.plugin_task_queue, [])
+        for (pid, tid, cb_id) in tasks {
+            if app.plugin_mgr.trust_for(pid) != "trusted" { continue }
+            let spec_opt: Option<moss.PluginTaskContrib> = .None
+            if app.plugin_mgr.find_plugin(pid) is .Some(lp) {
+                for tk in lp.manifest.tasks {
+                    if tk.id == tid { spec_opt = .Some(tk.clone()); break }
+                }
+            }
+            if spec_opt is .Some(spec) {
+                let err_msg = try {
+                    let job = moss.plugin_task_spawn_in(spec, app.project_root, now_ms, pid, cb_id)?
+                    async_jobs.push_linear(move job)
+                    ""
+                } catch {
+                    moss.PluginAsyncError { message } => message
+                }
+                if !err_msg.is_empty() && cb_id > 0u64 {
+                    let reply = "{\"ok\":false,\"error\":${app_json_str(err_msg)}}"
+                    let ctx = app.plugin_host_ctx()
+                    let _ = app.plugin_mgr.dispatch_callback(pid, cb_id, reply, ctx)
+                    app.drain_plugin_effects()
+                    app.dirty_frame = true
+                }
+            }
+        }
+    }
+    if !app.plugin_http_queue.is_empty() {
+        let reqs = std.mem.replace(mut app.plugin_http_queue, [])
+        for (pid, method, url, body, cb_id) in reqs {
+            if app.plugin_mgr.trust_for(pid) != "trusted" { continue }
+            let perms: Vec<str> = if app.plugin_mgr.find_plugin(pid) is .Some(lp) {
+                lp.manifest.permissions.clone()
+            } else { [] }
+            let err_msg = try {
+                let job = moss.plugin_http_spawn_in(method, url, body, perms.view_of(), [], now_ms, pid, cb_id)?
+                async_jobs.push_linear(move job)
+                ""
+            } catch {
+                moss.PluginAsyncError { message } => message
+            }
+            if !err_msg.is_empty() && cb_id > 0u64 {
+                let reply = "{\"ok\":false,\"error\":${app_json_str(err_msg)}}"
+                let ctx = app.plugin_host_ctx()
+                let _ = app.plugin_mgr.dispatch_callback(pid, cb_id, reply, ctx)
+                app.drain_plugin_effects()
+                app.dirty_frame = true
+            }
+        }
+    }
+    if async_jobs.len_linear() > 0u64 {
+        let next_jobs: Vec<moss.PluginAsyncJob> = Vec.new_linear<moss.PluginAsyncJob>()
+        let completed: Vec<moss.PluginAsyncResult> = []
+        while async_jobs.len_linear() > 0u64 {
+            try {
+                let job = async_jobs.pop_linear()?
+                if moss.plugin_async_job_poll(mut job, now_ms) is .Some(res) {
+                    completed.push(move res)
+                    job.stop()
+                } else {
+                    next_jobs.push_linear(move job)
+                }
+            } catch { std.NotFound { .. } => break }
+        }
+        let old_j = std.mem.replace(mut async_jobs, move next_jobs)
+        old_j.drain_with { move j => j.stop() }
+        if !completed.is_empty() {
+            let ctx = app.plugin_host_ctx()
+            for ci in 0u64..completed.len() {
+                let r = completed[ci]
+                if r.callback_id > 0u64 {
+                    let reply = r.to_callback_json()
+                    let _ = app.plugin_mgr.dispatch_callback(r.plugin_id, r.callback_id, reply, ctx)
+                    app.drain_plugin_effects()
+                }
+            }
+            app.dirty_frame = true
+        }
+    }
+    if app.plugin_mgr.stores_dirty && !app.plugin_mgr.stores.keys_view().is_empty() {
+        let _ = app.plugin_mgr.save_stores(moss.plugin_data_dir())
+    }
+}
+
+priv fn App.service_plugins_core(mut app: moss.App) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
     if app.plugins_want_reload {
         app.plugins_want_reload = false
         app.reload_all_plugins()
@@ -19041,50 +19421,6 @@ priv fn App.service_plugins_tick(mut app: moss.App) needs { std.sys.Env, std.sys
             }
         }
     }
-    if !app.plugin_task_queue.is_empty() {
-        let tasks = std.mem.replace(mut app.plugin_task_queue, [])
-        let ctx = app.plugin_host_ctx()
-        for (pid, tid, cb_id) in tasks {
-            if app.plugin_mgr.trust_for(pid) != "trusted" { continue }
-            let spec_opt: Option<moss.PluginTaskContrib> = .None
-            if app.plugin_mgr.find_plugin(pid) is .Some(lp) {
-                for tk in lp.manifest.tasks {
-                    if tk.id == tid { spec_opt = .Some(tk.clone()); break }
-                }
-            }
-            if spec_opt is .Some(spec) {
-                let reply = match moss.plugin_task_run_in(spec, app.project_root) {
-                    .Ok((code, stdout, stderr)) => "{\"ok\":${if code == 0i32 { "true" } else { "false" }},\"code\":$code,\"stdout\":${app_json_str(stdout)},\"stderr\":${app_json_str(stderr)}}",
-                    .Err(e) => "{\"ok\":false,\"error\":${app_json_str(e)}}",
-                }
-                if cb_id > 0u64 {
-                    let _ = app.plugin_mgr.dispatch_callback(pid, cb_id, reply, ctx)
-                    app.drain_plugin_effects()
-                }
-            }
-        }
-    }
-    if !app.plugin_http_queue.is_empty() {
-        let reqs = std.mem.replace(mut app.plugin_http_queue, [])
-        let ctx = app.plugin_host_ctx()
-        for (pid, method, url, body, cb_id) in reqs {
-            if app.plugin_mgr.trust_for(pid) != "trusted" { continue }
-            let perms: Vec<str> = if app.plugin_mgr.find_plugin(pid) is .Some(lp) {
-                lp.manifest.permissions.clone()
-            } else { [] }
-            let reply = match moss.plugin_http_request_in(method, url, body, perms.view_of()) {
-                .Ok(text) => "{\"ok\":true,\"body\":${app_json_str(text)}}",
-                .Err(e) => "{\"ok\":false,\"error\":${app_json_str(e)}}",
-            }
-            if cb_id > 0u64 {
-                let _ = app.plugin_mgr.dispatch_callback(pid, cb_id, reply, ctx)
-                app.drain_plugin_effects()
-            }
-        }
-    }
-    if app.plugin_mgr.stores_dirty && !app.plugin_mgr.stores.keys_view().is_empty() {
-        let _ = app.plugin_mgr.save_stores(moss.plugin_data_dir())
-    }
 }
 
 // ============================================================================
@@ -19108,56 +19444,6 @@ priv fn app_parse_hex_rgba(s: str, fallback: u32) -> u32 {
         return moss.rgba(r.to_u8(), g.to_u8(), b.to_u8(), 255u8)
     }
     fallback
-}
-
-priv fn App.plugin_lang_specs(app: moss.App) -> Vec<moss.PluginLangSpec> {
-    let out: Vec<moss.PluginLangSpec> = []
-    for l in app.plugin_mgr.langs {
-        out.push(moss.PluginLangSpec {
-            plugin_id: l.plugin_id.clone()
-            id: l.id.clone()
-            name: l.name.clone()
-            extensions: l.extensions.clone()
-            filenames: l.filenames.clone()
-            comment_prefix: l.comment_prefix.clone()
-            tab_width: l.tab_width
-            line_comments: l.line_comments.clone()
-            block_comment_start: l.block_comment_start.clone()
-            block_comment_end: l.block_comment_end.clone()
-            string_delims: l.string_delims.clone()
-            keywords: l.keywords.clone()
-            control_keywords: l.control_keywords.clone()
-            types: l.types.clone()
-            builtins: l.builtins.clone()
-            constants: l.constants.clone()
-            operators: l.operators.clone()
-            attr_prefix: l.attr_prefix.clone()
-            number_highlight: l.number_highlight
-            bracket_pairs: l.bracket_pairs.clone()
-            indent_open: l.indent_open.clone()
-            indent_close: l.indent_close.clone()
-            from_project: l.from_project
-        })
-    }
-    move out
-}
-
-priv fn App.plugin_overlays_for_path(app: moss.App, path: str) -> Vec<moss.PluginSyntaxOverlay> {
-    let out: Vec<moss.PluginSyntaxOverlay> = []
-    if app.plugin_mgr.overlays.is_empty() { return out }
-    let base = moss.buf_basename(path)
-    for o in app.plugin_mgr.overlays {
-        if o.path == path || o.path == base || o.path == "*" {
-            out.push(moss.PluginSyntaxOverlay {
-                plugin_id: o.plugin_id.clone()
-                line: o.line
-                start: o.start
-                end: o.end
-                kind: moss.token_kind_from_name(o.kind)
-            })
-        }
-    }
-    move out
 }
 
 priv fn App.build_plugin_gutter_signs(app: moss.App) -> Vec<moss.PluginGutterSign> {
@@ -19216,9 +19502,29 @@ priv fn App.build_actionable_diag_lines(app: moss.App) -> Vec<u64> {
     move out
 }
 
-priv fn App.build_plugin_panel_views(app: moss.App) -> Vec<moss.PluginPanelView> {
+priv fn App.build_plugin_panel_views(mut app: moss.App) -> Vec<moss.PluginPanelView> {
+    if app.sidebar_tab < 3u64 || app.plugin_mgr.panels.is_empty() {
+        return []
+    }
+    let cache_valid = app.plugin_panel_cache_json.len() == app.plugin_mgr.panels.len()
+        && app.plugin_panel_cache_views.len() == app.plugin_mgr.panels.len()
+    if cache_valid {
+        for i in 0u64..app.plugin_mgr.panels.len() {
+            if app.plugin_panel_cache_json[i] != app.plugin_mgr.panels[i].items_json
+                || app.plugin_panel_cache_views[i].id != app.plugin_mgr.panels[i].id
+                || app.plugin_panel_cache_views[i].plugin_id != app.plugin_mgr.panels[i].plugin_id {
+                cache_valid = false
+                break
+            }
+        }
+    }
+    if cache_valid {
+        return app.plugin_panel_cache_views.clone()
+    }
     let out: Vec<moss.PluginPanelView> = []
+    let next_json: Vec<str> = []
     for pn in app.plugin_mgr.panels {
+        next_json.push(pn.items_json.clone())
         let items: Vec<moss.PluginPanelItemView> = []
         let raw_bytes = std.bytes.of_str(pn.items_json)
         let cur = std.json.Cursor.new(raw_bytes.view_of())
@@ -19244,6 +19550,8 @@ priv fn App.build_plugin_panel_views(app: moss.App) -> Vec<moss.PluginPanelView>
             items
         })
     }
+    app.plugin_panel_cache_json = move next_json
+    app.plugin_panel_cache_views = out.clone()
     move out
 }
 
