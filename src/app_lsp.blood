@@ -1,0 +1,1693 @@
+/// Wave 3A modular LSP integration handlers for `moss`.
+///
+/// Provides undo-safe single-buffer and multi-file `WorkspaceEdit` application,
+/// capability-driven configuration/triggers/slot keys, rich diagnostics with source
+/// preservation, stale-guarded LSP response handlers (completion, resolve, hover,
+/// definition, signature help, references, prepareRename/rename, symbols, formatting,
+/// code actions, progress/window notifications), and non-blocking async subprocess
+/// execution (`LspAsyncCmd`) for external formatters, linters, and `blood check`.
+namespace moss
+
+// ============================================================================
+// Constants & Internal Helpers
+// ============================================================================
+
+pub const LSP_LOG_RING_CAP: u64 = 200u64
+pub const LSP_ASYNC_MAX_OUTPUT_BYTES: u64 = 4u64 * 1024u64 * 1024u64
+priv const LSP_ASYNC_DRAIN_ITERS: u64 = 32u64
+priv const LSP_COMPLETION_MAX_ITEMS: u64 = 40u64
+
+priv fn alsp_count_newlines(s: str) -> i64 {
+    let n = s.len()
+    let count: i64 = 0i64
+    let i: u64 = 0u64
+    while i < n {
+        let b = s.byte(i)
+        if b == '\r' {
+            if i + 1u64 < n && s.byte(i + 1u64) == '\n' {
+                i += 1u64
+            }
+            count += 1i64
+        } else if b == '\n' {
+            count += 1i64
+        }
+        i += 1u64
+    }
+    count
+}
+
+priv fn alsp_advance_pos(start: moss.Pos, text: str, max_bytes: u64) -> moss.Pos {
+    let limit = if max_bytes < text.len() { text.floor_char_boundary(max_bytes) } else { text.len() }
+    let line = start.line
+    let col = start.col
+    let i: u64 = 0u64
+    while i < limit {
+        let b = text.byte(i)
+        if b == '\r' {
+            if i + 1u64 < limit && text.byte(i + 1u64) == '\n' {
+                i += 1u64
+            }
+            line += 1u64
+            col = 0u64
+        } else if b == '\n' {
+            line += 1u64
+            col = 0u64
+        } else {
+            col += 1u64
+        }
+        i += 1u64
+    }
+    moss.Pos.new(line, col)
+}
+
+priv fn alsp_sync_active_pane(mut app: moss.App, bi: u64) {
+    if bi != app.active_buf || bi >= app.buffers.len() { return }
+    let cur = app.buffers[bi].cursor
+    for pi in 0u64..app.editor_panes.len() {
+        if app.editor_panes[pi].pane_id == app.active_pane_id {
+            app.editor_panes[pi].cursor = cur
+            let tabs_len = app.editor_panes[pi].tabs.len()
+            let cur_len = app.editor_panes[pi].tab_cursors.len()
+            for ti in 0u64..tabs_len {
+                if app.editor_panes[pi].tabs[ti] == bi && ti < cur_len {
+                    app.editor_panes[pi].tab_cursors[ti] = cur
+                    break
+                }
+            }
+            break
+        }
+    }
+}
+
+priv fn alsp_find_buf_by_path(app: moss.App, raw_path: str) -> Option<u64> {
+    if raw_path.trim().is_empty() { return .None }
+    let norm = std.path.normalize(moss.uri_to_path(raw_path))
+    for i in 0u64..app.buffers.len() {
+        if !app.buffers[i].path.is_empty() && std.path.normalize(app.buffers[i].path) == norm {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn alsp_path_strictly_inside_root(root: str, candidate: str) -> bool {
+    let r_raw = root.trim()
+    let c_raw = candidate.trim()
+    if r_raw.is_empty() || c_raw.is_empty() { return false }
+    if !c_raw.starts_with("/") { return false }
+    let norm_root = std.path.normalize(r_raw)
+    let norm_cand = std.path.normalize(c_raw)
+    if norm_root.is_empty() || norm_root == "/" || norm_cand.is_empty() { return false }
+    let clean_root = if norm_root.len() > 1u64 && norm_root.ends_with("/") {
+        norm_root[0u64..(norm_root.len() - 1u64)].clone()
+    } else {
+        norm_root
+    }
+    if norm_cand == clean_root { return false }
+    let prefix = clean_root.clone()
+    prefix.push("/")
+    norm_cand.starts_with(prefix)
+}
+
+priv fn alsp_path_in_workspace(app: moss.App, candidate: str) -> bool {
+    if alsp_path_strictly_inside_root(app.project_root, candidate) {
+        return true
+    }
+    for i in 0u64..app.project_roots.len() {
+        if alsp_path_strictly_inside_root(app.project_roots[i], candidate) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn alsp_edits_utf16_to_utf8(edits: [moss.TextEdit], lines: [str]) -> Vec<moss.TextEdit> {
+    let out: Vec<moss.TextEdit> = []
+    for i in 0u64..edits.len() {
+        let ed = edits[i]
+        let s_col = if ed.range.start.line < lines.len() {
+            moss.lsp_pos_to_utf8(lines[ed.range.start.line], ed.range.start.col)
+        } else {
+            ed.range.start.col
+        }
+        let e_col = if ed.range.end.line < lines.len() {
+            moss.lsp_pos_to_utf8(lines[ed.range.end.line], ed.range.end.col)
+        } else {
+            ed.range.end.col
+        }
+        out.push(moss.TextEdit {
+            range: moss.Range.new(
+                moss.Pos.new(ed.range.start.line, s_col),
+                moss.Pos.new(ed.range.end.line, e_col),
+            ),
+            new_text: ed.new_text.clone(),
+        })
+    }
+    out
+}
+
+priv fn alsp_word_prefix_len_before(line: str, col: u64) -> u64 {
+    let limit = if col < line.len() { col } else { line.len() }
+    loop (i: u64 = limit) {
+        if i == 0u64 { break limit }
+        let b = line.byte(i - 1u64)
+        let is_id = (b >= 97u8 && b <= 122u8) || (b >= 65u8 && b <= 90u8)
+            || (b >= 48u8 && b <= 57u8) || b == 95u8 || b == 35u8
+        if !is_id { break limit - i }
+        continue(i - 1u64)
+    }
+}
+
+priv fn alsp_word_under_cursor(line: str, col: u64) -> str {
+    let n = line.len()
+    if n == 0u64 { return "" }
+    let c = if col >= n { n } else { line.floor_char_boundary(col) }
+    let s = c
+    while s > 0u64 && moss.is_word_byte(line.byte(s - 1u64)) {
+        s -= 1u64
+    }
+    let e = c
+    while e < n && moss.is_word_byte(line.byte(e)) {
+        e += 1u64
+    }
+    if e <= s { return "" }
+    moss.str_slice(line, s, e)
+}
+
+priv fn alsp_rel_display_path(project_root: str, path: str) -> str {
+    if project_root.trim().is_empty() { return path.clone() }
+    let norm_root = std.path.normalize(project_root.trim())
+    let norm_path = std.path.normalize(path)
+    if norm_root.len() > 1u64 {
+        let clean = if norm_root.ends_with("/") {
+            norm_root[0u64..(norm_root.len() - 1u64)].clone()
+        } else {
+            norm_root
+        }
+        let prefix = "${clean}/"
+        if norm_path.starts_with(prefix) {
+            return norm_path[prefix.len()..norm_path.len()].clone()
+        }
+    }
+    norm_path
+}
+
+priv fn alsp_symbol_kind_label(kind: u64) -> str {
+    match kind {
+        1u64 => "file"
+        2u64 => "mod"
+        3u64 => "ns"
+        4u64 => "pkg"
+        5u64 => "class"
+        6u64 => "method"
+        7u64 => "prop"
+        8u64 => "field"
+        9u64 => "ctor"
+        10u64 => "enum"
+        11u64 => "iface"
+        12u64 => "fn"
+        13u64 => "var"
+        14u64 => "const"
+        22u64 => "variant"
+        23u64 => "struct"
+        25u64 => "op"
+        26u64 => "type"
+        _ => "sym"
+    }
+}
+
+priv fn alsp_stamp_disk_sig(mut app: moss.App, bi: u64) needs { std.sys.Fs } {
+    if bi >= app.buffers.len() { return }
+    let p = app.buffers[bi].path.clone()
+    if p.is_empty() { return }
+    let _ = try {
+        let st = std.sys.Fs.stat(p)?
+        let mt = if st.modified.ns < 0 { 0u64 } else { st.modified.ns.to_u64() }
+        app.buffers[bi].disk_mtime_ns = mt
+        app.buffers[bi].disk_len = st.len
+        app.buffers[bi].disk_conflict = false
+        app.buffers[bi].disk_deleted = false
+        app.buffers[bi].disk_dismissed_mtime_ns = 0u64
+        app.buffers[bi].disk_dismissed_len = 0u64
+        true
+    } catch {
+        _ => false
+    }
+}
+
+priv fn alsp_source_owned_by_bridge(src_low: str, bridge: moss.LspBridge) -> bool {
+    if src_low.is_empty() { return true }
+    let sid = std.text.lower(bridge.server_id.trim())
+    let lang = moss.canonical_lsp_server_key(bridge.lang)
+    if !sid.is_empty() && src_low == sid { return true }
+    if (sid == "typescript-language-server" || lang == "typescript")
+        && (src_low == "ts" || src_low == "typescript" || src_low == "javascript" || src_low == "js") {
+        return true
+    }
+    if (sid == "pyright" || lang == "python")
+        && (src_low == "pyright" || src_low == "pylance" || src_low == "basedpyright") {
+        return true
+    }
+    if (sid == "intelephense" || sid == "phpactor" || lang == "php")
+        && (src_low == "intelephense" || src_low == "phpactor" || src_low == "php") {
+        return true
+    }
+    if (sid == "rust-analyzer" || lang == "rust")
+        && (src_low == "rustc" || src_low == "rust-analyzer" || src_low == "clippy") {
+        return true
+    }
+    if (sid == "gopls" || lang == "go")
+        && (src_low == "gopls" || src_low == "compiler" || src_low == "go list") {
+        return true
+    }
+    if (sid == "sourcekit-lsp" || lang == "swift")
+        && (src_low == "sourcekit-lsp" || src_low == "sourcekit" || src_low == "clang") {
+        return true
+    }
+    if (sid == "vscode-css-language-server" || lang == "css")
+        && (src_low == "css" || src_low == "scss" || src_low == "less") {
+        return true
+    }
+    if (sid == "vscode-html-language-server" || lang == "html") && src_low == "html" {
+        return true
+    }
+    if (sid == "vscode-json-language-server" || lang == "json")
+        && (src_low == "json" || src_low == "jsonc") {
+        return true
+    }
+    if (sid == "zls" || lang == "zig") && src_low == "zls" {
+        return true
+    }
+    if sid == "blood-lsp" && src_low == "blood-lsp" {
+        return true
+    }
+    false
+}
+
+priv fn alsp_incoming_has_source(incoming: [moss.Diagnostic], src_low: str) -> bool {
+    if src_low.is_empty() { return false }
+    for i in 0u64..incoming.len() {
+        if std.text.lower(incoming[i].source.trim()) == src_low {
+            return true
+        }
+    }
+    false
+}
+
+priv fn alsp_merge_diagnostics_preserving_sources(
+    existing: [moss.Diagnostic],
+    incoming: [moss.Diagnostic],
+    bridge: moss.LspBridge,
+) -> Vec<moss.Diagnostic> {
+    let out: Vec<moss.Diagnostic> = []
+    for i in 0u64..existing.len() {
+        let old_d = existing[i]
+        let src_low = std.text.lower(old_d.source.trim())
+        if !src_low.is_empty()
+            && !alsp_source_owned_by_bridge(src_low, bridge)
+            && !alsp_incoming_has_source(incoming, src_low) {
+            out.push(old_d.clone())
+        }
+    }
+    for i in 0u64..incoming.len() {
+        out.push(incoming[i].clone())
+    }
+    out
+}
+
+priv fn alsp_push_log_line(mut app: moss.App, line: str) {
+    app.lsp_logs.push(line.clone())
+    if app.lsp_logs.len() > moss.LSP_LOG_RING_CAP {
+        let excess = app.lsp_logs.len() - moss.LSP_LOG_RING_CAP
+        let kept = Vec.with_capacity<str>(moss.LSP_LOG_RING_CAP)
+        for i in excess..app.lsp_logs.len() {
+            kept.push(app.lsp_logs[i].clone())
+        }
+        app.lsp_logs = move kept
+    }
+}
+
+priv fn alsp_update_server_state(mut app: moss.App, bridge: moss.LspBridge, state: moss.LspStatus, msg: str) {
+    for i in 0u64..app.lsp_servers.len() {
+        let same_srv = !bridge.server_id.is_empty() && app.lsp_servers[i].server_id == bridge.server_id
+        let same_lang = !bridge.lang.is_empty() && app.lsp_servers[i].lang == bridge.lang
+        let same_root = bridge.root.is_empty() || app.lsp_servers[i].root == bridge.root
+        if (same_srv || same_lang) && same_root {
+            app.lsp_servers[i].state = state
+            if !msg.is_empty() {
+                app.lsp_servers[i].message = msg.clone()
+            }
+            return
+        }
+    }
+}
+
+// ============================================================================
+// 1. Undo-Safe TextEdit & Multi-File WorkspaceEdit Applier
+// ============================================================================
+
+/// Applies UTF-8 `TextEdit`s to open buffer `bi` inside a single balanced undo group
+/// (`begin_undo_group` / delta record / `ensure_non_empty` / `end_undo_group`).
+/// Never leaks `undo_group_depth`, bumps `edit_version`, marks dirty, refreshes syntax
+/// cache, and syncs the active editor pane. Returns `true` if buffer text changed.
+pub fn app_apply_lsp_edits_to_buf(mut app: moss.App, bi: u64, edits: [moss.TextEdit]) -> bool {
+    if bi >= app.buffers.len() || edits.is_empty() { return false }
+    let old_cur = app.buffers[bi].cursor
+    let edits_vec = Vec.with_capacity<moss.TextEdit>(edits.len())
+    let delta_lines: i64 = 0i64
+    for i in 0u64..edits.len() {
+        let te = edits[i]
+        edits_vec.push(te.clone())
+        let strictly_above = te.range.end.line < old_cur.line
+            || (te.range.end.line == old_cur.line && te.range.end.col <= old_cur.col && te.range.start.line <= old_cur.line)
+        if strictly_above {
+            let added_nl = alsp_count_newlines(te.new_text)
+            let rem_nl = te.range.end.line.to_i64() - te.range.start.line.to_i64()
+            delta_lines += added_nl - rem_nl
+        }
+    }
+
+    let updated_lines = moss.apply_text_edits(app.buffers[bi].lines.clone(), edits_vec)
+    let new_text = if updated_lines.is_empty() { "" } else { std.text.join(updated_lines, "\n") }
+    let changed = app.buffers[bi].replace_text_preserving_cursor_undoable(new_text)
+    if changed {
+        if delta_lines != 0i64 {
+            let raw_line = old_cur.line.to_i64() + delta_lines
+            let adj_line = if raw_line < 0i64 { 0u64 } else { raw_line.to_u64() }
+            app.buffers[bi].cursor = app.buffers[bi].clamp_pos(moss.Pos.new(adj_line, old_cur.col))
+            app.buffers[bi].preferred_col = app.buffers[bi].cursor.col
+            if app.buffers[bi].undo_stack.len() > 0u64 {
+                let last = app.buffers[bi].undo_stack.len() - 1u64
+                app.buffers[bi].undo_stack[last].after_cursor = app.buffers[bi].cursor
+            }
+        }
+        app.ensure_cache(bi)
+        alsp_sync_active_pane(mut app, bi)
+        app.dirty_frame = true
+    }
+    changed
+}
+
+/// Applies multi-file LSP `WorkspaceEdit` entries (`file_edits`).
+/// - Open buffers are updated undoably via `app_apply_lsp_edits_to_buf`.
+/// - Closed files are ONLY modified if strictly inside `app.project_root` (or a root in
+///   `app.project_roots`) with trailing-`/` boundary enforcement, written atomically via
+///   `moss.write_file_text_atomic`.
+/// Returns the number of modified files.
+pub fn app_apply_workspace_edit(mut app: moss.App, file_edits: [moss.LspFileEdits]) -> u64 needs { std.sys.Fs } {
+    let modified: u64 = 0u64
+    for i in 0u64..file_edits.len() {
+        let fe = file_edits[i]
+        if fe.path.trim().is_empty() || fe.edits.is_empty() { continue }
+        let norm_path = std.path.normalize(moss.uri_to_path(fe.path))
+        if alsp_find_buf_by_path(app, norm_path) is .Some(bi) {
+            let utf8_edits = alsp_edits_utf16_to_utf8(fe.edits.view_of(), app.buffers[bi].lines.view_of())
+            if moss.app_apply_lsp_edits_to_buf(mut app, bi, utf8_edits.view_of()) {
+                modified += 1u64
+            }
+            continue
+        }
+        // Closed file: enforce strict workspace jail with trailing-`/` boundary check.
+        if !alsp_path_in_workspace(app, norm_path) {
+            continue
+        }
+        let orig_opt: Option<str> = try { .Some(moss.read_file_text(norm_path)?) } catch { _ => .None }
+        let .Some(orig_text) = orig_opt else { continue }
+        let eol = if orig_text.contains("\r\n") { "\r\n" } else { "\n" }
+        let old_lines = moss.split_lines_preserve_empty(orig_text)
+        let utf8_edits = alsp_edits_utf16_to_utf8(fe.edits.view_of(), old_lines.view_of())
+        let new_lines = moss.apply_text_edits(old_lines, utf8_edits)
+        let new_text = if new_lines.is_empty() { "" } else { std.text.join(new_lines, eol) }
+        if new_text != orig_text {
+            let wrote = try {
+                moss.write_file_text_atomic(norm_path, new_text)?
+                true
+            } catch {
+                _ => false
+            }
+            if wrote {
+                modified += 1u64
+            }
+        }
+    }
+    if modified > 0u64 {
+        app.dirty_frame = true
+    }
+    modified
+}
+
+// ============================================================================
+// 2. Capabilities & Spec-Compliant Configuration
+// ============================================================================
+
+/// Parses server capabilities from an `initialize` JSON-RPC response and stores them on `bridge.caps`.
+pub fn lsp_apply_initialize_caps(mut bridge: moss.LspBridge, msg_json: str) {
+    let caps = try { moss.parse_initialize_caps(msg_json)? } catch { _ => moss.LspCapabilities {} }
+    bridge.caps = caps
+}
+
+priv fn alsp_build_base_settings_json(app: moss.App, bridge: moss.LspBridge) -> str {
+    let key = moss.canonical_lsp_server_key(bridge.lang)
+    let w = std.json.Writer.new()
+    w.begin_object()
+    if key == "php" || bridge.server_id == "intelephense" {
+        let wp_on = app.cfg.php_wordpress_stubs
+        let stubs = moss.default_intelephense_stubs(wp_on)
+        let include_paths: Vec<str> = []
+        if wp_on && !bridge.root.trim().is_empty() {
+            let vendor_wp = std.path.join(std.path.normalize(bridge.root), "vendor/php-stubs/wordpress-stubs")
+            include_paths.push(vendor_wp)
+        }
+        if wp_on && !app.cfg.php_stubs_path.trim().is_empty() {
+            let cfg_p = app.cfg.php_stubs_path.trim()
+            if !include_paths.contains(cfg_p) {
+                include_paths.push(cfg_p)
+            }
+        }
+        w.key("intelephense")
+        w.begin_object()
+        w.key("stubs")
+        w.begin_array()
+        for i in 0u64..stubs.len() { w.str(stubs[i]) }
+        w.end_array()
+        w.key("environment")
+        w.begin_object()
+        w.key("includePaths")
+        w.begin_array()
+        for i in 0u64..include_paths.len() { w.str(include_paths[i]) }
+        w.end_array()
+        w.end_object()
+        w.key("files")
+        w.begin_object()
+        w.key("associations")
+        w.begin_array()
+        w.str("*.php")
+        w.str("*.phtml")
+        w.end_array()
+        w.end_object()
+        w.end_object()
+
+        w.key("files")
+        w.begin_object()
+        w.key("associations")
+        w.begin_array()
+        w.str("*.php")
+        w.str("*.phtml")
+        w.end_array()
+        w.end_object()
+    } else if key == "typescript" {
+        let param_mode = if app.cfg.inlay_hints { "all" } else { "none" }
+        w.key("typescript")
+        w.begin_object()
+        w.key("inlayHints")
+        w.begin_object()
+        w.field_str("includeInlayParameterNameHints", param_mode)
+        w.field_bool("includeInlayVariableTypeHints", app.cfg.inlay_hints)
+        w.field_bool("includeInlayFunctionLikeReturnTypeHints", app.cfg.inlay_hints)
+        w.end_object()
+        w.end_object()
+
+        w.key("javascript")
+        w.begin_object()
+        w.key("inlayHints")
+        w.begin_object()
+        w.field_str("includeInlayParameterNameHints", param_mode)
+        w.field_bool("includeInlayVariableTypeHints", app.cfg.inlay_hints)
+        w.field_bool("includeInlayFunctionLikeReturnTypeHints", app.cfg.inlay_hints)
+        w.end_object()
+        w.end_object()
+
+        w.key("inlayHints")
+        w.begin_object()
+        w.field_str("includeInlayParameterNameHints", param_mode)
+        w.field_bool("includeInlayVariableTypeHints", app.cfg.inlay_hints)
+        w.field_bool("includeInlayFunctionLikeReturnTypeHints", app.cfg.inlay_hints)
+        w.end_object()
+    } else if key == "python" {
+        w.key("python")
+        w.begin_object()
+        w.key("analysis")
+        w.begin_object()
+        w.field_bool("autoSearchPaths", true)
+        w.field_bool("useLibraryCodeForTypes", true)
+        w.end_object()
+        w.end_object()
+
+        w.key("analysis")
+        w.begin_object()
+        w.field_bool("autoSearchPaths", true)
+        w.field_bool("useLibraryCodeForTypes", true)
+        w.end_object()
+    } else if key == "css" {
+        w.key("css")
+        w.begin_object()
+        w.field_bool("validate", true)
+        w.end_object()
+        w.key("scss")
+        w.begin_object()
+        w.field_bool("validate", true)
+        w.end_object()
+        w.key("less")
+        w.begin_object()
+        w.field_bool("validate", true)
+        w.end_object()
+    } else if key == "html" {
+        w.key("html")
+        w.begin_object()
+        w.key("format")
+        w.begin_object()
+        w.field_bool("enable", true)
+        w.end_object()
+        w.end_object()
+    } else if key == "json" {
+        w.key("json")
+        w.begin_object()
+        w.key("validate")
+        w.begin_object()
+        w.field_bool("enable", true)
+        w.end_object()
+        w.end_object()
+    } else if key == "rust" {
+        w.key("rust-analyzer")
+        w.begin_object()
+        w.key("inlayHints")
+        w.begin_object()
+        w.key("parameterHints")
+        w.begin_object()
+        w.field_bool("enable", app.cfg.inlay_hints)
+        w.end_object()
+        w.key("typeHints")
+        w.begin_object()
+        w.field_bool("enable", app.cfg.inlay_hints)
+        w.end_object()
+        w.end_object()
+        w.end_object()
+    } else if key == "go" {
+        w.key("gopls")
+        w.begin_object()
+        w.key("hints")
+        w.begin_object()
+        w.field_bool("parameterNames", app.cfg.inlay_hints)
+        w.field_bool("assignVariableTypes", app.cfg.inlay_hints)
+        w.end_object()
+        w.end_object()
+    }
+    w.end_object()
+    w.finish()
+}
+
+/// Builds a spec-compliant `workspace/configuration` reply matching `params.items[]`
+/// in order and length, merging language defaults with `app.cfg.lsp_settings_json`.
+pub fn lsp_build_workspace_config_reply(
+    app: moss.App,
+    bridge: moss.LspBridge,
+    req_id_raw: str,
+    msg_json: str,
+) -> str {
+    let base_json = alsp_build_base_settings_json(app, bridge)
+    moss.build_workspace_config_reply_for_items(req_id_raw, msg_json, base_json, app.cfg.lsp_settings_json)
+}
+
+/// Returns `true` if typed trigger `ch` should invoke LSP completion.
+/// Honors server-advertised `bridge.caps.trigger_characters` when non-empty; otherwise
+/// falls back to per-language trigger defaults (`::`, `->`, `\`, `.`, `@`, `/`, `<`).
+pub fn lsp_should_trigger_char(bridge: moss.LspBridge, lang: str, ch: str) -> bool {
+    if ch.is_empty() { return false }
+    if !bridge.caps.trigger_characters.is_empty() {
+        for i in 0u64..bridge.caps.trigger_characters.len() {
+            let tc = bridge.caps.trigger_characters[i]
+            if tc == ch { return true }
+            if ch == "::" && tc == ":" { return true }
+            if ch == "->" && tc == ">" { return true }
+        }
+        return false
+    }
+    let key = moss.canonical_lsp_server_key(lang)
+    match key {
+        "blood" | "rust" => ch == "." || ch == "::" || ch == "@"
+        "php" => ch == "->" || ch == "::" || ch == "\\" || ch == "." || ch == "@"
+        "c" => ch == "." || ch == "->" || ch == "::" || ch == "/" || ch == "<"
+        "typescript" => ch == "." || ch == "/" || ch == "@" || ch == "<"
+        "html" => ch == "<" || ch == "/" || ch == "." || ch == "@"
+        "css" => ch == "." || ch == "@" || ch == "/" || ch == ":"
+        "python" => ch == "." || ch == "@"
+        "go" | "swift" | "zig" | "lua" => ch == "." || ch == ":" || ch == "@"
+        "json" | "yaml" | "markdown" => ch == "." || ch == "/"
+        _ => ch == "." || ch == "::" || ch == "->" || ch == "\\" || ch == "@" || ch == "/" || ch == "<"
+    }
+}
+
+/// Computes a canonical server-slot key combining `moss.canonical_lsp_server_key(lang)`
+/// and normalized `root` so TS/JS and CSS/SCSS share one server per workspace root while
+/// distinct monorepo roots never collide.
+pub fn lsp_slot_key_for(lang: str, root: str) -> str {
+    let key = moss.canonical_lsp_server_key(lang)
+    let r = root.trim()
+    let norm_root = if r.is_empty() { "" } else { std.path.normalize(r) }
+    "${key}:${norm_root}"
+}
+
+// ============================================================================
+// 3. Rich Diagnostics & Workspace Diagnostics Store
+// ============================================================================
+
+/// Applies a `textDocument/publishDiagnostics` notification with full LSP tags
+/// (`DIAG_TAG_UNNECESSARY` / `DIAG_TAG_DEPRECATED`) and `related_summary`, stores
+/// diagnostics in `app.ws_diagnostics` keyed by normalized path, and updates any
+/// matching open buffer while preserving diagnostics owned by other sources
+/// (`"blood"`, `"oxlint"`, `"eslint"`, `"ruff"`, plugins, etc.).
+pub fn lsp_apply_publish_diagnostics(mut app: moss.App, bridge: moss.LspBridge, msg_json: str) {
+    let (raw_path, rich) = try {
+        moss.parse_publish_diagnostics_rich(msg_json, "")?
+    } catch {
+        _ => { return }
+    }
+    if raw_path.trim().is_empty() { return }
+    let norm_path = std.path.normalize(raw_path)
+    let open_idx = alsp_find_buf_by_path(app, norm_path)
+
+    let conv = Vec.with_capacity<moss.Diagnostic>(rich.len())
+    for i in 0u64..rich.len() {
+        let rd = rich[i]
+        let range = if open_idx is .Some(bi) {
+            let sc = moss.lsp_pos_to_utf8(app.buffers[bi].line(rd.diag.range.start.line), rd.diag.range.start.col)
+            let ec = moss.lsp_pos_to_utf8(app.buffers[bi].line(rd.diag.range.end.line), rd.diag.range.end.col)
+            moss.Range.new(moss.Pos.new(rd.diag.range.start.line, sc), moss.Pos.new(rd.diag.range.end.line, ec))
+        } else {
+            rd.diag.range
+        }
+        let tags: u64 = 0u64
+        if rd.unnecessary { tags = tags | moss.DIAG_TAG_UNNECESSARY }
+        if rd.deprecated { tags = tags | moss.DIAG_TAG_DEPRECATED }
+        let src = if !rd.diag.source.is_empty() {
+            rd.diag.source.clone()
+        } else {
+            bridge.server_id.clone()
+        }
+        conv.push(moss.Diagnostic {
+            range,
+            severity: rd.diag.severity,
+            code: rd.diag.code.clone(),
+            message: rd.diag.message.clone(),
+            source: src,
+            tags,
+            related_summary: rd.related_summary.clone(),
+        })
+    }
+
+    // Update workspace diagnostics store keyed by normalized path, preserving other sources.
+    let existing_ws: Vec<moss.Diagnostic> = app.ws_diagnostics.lookup(norm_path) ?? []
+    let merged_ws = alsp_merge_diagnostics_preserving_sources(existing_ws.view_of(), conv.view_of(), bridge)
+    if merged_ws.is_empty() {
+        let _ = app.ws_diagnostics.remove(norm_path)
+    } else {
+        let k = norm_path.clone()
+        app.ws_diagnostics.insert(move k, move merged_ws)
+    }
+
+    // Update matching open buffer preserving diagnostics owned by other sources.
+    if open_idx is .Some(bi) {
+        let merged_buf = alsp_merge_diagnostics_preserving_sources(
+            app.buffers[bi].diagnostics.view_of(),
+            conv.view_of(),
+            bridge,
+        )
+        app.buffers[bi].diagnostics = move merged_buf
+    }
+    app.dirty_frame = true
+}
+
+// ============================================================================
+// 4. Guarded LSP Response & Notification Handlers
+// ============================================================================
+
+/// Handles a `textDocument/completion` response with strict staleness guards:
+/// requires `Insert` mode, matching active buffer path, and matching `edit_version`.
+/// Ranks candidates against `filter_text` (falling back to `label`), populates
+/// `app.comp_items`, `app.comp_lsp_items`, `app.comp_is_incomplete`, and sets
+/// `app.comp_server_label = bridge.server_id`.
+pub fn lsp_handle_completion_reply(mut app: moss.App, bridge: moss.LspBridge, msg_json: str) -> bool {
+    if app.vim.mode != moss.EditorMode.Insert { return false }
+    if app.active_buf >= app.buffers.len() { return false }
+    let bi = app.active_buf
+    let want_path = std.path.normalize(bridge.pending_comp_path)
+    if want_path.is_empty() { return false }
+    let cur_path = std.path.normalize(app.buffers[bi].path)
+    if cur_path != want_path { return false }
+    if app.buffers[bi].edit_version != bridge.pending_comp_ver { return false }
+
+    let env = try { moss.parse_lsp_envelope(msg_json)? } catch { _ => { return false } }
+    if env.is_error { return false }
+
+    let (parsed, is_incomplete) = try {
+        moss.parse_completion_response_full(msg_json, app.buffers[bi].lines.view_of())?
+    } catch {
+        _ => { return false }
+    }
+
+    let cur = app.buffers[bi].cursor
+    let line_txt = app.buffers[bi].line(cur.line)
+    let pfx_len = alsp_word_prefix_len_before(line_txt, cur.col)
+    let pfx_start = if cur.col > pfx_len { cur.col - pfx_len } else { 0u64 }
+    let pfx = if pfx_len > 0u64 && cur.col <= line_txt.len() {
+        moss.str_slice(line_txt, pfx_start, cur.col)
+    } else {
+        ""
+    }
+    let pfx_low = std.text.lower(pfx)
+    app.comp_prefix_len = pfx_len
+
+    let b_exact: Vec<moss.LspCompletionItem> = []
+    let b_pfx: Vec<moss.LspCompletionItem> = []
+    let b_ipfx: Vec<moss.LspCompletionItem> = []
+    let b_sub: Vec<moss.LspCompletionItem> = []
+    for i in 0u64..parsed.len() {
+        let it = parsed[i]
+        let key = if !it.filter_text.is_empty() { it.filter_text } else { it.label }
+        if pfx_low.is_empty() {
+            b_pfx.push(it.clone())
+        } else if key == pfx {
+            b_exact.push(it.clone())
+        } else if key.starts_with(pfx) {
+            b_pfx.push(it.clone())
+        } else {
+            let kl = std.text.lower(key)
+            if kl.starts_with(pfx_low) {
+                b_ipfx.push(it.clone())
+            } else if kl.contains(pfx_low) {
+                b_sub.push(it.clone())
+            }
+        }
+    }
+
+    let capped_lsp: Vec<moss.LspCompletionItem> = []
+    for i in 0u64..b_exact.len() {
+        if capped_lsp.len() >= LSP_COMPLETION_MAX_ITEMS { break }
+        capped_lsp.push(b_exact[i].clone())
+    }
+    for i in 0u64..b_pfx.len() {
+        if capped_lsp.len() >= LSP_COMPLETION_MAX_ITEMS { break }
+        capped_lsp.push(b_pfx[i].clone())
+    }
+    for i in 0u64..b_ipfx.len() {
+        if capped_lsp.len() >= LSP_COMPLETION_MAX_ITEMS { break }
+        capped_lsp.push(b_ipfx[i].clone())
+    }
+    for i in 0u64..b_sub.len() {
+        if capped_lsp.len() >= LSP_COMPLETION_MAX_ITEMS { break }
+        capped_lsp.push(b_sub[i].clone())
+    }
+
+    app.comp_is_incomplete = is_incomplete
+    app.comp_server_label = bridge.server_id.clone()
+    if !capped_lsp.is_empty() {
+        let capped_ui = Vec.with_capacity<moss.CompletionItem>(capped_lsp.len())
+        for i in 0u64..capped_lsp.len() {
+            capped_ui.push(capped_lsp[i].to_completion_item())
+        }
+        app.comp_lsp_items = move capped_lsp
+        app.comp_items = move capped_ui
+        app.comp_selected = 0u64
+        app.comp_active = true
+    } else {
+        app.comp_lsp_items = []
+        app.comp_items = []
+        app.comp_selected = 0u64
+        app.comp_active = false
+    }
+    app.dirty_frame = true
+    true
+}
+
+/// Accepts completion `sel_idx` from `app.comp_lsp_items`.
+/// When `has_text_edit` is set, replaces `textEdit.range` cleanly via
+/// `app_apply_lsp_edits_to_buf` alongside any `additional_text_edits` in a single undo
+/// group, places cursor at `snippet_cursor_offset` (or end of inserted text), and queues
+/// `app.lsp_want_resolve_json` if `raw_item_json` is present and needs resolution.
+pub fn lsp_accept_completion_ext(mut app: moss.App, sel_idx: u64) -> bool {
+    if app.active_buf >= app.buffers.len() {
+        app.comp_active = false
+        return false
+    }
+    if sel_idx >= app.comp_lsp_items.len() { return false }
+    let bi = app.active_buf
+    let item = app.comp_lsp_items[sel_idx].clone()
+    let cur = app.buffers[bi].cursor
+
+    let primary_range = if item.has_text_edit {
+        moss.Range.new(
+            moss.Pos.new(item.edit_start_line, item.edit_start_col),
+            moss.Pos.new(item.edit_end_line, item.edit_end_col),
+        )
+    } else {
+        let cur_line = app.buffers[bi].line(cur.line)
+        let pfx_len = alsp_word_prefix_len_before(cur_line, cur.col)
+        let start_col = if cur.col > pfx_len { cur.col - pfx_len } else { 0u64 }
+        moss.Range.new(moss.Pos.new(cur.line, start_col), cur)
+    }
+
+    let ins = if !item.insert_text.is_empty() || item.has_text_edit {
+        item.insert_text.clone()
+    } else {
+        item.label.clone()
+    }
+    let target_cursor = match item.snippet_cursor_offset {
+        .Some(off) => alsp_advance_pos(primary_range.start, ins, off)
+        .None => alsp_advance_pos(primary_range.start, ins, ins.len())
+    }
+
+    let all_edits = Vec.with_capacity<moss.TextEdit>(1u64 + item.additional_text_edits.len())
+    all_edits.push(moss.TextEdit { range: primary_range, new_text: ins })
+    let extra_delta_lines: i64 = 0i64
+    for ei in 0u64..item.additional_text_edits.len() {
+        let te = item.additional_text_edits[ei]
+        all_edits.push(te.clone())
+        let above = te.range.end.line < primary_range.start.line
+            || (te.range.end.line == primary_range.start.line && te.range.end.col <= primary_range.start.col)
+        if above {
+            let added_nl = alsp_count_newlines(te.new_text)
+            let rem_nl = te.range.end.line.to_i64() - te.range.start.line.to_i64()
+            extra_delta_lines += added_nl - rem_nl
+        }
+    }
+
+    let _ = moss.app_apply_lsp_edits_to_buf(mut app, bi, all_edits.view_of())
+    let raw_line = target_cursor.line.to_i64() + extra_delta_lines
+    let adj_line = if raw_line < 0i64 { 0u64 } else { raw_line.to_u64() }
+    app.buffers[bi].cursor = app.buffers[bi].clamp_pos(moss.Pos.new(adj_line, target_cursor.col))
+    app.buffers[bi].preferred_col = app.buffers[bi].cursor.col
+    if app.buffers[bi].undo_stack.len() > 0u64 {
+        let last = app.buffers[bi].undo_stack.len() - 1u64
+        app.buffers[bi].undo_stack[last].after_cursor = app.buffers[bi].cursor
+    }
+    alsp_sync_active_pane(mut app, bi)
+
+    if item.additional_text_edits.is_empty() && !item.raw_item_json.is_empty() {
+        app.lsp_want_resolve_json = item.raw_item_json.clone()
+    }
+
+    app.comp_active = false
+    app.comp_items = []
+    app.comp_lsp_items = []
+    app.comp_selected = 0u64
+    app.comp_is_incomplete = false
+    app.dirty_frame = true
+    true
+}
+
+/// Handles a `completionItem/resolve` response, verifying `edit_version == bridge.pending_resolve_ver`
+/// before applying resolved `additionalTextEdits` undoably.
+pub fn lsp_handle_resolve_reply(mut app: moss.App, bridge: moss.LspBridge, msg_json: str) -> bool {
+    let env = try { moss.parse_lsp_envelope(msg_json)? } catch { _ => { return false } }
+    if env.is_error { return false }
+    let .Some(bi) = alsp_find_buf_by_path(app, bridge.pending_resolve_path) else { return false }
+    if app.buffers[bi].edit_version != bridge.pending_resolve_ver { return false }
+
+    let edits = moss.parse_completion_resolve_response(msg_json, app.buffers[bi].lines.view_of())
+    if edits.is_empty() { return false }
+    let changed = moss.app_apply_lsp_edits_to_buf(mut app, bi, edits.view_of())
+    if changed {
+        app.status_msg = "Added import"
+        app.status_is_err = false
+        app.dirty_frame = true
+    }
+    changed
+}
+
+/// Handles a `textDocument/hover` response after verifying active buffer path & cursor match.
+pub fn lsp_handle_hover_reply(mut app: moss.App, bridge: moss.LspBridge, msg_json: str) -> bool {
+    if app.active_buf >= app.buffers.len() { return false }
+    let bi = app.active_buf
+    let want_path = std.path.normalize(bridge.pending_hover_path)
+    if !want_path.is_empty() {
+        if std.path.normalize(app.buffers[bi].path) != want_path { return false }
+        let cur = app.buffers[bi].cursor
+        if cur.line != bridge.pending_hover_line || cur.col != bridge.pending_hover_col { return false }
+    }
+    let env = try { moss.parse_lsp_envelope(msg_json)? } catch { _ => { return false } }
+    if env.is_error { return false }
+    let hopt: Option<str> = try { moss.parse_hover_response(msg_json)? } catch { _ => .None }
+    if hopt is .Some(info) {
+        if !info.trim().is_empty() {
+            app.hover_text = info
+            app.hover_active = true
+            app.hover_is_diag = false
+            app.dirty_frame = true
+            return true
+        }
+    }
+    false
+}
+
+/// Handles a `textDocument/signatureHelp` response, verifying active buffer path and `edit_version`.
+pub fn lsp_handle_signature_help_reply(mut app: moss.App, bridge: moss.LspBridge, msg_json: str) -> bool {
+    if app.active_buf >= app.buffers.len() { return false }
+    let bi = app.active_buf
+    let want_path = std.path.normalize(bridge.pending_sig_path)
+    if want_path.is_empty() || std.path.normalize(app.buffers[bi].path) != want_path {
+        return false
+    }
+    if app.buffers[bi].edit_version != bridge.pending_sig_ver { return false }
+
+    let env = try { moss.parse_lsp_envelope(msg_json)? } catch { _ => { return false } }
+    if env.is_error { return false }
+
+    let cur = app.buffers[bi].cursor
+    let source = if !bridge.server_id.is_empty() { bridge.server_id.clone() } else { "lsp" }
+    let sh_opt: Option<moss.SignatureHelpView> = try {
+        moss.parse_signature_help_response(msg_json, source, cur.line, cur.col)?
+    } catch {
+        _ => .None
+    }
+    if sh_opt is .Some(sh) {
+        app.sig_help = .Some(sh)
+        app.dirty_frame = true
+        return true
+    }
+    app.sig_help = .None
+    app.dirty_frame = true
+    false
+}
+
+priv fn alsp_open_locations_picker(
+    mut app: moss.App,
+    locs: [moss.LspLocation],
+    badge: str,
+    status_label: str,
+) -> bool {
+    if locs.is_empty() { return false }
+    app.picker_items = []
+    app.picker_paths = []
+    app.picker_lines = []
+    app.picker_cols = []
+    for i in 0u64..locs.len() {
+        let loc = locs[i]
+        let line = loc.range.start.line
+        let col = loc.range.start.col
+        let detail = alsp_rel_display_path(app.project_root, loc.path)
+        if alsp_find_buf_by_path(app, loc.path) is .Some(bi) {
+            let line_txt = app.buffers[bi].line(line)
+            col = moss.lsp_pos_to_utf8(line_txt, loc.range.start.col)
+            let trimmed = line_txt.trim()
+            if !trimmed.is_empty() {
+                detail = trimmed
+            }
+        }
+        app.picker_items.push(moss.PopupItemView {
+            label: "${moss.buf_basename(loc.path)}:${line + 1u64}",
+            detail,
+            badge: badge.clone(),
+            selected: i == 0u64,
+        })
+        app.picker_paths.push(loc.path.clone())
+        app.picker_lines.push(line)
+        app.picker_cols.push(col)
+    }
+    app.picker_active = true
+    app.picker_kind = moss.PickerKind.Grep
+    app.picker_query = ""
+    app.picker_selected = 0u64
+    app.comp_active = false
+    app.hover_active = false
+    app.status_msg = status_label.clone()
+    app.status_is_err = false
+    app.dirty_frame = true
+    true
+}
+
+/// Handles a `textDocument/references` response, opening the location picker with
+/// `picker_paths` / `picker_lines` / `picker_cols` populated from `moss.parse_references_response`.
+pub fn lsp_handle_references_reply(mut app: moss.App, msg_json: str) -> bool {
+    let env = try { moss.parse_lsp_envelope(msg_json)? } catch { _ => { return false } }
+    if env.is_error { return false }
+    let locs = moss.parse_references_response(msg_json)
+    if locs.is_empty() {
+        app.status_msg = "No references found"
+        app.status_is_err = false
+        app.dirty_frame = true
+        return false
+    }
+    alsp_open_locations_picker(mut app, locs.view_of(), "ref", "${locs.len()} references")
+}
+
+/// Handles a `textDocument/definition` response after verifying active buffer path & cursor still match.
+/// Jumps directly when 1 location is returned, or opens the location picker when >1 locations are returned.
+pub fn lsp_handle_definition_reply(mut app: moss.App, bridge: moss.LspBridge, msg_json: str) -> bool needs { std.sys.Fs } {
+    if app.active_buf >= app.buffers.len() { return false }
+    let bi = app.active_buf
+    let want_path = std.path.normalize(bridge.pending_def_path)
+    if !want_path.is_empty() {
+        if std.path.normalize(app.buffers[bi].path) != want_path { return false }
+        let cur = app.buffers[bi].cursor
+        if cur.line != bridge.pending_def_line || cur.col != bridge.pending_def_col { return false }
+    }
+    let env = try { moss.parse_lsp_envelope(msg_json)? } catch { _ => { return false } }
+    if env.is_error { return false }
+
+    let locs: Vec<moss.Location> = try { moss.parse_definition_response(msg_json)? } catch { _ => [] }
+    if locs.is_empty() {
+        app.status_msg = "Definition not found"
+        app.status_is_err = false
+        app.dirty_frame = true
+        return false
+    }
+    if locs.len() == 1u64 {
+        let loc = locs[0u64]
+        app.open_file_at(loc.path, loc.range.start.line, 0u64)
+        if app.active_buf < app.buffers.len() {
+            let nbi = app.active_buf
+            let target_line = app.buffers[nbi].line(loc.range.start.line)
+            let utf8_col = moss.lsp_pos_to_utf8(target_line, loc.range.start.col)
+            app.buffers[nbi].cursor = app.buffers[nbi].clamp_pos(moss.Pos.new(loc.range.start.line, utf8_col))
+            app.buffers[nbi].preferred_col = app.buffers[nbi].cursor.col
+            alsp_sync_active_pane(mut app, nbi)
+            app.ensure_scroll_visible()
+        }
+        app.dirty_frame = true
+        return true
+    }
+
+    let lsp_locs = Vec.with_capacity<moss.LspLocation>(locs.len())
+    for i in 0u64..locs.len() {
+        lsp_locs.push(moss.LspLocation { path: locs[i].path.clone(), range: locs[i].range })
+    }
+    alsp_open_locations_picker(mut app, lsp_locs.view_of(), "def", "${lsp_locs.len()} definitions")
+}
+
+/// Handles a `textDocument/prepareRename` response, extracting the placeholder name
+/// and activating `app.lsp_rename_active`.
+pub fn lsp_handle_prepare_rename_reply(mut app: moss.App, msg_json: str) -> bool {
+    let env = try { moss.parse_lsp_envelope(msg_json)? } catch { _ => { return false } }
+    if env.is_error {
+        app.lsp_rename_active = false
+        app.status_msg = "Cannot rename symbol here"
+        app.status_is_err = false
+        app.dirty_frame = true
+        return false
+    }
+    let .Some(pr) = moss.parse_prepare_rename_response(msg_json) else {
+        app.lsp_rename_active = false
+        app.status_msg = "Cannot rename symbol here"
+        app.status_is_err = false
+        app.dirty_frame = true
+        return false
+    }
+    let placeholder = pr.placeholder.clone()
+    if placeholder.is_empty() && app.active_buf < app.buffers.len() {
+        let bi = app.active_buf
+        if !pr.default_behavior && pr.range.start.line == pr.range.end.line && pr.range.end.col > pr.range.start.col {
+            let line_txt = app.buffers[bi].line(pr.range.start.line)
+            let s_col = moss.lsp_pos_to_utf8(line_txt, pr.range.start.col)
+            let e_col = moss.lsp_pos_to_utf8(line_txt, pr.range.end.col)
+            placeholder = moss.str_slice(line_txt, s_col, e_col)
+        } else {
+            let cur = app.buffers[bi].cursor
+            placeholder = alsp_word_under_cursor(app.buffers[bi].line(cur.line), cur.col)
+        }
+    }
+    app.lsp_rename_active = true
+    app.lsp_rename_new_name = placeholder
+    if app.active_buf < app.buffers.len() {
+        let bi = app.active_buf
+        app.lsp_rename_path = app.buffers[bi].path.clone()
+        app.lsp_rename_line = app.buffers[bi].cursor.line
+        app.lsp_rename_col = app.buffers[bi].cursor.col
+    }
+    app.comp_active = false
+    app.hover_active = false
+    app.status_msg = "Rename symbol to: ${app.lsp_rename_new_name}"
+    app.status_is_err = false
+    app.dirty_frame = true
+    true
+}
+
+/// Handles a `textDocument/rename` response by parsing the `WorkspaceEdit` and applying
+/// edits across open buffers and workspace-jailed closed files. Returns modified file count.
+pub fn lsp_handle_rename_reply(mut app: moss.App, msg_json: str) -> u64 needs { std.sys.Fs } {
+    app.lsp_rename_active = false
+    let env = try { moss.parse_lsp_envelope(msg_json)? } catch { _ => { return 0u64 } }
+    if env.is_error {
+        app.status_msg = "Rename failed: ${env.error_msg}"
+        app.status_is_err = true
+        app.dirty_frame = true
+        return 0u64
+    }
+    let file_edits = moss.parse_workspace_edit(msg_json)
+    if file_edits.is_empty() {
+        app.status_msg = "Rename produced no edits"
+        app.status_is_err = false
+        app.dirty_frame = true
+        return 0u64
+    }
+    let count = moss.app_apply_workspace_edit(mut app, file_edits.view_of())
+    if count > 0u64 {
+        let unit = if count == 1u64 { "file" } else { "files" }
+        app.status_msg = "Renamed across ${count} ${unit}"
+        app.status_is_err = false
+    } else {
+        app.status_msg = "Rename made no changes"
+        app.status_is_err = false
+    }
+    app.dirty_frame = true
+    count
+}
+
+/// Handles a `textDocument/documentSymbol` response, populating `app.picker_*` for any language.
+pub fn lsp_handle_doc_symbols_reply(mut app: moss.App, msg_json: str) -> bool {
+    let env = try { moss.parse_lsp_envelope(msg_json)? } catch { _ => { return false } }
+    if env.is_error { return false }
+    let syms: Vec<moss.SymbolInfo> = try { moss.parse_doc_symbols_response(msg_json)? } catch { _ => [] }
+    if syms.is_empty() {
+        app.status_msg = "No document symbols found"
+        app.status_is_err = false
+        app.dirty_frame = true
+        return false
+    }
+    let active_path = if app.active_buf < app.buffers.len() {
+        app.buffers[app.active_buf].path.clone()
+    } else {
+        ""
+    }
+    app.picker_items = []
+    app.picker_paths = []
+    app.picker_lines = []
+    app.picker_cols = []
+    for i in 0u64..syms.len() {
+        let s = syms[i]
+        let line = s.selection.start.line
+        let col = if app.active_buf < app.buffers.len() {
+            moss.lsp_pos_to_utf8(app.buffers[app.active_buf].line(line), s.selection.start.col)
+        } else {
+            s.selection.start.col
+        }
+        let kind_lbl = alsp_symbol_kind_label(s.kind)
+        let detail = if !s.container.is_empty() && !s.detail.is_empty() {
+            "${s.container} · ${s.detail}"
+        } else if !s.container.is_empty() {
+            s.container.clone()
+        } else if !s.detail.is_empty() {
+            s.detail.clone()
+        } else {
+            kind_lbl.clone()
+        }
+        app.picker_items.push(moss.PopupItemView {
+            label: s.name.clone(),
+            detail,
+            badge: kind_lbl,
+            selected: i == 0u64,
+        })
+        app.picker_paths.push(active_path.clone())
+        app.picker_lines.push(line)
+        app.picker_cols.push(col)
+    }
+    app.picker_active = true
+    app.picker_kind = moss.PickerKind.DocSymbols
+    app.picker_query = ""
+    app.picker_selected = 0u64
+    app.comp_active = false
+    app.hover_active = false
+    app.dirty_frame = true
+    true
+}
+
+/// Handles a `workspace/symbol` response, populating `app.picker_*` for any language.
+pub fn lsp_handle_ws_symbols_reply(mut app: moss.App, msg_json: str) -> bool {
+    let env = try { moss.parse_lsp_envelope(msg_json)? } catch { _ => { return false } }
+    if env.is_error { return false }
+    let syms: Vec<(moss.SymbolInfo, str)> = try { moss.parse_workspace_symbols_response(msg_json)? } catch { _ => [] }
+    if syms.is_empty() {
+        app.status_msg = "No workspace symbols found"
+        app.status_is_err = false
+        app.dirty_frame = true
+        return false
+    }
+    app.picker_items = []
+    app.picker_paths = []
+    app.picker_lines = []
+    app.picker_cols = []
+    for i in 0u64..syms.len() {
+        let (s, path) = syms[i].clone()
+        let line = s.selection.start.line
+        let col = if alsp_find_buf_by_path(app, path) is .Some(bi) {
+            moss.lsp_pos_to_utf8(app.buffers[bi].line(line), s.selection.start.col)
+        } else {
+            s.selection.start.col
+        }
+        let kind_lbl = alsp_symbol_kind_label(s.kind)
+        let base = moss.buf_basename(path)
+        let detail = if !s.container.is_empty() { "${s.container} · ${base}" } else { base }
+        app.picker_items.push(moss.PopupItemView {
+            label: s.name.clone(),
+            detail,
+            badge: kind_lbl,
+            selected: i == 0u64,
+        })
+        app.picker_paths.push(path.clone())
+        app.picker_lines.push(line)
+        app.picker_cols.push(col)
+    }
+    app.picker_active = true
+    app.picker_kind = moss.PickerKind.WorkspaceSymbols
+    app.picker_selected = 0u64
+    app.comp_active = false
+    app.hover_active = false
+    app.dirty_frame = true
+    true
+}
+
+/// Handles a `textDocument/formatting` response undoably after verifying
+/// `edit_version == bridge.pending_format_ver`, optionally saving atomically if
+/// `bridge.pending_format_save_after` is true.
+pub fn lsp_handle_formatting_reply(mut app: moss.App, bridge: moss.LspBridge, msg_json: str) -> bool needs { std.sys.Fs } {
+    let env = try { moss.parse_lsp_envelope(msg_json)? } catch { _ => { return false } }
+    if env.is_error {
+        app.format_status = "Format failed: ${env.error_msg}"
+        app.format_is_err = true
+        app.format_status_ticks = 180u64
+        app.dirty_frame = true
+        return false
+    }
+    let .Some(bi) = alsp_find_buf_by_path(app, bridge.pending_format_path) else { return false }
+    if app.buffers[bi].edit_version != bridge.pending_format_ver { return false }
+
+    let edits = try {
+        moss.parse_text_edits_response(msg_json, app.buffers[bi].lines.view_of())?
+    } catch {
+        _ => { return false }
+    }
+    let changed = if !edits.is_empty() {
+        moss.app_apply_lsp_edits_to_buf(mut app, bi, edits.view_of())
+    } else {
+        false
+    }
+
+    if bridge.pending_format_save_after && !app.buffers[bi].path.is_empty() {
+        let saved = try {
+            moss.write_file_text_atomic(app.buffers[bi].path, app.buffers[bi].to_text())?
+            true
+        } catch {
+            _ => false
+        }
+        if saved {
+            app.buffers[bi].mark_saved()
+            alsp_stamp_disk_sig(mut app, bi)
+            app.format_status = "Formatted"
+            app.format_is_err = false
+            app.format_status_ticks = 120u64
+            app.status_msg = "Formatted & saved ${app.buffers[bi].title}"
+            app.status_is_err = false
+            app.dirty_frame = true
+            return true
+        }
+        app.format_status = "Save failed"
+        app.format_is_err = true
+        app.format_status_ticks = 180u64
+        app.status_msg = "Save after format failed"
+        app.status_is_err = true
+        app.dirty_frame = true
+        return false
+    }
+
+    if changed {
+        app.format_status = "Formatted"
+        app.format_is_err = false
+        app.format_status_ticks = 120u64
+        app.status_msg = "Formatted ${app.buffers[bi].title}"
+        app.status_is_err = false
+        app.dirty_frame = true
+    }
+    changed
+}
+
+/// Handles a `textDocument/codeAction` response by populating `app.lsp_popover_actions`
+/// and merging them into the Code Actions picker/popover instead of auto-applying `actions[0]`.
+pub fn lsp_handle_code_action_reply(mut app: moss.App, bridge: moss.LspBridge, msg_json: str) -> bool {
+    let env = try { moss.parse_lsp_envelope(msg_json)? } catch { _ => { return false } }
+    if env.is_error { return false }
+    let bi_opt: Option<u64> = if !bridge.pending_code_action_path.is_empty() {
+        alsp_find_buf_by_path(app, bridge.pending_code_action_path)
+    } else if app.active_buf < app.buffers.len() {
+        .Some(app.active_buf)
+    } else {
+        .None
+    }
+    let .Some(bi) = bi_opt else { return false }
+    let target_path = if !bridge.pending_code_action_path.is_empty() {
+        bridge.pending_code_action_path.clone()
+    } else {
+        app.buffers[bi].path.clone()
+    }
+
+    let actions = moss.parse_code_action_response(msg_json, target_path, app.buffers[bi].lines.view_of())
+    app.lsp_popover_actions = actions.clone()
+    app.lsp_code_action_for_popover = false
+    if actions.is_empty() {
+        if !app.picker_active || app.picker_kind != moss.PickerKind.CodeActions {
+            app.status_msg = "No code actions available"
+            app.status_is_err = false
+        }
+        app.dirty_frame = true
+        return false
+    }
+
+    let labels: Vec<str> = []
+    let details: Vec<str> = []
+    let badges: Vec<str> = []
+    let tail_labels: Vec<str> = []
+    let tail_details: Vec<str> = []
+    let tail_badges: Vec<str> = []
+
+    if app.picker_active && app.picker_kind == moss.PickerKind.CodeActions {
+        for i in 0u64..app.plugin_pick_items.len() {
+            let lbl = app.plugin_pick_items[i]
+            let det = if i < app.plugin_pick_details.len() { app.plugin_pick_details[i].clone() } else { "" }
+            let pay = if i < app.plugin_pick_payloads.len() { app.plugin_pick_payloads[i].clone() } else { "fix" }
+            if pay == "lsp" { continue }
+            if pay == "agent" {
+                tail_labels.push(lbl.clone())
+                tail_details.push(det)
+                tail_badges.push(pay)
+            } else {
+                labels.push(lbl.clone())
+                details.push(det)
+                badges.push(pay)
+            }
+        }
+    }
+
+    let srv = if !bridge.server_id.is_empty() { bridge.server_id.clone() } else { "lsp" }
+    for ai in 0u64..actions.len() {
+        let act = actions[ai]
+        let det = if !act.kind.is_empty() { act.kind.clone() } else { srv.clone() }
+        labels.push(act.title.clone())
+        details.push(det)
+        badges.push("lsp")
+    }
+    for ti in 0u64..tail_labels.len() {
+        labels.push(tail_labels[ti].clone())
+        details.push(tail_details[ti].clone())
+        badges.push(tail_badges[ti].clone())
+    }
+
+    app.plugin_pick_items = labels.clone()
+    app.plugin_pick_details = details.clone()
+    app.plugin_pick_payloads = badges.clone()
+    app.picker_active = true
+    app.picker_kind = moss.PickerKind.CodeActions
+    app.picker_query = ""
+    app.picker_selected = 0u64
+    app.picker_items = []
+    app.picker_paths = []
+    app.picker_lines = []
+    app.picker_cols = []
+    for i in 0u64..labels.len() {
+        app.picker_items.push(moss.PopupItemView {
+            label: labels[i].clone(),
+            detail: details[i].clone(),
+            badge: badges[i].clone(),
+            selected: i == 0u64,
+        })
+        app.picker_paths.push("${i}")
+        app.picker_lines.push(0u64)
+        app.picker_cols.push(0u64)
+    }
+    app.comp_active = false
+    app.hover_active = false
+    app.dirty_frame = true
+    true
+}
+
+/// Applies the `action_idx`-th LSP code action from `app.lsp_popover_actions` undoably.
+pub fn lsp_apply_popover_code_action(mut app: moss.App, action_idx: u64) -> bool {
+    if action_idx >= app.lsp_popover_actions.len() { return false }
+    let act = app.lsp_popover_actions[action_idx].clone()
+    if act.edits.is_empty() { return false }
+    let bi_opt: Option<u64> = if !act.target_path.is_empty() {
+        alsp_find_buf_by_path(app, act.target_path)
+    } else if app.active_buf < app.buffers.len() {
+        .Some(app.active_buf)
+    } else {
+        .None
+    }
+    let .Some(bi) = bi_opt else { return false }
+    let changed = moss.app_apply_lsp_edits_to_buf(mut app, bi, act.edits.view_of())
+    if changed {
+        app.status_msg = "Applied: ${act.title}"
+        app.status_is_err = false
+        app.dirty_frame = true
+    }
+    changed
+}
+
+/// Applies an LSP code action from `app.lsp_popover_actions` matching `title` undoably.
+pub fn lsp_apply_popover_code_action_by_title(mut app: moss.App, title: str) -> bool {
+    for i in 0u64..app.lsp_popover_actions.len() {
+        if app.lsp_popover_actions[i].title == title {
+            return moss.lsp_apply_popover_code_action(mut app, i)
+        }
+    }
+    false
+}
+
+/// Handles `$/progress` (updates `bridge.indexing` and `bridge.progress_msg`),
+/// `window/showMessage` (sets status toast), and `window/logMessage` (appends to
+/// ring-buffered `app.lsp_logs`, capped at 200 lines).
+pub fn lsp_handle_progress_or_window_notif(mut app: moss.App, mut bridge: moss.LspBridge, msg_json: str) -> bool {
+    if moss.parse_progress_notif(msg_json) is .Some(prog) {
+        if prog.kind == "begin" {
+            bridge.indexing = true
+            let msg = if !prog.title.is_empty() { prog.title.clone() } else { prog.message.clone() }
+            if !prog.message.is_empty() && prog.message != prog.title {
+                if !msg.is_empty() { msg.push(": ") }
+                msg.push(prog.message)
+            }
+            if prog.percentage is .Some(pct) {
+                msg.push(" (${pct}%)")
+            }
+            bridge.progress_msg = msg.clone()
+            alsp_update_server_state(mut app, bridge, moss.LspStatus.Indexing, msg)
+        } else if prog.kind == "report" {
+            bridge.indexing = true
+            let msg = prog.message.clone()
+            if msg.is_empty() && !prog.title.is_empty() {
+                msg = prog.title.clone()
+            }
+            if prog.percentage is .Some(pct) {
+                if msg.is_empty() {
+                    msg = "Indexing (${pct}%)"
+                } else {
+                    msg.push(" (${pct}%)")
+                }
+            }
+            if !msg.is_empty() {
+                bridge.progress_msg = msg.clone()
+                alsp_update_server_state(mut app, bridge, moss.LspStatus.Indexing, msg)
+            }
+        } else if prog.kind == "end" {
+            bridge.indexing = false
+            bridge.progress_msg = ""
+            alsp_update_server_state(mut app, bridge, moss.LspStatus.Running, "running")
+        }
+        app.dirty_frame = true
+        return true
+    }
+
+    if moss.parse_window_message_notif(msg_json) is .Some(wm) {
+        let srv = if !bridge.server_id.is_empty() { bridge.server_id.clone() } else { "lsp" }
+        if wm.is_show {
+            app.status_msg = "[${srv}] ${wm.message}"
+            app.status_is_err = (wm.msg_type == 1u64)
+            app.dirty_frame = true
+            return true
+        }
+        let sev = match wm.msg_type {
+            1u64 => "error"
+            2u64 => "warn"
+            3u64 => "info"
+            _ => "log"
+        }
+        alsp_push_log_line(mut app, "[${srv}][${sev}] ${wm.message}")
+        app.dirty_frame = true
+        return true
+    }
+
+    false
+}
+
+// ============================================================================
+// 5. Non-Blocking Async Subprocess Helper (`LspAsyncCmd`)
+// ============================================================================
+
+/// Non-blocking child process handle for external formatters, linters, and `blood check`.
+/// Spawned with `own_group: true` so `stop()` terminates the entire process group cleanly.
+pub linear struct LspAsyncCmd {
+    child: std.sys.IoChild
+    stdout_buf: std.bytes.Bytes
+    stderr_buf: std.bytes.Bytes
+    started_ms: u64
+    timeout_ms: u64
+    max_output_bytes: u64
+    finished: bool
+}
+
+/// Spawns `program` with `args` in `cwd` non-blockingly via `std.sys.spawn_io` (`own_group: true`).
+/// Writes `stdin_text` (when non-empty) and closes child stdin immediately so formatters reading
+/// stdin reach EOF without blocking the main loop.
+pub fn lsp_async_cmd_spawn(
+    program: str,
+    args: [str],
+    cwd: str,
+    stdin_text: str,
+    timeout_ms: u64,
+    now_ms: u64,
+) -> moss.LspAsyncCmd needs { std.sys.Process } fails { std.sys.IoError } {
+    let args_vec = Vec.with_capacity<str>(args.len())
+    for i in 0u64..args.len() {
+        args_vec.push(args[i].clone())
+    }
+    let cmd = std.sys.command(program)
+    cmd.args = move args_vec
+    cmd.cwd = cwd.clone()
+    cmd.stdout = std.sys.Stream.Capture
+    cmd.stderr = std.sys.Stream.Capture
+    if timeout_ms > 0u64 {
+        cmd.timeout_ns = timeout_ms * 1_000_000u64
+    }
+    let has_stdin = !stdin_text.is_empty()
+    let opts = std.sys.SpawnOptions {
+        stdin: if has_stdin { std.sys.StdinMode.Pipe } else { std.sys.StdinMode.Null },
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Capture,
+        own_group: true,
+        reset_sigpipe: false,
+        detached: false,
+    }
+    let child = std.sys.spawn_io(cmd, opts)?
+    if has_stdin {
+        let input = std.bytes.of_str(stdin_text)
+        let _ = try { child.write_all(input.view_of())?; true } catch { _ => false }
+        child.close_stdin()
+    }
+    moss.LspAsyncCmd {
+        child: move child,
+        stdout_buf: std.bytes.Bytes.new(),
+        stderr_buf: std.bytes.Bytes.new(),
+        started_ms: now_ms,
+        timeout_ms,
+        max_output_bytes: moss.LSP_ASYNC_MAX_OUTPUT_BYTES,
+        finished: false,
+    }
+}
+
+priv fn alsp_drain_async_pipes(mut job: moss.LspAsyncCmd) {
+    let chunk = std.bytes.Bytes.with_capacity(4096u64)
+    for _ in 0u64..LSP_ASYNC_DRAIN_ITERS {
+        chunk.clear()
+        let res = try { job.child.read_stdout_within(mut chunk, 0u64)? }
+        match res {
+            .Ok(0u64) => { break }
+            .Ok(_) => {
+                if job.stdout_buf.len() < job.max_output_bytes {
+                    let avail = job.max_output_bytes - job.stdout_buf.len()
+                    let raw = chunk.view_of()
+                    let take = if raw.len() < avail { raw.len() } else { avail }
+                    if take > 0u64 {
+                        job.stdout_buf.push_bytes(raw[0u64..take])
+                    }
+                }
+            }
+            .Err(std.sys.IoError { kind: .TimedOut, .. }) => { break }
+            .Err(std.sys.IoError { kind: .WouldBlock, .. }) => { break }
+            .Err(_) => { break }
+        }
+    }
+    let err_chunk = std.bytes.Bytes.with_capacity(4096u64)
+    for _ in 0u64..LSP_ASYNC_DRAIN_ITERS {
+        err_chunk.clear()
+        let eres = try { job.child.read_stderr_within(mut err_chunk, 0u64)? }
+        match eres {
+            .Ok(0u64) => { break }
+            .Ok(_) => {
+                if job.stderr_buf.len() < job.max_output_bytes {
+                    let avail = job.max_output_bytes - job.stderr_buf.len()
+                    let raw = err_chunk.view_of()
+                    let take = if raw.len() < avail { raw.len() } else { avail }
+                    if take > 0u64 {
+                        job.stderr_buf.push_bytes(raw[0u64..take])
+                    }
+                }
+            }
+            .Err(std.sys.IoError { kind: .TimedOut, .. }) => { break }
+            .Err(std.sys.IoError { kind: .WouldBlock, .. }) => { break }
+            .Err(_) => { break }
+        }
+    }
+}
+
+priv fn alsp_bytes_to_str_lossy(raw: [u8], max_bytes: u64) -> str {
+    let limit = if raw.len() > max_bytes { max_bytes } else { raw.len() }
+    let tmp = std.bytes.Bytes.with_capacity(limit)
+    if limit > 0u64 {
+        tmp.push_bytes(raw[0u64..limit])
+    }
+    tmp.into_str_lossy()
+}
+
+/// Non-blocking poll for a running `LspAsyncCmd`.
+/// Drains stdout/stderr without blocking and returns `.Some((exit_code, stdout, stderr, timed_out))`
+/// once the child exits or `timeout_ms` elapses. Always call `lsp_async_cmd_stop(move job)`
+/// afterwards to reap the process group.
+pub fn lsp_async_cmd_poll(mut job: moss.LspAsyncCmd, now_ms: u64) -> Option<(i32, str, str, bool)> {
+    if job.finished { return .None }
+    alsp_drain_async_pipes(mut job)
+
+    let exit_opt: Option<std.sys.Exit> = try {
+        job.child.try_wait()?
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+    if exit_opt is .Some(exit_status) {
+        alsp_drain_async_pipes(mut job)
+        job.finished = true
+        let exit_code: i32 = match exit_status {
+            std.sys.Exit.Code { code } => code.to_i32()
+            _ => 1i32
+        }
+        let out_s = alsp_bytes_to_str_lossy(job.stdout_buf.view_of(), job.max_output_bytes)
+        let err_s = alsp_bytes_to_str_lossy(job.stderr_buf.view_of(), job.max_output_bytes)
+        return .Some((exit_code, out_s, err_s, false))
+    }
+
+    if job.timeout_ms > 0u64 && now_ms >= job.started_ms && (now_ms - job.started_ms) >= job.timeout_ms {
+        job.finished = true
+        let out_s = alsp_bytes_to_str_lossy(job.stdout_buf.view_of(), job.max_output_bytes)
+        let err_s = alsp_bytes_to_str_lossy(job.stderr_buf.view_of(), job.max_output_bytes)
+        return .Some((-1i32, out_s, err_s, true))
+    }
+    .None
+}
+
+/// Terminates (if still running) and reaps the child process group for `job`.
+pub fn lsp_async_cmd_stop(move job: moss.LspAsyncCmd) needs { std.sys.Process } {
+    let moss.LspAsyncCmd {
+        child,
+        stdout_buf: _,
+        stderr_buf: _,
+        started_ms: _,
+        timeout_ms: _,
+        max_output_bytes: _,
+        finished: _,
+    } = move job
+    child.close_stdin()
+    child.abort()
+}
+
+/// Method alias for `lsp_async_cmd_poll`.
+pub fn LspAsyncCmd.poll(mut job: moss.LspAsyncCmd, now_ms: u64) -> Option<(i32, str, str, bool)> {
+    moss.lsp_async_cmd_poll(mut job, now_ms)
+}
+
+/// Method alias for `lsp_async_cmd_stop`.
+pub fn LspAsyncCmd.stop(move job: moss.LspAsyncCmd) needs { std.sys.Process } {
+    moss.lsp_async_cmd_stop(move job)
+}
