@@ -88,12 +88,26 @@ pub fn builtin_acp_providers(cfg: moss.Config) -> Vec<moss.AcpProviderDef> {
         models: []
         skill_dirs: [".opencode/skills", "~/.config/opencode/skills"]
     }
+    let cursor = moss.AcpProviderDef {
+        id: "cursor"
+        name: "Cursor"
+        binary: "cursor-agent"
+        args: ["acp"]
+        install_cmd: "curl https://cursor.com/install -fsS | bash"
+        auth_cmd: "cursor-agent login"
+        installed: false
+        enabled: cfg.acp_enabled_agents.contains("cursor")
+        supports_images: true
+        models: []
+        skill_dirs: [".cursor/skills", "~/.cursor/skills"]
+    }
 
     out.push(claude)
     out.push(codex)
     out.push(agy)
     out.push(vibe)
     out.push(opencode)
+    out.push(cursor)
 
     // Apply user custom command overrides (`lang` = provider id, `command` = cmd line).
     for oi in 0u64..cfg.acp_custom_commands.len() {
@@ -1002,6 +1016,7 @@ pub enum AcpEvent {
     SubagentStart(str, str, str)
     SubagentUpdate(str, moss.AcpTaskStatus, str, u64)
     CommandsUpdate(Vec<moss.AcpSkillInfo>)
+    UsageUpdate(u64, u64, u64, u64, u64)
     PermissionReq(u64, moss.AcpApprovalReq)
     TurnDone
     Error(str, str)
@@ -1013,6 +1028,7 @@ pub struct AcpParsedEvent {
     req_id: u64 = 0u64
     event: moss.AcpEvent = moss.AcpEvent.None
     diffs: Vec<moss.AcpDiffItem> = []
+    usage: Option<(u64, u64, u64, u64, u64)> = .None
 }
 
 /// Incoming ACP `fs/read_text_file` request payload.
@@ -1686,6 +1702,126 @@ priv fn acp_json_str(v: view std.json.Value, key: str) -> Option<str> {
     if v.get_view(key) is .Some(sub) { sub.as_str() } else { .None }
 }
 
+/// Extracts optional `(context_tokens, context_max, input_tokens, output_tokens, cache_tokens)`
+/// from an ACP `usage` / `tokenUsage` / `usage_update` JSON object.
+priv fn acp_parse_usage_fields(obj: view std.json.Value) -> Option<(u64, u64, u64, u64, u64)> {
+    let inp = acp_json_u64(obj, "inputTokens") ?? (acp_json_u64(obj, "input_tokens") ?? (acp_json_u64(obj, "promptTokens") ?? (acp_json_u64(obj, "prompt_tokens") ?? 0u64)))
+    let out = acp_json_u64(obj, "outputTokens") ?? (acp_json_u64(obj, "output_tokens") ?? (acp_json_u64(obj, "completionTokens") ?? (acp_json_u64(obj, "completion_tokens") ?? 0u64)))
+    let cache = acp_json_u64(obj, "cachedInputTokens") ?? (acp_json_u64(obj, "cacheReadInputTokens") ?? (acp_json_u64(obj, "cache_read_input_tokens") ?? (acp_json_u64(obj, "cachedTokens") ?? (acp_json_u64(obj, "cache_tokens") ?? 0u64))))
+    let ctx = acp_json_u64(obj, "contextTokens") ?? (acp_json_u64(obj, "context_tokens") ?? (acp_json_u64(obj, "totalTokens") ?? (acp_json_u64(obj, "total_tokens") ?? (acp_json_u64(obj, "used") ?? 0u64))))
+    let ctx_max = acp_json_u64(obj, "contextWindow") ?? (acp_json_u64(obj, "context_window") ?? (acp_json_u64(obj, "maxContextTokens") ?? (acp_json_u64(obj, "size") ?? 0u64)))
+    if inp == 0u64 && out == 0u64 && cache == 0u64 && ctx == 0u64 && ctx_max == 0u64 {
+        return .None
+    }
+    let eff_ctx = if ctx > 0u64 { ctx } else { inp + out + cache }
+    .Some((eff_ctx, ctx_max, inp, out, cache))
+}
+
+/// Appends a streamed ACP prose chunk onto `dst`, repairing missing spaces at sentence boundaries
+/// (e.g. `"Blood code."` + `"I'll"` -> `"Blood code. I'll"`) while never touching fenced code blocks
+/// or inline code spans.
+pub fn acp_append_prose_chunk(mut dst: str, chunk: str) {
+    if chunk.is_empty() { return }
+    if dst.len() >= 2u64 {
+        let last = dst.byte(dst.len() - 1u64)
+        let prev = dst.byte(dst.len() - 2u64)
+        let first = chunk.byte(0u64)
+        let is_sent_end = last == '.' || last == '!' || last == '?'
+        let prev_word = (prev >= 'a' && prev <= 'z') || (prev >= 'A' && prev <= 'Z') || prev == ')' || prev == '"' || prev == '`'
+        let first_starts_sent = (first >= 'A' && first <= 'Z') || first == '`'
+        if is_sent_end && prev_word && first_starts_sent {
+            // Skip if inside an unclosed fenced code block or inline backtick span.
+            let in_fence = false
+            let lines = dst.lines()
+            for li in 0u64..lines.len() {
+                if lines[li].trim().starts_with("```") {
+                    in_fence = !in_fence
+                }
+            }
+            if !in_fence {
+                let last_line = if lines.len() > 0u64 { lines[lines.len() - 1u64] } else { "" }
+                let tick_cnt: u64 = 0u64
+                for bi in 0u64..last_line.len() {
+                    if last_line.byte(bi) == '`' { tick_cnt += 1u64 }
+                }
+                if tick_cnt % 2u64 == 0u64 {
+                    // For '.', also avoid splitting dotted identifiers like `std.sys.` + `Fs`
+                    // by checking that the current token has no earlier '.' or '_'.
+                    let ok_dot = last != '.'
+                    if !ok_dot {
+                        let scan = dst.len() - 2u64
+                        let has_ident_sep = false
+                        let tok_len: u64 = 0u64
+                        loop {
+                            let b = dst.byte(scan)
+                            if b == ' ' || b == '\n' || b == '\t' { break }
+                            if b == '.' || b == '_' || b == '/' {
+                                has_ident_sep = true
+                                break
+                            }
+                            tok_len += 1u64
+                            if scan == 0u64 { break }
+                            scan -= 1u64
+                        }
+                        if !has_ident_sep && tok_len >= 2u64 {
+                            ok_dot = true
+                        }
+                    }
+                    if ok_dot {
+                        dst.push(" ")
+                    }
+                }
+            }
+        }
+    }
+    dst.push(chunk)
+}
+
+/// Formats token counts compactly for sidebar & composer telemetry (`840`, `15.7k`, `248k`, `2.5M`).
+pub fn acp_format_tokens(n: u64) -> str {
+    if n >= 1000000u64 {
+        let tenths = (n + 50000u64) / 100000u64
+        let whole = tenths / 10u64
+        let frac = tenths % 10u64
+        if frac == 0u64 { return "${whole}M" }
+        return "${whole}.${frac}M"
+    }
+    if n >= 100000u64 {
+        let k = (n + 500u64) / 1000u64
+        return "${k}k"
+    }
+    if n >= 1000u64 {
+        let tenths = (n + 50u64) / 100u64
+        let whole = tenths / 10u64
+        let frac = tenths % 10u64
+        if frac == 0u64 { return "${whole}k" }
+        return "${whole}.${frac}k"
+    }
+    "${n}"
+}
+
+/// Estimates `(context_tokens, input_tokens, output_tokens, cache_tokens)` for a thread
+/// from its recorded turns when the agent has not emitted explicit usage telemetry.
+pub fn acp_estimate_thread_tokens(th: moss.AcpThread) -> (u64, u64, u64, u64) {
+    if th.turns.len() == 0u64 { return (0u64, 0u64, 0u64, 0u64) }
+    let in_bytes: u64 = 0u64
+    let out_bytes: u64 = 0u64
+    for ti in 0u64..th.turns.len() {
+        let turn = th.turns[ti]
+        for pi in 0u64..turn.parts.len() {
+            in_bytes += turn.parts[pi].text.len() + turn.parts[pi].content.len()
+        }
+        for tci in 0u64..turn.tools.len() {
+            in_bytes += turn.tools[tci].args.len() + turn.tools[tci].output.len()
+        }
+        out_bytes += turn.thinking.len() + turn.response.len()
+    }
+    let inp = (in_bytes + 3u64) / 4u64
+    let out = (out_bytes + 3u64) / 4u64
+    let ctx = inp + out
+    (ctx, inp, out, 0u64)
+}
+
 /// Helper to safely read an optional u64 field from a `std.json.Value`.
 priv fn acp_json_u64(v: view std.json.Value, key: str) -> Option<u64> {
     if v.get_view(key) is .Some(sub) { sub.as_u64() } else { .None }
@@ -2024,6 +2160,15 @@ pub fn parse_acp_event(json_text: str, provider_id: str) -> moss.AcpParsedEvent 
                 }
             }
             return moss.AcpParsedEvent { session_id, req_id, event: moss.AcpEvent.CommandsUpdate(move cmds) }
+        } else if tag == "usage_update" || tag == "token_usage" || tag == "usage" {
+            let u_opt = if upd.get_view("usage") is .Some(u) {
+                acp_parse_usage_fields(u)
+            } else {
+                acp_parse_usage_fields(upd)
+            }
+            if u_opt is .Some((ctx, cmax, inp, out, cache)) {
+                return moss.AcpParsedEvent { session_id, req_id, event: moss.AcpEvent.UsageUpdate(ctx, cmax, inp, out, cache) }
+            }
         }
         return moss.AcpParsedEvent { session_id, req_id, event: moss.AcpEvent.None }
     }
@@ -2036,7 +2181,16 @@ pub fn parse_acp_event(json_text: str, provider_id: str) -> moss.AcpParsedEvent 
         // Check `stopReason` BEFORE `parse_acp_session_config` so a `session/prompt`
         // response containing both `sessionId` and `stopReason` emits `TurnDone`.
         if res.get_view("stopReason") is .Some(_) {
-            return moss.AcpParsedEvent { session_id, req_id, event: moss.AcpEvent.TurnDone }
+            let usage_opt: Option<(u64, u64, u64, u64, u64)> = if res.get_view("usage") is .Some(u) {
+                acp_parse_usage_fields(u)
+            } else if res.get_view("tokenUsage") is .Some(u) {
+                acp_parse_usage_fields(u)
+            } else if res.get_view("_meta") is .Some(m) {
+                if m.get_view("usage") is .Some(u) { acp_parse_usage_fields(u) } else { .None }
+            } else {
+                .None
+            }
+            return moss.AcpParsedEvent { session_id, req_id, event: moss.AcpEvent.TurnDone, usage: usage_opt }
         }
         let cfg = moss.parse_acp_session_config(res)
         if !cfg.session_id.is_empty() || cfg.has_models || cfg.has_modes || cfg.has_thought_levels {

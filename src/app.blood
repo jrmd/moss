@@ -583,6 +583,10 @@ pub struct App {
     acp_sidebar_scroll: f32 = 0.0
     acp_expanded_thinking: Vec<u64> = []
     acp_approval_diff_expanded: bool = false
+    acp_project_search: str = ""
+    acp_project_search_caret_w: f32 = 0.0
+    acp_picker_show_favorites: bool = false
+    acp_sidebar_collapsed_projects: Vec<str> = []
 
     // Wave 3/4 modular Editor & Performance state
     find_replace: moss.FindReplaceView = moss.FindReplaceView {}
@@ -15451,7 +15455,8 @@ pub fn run_gui(args: moss.CliArgs) -> u8 needs { std.sys.Host, std.os.Libc, ui.W
                                             app.acp_session_new_req_pids.push(pid.clone())
                                             app.acp_session_new_req_ids.push(sn_id)
                                             app.acp_session_new_req_tids.push(want_tid.clone())
-                                            let _ = try { proc.send_json(moss.build_acp_session_new_req_with_mcps(sn_id, app.project_root, app.acp_mcps.view_of(), pid))? } catch { _ => () }
+                                            let th_cwd = app.acp_thread_root(t_idx)
+                                            let _ = try { proc.send_json(moss.build_acp_session_new_req_with_mcps(sn_id, th_cwd, app.acp_mcps.view_of(), pid))? } catch { _ => () }
                                         }
                                         rem_send.push(want_tid)
                                     } else if app.acp_tabs[t_idx].turns.len() > 0u64 {
@@ -15461,7 +15466,8 @@ pub fn run_gui(args: moss.CliArgs) -> u8 needs { std.sys.Host, std.os.Libc, ui.W
                                                 && app.acp_tabs[t_idx].turns[li].parts[pi].text == "Git diff"
                                                 && app.acp_tabs[t_idx].turns[li].parts[pi].content.is_empty()
                                             {
-                                                let diff_txt = moss.git_diff_text(app.project_root, 16384u64)
+                                                let th_cwd = app.acp_thread_root(t_idx)
+                                                let diff_txt = moss.git_diff_text(th_cwd, 16384u64)
                                                 app.acp_tabs[t_idx].turns[li].parts[pi].content = if !diff_txt.trim().is_empty() {
                                                     "Working tree git diff:\n```diff\n${diff_txt}\n```"
                                                 } else {
@@ -15523,6 +15529,9 @@ pub fn run_gui(args: moss.CliArgs) -> u8 needs { std.sys.Host, std.os.Libc, ui.W
                             if !matched_turn_done {
                                 if pe.diffs.len() > 0u64 {
                                     app.apply_acp_parsed_diffs(pid, pe.session_id.clone(), move pe.diffs)
+                                }
+                                if pe.usage is .Some((ctx, cmax, inp, out, cache)) {
+                                    app.apply_acp_parsed_event(pid, pe.session_id.clone(), pe.req_id, moss.AcpEvent.UsageUpdate(ctx, cmax, inp, out, cache))
                                 }
                                 app.apply_acp_parsed_event(pid, pe.session_id, pe.req_id, move pe.event)
                             }
@@ -15954,6 +15963,7 @@ pub fn App.reset_acp_for_project(mut app: moss.App) needs { std.sys.Env, std.sys
         moss.builtin_acp_providers(app.cfg.clone())[0].clone()
     }
     let th = moss.acp_new_thread("t-${app.acp_next_thread_num}", def_p)
+    app.stamp_acp_thread_project(mut th)
     app.acp_next_thread_num += 1u64
     app.acp_tabs.push(move th)
     app.acp_active_tab = 0u64
@@ -15964,6 +15974,76 @@ pub fn App.reset_acp_for_project(mut app: moss.App) needs { std.sys.Env, std.sys
     }
     moss.acp_merge_builtin_slash_cmds(mut app)
     app.dirty_frame = true
+}
+
+pub fn App.acp_thread_root(app: moss.App, tab_idx: u64) -> str {
+    if tab_idx < app.acp_tabs.len() && !app.acp_tabs[tab_idx].project_root.is_empty() {
+        return app.acp_tabs[tab_idx].project_root.clone()
+    }
+    app.project_root.clone()
+}
+
+priv fn App.stamp_acp_thread_project(app: moss.App, mut th: moss.AcpThread) {
+    th.project_root = app.project_root.clone()
+    th.project_name = if !app.active_project_name.trim().is_empty() {
+        app.active_project_name.trim()
+    } else if !app.project_root.is_empty() {
+        moss.buf_basename(app.project_root)
+    } else {
+        ""
+    }
+}
+
+pub fn App.set_acp_thread_project(mut app: moss.App, tab_idx: u64, root: str, name: str) {
+    if tab_idx >= app.acp_tabs.len() { return }
+    let norm = root.trim()
+    if norm.is_empty() { return }
+    let clean_name = if !name.trim().is_empty() { name.trim() } else { moss.buf_basename(norm) }
+    if app.acp_tabs[tab_idx].project_root != norm {
+        app.acp_tabs[tab_idx].project_root = norm.clone()
+        app.acp_tabs[tab_idx].project_name = clean_name
+        // Before any turns have been sent, clear the bound session_id so `session/new` uses the new project cwd.
+        if app.acp_tabs[tab_idx].turns.len() == 0u64 {
+            app.acp_tabs[tab_idx].session_id = ""
+        }
+    }
+    app.acp_popover = moss.AcpPopover.None
+    app.acp_project_search = ""
+    app.dirty_frame = true
+}
+
+priv fn App.acp_known_projects(app: moss.App) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let seen: Vec<str> = []
+    if !app.project_root.is_empty() {
+        let nr = std.path.normalize(app.project_root)
+        let nm = if !app.active_project_name.trim().is_empty() {
+            app.active_project_name.trim()
+        } else {
+            moss.buf_basename(nr)
+        }
+        seen.push(nr.clone())
+        out.push((nm, nr))
+    }
+    for i in 0u64..app.projects.len() {
+        let p = app.projects[i]
+        let root = if p.roots.len() > 0u64 { p.roots[0].trim() } else { "" }
+        if root.is_empty() { continue }
+        let nr = std.path.normalize(root)
+        if seen.contains(nr) { continue }
+        seen.push(nr.clone())
+        let nm = if !p.name.trim().is_empty() { p.name.trim() } else { moss.buf_basename(nr) }
+        out.push((nm, nr))
+    }
+    for i in 0u64..app.recent_projects.len() {
+        let r = app.recent_projects[i].trim()
+        if r.is_empty() { continue }
+        let nr = std.path.normalize(r)
+        if seen.contains(nr) { continue }
+        seen.push(nr.clone())
+        out.push((moss.buf_basename(nr), nr))
+    }
+    move out
 }
 
 pub fn App.ensure_acp_initialized(mut app: moss.App) needs { std.sys.Env, std.sys.Fs } {
@@ -15982,6 +16062,7 @@ pub fn App.ensure_acp_initialized(mut app: moss.App) needs { std.sys.Env, std.sy
             all[0].clone()
         }
         let th = moss.acp_new_thread("t-${app.acp_next_thread_num}", def_p)
+        app.stamp_acp_thread_project(mut th)
         app.acp_next_thread_num += 1u64
         app.acp_tabs.push(move th)
         app.acp_active_tab = 0u64
@@ -16109,6 +16190,7 @@ pub fn App.new_acp_thread(mut app: moss.App) needs { std.sys.Env, std.sys.Fs } {
         moss.builtin_acp_providers(app.cfg.clone())[0].clone()
     }
     let th = moss.acp_new_thread("t-${app.acp_next_thread_num}", def_p)
+    app.stamp_acp_thread_project(mut th)
     app.acp_next_thread_num += 1u64
     app.acp_tabs.push(move th)
     app.acp_active_tab = app.acp_tabs.len() - 1u64
@@ -16192,6 +16274,7 @@ pub fn App.close_acp_thread(mut app: moss.App, tab_idx: u64) needs { std.sys.Env
         else if app.acp_providers.len() > 0u64 { app.acp_providers[0].clone() }
         else { moss.builtin_acp_providers(app.cfg.clone())[0].clone() }
         let fresh = moss.acp_new_thread("t-${app.acp_next_thread_num}", def_p)
+        app.stamp_acp_thread_project(mut fresh)
         app.acp_next_thread_num += 1u64
         next_tabs.push(move fresh)
         app.acp_active_tab = 0u64
@@ -16367,6 +16450,16 @@ pub fn App.build_acp_view(app: moss.App) -> moss.AcpDrawerView {
         full_search_focused: app.acp_full_search_focused
         full_search_caret_w: app.acp_full_search_caret_w
         project_name: proj_name
+        projects: app.acp_known_projects()
+        project_search: app.acp_project_search.clone()
+        project_search_caret_w: app.acp_project_search_caret_w
+        picker_show_favorites: app.acp_picker_show_favorites
+        favorite_models: app.cfg.acp_favorite_models.clone()
+        sidebar_collapsed_projects: app.acp_sidebar_collapsed_projects.clone()
+        wallpaper_home_id: app.wallpaper_home_id
+        wallpaper_chat_id: app.wallpaper_chat_id
+        wallpaper_home_opacity: app.theme.wallpaper_home_opacity
+        wallpaper_chat_opacity: app.theme.wallpaper_chat_opacity
         sub_view: app.acp_sub_view
         popover: app.acp_popover
         tabs: app.acp_tabs.clone()
@@ -18537,7 +18630,7 @@ pub fn App.apply_acp_parsed_event(mut app: moss.App, provider_id: str, session_i
         .AgentText(chunk) => {
             if !suppress_replay {
                 if last_t is .Some(ti) {
-                    app.acp_tabs[idx].turns[ti].response.push(chunk)
+                    moss.acp_append_prose_chunk(mut app.acp_tabs[idx].turns[ti].response, chunk)
                     want_follow = true
                 }
             }
@@ -18689,6 +18782,14 @@ pub fn App.apply_acp_parsed_event(mut app: moss.App, provider_id: str, session_i
                 }
             }
         }
+        .UsageUpdate(ctx, cmax, inp, out, cache) => {
+            if ctx > 0u64 { app.acp_tabs[idx].context_tokens = ctx }
+            if cmax > 0u64 { app.acp_tabs[idx].context_max = cmax }
+            if inp > 0u64 { app.acp_tabs[idx].input_tokens += inp }
+            if out > 0u64 { app.acp_tabs[idx].output_tokens += out }
+            if cache > 0u64 { app.acp_tabs[idx].cache_tokens += cache }
+            app.dirty_frame = true
+        }
         .CommandsUpdate(items) => {
             let live_sk: Vec<moss.AcpSkillInfo> = []
             let live_cmd: Vec<moss.AcpSkillInfo> = []
@@ -18801,6 +18902,13 @@ pub fn App.apply_acp_parsed_event(mut app: moss.App, provider_id: str, session_i
         .TurnDone => {
             app.disk_check_want = true
             moss.finalize_acp_thread_tasks(mut app.acp_tabs[idx], moss.AcpTaskStatus.Done)
+            if app.acp_tabs[idx].context_tokens == 0u64 {
+                let (ectx, einp, eout, ecache) = moss.acp_estimate_thread_tokens(app.acp_tabs[idx].clone())
+                app.acp_tabs[idx].context_tokens = ectx
+                app.acp_tabs[idx].input_tokens = einp
+                app.acp_tabs[idx].output_tokens = eout
+                app.acp_tabs[idx].cache_tokens = ecache
+            }
             if app.acp_now_unix_secs > 0u64 {
                 app.acp_tabs[idx].updated_at = app.acp_now_unix_secs
             }
