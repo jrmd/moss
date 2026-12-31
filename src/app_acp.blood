@@ -182,6 +182,7 @@ priv fn acp_reload_open_buffer_undoable(mut app: moss.App, full_path: str) needs
 /// One managed client-side ACP terminal process wrapping `std.sys.IoChild`.
 pub linear struct AcpManagedTerm {
     pub id: str
+    pub provider_id: str
     pub session_id: str
     pub child: Option<std.sys.IoChild>
     pub output: std.bytes.Bytes
@@ -310,6 +311,7 @@ priv fn acp_term_drain_child_pipes(
 priv fn AcpManagedTerm.dispose(move t: moss.AcpManagedTerm) needs { std.sys.Process } {
     let moss.AcpManagedTerm {
         id: _,
+        provider_id: _,
         session_id: _,
         child,
         output: _,
@@ -415,7 +417,7 @@ pub fn AcpTermTable.create(
     project_root: str,
 ) -> Result<str, str> needs { std.sys.Fs, std.sys.Process } {
     let roots: Vec<str> = [project_root.clone()]
-    tbl.create_in_roots(req, roots.view_of())
+    tbl.create_in_roots_for(req, roots.view_of(), "")
 }
 
 /// Spawns a workspace-confined managed terminal (`terminal/create`) allowing any root in `project_roots`.
@@ -423,6 +425,16 @@ pub fn AcpTermTable.create_in_roots(
     mut tbl: moss.AcpTermTable,
     req: moss.AcpTermCreateReq,
     project_roots: [str],
+) -> Result<str, str> needs { std.sys.Fs, std.sys.Process } {
+    tbl.create_in_roots_for(req, project_roots, "")
+}
+
+/// Spawns a workspace-confined managed terminal owned by `(provider_id, req.session_id)`.
+pub fn AcpTermTable.create_in_roots_for(
+    mut tbl: moss.AcpTermTable,
+    req: moss.AcpTermCreateReq,
+    project_roots: [str],
+    provider_id: str,
 ) -> Result<str, str> needs { std.sys.Fs, std.sys.Process } {
     let raw_cmd = req.command.trim()
     if raw_cmd.is_empty() || acp_str_has_nul(raw_cmd) {
@@ -527,6 +539,7 @@ pub fn AcpTermTable.create_in_roots(
     tbl.next_id += 1u64
     let term = moss.AcpManagedTerm {
         id: tid.clone()
+        provider_id: provider_id.clone()
         session_id: req.session_id.clone()
         child: .Some(move child)
         output: std.bytes.Bytes.new()
@@ -537,6 +550,10 @@ pub fn AcpTermTable.create_in_roots(
     }
     tbl.items.push_linear(move term)
     .Ok(tid)
+}
+
+priv fn acp_term_owner_matches(term_provider: str, term_session: str, req_provider: str, req_session: str) -> bool {
+    term_provider == req_provider && term_session == req_session
 }
 
 /// Non-blockingly drains stdout/stderr and updates exit state for every managed terminal.
@@ -553,6 +570,33 @@ pub fn AcpTermTable.poll_all(mut tbl: moss.AcpTermTable) needs { std.sys.Process
     }
     let old = std.mem.replace(mut tbl.items, move next_items)
     old.drain_with { move t => t.dispose() }
+}
+
+/// Polls terminal `tid` owned by `(provider_id, session_id)` and returns `Option<(output, truncated, exited, exit_code)>`.
+pub fn AcpTermTable.read_output_for(
+    mut tbl: moss.AcpTermTable,
+    tid: str,
+    provider_id: str,
+    session_id: str,
+) -> Option<(str, bool, bool, i64)> needs { std.sys.Process } {
+    let found: Option<(str, bool, bool, i64)> = .None
+    let next_items: Vec<moss.AcpManagedTerm> = Vec.new_linear<moss.AcpManagedTerm>()
+    while tbl.items.len_linear() > 0u64 {
+        try {
+            let t = tbl.items.pop_linear()?
+            if t.id == tid && acp_term_owner_matches(t.provider_id, t.session_id, provider_id, session_id) {
+                t.poll_one()
+                let txt = acp_bytes_to_str_lossy(t.output.view_of())
+                found = .Some((txt, t.truncated, t.exited, t.exit_code))
+            }
+            next_items.push_linear(move t)
+        } catch {
+            std.NotFound { .. } => break
+        }
+    }
+    let old = std.mem.replace(mut tbl.items, move next_items)
+    old.drain_with { move t => t.dispose() }
+    move found
 }
 
 /// Polls terminal `tid` and returns `Option<(output, truncated, exited, exit_code)>`.
@@ -577,6 +621,34 @@ pub fn AcpTermTable.read_output(mut tbl: moss.AcpTermTable, tid: str) -> Option<
     move found
 }
 
+/// Waits briefly (draining pipes) for terminal `tid` owned by `(provider_id, session_id)` to exit.
+pub fn AcpTermTable.wait_for_exit_for(
+    mut tbl: moss.AcpTermTable,
+    tid: str,
+    provider_id: str,
+    session_id: str,
+) -> Option<i64> needs { std.sys.Process } {
+    let found: Option<i64> = .None
+    let next_items: Vec<moss.AcpManagedTerm> = Vec.new_linear<moss.AcpManagedTerm>()
+    while tbl.items.len_linear() > 0u64 {
+        try {
+            let t = tbl.items.pop_linear()?
+            if t.id == tid && acp_term_owner_matches(t.provider_id, t.session_id, provider_id, session_id) {
+                t.wait_until_exit()
+                if t.exited {
+                    found = .Some(t.exit_code)
+                }
+            }
+            next_items.push_linear(move t)
+        } catch {
+            std.NotFound { .. } => break
+        }
+    }
+    let old = std.mem.replace(mut tbl.items, move next_items)
+    old.drain_with { move t => t.dispose() }
+    found
+}
+
 /// Waits briefly (draining pipes) for terminal `tid` to exit and returns its exit code if exited.
 pub fn AcpTermTable.wait_for_exit(mut tbl: moss.AcpTermTable, tid: str) -> Option<i64> needs { std.sys.Process } {
     let found: Option<i64> = .None
@@ -598,6 +670,38 @@ pub fn AcpTermTable.wait_for_exit(mut tbl: moss.AcpTermTable, tid: str) -> Optio
     let old = std.mem.replace(mut tbl.items, move next_items)
     old.drain_with { move t => t.dispose() }
     found
+}
+
+/// Terminates the running process in terminal `tid` owned by `(provider_id, session_id)`.
+pub fn AcpTermTable.kill_for(
+    mut tbl: moss.AcpTermTable,
+    tid: str,
+    provider_id: str,
+    session_id: str,
+) -> bool needs { std.sys.Process } {
+    let killed = false
+    let next_items: Vec<moss.AcpManagedTerm> = Vec.new_linear<moss.AcpManagedTerm>()
+    while tbl.items.len_linear() > 0u64 {
+        try {
+            let t = tbl.items.pop_linear()?
+            if t.id == tid && acp_term_owner_matches(t.provider_id, t.session_id, provider_id, session_id) {
+                killed = true
+                t.poll_one()
+                let ch_opt = std.mem.replace(mut t.child, .None)
+                acp_drop_child_opt(move ch_opt)
+                if !t.exited {
+                    t.exited = true
+                    t.exit_code = -1i64
+                }
+            }
+            next_items.push_linear(move t)
+        } catch {
+            std.NotFound { .. } => break
+        }
+    }
+    let old = std.mem.replace(mut tbl.items, move next_items)
+    old.drain_with { move t => t.dispose() }
+    killed
 }
 
 /// Terminates the running process in terminal `tid` while keeping its retained output until `release`.
@@ -625,6 +729,33 @@ pub fn AcpTermTable.kill(mut tbl: moss.AcpTermTable, tid: str) -> bool needs { s
     let old = std.mem.replace(mut tbl.items, move next_items)
     old.drain_with { move t => t.dispose() }
     killed
+}
+
+/// Kills (if running) and removes terminal `tid` owned by `(provider_id, session_id)`.
+pub fn AcpTermTable.release_for(
+    mut tbl: moss.AcpTermTable,
+    tid: str,
+    provider_id: str,
+    session_id: str,
+) -> bool needs { std.sys.Process } {
+    let released = false
+    let next_items: Vec<moss.AcpManagedTerm> = Vec.new_linear<moss.AcpManagedTerm>()
+    while tbl.items.len_linear() > 0u64 {
+        try {
+            let t = tbl.items.pop_linear()?
+            if t.id == tid && acp_term_owner_matches(t.provider_id, t.session_id, provider_id, session_id) {
+                released = true
+                t.dispose()
+            } else {
+                next_items.push_linear(move t)
+            }
+        } catch {
+            std.NotFound { .. } => break
+        }
+    }
+    let old = std.mem.replace(mut tbl.items, move next_items)
+    old.drain_with { move t => t.dispose() }
+    released
 }
 
 /// Kills (if running) and removes terminal `tid` from the table.
@@ -772,7 +903,7 @@ pub fn acp_dispatch_client_request(
         }
         .TerminalCreate(r) => {
             let eff_roots = acp_effective_roots_for_session(app, provider_id, r.session_id)
-            match terms.create_in_roots(r.clone(), eff_roots.view_of()) {
+            match terms.create_in_roots_for(r.clone(), eff_roots.view_of(), provider_id) {
                 .Ok(tid) => {
                     app.acp_pending_client_resps.push((
                         provider_id.clone(),
@@ -789,7 +920,7 @@ pub fn acp_dispatch_client_request(
             true
         }
         .TerminalOutput(r) => {
-            match terms.read_output(r.terminal_id) {
+            match terms.read_output_for(r.terminal_id, provider_id, r.session_id) {
                 .Some((out, truncated, exited, exit_code)) => {
                     app.acp_pending_client_resps.push((
                         provider_id.clone(),
@@ -806,7 +937,7 @@ pub fn acp_dispatch_client_request(
             true
         }
         .TerminalWaitForExit(r) => {
-            match terms.wait_for_exit(r.terminal_id) {
+            match terms.wait_for_exit_for(r.terminal_id, provider_id, r.session_id) {
                 .Some(exit_code) => {
                     app.acp_pending_client_resps.push((
                         provider_id.clone(),
@@ -823,7 +954,7 @@ pub fn acp_dispatch_client_request(
             true
         }
         .TerminalKill(r) => {
-            if terms.kill(r.terminal_id) {
+            if terms.kill_for(r.terminal_id, provider_id, r.session_id) {
                 app.acp_pending_client_resps.push((
                     provider_id.clone(),
                     moss.build_acp_empty_ok_resp(r.req_id_raw),
@@ -837,7 +968,7 @@ pub fn acp_dispatch_client_request(
             true
         }
         .TerminalRelease(r) => {
-            if terms.release(r.terminal_id) {
+            if terms.release_for(r.terminal_id, provider_id, r.session_id) {
                 app.acp_pending_client_resps.push((
                     provider_id.clone(),
                     moss.build_acp_empty_ok_resp(r.req_id_raw),
@@ -1682,22 +1813,69 @@ priv fn acp_ref_has_parent_traversal(p: str) -> bool {
     false
 }
 
-priv fn acp_url_is_local_preview(u: str) -> bool {
+/// Returns `true` iff `u` is an `http://` or `https://` URL whose exact authority host is
+/// `localhost`, `127.0.0.1`, `0.0.0.0`, or `[::1]` (rejecting userinfo `@` and suffix domains).
+pub fn acp_url_is_local_preview(u: str) -> bool {
     let lo = std.text.ascii_lower_str(u.trim())
-    lo.starts_with("http://localhost")
-        || lo.starts_with("https://localhost")
-        || lo.starts_with("http://127.0.0.1")
-        || lo.starts_with("https://127.0.0.1")
-        || lo.starts_with("http://0.0.0.0")
+    let rest = if lo.starts_with("http://") {
+        lo[7u64..lo.len()].clone()
+    } else if lo.starts_with("https://") {
+        lo[8u64..lo.len()].clone()
+    } else {
+        return false
+    }
+    let auth_end = rest.len()
+    for i in 0u64..rest.len() {
+        let b = rest.byte(i)
+        if b == '/' || b == '?' || b == '#' {
+            auth_end = i
+            break
+        }
+    }
+    let auth = rest[0u64..auth_end].clone()
+    if auth.is_empty() || auth.contains("@") {
+        return false
+    }
+    let host = ""
+    if auth.starts_with("[") {
+        let close_opt: Option<u64> = try { .Some(auth.find("]")?) } catch { _ => .None }
+        let .Some(ci) = close_opt else { return false }
+        host = auth[0u64..(ci + 1u64)].clone()
+        let after = auth[(ci + 1u64)..auth.len()].clone()
+        if !after.is_empty() {
+            if !after.starts_with(":") || after.len() <= 1u64 { return false }
+            let port_s = after[1u64..after.len()].clone()
+            for pi in 0u64..port_s.len() {
+                let pb = port_s.byte(pi)
+                if pb < '0' || pb > '9' { return false }
+            }
+        }
+    } else {
+        let colon_opt: Option<u64> = try { .Some(auth.find(":")?) } catch { _ => .None }
+        match colon_opt {
+            .Some(ci) => {
+                host = auth[0u64..ci].clone()
+                let port_s = auth[(ci + 1u64)..auth.len()].clone()
+                if port_s.is_empty() { return false }
+                for pi in 0u64..port_s.len() {
+                    let pb = port_s.byte(pi)
+                    if pb < '0' || pb > '9' { return false }
+                }
+            }
+            .None => {
+                host = auth
+            }
+        }
+    }
+    host == "localhost" || host == "127.0.0.1" || host == "0.0.0.0" || host == "[::1]"
 }
 
 /// Resolves a parsed assistant prose link (`file:///...`, `https://...`, or relative `file:line[:col]`),
-/// opening local `.html` prototypes & `localhost` URLs in Moss's native Preview Pane,
-/// other local files in a new editor tab at `(r.line, r.col)`, and queuing external URLs/folders.
+/// confining all file/folder links strictly to the active workspace roots.
 pub fn acp_open_prose_ref(mut app: moss.App, r: moss.AcpFileLineRef) -> bool needs { std.sys.Fs } {
     if r.path.is_empty() {
         if r.url.starts_with("https://") || r.url.starts_with("http://") {
-            if acp_url_is_local_preview(r.url) {
+            if moss.acp_url_is_local_preview(r.url) {
                 app.open_acp_preview_url(r.url)
                 return true
             }
@@ -1709,34 +1887,26 @@ pub fn acp_open_prose_ref(mut app: moss.App, r: moss.AcpFileLineRef) -> bool nee
         }
         return false
     }
-    let full = ""
-    if r.is_file_uri {
-        if acp_ref_has_parent_traversal(r.path) { return false }
-        let norm = std.path.normalize(r.path)
-        if norm.is_empty() || norm == "/" || !norm.starts_with("/") { return false }
-        full = norm
-    } else {
-        let roots: Vec<str> = []
-        if app.acp_active_tab < app.acp_tabs.len() {
-            let trs = app.acp_thread_roots(app.acp_active_tab)
-            for i in 0u64..trs.len() {
-                if !trs[i].is_empty() && !roots.contains(trs[i]) {
-                    roots.push(trs[i].clone())
-                }
+    if acp_ref_has_parent_traversal(r.path) { return false }
+    let roots: Vec<str> = []
+    if app.acp_active_tab < app.acp_tabs.len() {
+        let trs = app.acp_thread_roots(app.acp_active_tab)
+        for i in 0u64..trs.len() {
+            if !trs[i].is_empty() && !roots.contains(trs[i]) {
+                roots.push(trs[i].clone())
             }
         }
-        for i in 0u64..app.project_roots.len() {
-            if !app.project_roots[i].is_empty() && !roots.contains(app.project_roots[i]) {
-                roots.push(app.project_roots[i].clone())
-            }
+    }
+    for i in 0u64..app.project_roots.len() {
+        if !app.project_roots[i].is_empty() && !roots.contains(app.project_roots[i]) {
+            roots.push(app.project_roots[i].clone())
         }
-        if !app.project_root.is_empty() && !roots.contains(app.project_root) {
-            roots.push(app.project_root.clone())
-        }
-        let .Ok(resolved) = acp_resolve_confined_fs_path_multi(roots.view_of(), r.path, false) else {
-            return false
-        }
-        full = resolved
+    }
+    if !app.project_root.is_empty() && !roots.contains(app.project_root) {
+        roots.push(app.project_root.clone())
+    }
+    let .Ok(full) = acp_resolve_confined_fs_path_multi(roots.view_of(), r.path, false) else {
+        return false
     }
     let exists = std.sys.Fs.exists(full) catch { std.sys.IoError { .. } => false }
     if !exists {

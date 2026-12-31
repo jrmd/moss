@@ -692,6 +692,12 @@ test "acp clicking file:/// link opens cross-project file in a new editor tab" {
             assert false
             return
         }
+        // Outside-workspace absolute file:// URI must be rejected (workspace confinement).
+        assert !moss.acp_open_prose_ref(mut app, rf.clone())
+        assert app.buffers.len() == init_bufs
+
+        // Once td_other is added as an explicit workspace root, file:// inside it opens cleanly.
+        app.project_roots.push(td_other.path())
         assert moss.acp_open_prose_ref(mut app, rf)
         assert app.buffers.len() == init_bufs + 1u64
         assert app.buffers[app.active_buf].path == f_other
@@ -705,6 +711,84 @@ test "acp clicking file:/// link opens cross-project file in a new editor tab" {
         }
         assert moss.acp_open_prose_ref(mut app, web_rf)
         assert app.pending_open_url == "https://example.com/guide"
+
+        // Localhost prefix-bypass tricks must NOT open in preview pane.
+        assert !moss.acp_url_is_local_preview("http://localhost.evil.com/")
+        assert !moss.acp_url_is_local_preview("http://localhost@evil.com/")
+        assert !moss.acp_url_is_local_preview("https://127.0.0.1.evil.com:8080/")
+        assert moss.acp_url_is_local_preview("http://localhost:5173/demo")
+        assert moss.acp_url_is_local_preview("http://127.0.0.1:8080")
+        assert moss.acp_url_is_local_preview("http://[::1]:3000/app")
+        app.acp_sub_view = moss.AcpSubView.Chat
+        app.pending_open_url = ""
+        assert moss.acp_open_prose_ref(mut app, moss.AcpFileLineRef { url: "http://localhost.evil.com/phish" })
+        assert app.acp_sub_view != moss.AcpSubView.Preview
+        assert app.pending_open_url == "http://localhost.evil.com/phish"
+    }
+}
+
+test "acp terminal requests enforce cross-session and cross-provider ownership" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("moss_acp_term_iso_")?
+        defer td.close()?
+        let app = moss.App.new(moss.default_config(), moss.theme_moss_dark(), td.path())
+        let terms = moss.AcpTermTable.new()
+
+        let ok_c = moss.acp_dispatch_client_request(
+            mut app,
+            mut terms,
+            "claude",
+            r#"{"jsonrpc":"2.0","id":1,"method":"terminal/create","params":{"sessionId":"sess-A","command":"/bin/sh","args":["-c","printf SECRET && sleep 30"]}}"#,
+        )
+        assert ok_c
+        assert app.acp_pending_client_resps[0u64].1.contains("\"terminalId\":\"term-1\"")
+
+        // Different session on same provider cannot output, wait, kill, or release term-1.
+        assert moss.acp_dispatch_client_request(
+            mut app, mut terms, "claude",
+            r#"{"jsonrpc":"2.0","id":2,"method":"terminal/output","params":{"sessionId":"sess-B","terminalId":"term-1"}}"#,
+        )
+        assert app.acp_pending_client_resps[1u64].1.contains("\"error\"")
+
+        assert moss.acp_dispatch_client_request(
+            mut app, mut terms, "claude",
+            r#"{"jsonrpc":"2.0","id":3,"method":"terminal/wait_for_exit","params":{"sessionId":"sess-B","terminalId":"term-1"}}"#,
+        )
+        assert app.acp_pending_client_resps[2u64].1.contains("\"error\"")
+
+        assert moss.acp_dispatch_client_request(
+            mut app, mut terms, "claude",
+            r#"{"jsonrpc":"2.0","id":4,"method":"terminal/kill","params":{"sessionId":"sess-B","terminalId":"term-1"}}"#,
+        )
+        assert app.acp_pending_client_resps[3u64].1.contains("\"error\"")
+
+        assert moss.acp_dispatch_client_request(
+            mut app, mut terms, "claude",
+            r#"{"jsonrpc":"2.0","id":5,"method":"terminal/release","params":{"sessionId":"sess-B","terminalId":"term-1"}}"#,
+        )
+        assert app.acp_pending_client_resps[4u64].1.contains("\"error\"")
+
+        // Different provider with same sessionId also cannot access term-1.
+        assert moss.acp_dispatch_client_request(
+            mut app, mut terms, "codex",
+            r#"{"jsonrpc":"2.0","id":6,"method":"terminal/output","params":{"sessionId":"sess-A","terminalId":"term-1"}}"#,
+        )
+        assert app.acp_pending_client_resps[5u64].1.contains("\"error\"")
+
+        // Owning (claude, sess-A) can still kill and release term-1.
+        assert moss.acp_dispatch_client_request(
+            mut app, mut terms, "claude",
+            r#"{"jsonrpc":"2.0","id":7,"method":"terminal/kill","params":{"sessionId":"sess-A","terminalId":"term-1"}}"#,
+        )
+        assert app.acp_pending_client_resps[6u64].1.contains("\"result\":{}")
+
+        assert moss.acp_dispatch_client_request(
+            mut app, mut terms, "claude",
+            r#"{"jsonrpc":"2.0","id":8,"method":"terminal/release","params":{"sessionId":"sess-A","terminalId":"term-1"}}"#,
+        )
+        assert app.acp_pending_client_resps[7u64].1.contains("\"result\":{}")
+
+        terms.stop_all()
     }
 }
 
