@@ -64,6 +64,12 @@ void moss_set_titlebar_height(double height_pt);
  */
 int moss_pasteboard_image_to_file(const char *out_path);
 
+/*
+ * Reads UTF-8 HTML (`NSPasteboardTypeHTML`) from the macOS general pasteboard if present.
+ * Writes up to `out_cap - 1` bytes + NUL terminator into `out_buf` and returns bytes written (0 if none).
+ */
+int moss_pasteboard_read_html(char *out_buf, int out_cap);
+
 #ifdef __cplusplus
 }
 #endif

@@ -2835,6 +2835,330 @@ pub fn acp_comp_sanitize_paste(raw: str) -> str {
     out.to_str() catch { std.Malformed { .. } => raw.replace("\r\n", "\n").replace("\r", "\n").replace("\t", "    ") }
 }
 
+priv fn acp_html_has_semantic_md(lo: str) -> bool {
+    lo.contains("<strong")
+        || lo.contains("<b>")
+        || lo.contains("<b ")
+        || lo.contains("<em")
+        || lo.contains("<i>")
+        || lo.contains("<i ")
+        || lo.contains("<code")
+        || lo.contains("<pre")
+        || lo.contains("<ul")
+        || lo.contains("<ol")
+        || lo.contains("<li")
+        || lo.contains("<h1")
+        || lo.contains("<h2")
+        || lo.contains("<h3")
+        || lo.contains("<h4")
+        || lo.contains("<h5")
+        || lo.contains("<h6")
+        || lo.contains("<a ")
+}
+
+priv fn acp_html_decode_entity(ent: str) -> str {
+    if ent == "amp" { return "&" }
+    if ent == "lt" { return "<" }
+    if ent == "gt" { return ">" }
+    if ent == "quot" { return "\"" }
+    if ent == "apos" || ent == "#39" || ent == "#x27" || ent == "#X27" { return "'" }
+    if ent == "nbsp" || ent == "#160" { return " " }
+    if ent == "mdash" || ent == "#8212" { return "—" }
+    if ent == "ndash" || ent == "#8211" { return "–" }
+    if ent == "hellip" || ent == "#8230" { return "…" }
+    if ent == "lsquo" || ent == "#8216" { return "‘" }
+    if ent == "rsquo" || ent == "#8217" { return "’" }
+    if ent == "ldquo" || ent == "#8220" { return "“" }
+    if ent == "rdquo" || ent == "#8221" { return "”" }
+    if ent == "bull" || ent == "#8226" { return "•" }
+    if ent.starts_with("#") && ent.len() > 1u64 {
+        let num_s = ent[1u64..ent.len()].clone()
+        let cp_opt: Option<u64> = try { .Some(std.num.parse_u64(num_s)?) } catch { _ => .None }
+        if cp_opt is .Some(cp) {
+            if cp >= 32u64 && cp <= 126u64 {
+                let b = std.bytes.Bytes.with_capacity(1u64)
+                b.push_byte(cp.to_u8())
+                return b.to_str() catch { _ => "" }
+            }
+        }
+    }
+    "&${ent};"
+}
+
+priv fn acp_html_extract_attr(tag_raw: str, attr_name: str) -> str {
+    let lo = std.text.ascii_lower_str(tag_raw)
+    let needle = "${attr_name}="
+    let pos_opt: Option<u64> = try { .Some(lo.find(needle)?) } catch { _ => .None }
+    let .Some(pos) = pos_opt else { return "" }
+    let i = pos + needle.len()
+    let n = tag_raw.len()
+    while i < n && (tag_raw.byte(i) == ' ' || tag_raw.byte(i) == '\t') { i += 1u64 }
+    if i >= n { return "" }
+    let q = tag_raw.byte(i)
+    if q == '"' || q == '\'' {
+        i += 1u64
+        let start = i
+        while i < n && tag_raw.byte(i) != q { i += 1u64 }
+        return tag_raw[start..i].clone()
+    }
+    let start = i
+    while i < n && tag_raw.byte(i) != ' ' && tag_raw.byte(i) != '\t' && tag_raw.byte(i) != '>' { i += 1u64 }
+    tag_raw[start..i].clone()
+}
+
+priv fn acp_md_ensure_nl(mut dst: str, count: u64) {
+    if dst.is_empty() { return }
+    let have: u64 = 0u64
+    let scan = dst.len()
+    while scan > 0u64 && dst.byte(scan - 1u64) == '\n' {
+        have += 1u64
+        scan -= 1u64
+    }
+    while have < count {
+        dst.push("\n")
+        have += 1u64
+    }
+}
+
+/// Converts semantic rich HTML (such as `NSPasteboardTypeHTML` copied from Antigravity/browsers)
+/// into clean Markdown. Returns `.None` if the HTML has no semantic Markdown formatting.
+pub fn acp_html_to_markdown(html: str) -> Option<str> {
+    if html.trim().is_empty() { return .None }
+    let lo_all = std.text.ascii_lower_str(html)
+    if !acp_html_has_semantic_md(lo_all) { return .None }
+
+    let out = ""
+    let in_pre = false
+    let skip_tag = ""
+    let list_ordered: Vec<bool> = []
+    let list_counts: Vec<u64> = []
+    let in_link = false
+    let link_href = ""
+    let link_text = ""
+
+    let n = html.len()
+    let i: u64 = 0u64
+    while i < n {
+        let b = html.byte(i)
+        if b == '<' {
+            // Comment `<!-- ... -->`
+            if i + 4u64 <= n && html[i..(i + 4u64)] == "<!--" {
+                let end_c: Option<u64> = try { .Some(html.find_from("-->", i + 4u64)?) } catch { _ => .None }
+                i = match end_c { .Some(ec) => ec + 3u64, .None => n }
+                continue
+            }
+            let gt_opt: Option<u64> = try { .Some(html.find_from(">", i + 1u64)?) } catch { _ => .None }
+            let .Some(gt) = gt_opt else { break }
+            let tag_raw = html[(i + 1u64)..gt].trim()
+            i = gt + 1u64
+            if tag_raw.is_empty() || tag_raw.starts_with("!") || tag_raw.starts_with("?") { continue }
+
+            let is_close = tag_raw.starts_with("/")
+            let body = if is_close { tag_raw[1u64..tag_raw.len()].trim() } else { tag_raw.clone() }
+            let name_end: u64 = 0u64
+            while name_end < body.len() {
+                let tb = body.byte(name_end)
+                if tb == ' ' || tb == '\t' || tb == '\n' || tb == '\r' || tb == '/' { break }
+                name_end += 1u64
+            }
+            let tname = std.text.ascii_lower_str(body[0u64..name_end].clone())
+            if !skip_tag.is_empty() {
+                if is_close && tname == skip_tag { skip_tag = "" }
+                continue
+            }
+            if !is_close && (tname == "style" || tname == "script" || tname == "head" || tname == "title") {
+                skip_tag = tname
+                continue
+            }
+
+            if tname == "br" {
+                if in_link { link_text.push("\n") } else { out.push("\n") }
+            } else if tname == "strong" || tname == "b" {
+                if in_link { link_text.push("**") } else { out.push("**") }
+            } else if tname == "em" || tname == "i" {
+                if in_link { link_text.push("*") } else { out.push("*") }
+            } else if tname == "code" {
+                if !in_pre {
+                    if in_link { link_text.push("`") } else { out.push("`") }
+                }
+            } else if tname == "pre" {
+                if !is_close {
+                    acp_md_ensure_nl(mut out, 2u64)
+                    out.push("```\n")
+                    in_pre = true
+                } else {
+                    acp_md_ensure_nl(mut out, 1u64)
+                    out.push("```\n\n")
+                    in_pre = false
+                }
+            } else if tname == "h1" || tname == "h2" || tname == "h3" || tname == "h4" || tname == "h5" || tname == "h6" {
+                if !is_close {
+                    acp_md_ensure_nl(mut out, 2u64)
+                    let lvl = if tname == "h1" { "# " } else if tname == "h2" { "## " } else if tname == "h3" { "### " } else if tname == "h4" { "#### " } else if tname == "h5" { "##### " } else { "###### " }
+                    out.push(lvl)
+                } else {
+                    acp_md_ensure_nl(mut out, 2u64)
+                }
+            } else if tname == "ul" || tname == "ol" {
+                if !is_close {
+                    acp_md_ensure_nl(mut out, 1u64)
+                    list_ordered.push(tname == "ol")
+                    list_counts.push(0u64)
+                } else {
+                    if list_ordered.len() > 0u64 {
+                        let _ = try { let _ = list_ordered.pop()?; true } catch { _ => false }
+                        let _ = try { let _ = list_counts.pop()?; true } catch { _ => false }
+                    }
+                    if list_ordered.is_empty() {
+                        acp_md_ensure_nl(mut out, 2u64)
+                    }
+                }
+            } else if tname == "li" {
+                if !is_close {
+                    acp_md_ensure_nl(mut out, 1u64)
+                    let depth = if list_ordered.len() > 0u64 { list_ordered.len() - 1u64 } else { 0u64 }
+                    for _ in 0u64..depth { out.push("  ") }
+                    if list_ordered.len() > 0u64 && list_ordered[depth] {
+                        list_counts[depth] += 1u64
+                        out.push("${list_counts[depth]}. ")
+                    } else {
+                        out.push("- ")
+                    }
+                } else {
+                    acp_md_ensure_nl(mut out, 1u64)
+                }
+            } else if tname == "p" {
+                if is_close {
+                    if list_ordered.is_empty() {
+                        acp_md_ensure_nl(mut out, 2u64)
+                    } else {
+                        acp_md_ensure_nl(mut out, 1u64)
+                    }
+                }
+            } else if tname == "div" || tname == "section" || tname == "blockquote" {
+                if is_close && list_ordered.is_empty() && !out.is_empty() {
+                    acp_md_ensure_nl(mut out, 1u64)
+                }
+            } else if tname == "hr" {
+                acp_md_ensure_nl(mut out, 2u64)
+                out.push("---\n\n")
+            } else if tname == "a" {
+                if !is_close {
+                    in_link = true
+                    link_href = acp_html_extract_attr(tag_raw, "href")
+                    link_text = ""
+                } else if in_link {
+                    let lt = link_text.trim()
+                    if !link_href.is_empty() && !lt.is_empty() && lt != link_href {
+                        out.push("[${lt}](${link_href})")
+                    } else if !lt.is_empty() {
+                        out.push(lt)
+                    } else if !link_href.is_empty() {
+                        out.push(link_href.clone())
+                    }
+                    in_link = false
+                    link_href = ""
+                    link_text = ""
+                }
+            }
+            continue
+        }
+
+        if !skip_tag.is_empty() {
+            i += 1u64
+            continue
+        }
+
+        let piece = ""
+        if b == '&' {
+            let semi_opt: Option<u64> = try { .Some(html.find_from(";", i + 1u64)?) } catch { _ => .None }
+            if semi_opt is .Some(sc) && sc > i + 1u64 && sc - i <= 12u64 {
+                piece = acp_html_decode_entity(html[(i + 1u64)..sc])
+                i = sc + 1u64
+            } else {
+                piece = "&"
+                i += 1u64
+            }
+        } else {
+            let ch_len = moss.char_len_at(html, i)
+            let step = if ch_len == 0u64 { 1u64 } else { ch_len }
+            let end = if i + step <= n { i + step } else { n }
+            piece = html[i..end].clone()
+            i = end
+        }
+
+        if in_pre {
+            if in_link { link_text.push(piece) } else { out.push(piece) }
+        } else {
+            // Collapse HTML source whitespace outside `<pre>` cleanly without eating intentional single spaces.
+            let is_ws = piece == " " || piece == "\n" || piece == "\r" || piece == "\t"
+            if is_ws {
+                if in_link {
+                    if !link_text.is_empty() && !link_text.ends_with(" ") && !link_text.ends_with("\n") {
+                        link_text.push(" ")
+                    }
+                } else {
+                    if !out.is_empty() && !out.ends_with(" ") && !out.ends_with("\n") {
+                        out.push(" ")
+                    }
+                }
+            } else {
+                if in_link { link_text.push(piece) } else { out.push(piece) }
+            }
+        }
+    }
+
+    if in_link && !link_text.trim().is_empty() {
+        out.push(link_text.trim())
+    }
+
+    // Trim trailing spaces per line and collapse 3+ newlines to 2.
+    let lines = out.lines()
+    let clean_lines: Vec<str> = []
+    let blank_run: u64 = 0u64
+    for li in 0u64..lines.len() {
+        let ln = lines[li].clone()
+        // Trim trailing ASCII spaces while keeping leading list indentation.
+        let end_i = ln.len()
+        while end_i > 0u64 && ln.byte(end_i - 1u64) == ' ' { end_i -= 1u64 }
+        let trimmed_r = ln[0u64..end_i].clone()
+        if trimmed_r.is_empty() {
+            if clean_lines.is_empty() { continue }
+            blank_run += 1u64
+            if blank_run <= 1u64 {
+                clean_lines.push("")
+            }
+        } else {
+            blank_run = 0u64
+            clean_lines.push(trimmed_r)
+        }
+    }
+    while clean_lines.len() > 0u64 && clean_lines[clean_lines.len() - 1u64].is_empty() {
+        let _ = try { let _ = clean_lines.pop()?; true } catch { _ => false }
+    }
+    let final_s = std.text.join(clean_lines, "\n")
+    if final_s.trim().is_empty() { return .None }
+    .Some(final_s)
+}
+
+/// Chooses the cleanest paste text for the ACP composer: preserves raw plain text when it already
+/// contains Markdown syntax, otherwise converts rich `NSPasteboardTypeHTML` to clean Markdown.
+pub fn acp_resolve_paste_text(plain: str, html: str) -> str {
+    if html.trim().is_empty() { return plain.clone() }
+    let has_raw_md = plain.contains("**")
+        || plain.contains("```")
+        || plain.contains("`")
+        || plain.starts_with("# ")
+        || plain.contains("\n# ")
+        || plain.starts_with("- ")
+        || plain.contains("\n- ")
+    if has_raw_md { return plain.clone() }
+    match moss.acp_html_to_markdown(html) {
+        .Some(md) => md
+        .None => plain.clone()
+    }
+}
+
 /// Returns composer selection bounds ordered as `(start_seg, start_off, end_seg, end_off)`.
 pub fn acp_comp_sel_ordered(a_seg: u64, a_off: u64, h_seg: u64, h_off: u64) -> (u64, u64, u64, u64) {
     if a_seg < h_seg || (a_seg == h_seg && a_off <= h_off) {

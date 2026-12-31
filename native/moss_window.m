@@ -434,3 +434,21 @@ int moss_pasteboard_image_to_file(const char *out_path) {
         return (int)pngData.length;
     }
 }
+
+int moss_pasteboard_read_html(char *out_buf, int out_cap) {
+    @autoreleasepool {
+        if (out_buf == NULL || out_cap <= 1) return 0;
+        out_buf[0] = '\0';
+        NSPasteboard *pb = [NSPasteboard generalPasteboard];
+        if (pb == nil) return 0;
+        NSString *html = [pb stringForType:NSPasteboardTypeHTML];
+        if (html == nil || html.length == 0) return 0;
+        NSData *utf8 = [html dataUsingEncoding:NSUTF8StringEncoding];
+        if (utf8 == nil || utf8.length == 0) return 0;
+        NSUInteger maxCopy = (NSUInteger)(out_cap - 1);
+        NSUInteger len = utf8.length < maxCopy ? utf8.length : maxCopy;
+        memcpy(out_buf, utf8.bytes, len);
+        out_buf[len] = '\0';
+        return (int)len;
+    }
+}

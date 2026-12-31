@@ -46,6 +46,7 @@ pub extern service MossWindowSys {
     fn set_window_movable(movable: i32) = "moss_set_window_movable"
     fn set_titlebar_height(height_pt: f64) = "moss_set_titlebar_height"
     fn pasteboard_image_to_file(out_path: std.ffi.CStr) -> i32 = "moss_pasteboard_image_to_file"
+    fn pasteboard_read_html(@ptr mut out_buf: [u8], out_cap: i32) -> i32 = "moss_pasteboard_read_html"
 }
 
 /// Native macOS WebKit (`WKWebView`) preview pane bridge (`native/moss_webview.m`).
@@ -439,6 +440,7 @@ pub struct App {
     acp_composer_cursor_seg: u64 = 0u64
     acp_composer_cursor: u64 = 0u64
     acp_composer_caret_w: f32 = 0.0
+    acp_composer_font_scale: f32 = 1.0
     acp_composer_scroll_y: f32 = 0.0
     acp_composer_reveal_caret: bool = false
     acp_model_search_caret_w: f32 = -1.0
@@ -14027,6 +14029,15 @@ pub fn run_gui(args: moss.CliArgs) -> u8 needs { std.sys.Host, std.os.Libc, ui.W
     try_sync_theme_wallpapers(mut sh, mut app)
                 let acp_comp_fs = moss.acp_composer_font_size(app.cfg.acp_font_size)
                 let acp_chip_fs = moss.acp_chip_font_size(app.cfg.acp_font_size)
+                let cal_sample = "The quick brown fox jumps over 1234567890 (Moss Preview)"
+                let cal_real = sh.measure_text(cal_sample, acp_comp_fs, 0u8, "")
+                let cal_est = moss.acp_est_ui_text_w(cal_sample, acp_comp_fs)
+                app.acp_composer_font_scale = if cal_real > 0.0 && cal_est > 0.0 {
+                    let ratio = cal_real / cal_est
+                    if ratio >= 0.75 && ratio <= 1.30 { ratio } else { 1.0 }
+                } else {
+                    1.0
+                }
                 let p_ws: Vec<f32> = []
                 for pi in 0u64..app.acp_composer_parts.len() {
                     let pt = app.acp_composer_parts[pi].clone()
@@ -14044,28 +14055,18 @@ pub fn run_gui(args: moss.CliArgs) -> u8 needs { std.sys.Host, std.os.Libc, ui.W
                     }
                 }
                 app.acp_composer_part_ws = p_ws
-                if app.acp_composer_cursor_seg < app.acp_composer_parts.len() {
-                    let cp = app.acp_composer_parts[app.acp_composer_cursor_seg].clone()
-                    let cp_has_nl = cp.text.contains("\n") || cp.text.contains("\r")
-                    if cp.kind == moss.AcpPromptPartKind.Text && !cp_has_nl && app.acp_composer_cursor > 0u64 {
-                        let cur = if app.acp_composer_cursor <= cp.text.len() { app.acp_composer_cursor } else { cp.text.len() }
-                        let before = cp.text[0..cp.text.floor_char_boundary(cur)]
-                        app.acp_composer_caret_w = if before.is_empty() { 0.0 } else { sh.measure_text(before, acp_comp_fs, 0u8, "") }
-                    } else {
-                        app.acp_composer_caret_w = 0.0
-                    }
-                } else {
-                    app.acp_composer_caret_w = 0.0
-                }
+                let av_c = app.build_acp_view()
+                let m_c = app.metrics()
+                let comp_c = moss.active_acp_composer_rect(m_c, av_c.clone())
+                let caret_prefix = moss.acp_composer_caret_line_prefix(comp_c, av_c.clone())
+                app.acp_composer_caret_w = if caret_prefix.is_empty() { 0.0 } else { sh.measure_text(caret_prefix, acp_comp_fs, 0u8, "") }
                 if app.acp_composer_reveal_caret || app.acp_composer_scroll_y > 0.0 {
-                    let av_c = app.build_acp_view()
-                    let m_c = app.metrics()
-                    let comp_c = moss.active_acp_composer_rect(m_c, av_c.clone())
+                    let av_c2 = app.build_acp_view()
                     if app.acp_composer_reveal_caret {
-                        app.acp_composer_scroll_y = moss.acp_composer_scroll_for_caret(comp_c, av_c)
+                        app.acp_composer_scroll_y = moss.acp_composer_scroll_for_caret(comp_c, av_c2)
                         app.acp_composer_reveal_caret = false
                     } else {
-                        let max_cs = moss.acp_composer_max_scroll(comp_c, av_c)
+                        let max_cs = moss.acp_composer_max_scroll(comp_c, av_c2)
                         if app.acp_composer_scroll_y > max_cs {
                             app.acp_composer_scroll_y = max_cs
                         }
@@ -15436,7 +15437,19 @@ pub fn run_gui(args: moss.CliArgs) -> u8 needs { std.sys.Host, std.os.Libc, ui.W
                                     consumed_global = true
                                 } else if app.acp_mode != moss.AcpViewMode.Closed && (app.acp_focused || app.acp_full_search_focused) {
                                     let clip = sh.clipboard_read() ?? ""
-                                    app.paste_acp_clipboard(clip)
+                                    let hbuf: Vec<u8> = Vec.filled<u8>(65536u64, 0u8)
+                                    let hn = moss.MossWindowSys.pasteboard_read_html(mut hbuf.items.slice_mut(0u64, 65536u64), 65536i32)
+                                    let html_clip = if hn > 0i32 && hn.to_u64() < 65536u64 {
+                                        std.text.from_utf8_slice(hbuf.items.slice(0u64, hn.to_u64())) catch { _ => "" }
+                                    } else {
+                                        ""
+                                    }
+                                    let eff_clip = if app.acp_focused && !app.acp_full_search_focused && app.acp_renaming_tab_idx.is_none() && app.acp_popover == moss.AcpPopover.None && app.acp_sub_view != moss.AcpSubView.History {
+                                        moss.acp_resolve_paste_text(clip, html_clip)
+                                    } else {
+                                        clip
+                                    }
+                                    app.paste_acp_clipboard(eff_clip)
                                     consumed_global = true
                                 } else if app.term_focused && !app.picker_active {
                                     let clip = sh.clipboard_read() ?? ""
@@ -18055,6 +18068,7 @@ pub fn App.build_acp_view(app: moss.App) -> moss.AcpDrawerView {
         composer_cursor_seg: app.acp_composer_cursor_seg
         composer_cursor: app.acp_composer_cursor
         composer_caret_w: app.acp_composer_caret_w
+        composer_font_scale: app.acp_composer_font_scale
         composer_sel_active: app.acp_comp_sel_active
         composer_sel_anchor_seg: app.acp_comp_sel_anchor_seg
         composer_sel_anchor_off: app.acp_comp_sel_anchor_off

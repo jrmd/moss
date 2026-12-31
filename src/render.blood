@@ -10572,6 +10572,11 @@ priv fn md_ui_text_w(s: str, fs: f32, weight: u8) -> f32 {
     w
 }
 
+/// Public wrapper for SF Pro Regular width estimation (used by CoreText font-scale calibration in `src/app.blood`).
+pub fn acp_est_ui_text_w(s: str, fs: f32) -> f32 {
+    md_ui_text_w(s, fs, 0u8)
+}
+
 priv fn md_mono_text_w(s: str, fs: f32, code_char_w: f32) -> f32 {
     let base_cell = if code_char_w > 0.0 { code_char_w * (fs / 10.0) } else { fs * 0.602 }
     let w: f32 = 0.0
@@ -13524,20 +13529,24 @@ priv struct AcpCompFlowLayout {
     items: Vec<moss.AcpInlineItem>
     caret_x: f32
     caret_y: f32
+    caret_part_idx: u64
+    caret_line_start: u64
+    caret_line_end: u64
     content_h: f32
     max_scroll: f32
     scroll_y: f32
 }
 
 /// Computes a safe calibration multiplier from CoreText width vs SF Pro Text metric table.
-/// Falls back to `1.0` for multiline segments or stale widths right after edits.
-priv fn acp_comp_measure_scale(txt: str, comp_fs: f32, has_m: bool, measured_w: f32) -> f32 {
-    if !has_m || !(measured_w > 0.0) || txt.is_empty() { return 1.0 }
-    if txt.contains("\n") || txt.contains("\r") { return 1.0 }
+/// Falls back to `font_scale` (CoreText-calibrated for the active font size) on multiline or unmeasured segments.
+priv fn acp_comp_measure_scale(txt: str, comp_fs: f32, has_m: bool, measured_w: f32, font_scale: f32) -> f32 {
+    let fb = if font_scale >= 0.75 && font_scale <= 1.30 { font_scale } else { 1.0 }
+    if !has_m || !(measured_w > 0.0) || txt.is_empty() { return fb }
+    if txt.contains("\n") || txt.contains("\r") { return fb }
     let est_w = md_ui_text_w(txt, comp_fs, 0u8)
-    if !(est_w > 0.0) { return 1.0 }
+    if !(est_w > 0.0) { return fb }
     let ratio = measured_w / est_w
-    if ratio >= 0.85 && ratio <= 1.18 { ratio } else { 1.0 }
+    if ratio >= 0.75 && ratio <= 1.30 { ratio } else { fb }
 }
 
 /// Computes CoreText-calibrated advance width of `txt[lo..hi]` scaled by `scale`.
@@ -13593,12 +13602,18 @@ priv fn acp_comp_wrap_text(
     measured_caret_w: f32,
     mut caret_x: f32,
     mut caret_y: f32,
+    mut caret_part_idx: u64,
+    mut caret_line_start: u64,
+    mut caret_line_end: u64,
 ) {
     let n = txt.len()
     if n == 0u64 {
         if is_cur_seg {
             caret_x = cx
             caret_y = cy
+            caret_part_idx = part_idx
+            caret_line_start = 0u64
+            caret_line_end = 0u64
         }
         items.push(moss.AcpInlineItem {
             part_idx
@@ -13610,7 +13625,6 @@ priv fn acp_comp_wrap_text(
         })
         return
     }
-    let has_nl = txt.contains("\n") || txt.contains("\r")
     let full_w = max_f32(max_x - start_x, 20.0)
     let cur = if cur_off <= n { txt.floor_char_boundary(cur_off) } else { n }
     let seg_start: u64 = 0u64
@@ -13622,6 +13636,9 @@ priv fn acp_comp_wrap_text(
             if is_cur_seg && cur == n {
                 caret_x = cx
                 caret_y = cy
+                caret_part_idx = part_idx
+                caret_line_start = n
+                caret_line_end = n
             }
             items.push(moss.AcpInlineItem {
                 part_idx
@@ -13644,9 +13661,18 @@ priv fn acp_comp_wrap_text(
             if b == 10u8 || b == 13u8 {
                 let nl_len: u64 = if b == 13u8 && pos + 1u64 < n && txt.byte(pos + 1u64) == 10u8 { 2u64 } else { 1u64 }
                 if is_cur_seg && cur >= seg_start && cur <= pos {
-                    let bw = acp_comp_slice_w(txt, seg_start, cur, comp_fs, scale)
-                    caret_x = min_f32(cx + (if cur == seg_start { 0.0 } else { bw + 0.5 }), max_x - 2.0)
+                    let bw = if cur == seg_start {
+                        0.0
+                    } else if measured_caret_w > 0.0 {
+                        measured_caret_w
+                    } else {
+                        acp_comp_slice_w(txt, seg_start, cur, comp_fs, scale) + 0.5
+                    }
+                    caret_x = min_f32(cx + bw, max_x - 2.0)
                     caret_y = cy
+                    caret_part_idx = part_idx
+                    caret_line_start = seg_start
+                    caret_line_end = cur
                 }
                 items.push(moss.AcpInlineItem {
                     part_idx
@@ -13680,9 +13706,18 @@ priv fn acp_comp_wrap_text(
                     let safe_cut = if cut > seg_start { cut } else { pos + step }
                     let line_w = if has_space && last_space_end > seg_start { last_space_end_w } else { w }
                     if is_cur_seg && cur >= seg_start && cur < safe_cut {
-                        let bw = acp_comp_slice_w(txt, seg_start, cur, comp_fs, scale)
-                        caret_x = min_f32(cx + (if cur == seg_start { 0.0 } else { bw + 0.5 }), max_x - 2.0)
+                        let bw = if cur == seg_start {
+                            0.0
+                        } else if measured_caret_w > 0.0 {
+                            measured_caret_w
+                        } else {
+                            acp_comp_slice_w(txt, seg_start, cur, comp_fs, scale) + 0.5
+                        }
+                        caret_x = min_f32(cx + bw, max_x - 2.0)
                         caret_y = cy
+                        caret_part_idx = part_idx
+                        caret_line_start = seg_start
+                        caret_line_end = cur
                     }
                     items.push(moss.AcpInlineItem {
                         part_idx
@@ -13711,18 +13746,16 @@ priv fn acp_comp_wrap_text(
             if is_cur_seg && cur >= seg_start && cur <= n {
                 let bw = if cur == seg_start {
                     0.0
-                } else if seg_start == 0u64 && !has_nl && measured_caret_w > 0.0 {
-                    let est_b = md_ui_text_w(txt[0..cur], comp_fs, 0u8)
-                    if est_b > 0.0 && measured_caret_w / est_b >= 0.85 && measured_caret_w / est_b <= 1.18 {
-                        measured_caret_w
-                    } else {
-                        acp_comp_slice_w(txt, seg_start, cur, comp_fs, scale)
-                    }
+                } else if measured_caret_w > 0.0 {
+                    measured_caret_w
                 } else {
-                    acp_comp_slice_w(txt, seg_start, cur, comp_fs, scale)
+                    acp_comp_slice_w(txt, seg_start, cur, comp_fs, scale) + 0.5
                 }
-                caret_x = min_f32(cx + (if cur == seg_start { 0.0 } else { bw + 0.5 }), max_x - 2.0)
+                caret_x = min_f32(cx + bw, max_x - 2.0)
                 caret_y = cy
+                caret_part_idx = part_idx
+                caret_line_start = seg_start
+                caret_line_end = cur
             }
             items.push(moss.AcpInlineItem {
                 part_idx
@@ -13746,6 +13779,7 @@ priv fn acp_comp_flow_at(comp: moss.Rect, av: moss.AcpDrawerView, apply_scroll: 
     let chip_fs = moss.acp_chip_font_size(av.acp_font_size)
     let line_h = acp_comp_line_h_for(av.acp_font_size)
     let item_h = acp_comp_item_h_for(av.acp_font_size)
+    let font_scale = if av.composer_font_scale >= 0.75 && av.composer_font_scale <= 1.30 { av.composer_font_scale } else { 1.0 }
     let items: Vec<moss.AcpInlineItem> = []
     let start_x = comp.x + 12.0
     let max_x = start_x + max_f32(comp.w - 24.0, 20.0)
@@ -13754,6 +13788,9 @@ priv fn acp_comp_flow_at(comp: moss.Rect, av: moss.AcpDrawerView, apply_scroll: 
     let cy = start_y
     let caret_x = start_x
     let caret_y = start_y
+    let caret_part_idx: u64 = 0u64
+    let caret_line_start: u64 = 0u64
+    let caret_line_end: u64 = 0u64
 
     let use_parts = av.composer_parts.len() > 0u64
     if !use_parts {
@@ -13767,7 +13804,7 @@ priv fn acp_comp_flow_at(comp: moss.Rect, av: moss.AcpDrawerView, apply_scroll: 
                 comp_fs,
                 line_h,
                 item_h,
-                1.0,
+                font_scale,
                 start_x,
                 max_x,
                 mut cx,
@@ -13777,6 +13814,9 @@ priv fn acp_comp_flow_at(comp: moss.Rect, av: moss.AcpDrawerView, apply_scroll: 
                 av.composer_caret_w,
                 mut caret_x,
                 mut caret_y,
+                mut caret_part_idx,
+                mut caret_line_start,
+                mut caret_line_end,
             )
         }
     } else {
@@ -13785,7 +13825,7 @@ priv fn acp_comp_flow_at(comp: moss.Rect, av: moss.AcpDrawerView, apply_scroll: 
             let has_m = i < av.composer_part_ws.len() && av.composer_part_ws[i] >= 0.0
             if pt.kind == moss.AcpPromptPartKind.Text {
                 let measured_w = if has_m { av.composer_part_ws[i] } else { 0.0 }
-                let scale = acp_comp_measure_scale(pt.text, comp_fs, has_m, measured_w)
+                let scale = acp_comp_measure_scale(pt.text, comp_fs, has_m, measured_w, font_scale)
                 acp_comp_wrap_text(
                     mut items,
                     i,
@@ -13803,6 +13843,9 @@ priv fn acp_comp_flow_at(comp: moss.Rect, av: moss.AcpDrawerView, apply_scroll: 
                     av.composer_caret_w,
                     mut caret_x,
                     mut caret_y,
+                    mut caret_part_idx,
+                    mut caret_line_start,
+                    mut caret_line_end,
                 )
             } else {
                 let lbl_w = if has_m && av.composer_part_ws[i] > 0.0 { av.composer_part_ws[i] } else { est_ui_text_w(acp_comp_chip_label(pt.clone()), chip_fs) }
@@ -13847,10 +13890,27 @@ priv fn acp_comp_flow_at(comp: moss.Rect, av: moss.AcpDrawerView, apply_scroll: 
         items: move items
         caret_x
         caret_y
+        caret_part_idx
+        caret_line_start
+        caret_line_end
         content_h
         max_scroll
         scroll_y
     }
+}
+
+/// Returns the exact substring on the composer caret's current visual line before the cursor
+/// so the host can measure its exact CoreText advance width (works on wrapped & multiline text).
+pub fn acp_composer_caret_line_prefix(comp: moss.Rect, av: moss.AcpDrawerView) -> str {
+    let flow = acp_comp_flow_at(comp, av.clone(), false)
+    if flow.caret_line_end <= flow.caret_line_start { return "" }
+    if av.composer_parts.len() > 0u64 {
+        if flow.caret_part_idx >= av.composer_parts.len() { return "" }
+        let pt = av.composer_parts[flow.caret_part_idx].clone()
+        if pt.kind != moss.AcpPromptPartKind.Text { return "" }
+        return own_slice(pt.text, flow.caret_line_start, flow.caret_line_end)
+    }
+    own_slice(av.composer_text, flow.caret_line_start, flow.caret_line_end)
 }
 
 /// Computes the natural content height (excluding bottom toolbar) of the wrapped composer at width `comp_w`.
@@ -13918,6 +13978,7 @@ pub fn hit_acp_composer_cursor(comp: moss.Rect, av: moss.AcpDrawerView, x: f32, 
     if !comp.contains(x, y) || y >= comp.bottom() - ACP_COMPOSER_TOOLBAR_H { return .None }
     if av.composer_parts.len() == 0u64 { return .None }
     let comp_fs = moss.acp_composer_font_size(av.acp_font_size)
+    let font_scale = if av.composer_font_scale >= 0.75 && av.composer_font_scale <= 1.30 { av.composer_font_scale } else { 1.0 }
     let flow = acp_comp_flow_at(comp, av.clone(), true)
     // Exact hit on a wrapped text slice.
     for i in 0u64..flow.items.len() {
@@ -13925,7 +13986,7 @@ pub fn hit_acp_composer_cursor(comp: moss.Rect, av: moss.AcpDrawerView, x: f32, 
         if !it.is_chip && it.rect.contains(x, y) && it.part_idx < av.composer_parts.len() {
             let txt = av.composer_parts[it.part_idx].text
             let has_m = it.part_idx < av.composer_part_ws.len() && av.composer_part_ws[it.part_idx] >= 0.0
-            let scale = acp_comp_measure_scale(txt, comp_fs, has_m, if has_m { av.composer_part_ws[it.part_idx] } else { 0.0 })
+            let scale = acp_comp_measure_scale(txt, comp_fs, has_m, if has_m { av.composer_part_ws[it.part_idx] } else { 0.0 }, font_scale)
             let off = acp_comp_byte_at_x(txt, it.byte_start, it.byte_end, x - it.rect.x, comp_fs, scale)
             return .Some((it.part_idx, off))
         }
@@ -13951,7 +14012,7 @@ pub fn hit_acp_composer_cursor(comp: moss.Rect, av: moss.AcpDrawerView, x: f32, 
         let it = flow.items[best_i.to_u64()]
         let txt = av.composer_parts[it.part_idx].text
         let has_m = it.part_idx < av.composer_part_ws.len() && av.composer_part_ws[it.part_idx] >= 0.0
-        let scale = acp_comp_measure_scale(txt, comp_fs, has_m, if has_m { av.composer_part_ws[it.part_idx] } else { 0.0 })
+        let scale = acp_comp_measure_scale(txt, comp_fs, has_m, if has_m { av.composer_part_ws[it.part_idx] } else { 0.0 }, font_scale)
         let off = acp_comp_byte_at_x(txt, it.byte_start, it.byte_end, x - it.rect.x, comp_fs, scale)
         return .Some((it.part_idx, off))
     }
@@ -14080,8 +14141,9 @@ priv fn draw_acp_composer(
                         it.byte_end
                     }
                     if hi > lo {
+                        let font_scale = if av.composer_font_scale >= 0.75 && av.composer_font_scale <= 1.30 { av.composer_font_scale } else { 1.0 }
                         let has_m = it.part_idx < av.composer_part_ws.len() && av.composer_part_ws[it.part_idx] >= 0.0
-                        let scale = acp_comp_measure_scale(txt, comp_fs, has_m, if has_m { av.composer_part_ws[it.part_idx] } else { 0.0 })
+                        let scale = acp_comp_measure_scale(txt, comp_fs, has_m, if has_m { av.composer_part_ws[it.part_idx] } else { 0.0 }, font_scale)
                         let x0 = it.rect.x + acp_comp_slice_w(txt, it.byte_start, lo, comp_fs, scale)
                         let x1 = it.rect.x + acp_comp_slice_w(txt, it.byte_start, hi, comp_fs, scale)
                         let sel_r = moss.Rect.new(x0, it.rect.y + 1.0, max_f32(x1 - x0, 3.0), max_f32(it.rect.h - 1.0, 14.0))
