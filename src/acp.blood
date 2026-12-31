@@ -2585,6 +2585,133 @@ pub fn acp_comp_ensure_valid(mut parts: Vec<moss.AcpPromptPart>, mut seg: u64, m
     off = parts[seg].text.floor_char_boundary(off)
 }
 
+/// Sanitizes pasted text for the multiline ACP composer: normalizes CRLF/CR to LF,
+/// expands tabs to 4 spaces (so layout & CoreText match cleanly), and strips stray control bytes.
+pub fn acp_comp_sanitize_paste(raw: str) -> str {
+    if raw.is_empty() { return "" }
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let n = raw.len()
+    let i: u64 = 0u64
+    while i < n {
+        let b = raw.byte(i)
+        if b == 13u8 {
+            out.push_byte(10u8)
+            if i + 1u64 < n && raw.byte(i + 1u64) == 10u8 {
+                i += 2u64
+            } else {
+                i += 1u64
+            }
+        } else if b == 9u8 {
+            out.push_str("    ")
+            i += 1u64
+        } else if b == 10u8 || b >= 32u8 {
+            let ch_len = moss.char_len_at(raw, i)
+            let step = if ch_len == 0u64 { 1u64 } else { ch_len }
+            let end = if i + step <= n { i + step } else { n }
+            out.push_str(raw[i..end])
+            i = end
+        } else {
+            i += 1u64
+        }
+    }
+    out.to_str() catch { std.Malformed { .. } => raw.replace("\r\n", "\n").replace("\r", "\n").replace("\t", "    ") }
+}
+
+/// Returns composer selection bounds ordered as `(start_seg, start_off, end_seg, end_off)`.
+pub fn acp_comp_sel_ordered(a_seg: u64, a_off: u64, h_seg: u64, h_off: u64) -> (u64, u64, u64, u64) {
+    if a_seg < h_seg || (a_seg == h_seg && a_off <= h_off) {
+        (a_seg, a_off, h_seg, h_off)
+    } else {
+        (h_seg, h_off, a_seg, a_off)
+    }
+}
+
+/// Extracts the plain text covered by selection `(a_seg, a_off) .. (h_seg, h_off)` in composer parts.
+pub fn acp_comp_sel_text(parts: [moss.AcpPromptPart], a_seg: u64, a_off: u64, h_seg: u64, h_off: u64) -> str {
+    if parts.len() == 0u64 { return "" }
+    let (s_seg, s_off, e_seg, e_off) = moss.acp_comp_sel_ordered(a_seg, a_off, h_seg, h_off)
+    if s_seg == e_seg && s_off == e_off { return "" }
+    let last_idx = parts.len() - 1u64
+    let cs_seg = if s_seg <= last_idx { s_seg } else { last_idx }
+    let ce_seg = if e_seg <= last_idx { e_seg } else { last_idx }
+    let out = ""
+    for i in cs_seg..=ce_seg {
+        let p = parts[i].clone()
+        if p.kind == moss.AcpPromptPartKind.Text {
+            let n = p.text.len()
+            let lo = if i == cs_seg { if s_off < n { p.text.floor_char_boundary(s_off) } else { n } } else { 0u64 }
+            let hi = if i == ce_seg { if e_off < n { p.text.floor_char_boundary(e_off) } else { n } } else { n }
+            if hi > lo {
+                out.push(p.text[lo..hi])
+            }
+        } else if i > cs_seg && i < ce_seg {
+            match p.kind {
+                .Skill => {
+                    if !p.text.starts_with("$") { out.push("$") }
+                    out.push(p.text)
+                }
+                .Context => {
+                    if !p.text.starts_with("@") { out.push("@") }
+                    out.push(p.text)
+                }
+                .Image => {
+                    out.push("[image: ${p.path}]")
+                }
+                .Text => ()
+            }
+        }
+    }
+    out
+}
+
+/// Deletes everything between anchor `(a_seg, a_off)` and cursor `(seg, off)`, merging surrounding text segments.
+/// Returns `true` if any content was removed.
+pub fn acp_comp_delete_selection(mut parts: Vec<moss.AcpPromptPart>, mut seg: u64, mut off: u64, a_seg: u64, a_off: u64) -> bool {
+    moss.acp_comp_ensure_valid(mut parts, mut seg, mut off)
+    let last_idx = parts.len() - 1u64
+    let ca_seg = if a_seg <= last_idx { a_seg } else { last_idx }
+    let ca_off = if parts[ca_seg].kind == moss.AcpPromptPartKind.Text {
+        let n = parts[ca_seg].text.len()
+        if a_off < n { parts[ca_seg].text.floor_char_boundary(a_off) } else { n }
+    } else {
+        0u64
+    }
+    let (s_seg, s_off, e_seg, e_off) = moss.acp_comp_sel_ordered(ca_seg, ca_off, seg, off)
+    if s_seg == e_seg && s_off == e_off { return false }
+    let out: Vec<moss.AcpPromptPart> = []
+    for i in 0u64..s_seg {
+        out.push(parts[i].clone())
+    }
+    let left_t = if parts[s_seg].kind == moss.AcpPromptPartKind.Text {
+        let sn = parts[s_seg].text.len()
+        let lo = if s_off < sn { parts[s_seg].text.floor_char_boundary(s_off) } else { sn }
+        parts[s_seg].text[0..lo].clone()
+    } else {
+        ""
+    }
+    let new_off = left_t.len()
+    let right_t = if parts[e_seg].kind == moss.AcpPromptPartKind.Text {
+        let en = parts[e_seg].text.len()
+        let hi = if e_off < en { parts[e_seg].text.floor_char_boundary(e_off) } else { en }
+        parts[e_seg].text[hi..en].clone()
+    } else {
+        ""
+    }
+    let merged = left_t
+    merged.push(right_t)
+    let new_seg = out.len()
+    out.push(moss.AcpPromptPart { kind: moss.AcpPromptPartKind.Text, text: merged, path: "", mime: "" })
+    for i in (e_seg + 1u64)..parts.len() {
+        out.push(parts[i].clone())
+    }
+    parts.clear()
+    for i in 0u64..out.len() { parts.push(out[i].clone()) }
+    seg = new_seg
+    off = new_off
+    moss.acp_comp_ensure_valid(mut parts, mut seg, mut off)
+    true
+}
+
 /// Inserts text right at `(seg, off)` inside the active inline `.Text` segment.
 pub fn acp_comp_insert_text(mut parts: Vec<moss.AcpPromptPart>, mut seg: u64, mut off: u64, ins: str) {
     moss.acp_comp_ensure_valid(mut parts, mut seg, mut off)

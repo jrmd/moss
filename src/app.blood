@@ -480,6 +480,10 @@ pub struct App {
     acp_sel_ay: f32 = 0.0
     acp_sel_hx: f32 = 0.0
     acp_sel_hy: f32 = 0.0
+    acp_comp_sel_active: bool = false
+    acp_comp_sel_dragging: bool = false
+    acp_comp_sel_anchor_seg: u64 = 0u64
+    acp_comp_sel_anchor_off: u64 = 0u64
     settings_title_picker_open: bool = false
     settings_title_picker_pidx: u64 = 0u64
     settings_title_picker_search: str = ""
@@ -12300,6 +12304,7 @@ pub fn should_window_be_movable(app: moss.App, px: f32, py: f32) -> bool {
         || app.editor_dragging
         || app.acp_effort_dragging
         || app.acp_sel_dragging
+        || app.acp_comp_sel_dragging
         || app.acp_resizing
         || app.acp_popover != moss.AcpPopover.None
         || app.term_div_drag_node.is_some()
@@ -13787,6 +13792,7 @@ pub fn run_gui(args: moss.CliArgs) -> u8 needs { std.sys.Host, std.os.Libc, ui.W
             || app.acp_resizing
             || app.acp_effort_dragging
             || app.acp_sel_dragging
+            || app.acp_comp_sel_dragging
             || app.tab_drag_active
             || app.drag_active
             || app.term_div_drag_node.is_some()
@@ -13846,6 +13852,17 @@ pub fn run_gui(args: moss.CliArgs) -> u8 needs { std.sys.Host, std.os.Libc, ui.W
                     let act_d: Option<moss.AcpThread> = if app.acp_active_tab < app.acp_tabs.len() { .Some(app.acp_tabs[app.acp_active_tab].clone()) } else { .None }
                     if moss.hit_acp_model_picker_effort_drag(comp_d, m_d.win_w, m_d.win_h, av_d, act_d, app.pointer_x) is .Some(ti) {
                         app.apply_acp_effort_step(ti)
+                    }
+                } else if app.acp_comp_sel_dragging && app.acp_mode != moss.AcpViewMode.Closed {
+                    let m_cs = app.metrics()
+                    let av_cs = app.build_acp_view()
+                    let comp_cs = moss.active_acp_composer_rect(m_cs, av_cs.clone())
+                    if moss.hit_acp_composer_cursor(comp_cs, av_cs, app.pointer_x, app.pointer_y) is .Some((seg, off)) {
+                        app.acp_composer_cursor_seg = seg
+                        app.acp_composer_cursor = off
+                        app.acp_comp_sel_active = seg != app.acp_comp_sel_anchor_seg || off != app.acp_comp_sel_anchor_off
+                        app.acp_composer_reveal_caret = true
+                        app.dirty_frame = true
                     }
                 } else if app.acp_sel_dragging && app.acp_mode != moss.AcpViewMode.Closed {
                     let m_s = app.metrics()
@@ -14021,6 +14038,7 @@ pub fn run_gui(args: moss.CliArgs) -> u8 needs { std.sys.Host, std.os.Libc, ui.W
                     || app.acp_resizing
                     || app.acp_effort_dragging
                     || app.acp_sel_dragging
+                    || app.acp_comp_sel_dragging
                     || app.term_div_drag_node.is_some()
                     || app.editor_div_drag_node.is_some()
                 app.term_drawer_dragging = false
@@ -14028,6 +14046,7 @@ pub fn run_gui(args: moss.CliArgs) -> u8 needs { std.sys.Host, std.os.Libc, ui.W
                 app.acp_resizing = false
                 app.acp_effort_dragging = false
                 app.acp_sel_dragging = false
+                app.acp_comp_sel_dragging = false
                 app.term_div_drag_node = .None
                 app.editor_div_drag_node = .None
                 app.editor_dragging = false
@@ -15128,7 +15147,9 @@ pub fn run_gui(args: moss.CliArgs) -> u8 needs { std.sys.Host, std.os.Libc, ui.W
                                 undo_or_redo_active(mut app, true)
                                 consumed_global = true
                             } else if aid == "select_all" {
-                                if app.acp_mode != moss.AcpViewMode.Closed && app.acp_focused {
+                                if app.acp_mode != moss.AcpViewMode.Closed && app.acp_renaming_tab_idx.is_none() && !app.acp_full_search_focused && (app.acp_focused || app.acp_mode == moss.AcpViewMode.FullScreen) {
+                                    app.acp_focused = true
+                                    app.acp_sel_active = false
                                     let _ = moss.acp_composer_edit_clipboard(mut app, "select_all")
                                     consumed_global = true
                                 } else if editor_input_ok {
@@ -16762,8 +16783,16 @@ pub fn App.commit_acp_rename(mut app: moss.App) {
 }
 
 priv fn acp_pick_fast_title_model(prov: moss.AcpProviderDef) -> str {
-    let hints: [str; 7] = ["nano", "flash", "haiku", "mini", "carbon", "low", "fast"]
-    for hi in 0u64..7u64 {
+    // Prefer Google's cheapest/fastest model (`Gemini Helium (Low)`) when available.
+    for mi in 0u64..prov.models.len() {
+        let id_lo = std.text.ascii_lower_str(prov.models[mi].id)
+        let lb_lo = std.text.ascii_lower_str(prov.models[mi].label)
+        if (id_lo.contains("helium") || lb_lo.contains("helium")) && (id_lo.contains("low") || lb_lo.contains("low")) {
+            return prov.models[mi].id.clone()
+        }
+    }
+    let hints: [str; 8] = ["nano", "helium", "flash", "haiku", "mini", "carbon", "low", "fast"]
+    for hi in 0u64..8u64 {
         let h = hints[hi]
         for mi in 0u64..prov.models.len() {
             let id_lo = std.text.ascii_lower_str(prov.models[mi].id)
@@ -17415,6 +17444,9 @@ pub fn App.build_acp_view(app: moss.App) -> moss.AcpDrawerView {
         composer_cursor_seg: app.acp_composer_cursor_seg
         composer_cursor: app.acp_composer_cursor
         composer_caret_w: app.acp_composer_caret_w
+        composer_sel_active: app.acp_comp_sel_active
+        composer_sel_anchor_seg: app.acp_comp_sel_anchor_seg
+        composer_sel_anchor_off: app.acp_comp_sel_anchor_off
         composer_chips: app.acp_composer_chips.clone()
         composer_focused: app.acp_focused
         composer_scroll_y: app.acp_composer_scroll_y
@@ -17492,6 +17524,25 @@ pub fn App.paste_acp_clipboard(mut app: moss.App, text_fallback: str) needs { st
         return
     }
     moss.acp_comp_ensure_valid(mut app.acp_composer_parts, mut app.acp_composer_cursor_seg, mut app.acp_composer_cursor)
+    if !text_fallback.is_empty() {
+        let clean_paste = moss.acp_comp_sanitize_paste(text_fallback)
+        if !clean_paste.is_empty() {
+            if app.acp_comp_sel_active {
+                let _ = moss.acp_comp_delete_selection(
+                    mut app.acp_composer_parts,
+                    mut app.acp_composer_cursor_seg,
+                    mut app.acp_composer_cursor,
+                    app.acp_comp_sel_anchor_seg,
+                    app.acp_comp_sel_anchor_off,
+                )
+                app.acp_comp_sel_active = false
+            }
+            moss.acp_comp_insert_text(mut app.acp_composer_parts, mut app.acp_composer_cursor_seg, mut app.acp_composer_cursor, clean_paste)
+            app.acp_composer_reveal_caret = true
+            app.dirty_frame = true
+        }
+        return
+    }
     let img_name = "image-${app.acp_next_img_num}.png"
     let tmp_path = "/tmp/moss-acp-${img_name}"
     let n = try {
@@ -17509,6 +17560,16 @@ pub fn App.paste_acp_clipboard(mut app: moss.App, text_fallback: str) needs { st
                     path: img_name
                     mime: "image/png"
                 }
+                if app.acp_comp_sel_active {
+                    let _ = moss.acp_comp_delete_selection(
+                        mut app.acp_composer_parts,
+                        mut app.acp_composer_cursor_seg,
+                        mut app.acp_composer_cursor,
+                        app.acp_comp_sel_anchor_seg,
+                        app.acp_comp_sel_anchor_off,
+                    )
+                    app.acp_comp_sel_active = false
+                }
                 moss.acp_comp_insert_chip(mut app.acp_composer_parts, mut app.acp_composer_cursor_seg, mut app.acp_composer_cursor, move chip)
                 app.acp_composer_reveal_caret = true
                 app.dirty_frame = true
@@ -17523,11 +17584,6 @@ pub fn App.paste_acp_clipboard(mut app: moss.App, text_fallback: str) needs { st
         }
     } else {
         moss.acp_cleanup_temp_image(tmp_path)
-    }
-    if !text_fallback.is_empty() {
-        moss.acp_comp_insert_text(mut app.acp_composer_parts, mut app.acp_composer_cursor_seg, mut app.acp_composer_cursor, text_fallback)
-        app.acp_composer_reveal_caret = true
-        app.dirty_frame = true
     }
 }
 
@@ -17973,6 +18029,8 @@ pub fn App.submit_acp_prompt(mut app: moss.App) needs { std.sys.Env, std.sys.Fs 
     let trimmed_plain = plain.trim()
 
     // Local built-in slash commands (instant UX shortcuts).
+    app.acp_comp_sel_active = false
+    app.acp_comp_sel_dragging = false
     if trimmed_plain == "/new" || trimmed_plain == "/clear" {
         app.acp_composer_parts = [moss.AcpPromptPart { kind: moss.AcpPromptPartKind.Text, text: "", path: "", mime: "" }]
         app.acp_composer_text = ""
@@ -18544,6 +18602,8 @@ priv fn App.handle_acp_composer_click(mut app: moss.App, comp: moss.Rect, av: mo
         app.acp_focused = true
         app.acp_full_search_focused = false
         if moss.hit_acp_composer_chip_remove(comp, av.clone(), px, py) is .Some(chip_idx) {
+            app.acp_comp_sel_active = false
+            app.acp_comp_sel_dragging = false
             moss.acp_comp_remove_chip(mut app.acp_composer_parts, mut app.acp_composer_cursor_seg, mut app.acp_composer_cursor, chip_idx)
             app.acp_composer_reveal_caret = true
             app.sync_acp_trigger_popover()
@@ -18553,6 +18613,10 @@ priv fn App.handle_acp_composer_click(mut app: moss.App, comp: moss.Rect, av: mo
         if moss.hit_acp_composer_cursor(comp, av, px, py) is .Some((seg, off)) {
             app.acp_composer_cursor_seg = seg
             app.acp_composer_cursor = off
+            app.acp_comp_sel_anchor_seg = seg
+            app.acp_comp_sel_anchor_off = off
+            app.acp_comp_sel_active = false
+            app.acp_comp_sel_dragging = true
             app.acp_composer_reveal_caret = true
             app.sync_acp_trigger_popover()
         }
@@ -18625,6 +18689,11 @@ priv fn App.handle_acp_transcript_hit(mut app: moss.App, thit: moss.AcpTranscrip
         .None => false
         .Thinking(ti) => {
             app.acp_tabs[idx].turns[ti].thinking_expanded = !app.acp_tabs[idx].turns[ti].thinking_expanded
+            app.dirty_frame = true
+            true
+        }
+        .ToolsGroup(ti) => {
+            app.acp_tabs[idx].turns[ti].tools_expanded = !app.acp_tabs[idx].turns[ti].tools_expanded
             app.dirty_frame = true
             true
         }
@@ -20565,11 +20634,11 @@ pub fn App.handle_acp_key(mut app: moss.App, kev: moss.KeyEvent) -> bool needs {
     let is_full = app.acp_mode == moss.AcpViewMode.FullScreen
     let has_open_pop = app.acp_popover != moss.AcpPopover.None
     if !app.acp_focused && !app.acp_full_search_focused && !is_full && !has_open_pop { return false }
-    let is_super_edit_key = kev.mods.super && !kev.mods.shift && (kev.code == moss.VIM_KEY_LEFT || kev.code == moss.VIM_KEY_RIGHT || kev.code == moss.VIM_KEY_BACKSPACE || kev.code == moss.VIM_KEY_DELETE || kev.code == 8u32)
+    let is_super_edit_key = kev.mods.super && (kev.code == moss.VIM_KEY_LEFT || kev.code == moss.VIM_KEY_RIGHT || kev.code == moss.VIM_KEY_UP || kev.code == moss.VIM_KEY_DOWN || kev.code == moss.VIM_KEY_BACKSPACE || kev.code == moss.VIM_KEY_DELETE || kev.code == 8u32)
     let is_super_model_pick = app.acp_popover == moss.AcpPopover.ModelPicker
         && kev.mods.super && !kev.mods.ctrl && !kev.mods.alt && !kev.mods.shift
         && kev.text.len() == 1u64 && kev.text.byte(0u64) >= '1' && kev.text.byte(0u64) <= '9'
-    if kev.mods.super && !kev.mods.shift && !is_super_edit_key && !is_super_model_pick { return false }
+    if kev.mods.super && !is_super_edit_key && !is_super_model_pick { return false }
     if !is_full && app.acp_renaming_tab_idx.is_none() && !app.acp_full_search_focused && app.acp_popover == moss.AcpPopover.None && kev.mods.ctrl && !kev.mods.alt && !kev.mods.shift && !kev.mods.super && (kev.text == "h" || kev.text == "H") {
         app.unfocus_acp()
         app.dirty_frame = true
@@ -20627,6 +20696,9 @@ pub fn App.handle_acp_key(mut app: moss.App, kev: moss.KeyEvent) -> bool needs {
         if app.acp_popover != moss.AcpPopover.None {
             app.acp_popover = moss.AcpPopover.None
             app.acp_pop_selected = 0u64
+        } else if app.acp_comp_sel_active {
+            app.acp_comp_sel_active = false
+            app.acp_comp_sel_dragging = false
         } else if app.acp_sel_active {
             app.acp_sel_active = false
             app.acp_sel_dragging = false
@@ -20864,8 +20936,27 @@ pub fn App.handle_acp_key(mut app: moss.App, kev: moss.KeyEvent) -> bool needs {
         }
     }
 
-    // Cursor movement across inline text and chips (with Opt=word, Cmd=line, Up/Down=multiline & history).
+    // Cursor movement across inline text and chips (with Shift=select, Opt=word, Cmd=line/doc, Up/Down=multiline & history).
     if kev.code == moss.VIM_KEY_LEFT {
+        let extend = kev.mods.shift
+        if extend {
+            if !app.acp_comp_sel_active {
+                app.acp_comp_sel_anchor_seg = app.acp_composer_cursor_seg
+                app.acp_comp_sel_anchor_off = app.acp_composer_cursor
+                app.acp_comp_sel_active = true
+            }
+        } else if app.acp_comp_sel_active && !kev.mods.super && !kev.mods.alt {
+            let (s_seg, s_off, _, _) = moss.acp_comp_sel_ordered(app.acp_comp_sel_anchor_seg, app.acp_comp_sel_anchor_off, app.acp_composer_cursor_seg, app.acp_composer_cursor)
+            app.acp_composer_cursor_seg = s_seg
+            app.acp_composer_cursor = s_off
+            app.acp_comp_sel_active = false
+            app.acp_composer_reveal_caret = true
+            app.sync_acp_trigger_popover()
+            app.dirty_frame = true
+            return true
+        } else {
+            app.acp_comp_sel_active = false
+        }
         if kev.mods.super {
             moss.acp_comp_move_line_start(app.acp_composer_parts.view_of(), mut app.acp_composer_cursor_seg, mut app.acp_composer_cursor)
         } else if kev.mods.alt {
@@ -20873,12 +20964,34 @@ pub fn App.handle_acp_key(mut app: moss.App, kev: moss.KeyEvent) -> bool needs {
         } else {
             moss.acp_comp_move_left(app.acp_composer_parts.view_of(), mut app.acp_composer_cursor_seg, mut app.acp_composer_cursor)
         }
+        if extend && app.acp_composer_cursor_seg == app.acp_comp_sel_anchor_seg && app.acp_composer_cursor == app.acp_comp_sel_anchor_off {
+            app.acp_comp_sel_active = false
+        }
         app.acp_composer_reveal_caret = true
         app.sync_acp_trigger_popover()
         app.dirty_frame = true
         return true
     }
     if kev.code == moss.VIM_KEY_RIGHT {
+        let extend = kev.mods.shift
+        if extend {
+            if !app.acp_comp_sel_active {
+                app.acp_comp_sel_anchor_seg = app.acp_composer_cursor_seg
+                app.acp_comp_sel_anchor_off = app.acp_composer_cursor
+                app.acp_comp_sel_active = true
+            }
+        } else if app.acp_comp_sel_active && !kev.mods.super && !kev.mods.alt {
+            let (_, _, e_seg, e_off) = moss.acp_comp_sel_ordered(app.acp_comp_sel_anchor_seg, app.acp_comp_sel_anchor_off, app.acp_composer_cursor_seg, app.acp_composer_cursor)
+            app.acp_composer_cursor_seg = e_seg
+            app.acp_composer_cursor = e_off
+            app.acp_comp_sel_active = false
+            app.acp_composer_reveal_caret = true
+            app.sync_acp_trigger_popover()
+            app.dirty_frame = true
+            return true
+        } else {
+            app.acp_comp_sel_active = false
+        }
         if kev.mods.super {
             moss.acp_comp_move_line_end(app.acp_composer_parts.view_of(), mut app.acp_composer_cursor_seg, mut app.acp_composer_cursor)
         } else if kev.mods.alt {
@@ -20886,15 +20999,51 @@ pub fn App.handle_acp_key(mut app: moss.App, kev: moss.KeyEvent) -> bool needs {
         } else {
             moss.acp_comp_move_right(app.acp_composer_parts.view_of(), mut app.acp_composer_cursor_seg, mut app.acp_composer_cursor)
         }
+        if extend && app.acp_composer_cursor_seg == app.acp_comp_sel_anchor_seg && app.acp_composer_cursor == app.acp_comp_sel_anchor_off {
+            app.acp_comp_sel_active = false
+        }
         app.acp_composer_reveal_caret = true
         app.sync_acp_trigger_popover()
         app.dirty_frame = true
         return true
     }
     if kev.code == moss.VIM_KEY_UP && app.acp_popover == moss.AcpPopover.None {
-        if moss.acp_comp_move_up(app.acp_composer_parts.view_of(), app.acp_composer_cursor_seg, mut app.acp_composer_cursor) {
+        let extend = kev.mods.shift
+        if extend && !app.acp_comp_sel_active {
+            app.acp_comp_sel_anchor_seg = app.acp_composer_cursor_seg
+            app.acp_comp_sel_anchor_off = app.acp_composer_cursor
+            app.acp_comp_sel_active = true
+        } else if !extend {
+            app.acp_comp_sel_active = false
+        }
+        if kev.mods.super {
+            app.acp_composer_cursor_seg = 0u64
+            app.acp_composer_cursor = 0u64
+            if extend && app.acp_composer_cursor_seg == app.acp_comp_sel_anchor_seg && app.acp_composer_cursor == app.acp_comp_sel_anchor_off {
+                app.acp_comp_sel_active = false
+            }
             app.acp_composer_reveal_caret = true
             app.sync_acp_trigger_popover()
+            app.dirty_frame = true
+            return true
+        }
+        if moss.acp_comp_move_up(app.acp_composer_parts.view_of(), app.acp_composer_cursor_seg, mut app.acp_composer_cursor) {
+            if extend && app.acp_composer_cursor_seg == app.acp_comp_sel_anchor_seg && app.acp_composer_cursor == app.acp_comp_sel_anchor_off {
+                app.acp_comp_sel_active = false
+            }
+            app.acp_composer_reveal_caret = true
+            app.sync_acp_trigger_popover()
+            app.dirty_frame = true
+            return true
+        }
+        if extend {
+            // Shift+Up on the top line selects to the very start of the composer (native macOS behavior).
+            app.acp_composer_cursor_seg = 0u64
+            app.acp_composer_cursor = 0u64
+            if app.acp_composer_cursor_seg == app.acp_comp_sel_anchor_seg && app.acp_composer_cursor == app.acp_comp_sel_anchor_off {
+                app.acp_comp_sel_active = false
+            }
+            app.acp_composer_reveal_caret = true
             app.dirty_frame = true
             return true
         }
@@ -20912,6 +21061,7 @@ pub fn App.handle_acp_key(mut app: moss.App, kev: moss.KeyEvent) -> bool needs {
             app.acp_composer_parts = [moss.AcpPromptPart { kind: moss.AcpPromptPartKind.Text, text: htxt.clone(), path: "", mime: "" }]
             app.acp_composer_cursor_seg = 0u64
             app.acp_composer_cursor = htxt.len()
+            app.acp_comp_sel_active = false
             app.acp_composer_reveal_caret = true
             app.dirty_frame = true
             return true
@@ -20919,9 +21069,44 @@ pub fn App.handle_acp_key(mut app: moss.App, kev: moss.KeyEvent) -> bool needs {
         return true
     }
     if kev.code == moss.VIM_KEY_DOWN && app.acp_popover == moss.AcpPopover.None {
-        if moss.acp_comp_move_down(app.acp_composer_parts.view_of(), app.acp_composer_cursor_seg, mut app.acp_composer_cursor) {
+        let extend = kev.mods.shift
+        if extend && !app.acp_comp_sel_active {
+            app.acp_comp_sel_anchor_seg = app.acp_composer_cursor_seg
+            app.acp_comp_sel_anchor_off = app.acp_composer_cursor
+            app.acp_comp_sel_active = true
+        } else if !extend {
+            app.acp_comp_sel_active = false
+        }
+        if kev.mods.super {
+            let last = app.acp_composer_parts.len() - 1u64
+            app.acp_composer_cursor_seg = last
+            app.acp_composer_cursor = app.acp_composer_parts[last].text.len()
+            if extend && app.acp_composer_cursor_seg == app.acp_comp_sel_anchor_seg && app.acp_composer_cursor == app.acp_comp_sel_anchor_off {
+                app.acp_comp_sel_active = false
+            }
             app.acp_composer_reveal_caret = true
             app.sync_acp_trigger_popover()
+            app.dirty_frame = true
+            return true
+        }
+        if moss.acp_comp_move_down(app.acp_composer_parts.view_of(), app.acp_composer_cursor_seg, mut app.acp_composer_cursor) {
+            if extend && app.acp_composer_cursor_seg == app.acp_comp_sel_anchor_seg && app.acp_composer_cursor == app.acp_comp_sel_anchor_off {
+                app.acp_comp_sel_active = false
+            }
+            app.acp_composer_reveal_caret = true
+            app.sync_acp_trigger_popover()
+            app.dirty_frame = true
+            return true
+        }
+        if extend {
+            // Shift+Down on the bottom line selects to the very end of the composer (native macOS behavior).
+            let last = app.acp_composer_parts.len() - 1u64
+            app.acp_composer_cursor_seg = last
+            app.acp_composer_cursor = app.acp_composer_parts[last].text.len()
+            if app.acp_composer_cursor_seg == app.acp_comp_sel_anchor_seg && app.acp_composer_cursor == app.acp_comp_sel_anchor_off {
+                app.acp_comp_sel_active = false
+            }
+            app.acp_composer_reveal_caret = true
             app.dirty_frame = true
             return true
         }
@@ -20939,6 +21124,7 @@ pub fn App.handle_acp_key(mut app: moss.App, kev: moss.KeyEvent) -> bool needs {
                 app.acp_composer_cursor_seg = 0u64
                 app.acp_composer_cursor = htxt.len()
             }
+            app.acp_comp_sel_active = false
             app.acp_composer_reveal_caret = true
             app.dirty_frame = true
             return true
@@ -20946,24 +21132,51 @@ pub fn App.handle_acp_key(mut app: moss.App, kev: moss.KeyEvent) -> bool needs {
         return true
     }
     if kev.code == moss.VIM_KEY_DELETE {
-        moss.acp_comp_delete_forward(mut app.acp_composer_parts, mut app.acp_composer_cursor_seg, mut app.acp_composer_cursor)
+        if app.acp_comp_sel_active {
+            let _ = moss.acp_comp_delete_selection(mut app.acp_composer_parts, mut app.acp_composer_cursor_seg, mut app.acp_composer_cursor, app.acp_comp_sel_anchor_seg, app.acp_comp_sel_anchor_off)
+            app.acp_comp_sel_active = false
+        } else {
+            moss.acp_comp_delete_forward(mut app.acp_composer_parts, mut app.acp_composer_cursor_seg, mut app.acp_composer_cursor)
+        }
         app.acp_composer_reveal_caret = true
         app.sync_acp_trigger_popover()
         app.dirty_frame = true
         return true
     }
     if kev.code == moss.VIM_KEY_HOME {
+        let extend = kev.mods.shift
+        if extend && !app.acp_comp_sel_active {
+            app.acp_comp_sel_anchor_seg = app.acp_composer_cursor_seg
+            app.acp_comp_sel_anchor_off = app.acp_composer_cursor
+            app.acp_comp_sel_active = true
+        } else if !extend {
+            app.acp_comp_sel_active = false
+        }
         app.acp_composer_cursor_seg = 0u64
         app.acp_composer_cursor = 0u64
+        if extend && app.acp_composer_cursor_seg == app.acp_comp_sel_anchor_seg && app.acp_composer_cursor == app.acp_comp_sel_anchor_off {
+            app.acp_comp_sel_active = false
+        }
         app.acp_composer_reveal_caret = true
         app.sync_acp_trigger_popover()
         app.dirty_frame = true
         return true
     }
     if kev.code == moss.VIM_KEY_END {
+        let extend = kev.mods.shift
+        if extend && !app.acp_comp_sel_active {
+            app.acp_comp_sel_anchor_seg = app.acp_composer_cursor_seg
+            app.acp_comp_sel_anchor_off = app.acp_composer_cursor
+            app.acp_comp_sel_active = true
+        } else if !extend {
+            app.acp_comp_sel_active = false
+        }
         let last = app.acp_composer_parts.len() - 1u64
         app.acp_composer_cursor_seg = last
         app.acp_composer_cursor = app.acp_composer_parts[last].text.len()
+        if extend && app.acp_composer_cursor_seg == app.acp_comp_sel_anchor_seg && app.acp_composer_cursor == app.acp_comp_sel_anchor_off {
+            app.acp_comp_sel_active = false
+        }
         app.acp_composer_reveal_caret = true
         app.sync_acp_trigger_popover()
         app.dirty_frame = true
@@ -20977,6 +21190,10 @@ pub fn App.handle_acp_key(mut app: moss.App, kev: moss.KeyEvent) -> bool needs {
             return true
         }
         if kev.mods.shift && !kev.mods.super && !kev.mods.ctrl && !kev.mods.alt {
+            if app.acp_comp_sel_active {
+                let _ = moss.acp_comp_delete_selection(mut app.acp_composer_parts, mut app.acp_composer_cursor_seg, mut app.acp_composer_cursor, app.acp_comp_sel_anchor_seg, app.acp_comp_sel_anchor_off)
+                app.acp_comp_sel_active = false
+            }
             moss.acp_comp_insert_text(mut app.acp_composer_parts, mut app.acp_composer_cursor_seg, mut app.acp_composer_cursor, "\n")
             app.acp_composer_reveal_caret = true
             app.sync_acp_trigger_popover()
@@ -20995,7 +21212,10 @@ pub fn App.handle_acp_key(mut app: moss.App, kev: moss.KeyEvent) -> bool needs {
     }
 
     if kev.code == moss.VIM_KEY_BACKSPACE {
-        if kev.mods.super {
+        if app.acp_comp_sel_active {
+            let _ = moss.acp_comp_delete_selection(mut app.acp_composer_parts, mut app.acp_composer_cursor_seg, mut app.acp_composer_cursor, app.acp_comp_sel_anchor_seg, app.acp_comp_sel_anchor_off)
+            app.acp_comp_sel_active = false
+        } else if kev.mods.super {
             moss.acp_comp_backspace_to_line_start(mut app.acp_composer_parts, mut app.acp_composer_cursor_seg, mut app.acp_composer_cursor)
         } else if kev.mods.alt {
             moss.acp_comp_backspace_word(mut app.acp_composer_parts, mut app.acp_composer_cursor_seg, mut app.acp_composer_cursor)
@@ -21032,6 +21252,10 @@ pub fn App.handle_acp_key(mut app: moss.App, kev: moss.KeyEvent) -> bool needs {
             app.acp_history_search.push(kev.text)
             app.dirty_frame = true
             return true
+        }
+        if app.acp_comp_sel_active {
+            let _ = moss.acp_comp_delete_selection(mut app.acp_composer_parts, mut app.acp_composer_cursor_seg, mut app.acp_composer_cursor, app.acp_comp_sel_anchor_seg, app.acp_comp_sel_anchor_off)
+            app.acp_comp_sel_active = false
         }
         moss.acp_comp_insert_text(mut app.acp_composer_parts, mut app.acp_composer_cursor_seg, mut app.acp_composer_cursor, kev.text)
         app.acp_composer_reveal_caret = true
