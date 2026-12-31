@@ -60,6 +60,13 @@ pub extern service MossWebViewSys {
     fn current_url(@ptr mut out_buf: [u8], out_cap: i32) -> i32 = "moss_webview_current_url"
     fn nav_state() -> i32 = "moss_webview_nav_state"
     fn resign_focus() = "moss_webview_resign_focus"
+    fn take_snapshot(out_png_path: std.ffi.CStr) -> i32 = "moss_webview_take_snapshot"
+    fn eval_js(js: std.ffi.CStr, @ptr mut out_buf: [u8], out_cap: i32) -> i32 = "moss_webview_eval_js"
+    fn drain_console(@ptr mut out_buf: [u8], out_cap: i32) -> i32 = "moss_webview_drain_console"
+    fn set_inspector(enabled: i32) = "moss_webview_set_inspector"
+    fn poll_inspect(@ptr mut out_buf: [u8], out_cap: i32) -> i32 = "moss_webview_poll_inspect"
+    fn poll_message(@ptr mut out_buf: [u8], out_cap: i32) -> i32 = "moss_webview_poll_message"
+    fn destroy() = "moss_webview_destroy"
 }
 
 // ============================================================================
@@ -510,6 +517,8 @@ pub struct App {
     acp_preview_can_back: bool = false
     acp_preview_can_forward: bool = false
     acp_preview_loading: bool = false
+    acp_preview_inspecting: bool = false
+    acp_preview_inspector_synced: bool = false
     acp_preview_pending_url: str = ""
     acp_preview_pending_html: str = ""
     acp_preview_pending_nav: str = ""
@@ -13251,7 +13260,7 @@ priv fn drain_fs_watcher(mut app: moss.App, mut watches: Vec<watch.Watch>) needs
     }
 }
 
-priv fn sync_native_webview(mut app: moss.App) needs { moss.MossWebViewSys, std.mem.Arena } {
+priv fn sync_native_webview_core(mut app: moss.App) needs { moss.MossWebViewSys, std.mem.Arena } {
     if app.acp_preview_theme_synced != app.theme.name {
         app.acp_preview_theme_synced = app.theme.name.clone()
         let (css, is_light) = moss.acp_theme_css_vars(app.theme)
@@ -13272,6 +13281,8 @@ priv fn sync_native_webview(mut app: moss.App) needs { moss.MossWebViewSys, std.
         } catch { _ => 0i32 }
         if ok != 0i32 {
             app.acp_preview_has_content = true
+            app.acp_preview_inspecting = false
+            app.acp_preview_inspector_synced = false
             app.dirty_frame = true
         }
     }
@@ -13283,6 +13294,8 @@ priv fn sync_native_webview(mut app: moss.App) needs { moss.MossWebViewSys, std.
         } catch { _ => 0i32 }
         if ok != 0i32 {
             app.acp_preview_has_content = true
+            app.acp_preview_inspecting = false
+            app.acp_preview_inspector_synced = false
             app.dirty_frame = true
         }
     }
@@ -13322,6 +13335,10 @@ priv fn sync_native_webview(mut app: moss.App) needs { moss.MossWebViewSys, std.
         } else {
             moss.MossWebViewSys.sync(0i32, 0.0, 0.0, 0.0, 0.0)
         }
+        if app.acp_preview_inspecting != app.acp_preview_inspector_synced {
+            moss.MossWebViewSys.set_inspector(if app.acp_preview_inspecting { 1i32 } else { 0i32 })
+            app.acp_preview_inspector_synced = app.acp_preview_inspecting
+        }
         let mask = moss.MossWebViewSys.nav_state()
         let nb = (mask & 1i32) != 0i32
         let nf = (mask & 2i32) != 0i32
@@ -13344,8 +13361,203 @@ priv fn sync_native_webview(mut app: moss.App) needs { moss.MossWebViewSys, std.
             }
         }
     } else {
+        if app.acp_preview_inspector_synced {
+            moss.MossWebViewSys.set_inspector(0i32)
+            app.acp_preview_inspector_synced = false
+        }
+        app.acp_preview_inspecting = false
         moss.MossWebViewSys.sync(0i32, 0.0, 0.0, 0.0, 0.0)
     }
+}
+
+priv fn poll_native_webview_events(mut app: moss.App) needs { std.sys.Env, std.sys.Fs, moss.MossWebViewSys, std.mem.Arena } {
+    // 1. Drain point-and-click DOM inspector captures -> attach `@Element` context chip in composer.
+    for _ in 0u64..4u64 {
+        let ibuf: Vec<u8> = Vec.filled<u8>(16384u64, 0u8)
+        let n = moss.MossWebViewSys.poll_inspect(mut ibuf.items.slice_mut(0u64, 16384u64), 16384i32)
+        if n <= 0i32 { break }
+        let take = if n.to_u64() < 16384u64 { n.to_u64() } else { 16383u64 }
+        let raw = std.text.from_utf8_slice(ibuf.items.slice(0u64, take)) catch { _ => "" }
+        app.acp_preview_inspecting = false
+        app.acp_preview_inspector_synced = false
+        if moss.acp_context_chip_from_inspect_json(raw) is .Some(chip) {
+            moss.acp_comp_ensure_valid(mut app.acp_composer_parts, mut app.acp_composer_cursor_seg, mut app.acp_composer_cursor)
+            moss.acp_comp_insert_chip(mut app.acp_composer_parts, mut app.acp_composer_cursor_seg, mut app.acp_composer_cursor, move chip)
+            moss.acp_comp_insert_text(mut app.acp_composer_parts, mut app.acp_composer_cursor_seg, mut app.acp_composer_cursor, " ")
+            app.acp_focused = true
+            moss.MossWebViewSys.resign_focus()
+            app.status_msg = "Attached inspected element to chat"
+            app.status_is_err = false
+            app.dirty_frame = true
+        }
+    }
+
+    // 2. Drain two-way `window.moss` bridge messages (`sendPrompt` / `setContext`).
+    for _ in 0u64..4u64 {
+        let mbuf: Vec<u8> = Vec.filled<u8>(32768u64, 0u8)
+        let n = moss.MossWebViewSys.poll_message(mut mbuf.items.slice_mut(0u64, 32768u64), 32768i32)
+        if n <= 0i32 { break }
+        let take = if n.to_u64() < 32768u64 { n.to_u64() } else { 32767u64 }
+        let raw = std.text.from_utf8_slice(mbuf.items.slice(0u64, take)) catch { _ => "" }
+        if moss.acp_parse_webview_bridge_msg(raw) is .Some((kind, payload)) {
+            if kind == "prompt" {
+                let active_streaming = app.acp_active_tab < app.acp_tabs.len()
+                    && app.acp_tabs[app.acp_active_tab].status == moss.AcpThreadStatus.Streaming
+                moss.acp_comp_ensure_valid(mut app.acp_composer_parts, mut app.acp_composer_cursor_seg, mut app.acp_composer_cursor)
+                if active_streaming {
+                    moss.acp_comp_insert_text(mut app.acp_composer_parts, mut app.acp_composer_cursor_seg, mut app.acp_composer_cursor, payload)
+                    app.acp_focused = true
+                    moss.MossWebViewSys.resign_focus()
+                    app.status_msg = "Queued prompt from Interactive Preview"
+                    app.status_is_err = false
+                } else {
+                    app.acp_composer_parts = [moss.AcpPromptPart { kind: moss.AcpPromptPartKind.Text, text: payload, path: "", mime: "" }]
+                    app.acp_composer_cursor_seg = 0u64
+                    app.acp_composer_cursor = app.acp_composer_parts[0u64].text.len()
+                    app.submit_acp_prompt()
+                }
+                app.dirty_frame = true
+            } else if kind == "context" {
+                let chip = moss.AcpPromptPart {
+                    kind: moss.AcpPromptPartKind.Context
+                    text: "Prototype"
+                    path: ""
+                    mime: ""
+                    content: "Context from Interactive Preview:\n${payload}"
+                }
+                moss.acp_comp_ensure_valid(mut app.acp_composer_parts, mut app.acp_composer_cursor_seg, mut app.acp_composer_cursor)
+                moss.acp_comp_insert_chip(mut app.acp_composer_parts, mut app.acp_composer_cursor_seg, mut app.acp_composer_cursor, move chip)
+                moss.acp_comp_insert_text(mut app.acp_composer_parts, mut app.acp_composer_cursor_seg, mut app.acp_composer_cursor, " ")
+                app.acp_focused = true
+                moss.MossWebViewSys.resign_focus()
+                app.status_msg = "Attached prototype context to chat"
+                app.status_is_err = false
+                app.dirty_frame = true
+            }
+        }
+    }
+}
+
+priv fn handle_preview_rpc_requests(mut app: moss.App, ipc_dir: str) needs { std.sys.Fs, moss.MossWebViewSys, std.mem.Arena } {
+    let reqs = moss.preview_rpc_poll_reqs(ipc_dir)
+    if reqs.is_empty() { return }
+    for ri in 0u64..reqs.len() {
+        let req = reqs[ri].clone()
+        if !moss.preview_rpc_id_valid(req.id) { continue }
+        let resp = moss.PreviewRpcResp { id: req.id.clone(), ok: true }
+        if req.viewport == "mobile" {
+            app.acp_preview_mobile = true
+            app.dirty_frame = true
+        } else if req.viewport == "desktop" {
+            app.acp_preview_mobile = false
+            app.dirty_frame = true
+        }
+
+        if req.op == "open" {
+            if !req.html.is_empty() {
+                app.open_acp_preview_html(req.html, req.title)
+            } else if !req.url.trim().is_empty() {
+                if !moss.preview_url_allowed(req.url) {
+                    resp.ok = false
+                    resp.error = "Disallowed URL scheme; must start with http://, https://, or file://."
+                } else {
+                    app.open_acp_preview_url(req.url)
+                    if !req.title.trim().is_empty() {
+                        app.acp_preview_title = req.title.trim()
+                    }
+                }
+            } else {
+                resp.ok = false
+                resp.error = "preview_open requires either 'url' or 'html'."
+            }
+            if resp.ok {
+                sync_native_webview_core(mut app)
+                let vp_lbl = if app.acp_preview_mobile { "mobile" } else { "desktop" }
+                let target_lbl = if !app.acp_preview_url.is_empty() { app.acp_preview_url.clone() } else { app.acp_preview_title.clone() }
+                resp.text = "Opened in Moss Preview ($vp_lbl): $target_lbl"
+            }
+        } else if req.op == "screenshot" {
+            if !app.acp_preview_has_content {
+                resp.ok = false
+                resp.error = "Preview pane has no content loaded yet. Call preview_open first."
+            } else {
+                app.acp_mode = moss.AcpViewMode.FullScreen
+                app.acp_sub_view = moss.AcpSubView.Preview
+                app.acp_popover = moss.AcpPopover.None
+                app.dirty_frame = true
+                sync_native_webview_core(mut app)
+                let out_path = "/tmp/moss-preview-${req.id}.png"
+                let n = try {
+                    let c_path = std.ffi.CStr.from_str(out_path)?
+                    moss.MossWebViewSys.take_snapshot(c_path)
+                } catch { _ => 0i32 }
+                if n > 0i32 {
+                    let vp_lbl = if app.acp_preview_mobile { "mobile" } else { "desktop" }
+                    let target_lbl = if !app.acp_preview_url.is_empty() { app.acp_preview_url.clone() } else { app.acp_preview_title.clone() }
+                    resp.image_path = out_path
+                    resp.text = "Captured preview screenshot ($n bytes, viewport=$vp_lbl, source=$target_lbl)"
+                } else {
+                    resp.ok = false
+                    resp.error = "Failed to capture preview screenshot (WebView not visible or timed out)."
+                }
+            }
+        } else if req.op == "click" || req.op == "type" || req.op == "inspect" {
+            if !app.acp_preview_has_content {
+                resp.ok = false
+                resp.error = "Preview pane has no content loaded yet. Call preview_open first."
+            } else {
+                sync_native_webview_core(mut app)
+                let js = if !req.js.is_empty() {
+                    req.js.clone()
+                } else if req.op == "click" {
+                    moss.preview_js_click(req.selector)
+                } else if req.op == "type" {
+                    moss.preview_js_type(req.selector, req.text, req.clear)
+                } else {
+                    moss.preview_js_inspect(req.selector)
+                }
+                let ebuf: Vec<u8> = Vec.filled<u8>(65536u64, 0u8)
+                let n = try {
+                    let c_js = std.ffi.CStr.from_str(js)?
+                    moss.MossWebViewSys.eval_js(c_js, mut ebuf.items.slice_mut(0u64, 65536u64), 65536i32)
+                } catch { _ => -1i32 }
+                if n >= 0i32 {
+                    let take = if n.to_u64() < 65536u64 { n.to_u64() } else { 65535u64 }
+                    let out = std.text.from_utf8_slice(ebuf.items.slice(0u64, take)) catch { _ => "" }
+                    resp.text = if out.is_empty() { "ok" } else { out }
+                } else {
+                    let err_n = (-n).to_u64()
+                    let take = if err_n < 65536u64 { err_n } else { 65535u64 }
+                    let err_out = std.text.from_utf8_slice(ebuf.items.slice(0u64, take)) catch { _ => "JavaScript evaluation failed." }
+                    resp.ok = false
+                    resp.error = if err_out.is_empty() { "JavaScript evaluation failed." } else { err_out }
+                }
+            }
+        } else if req.op == "console" {
+            let cbuf: Vec<u8> = Vec.filled<u8>(65536u64, 0u8)
+            let n = moss.MossWebViewSys.drain_console(mut cbuf.items.slice_mut(0u64, 65536u64), 65536i32)
+            if n > 0i32 {
+                let take = if n.to_u64() < 65536u64 { n.to_u64() } else { 65535u64 }
+                resp.text = std.text.from_utf8_slice(cbuf.items.slice(0u64, take)) catch { _ => "" }
+            } else {
+                resp.text = "(no console messages)"
+            }
+        } else {
+            resp.ok = false
+            resp.error = "Unknown preview RPC operation: ${req.op}"
+        }
+
+        let _ = try {
+            moss.preview_rpc_write_resp(ipc_dir, resp)?
+            true
+        } catch { _ => false }
+    }
+}
+
+priv fn sync_native_webview(mut app: moss.App, ipc_dir: str) needs { std.sys.Env, std.sys.Fs, moss.MossWebViewSys, std.mem.Arena } {
+    sync_native_webview_core(mut app)
+    poll_native_webview_events(mut app)
+    handle_preview_rpc_requests(mut app, ipc_dir)
 }
 
 /// Runs the native macOS **moss** editor GUI event loop until quit.
@@ -13470,6 +13682,7 @@ pub fn run_gui(args: moss.CliArgs) -> u8 needs { std.sys.Host, std.os.Libc, ui.W
         return 2u8
     }
     defer sh.close()
+    defer moss.MossWebViewSys.destroy()
 
     try_set_dock_icon(app.project_root)
     try_load_logo_image(mut sh, mut app)
@@ -13486,6 +13699,7 @@ pub fn run_gui(args: moss.CliArgs) -> u8 needs { std.sys.Host, std.os.Libc, ui.W
     app.updater_error = moss.updater_last_error()
 
     let ipc_dir = moss.default_ipc_dir(std.sys.Env.var("USER") ?? "user")
+    let moss_exe_path = resolve_cli_exe_path()
     let claimed_ipc = if !args.new_window && args.headless_render is .None {
         try {
             moss.ipc_claim_instance(ipc_dir, "gui")?
@@ -13906,7 +14120,7 @@ pub fn run_gui(args: moss.CliArgs) -> u8 needs { std.sys.Host, std.os.Libc, ui.W
             sync_nerd_fallbacks(mut app)
             moss.render_app_frame_into(mut app, app.win_w, app.win_h, mut frame_dl)
             present_draw_list(sh, frame_dl)
-            sync_native_webview(mut app)
+            sync_native_webview(mut app, ipc_dir)
             app.dirty_frame = false
             // Refresh workspace TODOs after presenting so startup shows the first frame immediately.
             if app.ws_todos_dirty && app.project_roots.len() > 0u64 {
@@ -13924,7 +14138,9 @@ pub fn run_gui(args: moss.CliArgs) -> u8 needs { std.sys.Host, std.os.Libc, ui.W
             }
         }
         if app.acp_mode == moss.AcpViewMode.FullScreen && app.acp_sub_view == moss.AcpSubView.Preview {
-            sync_native_webview(mut app)
+            sync_native_webview(mut app, ipc_dir)
+        } else {
+            handle_preview_rpc_requests(mut app, ipc_dir)
         }
         let has_anim_wallpaper = app.acp_mode != moss.AcpViewMode.Closed
             && (app.wallpaper_home_total_frames > 1u64 || app.wallpaper_chat_total_frames > 1u64)
@@ -16007,8 +16223,9 @@ pub fn run_gui(args: moss.CliArgs) -> u8 needs { std.sys.Host, std.os.Libc, ui.W
                         }
                         app.acp_init_pending = keep_init
                         let sess_id = proc.alloc_id()
+                        let eff_mcps = moss.acp_mcps_with_builtin_preview(app.acp_mcps.view_of(), moss_exe_path)
                         let _ = try {
-                            proc.send_json(moss.build_acp_session_new_req_with_mcps(sess_id, app.project_root, app.acp_mcps.view_of(), pid))?
+                            proc.send_json(moss.build_acp_session_new_req_with_mcps(sess_id, app.project_root, eff_mcps.view_of(), pid))?
                         } catch { _ => () }
                     }
                     // 2. Drain queued permission responses (unblocks agent immediately!).
@@ -16042,8 +16259,9 @@ pub fn run_gui(args: moss.CliArgs) -> u8 needs { std.sys.Host, std.os.Libc, ui.W
                                     }
                                 }
                                 let lid_req = proc.alloc_id()
+                                let eff_mcps = moss.acp_mcps_with_builtin_preview(app.acp_mcps.view_of(), moss_exe_path)
                                 let load_ok = try {
-                                    proc.send_json(moss.build_acp_session_load_req_with_mcps(lid_req, load_sid, load_cwd, app.acp_mcps.view_of(), pid))?
+                                    proc.send_json(moss.build_acp_session_load_req_with_mcps(lid_req, load_sid, load_cwd, eff_mcps.view_of(), pid))?
                                     true
                                 } catch { _ => false }
                                 if load_ok {
@@ -16146,7 +16364,8 @@ pub fn run_gui(args: moss.CliArgs) -> u8 needs { std.sys.Host, std.os.Libc, ui.W
                                             app.acp_session_new_req_ids.push(sn_id)
                                             app.acp_session_new_req_tids.push(want_tid.clone())
                                             let th_cwd = app.acp_thread_root(t_idx)
-                                            let _ = try { proc.send_json(moss.build_acp_session_new_req_with_mcps(sn_id, th_cwd, app.acp_mcps.view_of(), pid))? } catch { _ => () }
+                                            let eff_mcps = moss.acp_mcps_with_builtin_preview(app.acp_mcps.view_of(), moss_exe_path)
+                                            let _ = try { proc.send_json(moss.build_acp_session_new_req_with_mcps(sn_id, th_cwd, eff_mcps.view_of(), pid))? } catch { _ => () }
                                         }
                                         rem_send.push(want_tid)
                                     } else if app.acp_tabs[t_idx].turns.len() > 0u64 {
@@ -17834,6 +18053,7 @@ pub fn App.build_acp_view(app: moss.App) -> moss.AcpDrawerView {
         preview_can_back: app.acp_preview_can_back
         preview_can_forward: app.acp_preview_can_forward
         preview_loading: app.acp_preview_loading
+        preview_inspecting: app.acp_preview_inspecting
     }
 }
 
@@ -19509,6 +19729,16 @@ priv fn App.handle_acp_full_click(mut app: moss.App, px: f32, py: f32) -> bool n
                     app.acp_preview_pending_nav = "reload"
                 } else if pact == "viewport" {
                     app.acp_preview_mobile = !app.acp_preview_mobile
+                } else if pact == "inspect" {
+                    if app.acp_preview_has_content {
+                        app.acp_preview_inspecting = !app.acp_preview_inspecting
+                        app.status_msg = if app.acp_preview_inspecting {
+                            "Inspect Element active — click any element in Preview (Esc to cancel)"
+                        } else {
+                            "Inspect Element off"
+                        }
+                        app.status_is_err = false
+                    }
                 } else if pact == "open_ext" {
                     if !app.acp_preview_url.is_empty() {
                         app.pending_open_url = app.acp_preview_url.clone()

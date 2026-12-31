@@ -2025,9 +2025,98 @@ pub fn acp_extract_preview_card(text: str, target_idx: u64) -> Option<moss.AcpPr
     .None
 }
 
-/// Concise Turn-1 context prompt informing ACP agents about Moss's native WKWebView Interactive Preview pane.
+/// Concise Turn-1 context prompt informing ACP agents about Moss's native WKWebView Interactive Preview pane
+/// and the built-in `moss-preview` MCP tools + `window.moss` bridge.
 pub fn acp_moss_preview_context_prompt() -> str {
-    "[Moss Interactive Preview]\nMoss includes a native macOS WKWebView Interactive Preview side pane automatically synced to the user's active theme via CSS variables (--background, --card, --card-border, --border, --foreground, --muted-foreground, --accent, --primary, --success, --warning, --error, --chart-1..6) and a `themechange` event.\nWhen you build an interactive UI prototype, visualization, HTML artifact, or launch a localhost dev server, surface a clickable preview card in your reply using a standalone line:\n<moss-preview title=\"Short Title\" description=\"One-line summary\" src=\"file:///absolute/path/to/prototype.html\" />\n(or `src=\"http://localhost:PORT\"` for a running dev server; `<agent-embed src=\"...\" />` and fenced ```html blocks also open in Preview)."
+    "[Moss Interactive Preview]\nMoss includes a native macOS WKWebView Interactive Preview pane synced to the user's active theme via CSS variables (--background, --card, --card-border, --border, --foreground, --muted-foreground, --accent, --primary, --success, --warning, --error, --chart-1..6) and a `themechange` event.\nClosed-loop MCP tools (server `moss-preview`) are attached to this session: `preview_open` (open a URL or raw HTML/SVG/JS prototype, desktop or mobile), `preview_screenshot` (capture a live PNG image to visually inspect layout/contrast), `preview_click`, `preview_type`, `preview_inspect` (DOM + computed styles), and `preview_console` (read JS logs & errors). Use these tools to build, interact with, screenshot, and visually verify web apps or interactive prototypes.\nInteractive HTML prototypes can also call `window.moss.sendPrompt(text)` or `window.moss.setContext(data)` to send follow-up prompts or structured selections back to this chat.\nYou can also surface clickable preview cards in your reply using a standalone line:\n<moss-preview title=\"Short Title\" description=\"One-line summary\" src=\"file:///absolute/path/to/prototype.html\" />\n(or `src=\"http://localhost:PORT\"` for a running dev server; `<agent-embed src=\"...\" />` and fenced ```html blocks also open in Preview)."
+}
+
+/// Returns `mcps` with Moss's built-in `moss-preview` stdio MCP server appended (unless already present).
+pub fn acp_mcps_with_builtin_preview(mcps: [moss.AcpMcpServer], exe_path: str) -> Vec<moss.AcpMcpServer> {
+    let out: Vec<moss.AcpMcpServer> = []
+    let has_preview = false
+    for i in 0u64..mcps.len() {
+        if mcps[i].name == "moss-preview" { has_preview = true }
+        out.push(mcps[i].clone())
+    }
+    let clean_exe = exe_path.trim()
+    if !has_preview && !clean_exe.is_empty() {
+        out.push(moss.AcpMcpServer {
+            name: "moss-preview"
+            command: clean_exe
+            args: ["preview-mcp"]
+            env: []
+            transport: "stdio"
+            scope: "built-in"
+            tool_count: 6u64
+            status: moss.AcpMcpStatus.Connected
+            error_msg: ""
+            enabled: true
+            provider_only: ""
+        })
+    }
+    out
+}
+
+/// Parses a JSON payload posted by Moss's native WKWebView DOM Inspector into a `@Element` context chip.
+pub fn acp_context_chip_from_inspect_json(raw_json: str) -> Option<moss.AcpPromptPart> {
+    let parsed: Option<std.json.Value> = try { .Some(std.json.Value.parse(raw_json)?) } catch { _ => .None }
+    let .Some(root) = parsed else { return .None }
+    let sel = acp_json_str(root, "selector") ?? ""
+    let tag = acp_json_str(root, "tag") ?? ""
+    let text = acp_json_str(root, "text") ?? ""
+    let html = acp_json_str(root, "html") ?? ""
+    let label_src = if !sel.is_empty() { sel.clone() } else if !tag.is_empty() { tag.clone() } else { "element" }
+    let short_lbl = if label_src.len() > 28u64 {
+        let cut = label_src.floor_char_boundary(28u64)
+        "${label_src[0u64..cut]}…"
+    } else {
+        label_src.clone()
+    }
+    let body = "Inspected Preview Element: `${label_src}`\n"
+    if root.get_view("rect") is .Some(rv) {
+        body.push("Rect: ${std.json.encode(rv)}\n")
+    }
+    if root.get_view("styles") is .Some(sv) {
+        body.push("Computed Styles: ${std.json.encode(sv)}\n")
+    }
+    if !text.trim().is_empty() {
+        body.push("Text: ${text.trim()}\n")
+    }
+    if !html.trim().is_empty() {
+        body.push("HTML:\n```html\n${html.trim()}\n```")
+    }
+    .Some(moss.AcpPromptPart {
+        kind: moss.AcpPromptPartKind.Context
+        text: "Element ${short_lbl}"
+        path: ""
+        mime: ""
+        content: body
+    })
+}
+
+/// Parses a `window.moss` bridge JSON message (`{"type":"prompt","text":"..."}` or `{"type":"context","data":...}`).
+/// Returns `(kind, text_or_json)` where `kind` is `"prompt"` or `"context"`.
+pub fn acp_parse_webview_bridge_msg(raw_json: str) -> Option<(str, str)> {
+    let parsed: Option<std.json.Value> = try { .Some(std.json.Value.parse(raw_json)?) } catch { _ => .None }
+    let .Some(root) = parsed else { return .None }
+    let kind = acp_json_str(root, "type") ?? ""
+    if kind == "prompt" {
+        let txt = acp_json_str(root, "text") ?? ""
+        if txt.trim().is_empty() { return .None }
+        return .Some(("prompt", txt.trim()))
+    }
+    if kind == "context" {
+        if root.get_view("data") is .Some(dv) {
+            let s = match dv.as_str() {
+                .Some(st) => st
+                .None => std.json.encode(dv)
+            }
+            if s.trim().is_empty() { return .None }
+            return .Some(("context", s))
+        }
+    }
+    .None
 }
 
 /// Builds the concise 1-turn ACP prompt used to generate a short thread title via `cfg.acp_title_model`.
