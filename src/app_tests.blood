@@ -2878,3 +2878,152 @@ test "wave4a: find/replace key routing, zz/zt/zb scroll actions, and render_app_
         assert !app.find_replace.open
     }
 }
+
+test "wave4b: full lsp capability negotiation, guarded replies, undo-safe code actions, rename, sig help & triggers" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("moss-w4b-lsp-")?
+        defer td.close()?
+        let root = td.path()
+        let fpath = std.path.join(root, "app.ts")
+        moss.write_file_text(fpath, "function greet(name: string) {\n  return name\n}\n")?
+
+        let cfg = moss.default_config()
+        cfg.formatter_prefer_lsp = true
+        let app = moss.App.new(cfg, moss.theme_moss_dark(), root)
+        app.open_file_at(fpath, 1u64, 9u64)
+
+        let bridge = moss.LspBridge.new()
+        bridge.lang = "typescript"
+        bridge.server_id = "typescript-language-server"
+        bridge.server_key = moss.lsp_slot_key_for("typescript", root)
+        bridge.root = root.clone()
+        bridge.init_id = 10u64
+
+        // 1. Initialize negotiates LspCapabilities.
+        let init_reply = "{\"jsonrpc\":\"2.0\",\"id\":10,\"result\":{\"capabilities\":{\"completionProvider\":{\"triggerCharacters\":[\".\",\"/\"]},\"signatureHelpProvider\":{\"triggerCharacters\":[\"(\",\",\"]},\"hoverProvider\":true,\"definitionProvider\":true,\"referencesProvider\":true,\"renameProvider\":{\"prepareProvider\":true},\"documentFormattingProvider\":true,\"inlayHintProvider\":true}}}"
+        moss.process_lsp_message(mut app, mut bridge, init_reply)
+        assert bridge.initialized
+        assert bridge.caps.inlay_hint
+        assert bridge.caps.formatting
+        assert bridge.caps.prepare_rename
+        assert bridge.caps.rename
+        assert bridge.caps.trigger_characters.contains(".")
+
+        // 2. Spec-compliant workspace/configuration reply matches params.items length.
+        let cfg_req = "{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"workspace/configuration\",\"params\":{\"items\":[{\"section\":\"typescript.inlayHints\"},{\"section\":\"unknown.section\"}]}}"
+        moss.process_lsp_message(mut app, mut bridge, cfg_req)
+        assert bridge.pending_replies.len() == 1u64
+        assert bridge.pending_replies[0u64].contains("\"id\":11")
+        assert bridge.pending_replies[0u64].contains("null")
+        bridge.pending_replies = []
+
+        // 3. workspace/inlayHint/refresh resets last_inlay_ver & last_inlay_path and replies null.
+        bridge.last_inlay_ver = 5u64
+        bridge.last_inlay_path = fpath.clone()
+        moss.process_lsp_message(mut app, mut bridge, "{\"jsonrpc\":\"2.0\",\"id\":12,\"method\":\"workspace/inlayHint/refresh\",\"params\":null}")
+        assert bridge.last_inlay_ver == 0u64
+        assert bridge.last_inlay_path.is_empty()
+        assert bridge.pending_replies.len() == 1u64
+        bridge.pending_replies = []
+
+        // 4. $/progress, window/showMessage, window/logMessage wiring.
+        moss.process_lsp_message(mut app, mut bridge, r#"{"jsonrpc":"2.0","method":"$/progress","params":{"token":"t1","value":{"kind":"begin","title":"Indexing","percentage":50}}}"#)
+        assert bridge.indexing
+        moss.process_lsp_message(mut app, mut bridge, r#"{"jsonrpc":"2.0","method":"$/progress","params":{"token":"t1","value":{"kind":"end"}}}"#)
+        assert !bridge.indexing
+        moss.process_lsp_message(mut app, mut bridge, "{\"jsonrpc\":\"2.0\",\"method\":\"window/logMessage\",\"params\":{\"type\":3,\"message\":\"tsserver ready\"}}")
+        assert app.lsp_logs.len() == 1u64 && app.lsp_logs[0u64].contains("tsserver ready")
+
+        // 5. Rich publishDiagnostics populates ws_diagnostics + tags + preserves external sources.
+        app.buffers[0u64].diagnostics = [moss.Diagnostic {
+            range: moss.Range.new(moss.Pos.new(0u64, 0u64), moss.Pos.new(0u64, 4u64)),
+            severity: moss.DiagSeverity.Warning,
+            message: "lint warn",
+            source: "oxlint",
+        }]
+        let uri = moss.path_to_uri(fpath)
+        let diag_msg = "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{\"uri\":\"$uri\",\"diagnostics\":[{\"range\":{\"start\":{\"line\":1,\"character\":2},\"end\":{\"line\":1,\"character\":8}},\"severity\":2,\"source\":\"ts\",\"message\":\"unused\",\"tags\":[1]}]}}"
+        moss.process_lsp_message(mut app, mut bridge, diag_msg)
+        assert app.buffers[0u64].diagnostics.len() == 2u64
+        assert app.ws_diagnostics.contains(std.path.normalize(fpath))
+
+        // 6. Guarded completion + server label + undo-safe accept_completion.
+        app.vim.mode = moss.EditorMode.Insert
+        app.buffers[0u64].cursor = moss.Pos.new(1u64, 13u64)
+        let cur_ver = app.buffers[0u64].edit_version
+        bridge.pending_comp_id = 20u64
+        bridge.pending_comp_path = fpath.clone()
+        bridge.pending_comp_ver = cur_ver + 99u64
+        let comp_msg = "{\"jsonrpc\":\"2.0\",\"id\":20,\"result\":{\"isIncomplete\":false,\"items\":[{\"label\":\"name\",\"kind\":6}]}}"
+        moss.process_lsp_message(mut app, mut bridge, comp_msg)
+        assert !app.comp_active
+
+        bridge.pending_comp_id = 21u64
+        bridge.pending_comp_ver = cur_ver
+        let comp_msg2 = "{\"jsonrpc\":\"2.0\",\"id\":21,\"result\":{\"isIncomplete\":false,\"items\":[{\"label\":\"nameLength\",\"kind\":6,\"textEdit\":{\"range\":{\"start\":{\"line\":1,\"character\":9},\"end\":{\"line\":1,\"character\":13}},\"newText\":\"nameLength\"}}]}}"
+        moss.process_lsp_message(mut app, mut bridge, comp_msg2)
+        assert app.comp_active
+        assert app.comp_server_label == "typescript-language-server"
+        app.accept_completion()
+        assert app.buffers[0u64].line(1u64).contains("nameLength")
+        assert app.buffers[0u64].undo_group_depth == 0u64
+        assert app.buffers[0u64].undo().is_some()
+        assert app.buffers[0u64].line(1u64) == "  return name"
+
+        // 7. Code actions popover queues live LSP fetch & applies undoably without leaking undo group.
+        app.buffers[0u64].cursor = moss.Pos.new(1u64, 4u64)
+        app.open_code_actions_popover()
+        assert app.lsp_want_code_action
+        assert app.lsp_code_action_for_popover
+        bridge.pending_code_action_id = 30u64
+        bridge.pending_code_action_path = fpath.clone()
+        let ca_msg = "{\"jsonrpc\":\"2.0\",\"id\":30,\"result\":[{\"title\":\"Fix return\",\"kind\":\"quickfix\",\"edit\":{\"changes\":{\"$uri\":[{\"range\":{\"start\":{\"line\":1,\"character\":9},\"end\":{\"line\":1,\"character\":13}},\"newText\":\"name.trim()\"}]}}}]}"
+        moss.process_lsp_message(mut app, mut bridge, ca_msg)
+        assert app.picker_active && app.picker_kind == moss.PickerKind.CodeActions
+        assert app.picker_items.len() == 2u64
+        assert app.picker_items[0u64].badge == "lsp"
+        assert app.picker_items[1u64].badge == "agent"
+        app.accept_picker()
+        assert app.buffers[0u64].line(1u64).contains("name.trim()")
+        assert app.buffers[0u64].undo_group_depth == 0u64
+        assert app.buffers[0u64].undo().is_some()
+
+        // 8. Signature help trigger, reply, and dismissal on ')' / leaving Insert mode.
+        app.lsp_active_caps = bridge.caps.clone()
+        app.vim.mode = moss.EditorMode.Insert
+        app.buffers[0u64].cursor = moss.Pos.new(1u64, 13u64)
+        let _ = app.handle_editor_key(moss.KeyEvent { code: 40u32, text: "(" })
+        assert app.lsp_want_sig_help
+        bridge.pending_sig_id = 40u64
+        bridge.pending_sig_path = fpath.clone()
+        bridge.pending_sig_ver = app.buffers[0u64].edit_version
+        let sig_msg = "{\"jsonrpc\":\"2.0\",\"id\":40,\"result\":{\"signatures\":[{\"label\":\"greet(name: string)\",\"parameters\":[{\"label\":\"name: string\"}]}],\"activeSignature\":0,\"activeParameter\":0}}"
+        moss.process_lsp_message(mut app, mut bridge, sig_msg)
+        assert app.sig_help is .Some(_)
+        let _ = app.handle_editor_key(moss.KeyEvent { code: 41u32, text: ")" })
+        assert app.sig_help is .None
+
+        // 9. References, DocSymbols, WorkspaceSymbols, Rename, SaveAll, and RestartLsp.
+        let _ = app.apply_action(.FindRefs)
+        assert app.lsp_want_refs
+        app.open_picker(.DocSymbols)
+        assert app.lsp_want_doc_symbols
+        app.close_picker()
+        app.open_picker(.WorkspaceSymbols)
+        assert app.lsp_want_ws_symbols
+        app.close_picker()
+
+        let _ = app.apply_action(.Rename)
+        assert app.lsp_want_rename
+        bridge.pending_prepare_rename_id = 50u64
+        moss.process_lsp_message(mut app, mut bridge, "{\"jsonrpc\":\"2.0\",\"id\":50,\"result\":{\"placeholder\":\"greet\",\"range\":{\"start\":{\"line\":0,\"character\":9},\"end\":{\"line\":0,\"character\":14}}}}")
+        assert app.lsp_rename_active
+        assert app.file_prompt_mode == "lsp_rename"
+        assert app.vim.cmd_buf == "greet"
+
+        let _ = app.apply_action(.SaveAll)
+        assert app.lsp_saved_paths.contains(app.buffers[0u64].path)
+        let _ = app.apply_action(.RestartLsp)
+        assert app.status_msg == "Restarting language servers..."
+    }
+}
