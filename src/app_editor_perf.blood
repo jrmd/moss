@@ -1,0 +1,2416 @@
+/// Modular Core Editor, Data-Safety, Incremental Cache, Find/Replace,
+/// Multi-Cursor Clipboard, Hunk Staging, and Non-Blocking Subprocess Handlers (Wave 3C).
+namespace moss
+
+priv const PERF_MAX_OPENABLE_BYTES: u64 = 52_428_800u64 // 50 MiB
+priv const PERF_LARGE_FILE_LINES: u64 = 50_000u64
+priv const PERF_VIEWPORT_LEX_WINDOW: u64 = 160u64
+priv const PERF_FIND_MAX_MATCHES: u64 = 10_000u64
+priv const PERF_MULTI_CLICK_MS: u64 = 400u64
+priv const PERF_REGEX_MAX_STEPS: u64 = 4096u64
+priv const PERF_BG_MAX_STDOUT_BYTES: u64 = 4u64 * 1024u64 * 1024u64
+priv const PERF_BG_DRAIN_ITERS: u64 = 32u64
+
+// ============================================================================
+// Private Utility Helpers (self-contained so sibling files never call priv methods)
+// ============================================================================
+
+priv fn perf_is_likely_binary(bytes: [u8]) -> bool {
+    let check_len = if bytes.len() < 8192u64 { bytes.len() } else { 8192u64 }
+    for i in 0u64..check_len {
+        if bytes[i] == 0u8 { return true }
+    }
+    false
+}
+
+priv fn perf_file_disk_sig(path: str) -> (bool, u64, u64) needs { std.sys.Fs } {
+    if path.is_empty() { return (false, 0u64, 0u64) }
+    try {
+        let st = std.sys.Fs.stat(path)?
+        let mt = if st.modified.ns < 0i64 { 0u64 } else { st.modified.ns.to_u64() }
+        (true, mt, st.len)
+    } catch {
+        _ => (false, 0u64, 0u64)
+    }
+}
+
+priv fn perf_split_git_lines(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = text.len()
+    if n == 0u64 { return out }
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        if text.byte(i) == 10u8 {
+            let end = if i > start && text.byte(i - 1u64) == 13u8 { i - 1u64 } else { i }
+            out.push(moss.str_slice(text, start, end))
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    if start < n {
+        let end = if n > start && text.byte(n - 1u64) == 13u8 { n - 1u64 } else { n }
+        out.push(moss.str_slice(text, start, end))
+    }
+    out
+}
+
+priv fn perf_git_rel_path(repo_root: str, abs_path: str) -> str {
+    if repo_root.is_empty() || abs_path.is_empty() { return abs_path.clone() }
+    let root_norm = std.path.normalize(repo_root)
+    let path_norm = std.path.normalize(abs_path)
+    let prefix = if root_norm.ends_with("/") { root_norm.clone() } else { "${root_norm}/" }
+    if path_norm.starts_with(prefix) && path_norm.len() > prefix.len() {
+        return moss.str_slice(path_norm, prefix.len(), path_norm.len())
+    }
+    path_norm
+}
+
+priv fn perf_store_git_diff_cache(mut app: moss.App, path: str, ver: u64, move diff: moss.FileDiff) {
+    for i in 0u64..app.git_diff_paths.len() {
+        if app.git_diff_paths[i] == path {
+            app.git_diff_vers[i] = ver
+            app.git_diffs[i] = move diff
+            return
+        }
+    }
+    app.git_diff_paths.push(path.clone())
+    app.git_diff_vers.push(ver)
+    app.git_diffs.push(move diff)
+}
+
+priv fn perf_plugin_lang_specs(app: moss.App) -> Vec<moss.PluginLangSpec> {
+    let out: Vec<moss.PluginLangSpec> = []
+    for l in app.plugin_mgr.langs {
+        out.push(moss.PluginLangSpec {
+            plugin_id: l.plugin_id.clone()
+            id: l.id.clone()
+            name: l.name.clone()
+            extensions: l.extensions.clone()
+            filenames: l.filenames.clone()
+            comment_prefix: l.comment_prefix.clone()
+            tab_width: l.tab_width
+            line_comments: l.line_comments.clone()
+            block_comment_start: l.block_comment_start.clone()
+            block_comment_end: l.block_comment_end.clone()
+            string_delims: l.string_delims.clone()
+            keywords: l.keywords.clone()
+            control_keywords: l.control_keywords.clone()
+            types: l.types.clone()
+            builtins: l.builtins.clone()
+            constants: l.constants.clone()
+            operators: l.operators.clone()
+            attr_prefix: l.attr_prefix.clone()
+            number_highlight: l.number_highlight
+            bracket_pairs: l.bracket_pairs.clone()
+            indent_open: l.indent_open.clone()
+            indent_close: l.indent_close.clone()
+            from_project: l.from_project
+        })
+    }
+    move out
+}
+
+priv fn perf_plugin_overlays_for_path(app: moss.App, path: str) -> Vec<moss.PluginSyntaxOverlay> {
+    let out: Vec<moss.PluginSyntaxOverlay> = []
+    if app.plugin_mgr.overlays.is_empty() { return out }
+    let base = moss.buf_basename(path)
+    for o in app.plugin_mgr.overlays {
+        if o.path == path || o.path == base || o.path == "*" {
+            out.push(moss.PluginSyntaxOverlay {
+                plugin_id: o.plugin_id.clone()
+                line: o.line
+                start: o.start
+                end: o.end
+                kind: moss.token_kind_from_name(o.kind)
+            })
+        }
+    }
+    move out
+}
+
+priv fn perf_apply_overlays_in_range(
+    ovs: [moss.PluginSyntaxOverlay],
+    lines: [str],
+    start_ln: u64,
+    end_ln: u64,
+    mut tokens: Vec<Vec<moss.SyntaxToken>>,
+) {
+    if ovs.is_empty() || start_ln >= end_ln { return }
+    let touched_lines: Vec<u64> = []
+    for i in 0u64..ovs.len() {
+        let ln = ovs[i].line
+        if ln >= start_ln && ln < end_ln && ln < tokens.len() && ln < lines.len() {
+            if !touched_lines.contains(ln) {
+                touched_lines.push(ln)
+            }
+        }
+    }
+    for ti in 0u64..touched_lines.len() {
+        let ln = touched_lines[ti]
+        let line_ovs: Vec<moss.PluginSyntaxOverlay> = []
+        for i in 0u64..ovs.len() {
+            if ovs[i].line == ln {
+                line_ovs.push(ovs[i].clone())
+            }
+        }
+        let merged = moss.merge_syntax_overlays_for_line(
+            tokens[ln].view_of(),
+            line_ovs.view_of(),
+            lines[ln].len(),
+        )
+        tokens[ln] = move merged
+    }
+}
+
+priv fn perf_splice_comment_tags(
+    old_tags: [moss.CommentTag],
+    path: str,
+    lines: [str],
+    tokens: [Vec<moss.SyntaxToken>],
+    start_ln: u64,
+    end_ln: u64,
+    same_len: bool,
+) -> Vec<moss.CommentTag> {
+    let out: Vec<moss.CommentTag> = []
+    // 1. Keep existing tags strictly before `start_ln`.
+    for i in 0u64..old_tags.len() {
+        if old_tags[i].line < start_ln {
+            out.push(old_tags[i].clone())
+        }
+    }
+    // 2. Scan freshly re-lexed lines `[start_ln..end_ln)`.
+    let max_ln = std.num.min(end_ln, std.num.min(lines.len(), tokens.len()))
+    let ln = start_ln
+    while ln < max_ln {
+        let hits = moss.scan_line_comment_tags(path, ln, lines[ln], tokens[ln].view_of())
+        for h in 0u64..hits.len() {
+            out.push(hits[h].clone())
+        }
+        ln += 1u64
+    }
+    // 3. When line count is unchanged, preserve existing tags at or after `end_ln`.
+    if same_len {
+        for i in 0u64..old_tags.len() {
+            if old_tags[i].line >= end_ln {
+                out.push(old_tags[i].clone())
+            }
+        }
+    }
+    move out
+}
+
+priv fn perf_key_text(ev: moss.KeyEvent) -> str {
+    if ev.text.len() > 0u64 {
+        if ev.text == "Space" { return " " }
+        return ev.text.clone()
+    }
+    if ev.code >= 32u32 && ev.code < 127u32 {
+        return std.text.from_scalar(ev.code)
+    }
+    ""
+}
+
+priv fn perf_pop_last_grapheme(s: str) -> str {
+    if s.is_empty() { return "" }
+    let cut = moss.prev_char_col(s, s.len())
+    moss.str_slice(s, 0u64, cut)
+}
+
+priv fn perf_is_bracket_byte(b: u8) -> bool {
+    b == 40u8 || b == 41u8 || b == 91u8 || b == 93u8 || b == 123u8 || b == 125u8 || b == 60u8 || b == 62u8
+}
+
+priv fn perf_ascii_lower_byte(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+priv fn perf_is_word_boundary(line: str, start: u64, end: u64) -> bool {
+    let left_ok = if start == 0u64 {
+        true
+    } else {
+        let prev = moss.prev_char_col(line, start)
+        !moss.is_word_char_at(line, prev)
+    }
+    let right_ok = if end >= line.len() {
+        true
+    } else {
+        !moss.is_word_char_at(line, end)
+    }
+    left_ok && right_ok
+}
+
+priv fn perf_clamp_ratio(ratio: f32) -> f32 {
+    if !(ratio == ratio) { return 0.5 }
+    if ratio < 0.15 { 0.15 } else if ratio > 0.85 { 0.85 } else { ratio }
+}
+
+// ============================================================================
+// 1. Data-Safety, Binary Guard, Atomic Single-Write Save & Hot-Exit Backups
+// ============================================================================
+
+/// Validates that `path` is a readable UTF-8 text file under 50 MiB with no NUL binary bytes.
+/// Never silently returns `""` for unreadable, binary, oversized, or invalid-UTF-8 files.
+pub fn app_check_file_openable_text(path: str) -> Result<str, str> needs { std.sys.Fs } {
+    if path.trim().is_empty() {
+        return .Err("Empty file path")
+    }
+    let st_opt: Option<std.sys.Stat> = try {
+        .Some(std.sys.Fs.stat(path)?)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+    let .Some(st) = st_opt else {
+        return .Err("Cannot stat file: $path")
+    }
+    if st.kind == .Dir {
+        return .Err("Path is a directory: $path")
+    }
+    if st.len > moss.PERF_MAX_OPENABLE_BYTES {
+        return .Err("File exceeds 50 MiB limit (${st.len} bytes): $path")
+    }
+    let bytes_opt: Option<Vec<u8>> = try {
+        .Some(std.sys.Fs.read(path)?)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+    let .Some(raw_bytes) = bytes_opt else {
+        return .Err("Cannot read file: $path")
+    }
+    if raw_bytes.len() > moss.PERF_MAX_OPENABLE_BYTES {
+        return .Err("File exceeds 50 MiB limit (${raw_bytes.len()} bytes): $path")
+    }
+    if moss.perf_is_likely_binary(raw_bytes.view_of()) {
+        return .Err("Binary file cannot be opened as text: $path")
+    }
+    let text_opt: Option<str> = try {
+        .Some(std.text.from_utf8_slice(raw_bytes.view_of())?)
+    } catch {
+        std.Malformed { .. } => .None
+    }
+    let .Some(text) = text_opt else {
+        return .Err("File is not valid UTF-8: $path")
+    }
+    .Ok(text)
+}
+
+/// Resolves effective tab width for buffer `bi`: explicit `indent_width`, else `blood_tab_width`
+/// for `.blood` files, else `cfg.tab_width`, always clamped to `>= 1`.
+pub fn app_effective_tab_width(app: moss.App, bi: u64) -> u64 {
+    if bi >= app.buffers.len() {
+        return if app.cfg.tab_width == 0u64 { 1u64 } else { app.cfg.tab_width }
+    }
+    let raw = if app.buffers[bi].indent_width is .Some(w) {
+        w
+    } else if app.buffers[bi].lang_hint == "blood" || app.buffers[bi].path.ends_with(".blood") {
+        app.cfg.blood_tab_width
+    } else {
+        app.cfg.tab_width
+    }
+    if raw == 0u64 { 1u64 } else { raw }
+}
+
+/// Saves buffer `bi` safely in a single atomic write:
+/// - Refuses untitled buffers (`path.is_empty()`) cleanly with `false`.
+/// - Applies `.editorconfig` trim/final-newline rules if enabled.
+/// - For `.blood` files when `apply_format == true`, formats in-memory ONCE via
+///   `format_blood_preserving_eol` (preserving CRLF) and records undo cleanly on change.
+/// - Writes ONCE atomically via `write_file_text_atomic`.
+/// - ONLY calls `mark_saved()` and updates `disk_mtime_ns` AFTER the write succeeds.
+pub fn app_save_buffer_safe(mut app: moss.App, bi: u64, apply_format: bool) -> bool needs { std.sys.Fs, std.sys.Env } {
+    if bi >= app.buffers.len() { return false }
+    let path = app.buffers[bi].path.clone()
+    if path.is_empty() {
+        app.status_msg = "No file name — use Save As"
+        app.status_is_err = true
+        app.dirty_frame = true
+        return false
+    }
+
+    let raw_text = app.buffers[bi].to_text()
+    let eol = app.buffers[bi].line_ending.clone()
+    let is_blood = app.buffers[bi].lang_hint == "blood" || path.ends_with(".blood")
+
+    let need_ec = app.buffers[bi].trim_trailing_ws.is_none() || app.buffers[bi].insert_final_newline.is_none()
+    let ec = if need_ec { moss.load_editorconfig(path) } else { moss.EditorConfigProps.empty() }
+    let trim_ws = app.buffers[bi].trim_trailing_ws ?? (ec.trim_trailing_whitespace ?? false)
+    let final_nl = app.buffers[bi].insert_final_newline ?? (ec.insert_final_newline ?? false)
+
+    let text = raw_text.clone()
+    if apply_format && is_blood {
+        let tw = moss.app_effective_tab_width(app, bi)
+        text = moss.format_blood_preserving_eol(text, tw, eol)
+    }
+    if trim_ws || final_nl {
+        text = moss.apply_save_whitespace(text, eol, trim_ws, final_nl)
+    }
+
+    let write_ok = try {
+        moss.write_file_text_atomic(path, text)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !write_ok {
+        app.status_msg = "Save failed: cannot write ${moss.buf_basename(path)}"
+        app.status_is_err = true
+        app.dirty_frame = true
+        return false
+    }
+
+    if text != raw_text {
+        let _ = app.buffers[bi].replace_text_preserving_cursor_undoable(text)
+        if bi < app.buf_caches.len() {
+            app.buf_caches[bi].dirty_from_line = 0u64
+        }
+    }
+    app.buffers[bi].mark_saved()
+
+    let (sig_ok, mt, ln) = moss.perf_file_disk_sig(path)
+    if sig_ok {
+        app.buffers[bi].disk_mtime_ns = mt
+        app.buffers[bi].disk_len = ln
+        app.buffers[bi].disk_conflict = false
+        app.buffers[bi].disk_deleted = false
+    }
+    app.status_msg = "Saved ${moss.buf_basename(path)}"
+    app.status_is_err = false
+    app.dirty_frame = true
+    true
+}
+
+/// Saves all dirty buffers matching `kind` (`"single"`, `"others"`, `"right"`, `"all"`).
+/// Returns `false` immediately if ANY matching dirty buffer is untitled or fails to write,
+/// preventing silent data loss on Close / Quit / SwitchProject.
+pub fn app_save_dirty_matching_safe(mut app: moss.App, kind: str, keep_idx: u64) -> bool needs { std.sys.Fs, std.sys.Env } {
+    for i in 0u64..app.buffers.len() {
+        let affected = if kind == "single" || kind == "buffer" || kind == "one" {
+            i == keep_idx
+        } else if kind == "others" {
+            i != keep_idx
+        } else if kind == "right" {
+            i > keep_idx
+        } else {
+            true
+        }
+        if !affected || !app.buffers[i].dirty { continue }
+        if app.buffers[i].path.is_empty() {
+            app.status_msg = "Save aborted: untitled buffer '${app.buffers[i].title}' has no file path"
+            app.status_is_err = true
+            app.dirty_frame = true
+            return false
+        }
+        let ok = moss.app_save_buffer_safe(mut app, i, app.cfg.format_on_save)
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+/// Persists dirty and non-empty untitled buffers to crash-recovery / hot-exit storage.
+/// Clears stored backups when no dirty buffers remain.
+pub fn app_save_hot_exit_backups(app: moss.App) needs { std.sys.Env, std.sys.Fs } {
+    let backups: Vec<moss.DirtyBackup> = []
+    for i in 0u64..app.buffers.len() {
+        let is_dirty = app.buffers[i].dirty
+        let is_nonempty_untitled = app.buffers[i].path.is_empty() && !app.buffers[i].is_empty()
+        if !is_dirty && !is_nonempty_untitled { continue }
+        backups.push(moss.DirtyBackup {
+            path: app.buffers[i].path.clone()
+            title: app.buffers[i].title.clone()
+            text: app.buffers[i].to_text()
+            cursor_line: app.buffers[i].cursor.line
+            cursor_col: app.buffers[i].cursor.col
+            saved_mtime_ns: app.buffers[i].disk_mtime_ns
+        })
+    }
+    if backups.is_empty() {
+        moss.clear_dirty_backups(app.project_root)
+    } else {
+        moss.save_dirty_backups(app.project_root, backups.view_of())
+    }
+}
+
+/// Restores persisted hot-exit / crash-recovery dirty & untitled buffer backups into `app`,
+/// clearing the backup file once restored. Returns the number of restored buffers.
+pub fn app_restore_hot_exit_backups(mut app: moss.App) -> u64 needs { std.sys.Env, std.sys.Fs } {
+    let backups = moss.load_dirty_backups(app.project_root)
+    if backups.is_empty() { return 0u64 }
+
+    let restored: u64 = 0u64
+    for i in 0u64..backups.len() {
+        let bk_path = backups[i].path.clone()
+        let bk_title = backups[i].title.clone()
+        let bk_text = backups[i].text.clone()
+        let bk_line = backups[i].cursor_line
+        let bk_col = backups[i].cursor_col
+        let bk_mtime = backups[i].saved_mtime_ns
+
+        let target_bi: Option<u64> = .None
+        if !bk_path.is_empty() {
+            for bi in 0u64..app.buffers.len() {
+                if app.buffers[bi].path == bk_path {
+                    target_bi = .Some(bi)
+                    break
+                }
+            }
+        }
+
+        if target_bi is .Some(bi) {
+            app.buffers[bi].lines = moss.split_lines_preserve_empty(bk_text)
+            app.buffers[bi].line_ending = if bk_text.contains("\r\n") { "\r\n" } else { "\n" }
+            app.buffers[bi].edit_version += 1u64
+            app.buffers[bi].next_edit_id += 1u64
+            app.buffers[bi].current_edit_id = app.buffers[bi].next_edit_id
+            app.buffers[bi].dirty = true
+            app.buffers[bi].disk_mtime_ns = bk_mtime
+            let clamped = app.buffers[bi].clamp_pos(moss.Pos.new(bk_line, bk_col))
+            app.buffers[bi].cursor = clamped
+            app.buffers[bi].preferred_col = clamped.col
+            if bi < app.buf_caches.len() {
+                app.buf_caches[bi].dirty_from_line = 0u64
+            }
+            restored += 1u64
+        } else {
+            let nb = moss.Buffer.from_text(bk_path, bk_text)
+            if bk_path.is_empty() && !bk_title.is_empty() {
+                nb.title = bk_title
+            }
+            nb.next_edit_id += 1u64
+            nb.current_edit_id = nb.next_edit_id
+            nb.dirty = true
+            nb.disk_mtime_ns = bk_mtime
+            let clamped = nb.clamp_pos(moss.Pos.new(bk_line, bk_col))
+            nb.cursor = clamped
+            nb.preferred_col = clamped.col
+
+            let replace_initial = app.buffers.len() == 1u64
+                && app.buffers[0u64].path.is_empty()
+                && !app.buffers[0u64].dirty
+                && app.buffers[0u64].is_empty()
+            if replace_initial {
+                app.buffers[0u64] = move nb
+                if app.buf_caches.len() == 0u64 {
+                    app.buf_caches.push(moss.BufferCache {})
+                } else {
+                    app.buf_caches[0u64] = moss.BufferCache {}
+                }
+                app.active_buf = 0u64
+            } else {
+                app.buffers.push(move nb)
+                app.buf_caches.push(moss.BufferCache {})
+            }
+            restored += 1u64
+        }
+    }
+
+    while app.buf_caches.len() < app.buffers.len() {
+        app.buf_caches.push(moss.BufferCache {})
+    }
+    moss.clear_dirty_backups(app.project_root)
+    if restored > 0u64 {
+        app.dirty_frame = true
+    }
+    restored
+}
+
+// --- Split-Tree & Per-Pane Session JSON DTOs ---
+
+@derive(Eq, Show, std.Json)
+pub struct PerfSplitNodeJson {
+    is_leaf: bool = true
+    leaf_id: u64 = 0u64
+    axis: str = "cols"
+    ratio: f32 = 0.5
+    first: u64 = 0u64
+    second: u64 = 0u64
+    alive: bool = true
+}
+
+@derive(Eq, Show, std.Json)
+pub struct PerfSplitTreeJson {
+    root: u64 = 0u64
+    active_pane_id: u64 = 1u64
+    nodes: Vec<moss.PerfSplitNodeJson> = []
+}
+
+@derive(Eq, Show, std.Json)
+pub struct PerfPaneTabJson {
+    path: str = ""
+    buf_idx: u64 = 0u64
+    cursor_line: u64 = 0u64
+    cursor_col: u64 = 0u64
+    scroll_line: u64 = 0u64
+    scroll_col: u64 = 0u64
+}
+
+@derive(Eq, Show, std.Json)
+pub struct PerfPaneStateJson {
+    pane_id: u64 = 1u64
+    active_tab: u64 = 0u64
+    scroll_line: u64 = 0u64
+    scroll_col: u64 = 0u64
+    cursor_line: u64 = 0u64
+    cursor_col: u64 = 0u64
+    tabs: Vec<moss.PerfPaneTabJson> = []
+}
+
+/// Serializes `app.editor_split_tree` and per-pane tab/cursor/scroll state into
+/// `(split_tree_json, pane_tabs_json)` for `SessionState`.
+pub fn app_serialize_split_session(app: moss.App) -> (str, str) {
+    let jnodes: Vec<moss.PerfSplitNodeJson> = []
+    for i in 0u64..app.editor_split_tree.nodes.len() {
+        let n = app.editor_split_tree.nodes[i]
+        let axis_s = match n.axis {
+            .Columns => "cols"
+            .Rows => "rows"
+        }
+        jnodes.push(moss.PerfSplitNodeJson {
+            is_leaf: n.is_leaf
+            leaf_id: n.leaf_id
+            axis: axis_s
+            ratio: n.ratio
+            first: n.first
+            second: n.second
+            alive: n.alive
+        })
+    }
+    let tree_dto = moss.PerfSplitTreeJson {
+        root: app.editor_split_tree.root
+        active_pane_id: app.active_pane_id
+        nodes: move jnodes
+    }
+    let split_json = std.json.encode(tree_dto)
+
+    let jpanes: Vec<moss.PerfPaneStateJson> = []
+    for pi in 0u64..app.editor_panes.len() {
+        let jtabs: Vec<moss.PerfPaneTabJson> = []
+        let tab_len = app.editor_panes[pi].tabs.len()
+        for ti in 0u64..tab_len {
+            let bi = app.editor_panes[pi].tabs[ti]
+            let tpath = if bi < app.buffers.len() { app.buffers[bi].path.clone() } else { "" }
+            let tc = if ti < app.editor_panes[pi].tab_cursors.len() {
+                app.editor_panes[pi].tab_cursors[ti]
+            } else if bi < app.buffers.len() {
+                app.buffers[bi].cursor
+            } else {
+                moss.Pos.zero()
+            }
+            let tsl = if ti < app.editor_panes[pi].tab_scroll_lines.len() {
+                app.editor_panes[pi].tab_scroll_lines[ti]
+            } else {
+                app.editor_panes[pi].scroll_line
+            }
+            let tsc = if ti < app.editor_panes[pi].tab_scroll_cols.len() {
+                app.editor_panes[pi].tab_scroll_cols[ti]
+            } else {
+                app.editor_panes[pi].scroll_col
+            }
+            jtabs.push(moss.PerfPaneTabJson {
+                path: tpath
+                buf_idx: bi
+                cursor_line: tc.line
+                cursor_col: tc.col
+                scroll_line: tsl
+                scroll_col: tsc
+            })
+        }
+        jpanes.push(moss.PerfPaneStateJson {
+            pane_id: app.editor_panes[pi].pane_id
+            active_tab: app.editor_panes[pi].active_tab
+            scroll_line: app.editor_panes[pi].scroll_line
+            scroll_col: app.editor_panes[pi].scroll_col
+            cursor_line: app.editor_panes[pi].cursor.line
+            cursor_col: app.editor_panes[pi].cursor.col
+            tabs: move jtabs
+        })
+    }
+    let pane_tabs_json = std.json.encode(jpanes)
+    (split_json, pane_tabs_json)
+}
+
+/// Restores `app.editor_split_tree` and per-pane tab/cursor/scroll state from serialized JSON.
+/// Returns `true` if a valid split tree was restored.
+pub fn app_restore_split_session(mut app: moss.App, split_json: str, pane_tabs_json: str) -> bool {
+    if split_json.trim().is_empty() { return false }
+    let tree_opt: Option<moss.PerfSplitTreeJson> = try {
+        .Some(std.json.decode<moss.PerfSplitTreeJson>(split_json)?)
+    } catch {
+        std.json.Bad { .. } => .None
+    }
+    let .Some(tdto) = tree_opt else { return false }
+    let node_count = tdto.nodes.len()
+    if node_count == 0u64 || tdto.root >= node_count { return false }
+
+    let nodes: Vec<moss.SplitNode> = []
+    for i in 0u64..node_count {
+        if tdto.nodes[i].alive && !tdto.nodes[i].is_leaf {
+            let nf = tdto.nodes[i].first
+            let ns = tdto.nodes[i].second
+            if nf >= node_count || ns >= node_count || nf == i || ns == i {
+                return false
+            }
+        }
+        let axis = if tdto.nodes[i].axis == "rows" { moss.SplitAxis.Rows } else { moss.SplitAxis.Columns }
+        nodes.push(moss.SplitNode {
+            is_leaf: tdto.nodes[i].is_leaf
+            leaf_id: tdto.nodes[i].leaf_id
+            axis
+            ratio: moss.perf_clamp_ratio(tdto.nodes[i].ratio)
+            first: tdto.nodes[i].first
+            second: tdto.nodes[i].second
+            alive: tdto.nodes[i].alive
+        })
+    }
+    let tree = moss.SplitTree { nodes: move nodes, root: tdto.root }
+    if tree.leaf_count() == 0u64 { return false }
+
+    let leaf_ids = tree.leaf_ids()
+    let max_leaf: u64 = 1u64
+    for i in 0u64..leaf_ids.len() {
+        if leaf_ids[i] > max_leaf { max_leaf = leaf_ids[i] }
+    }
+    let next_active = if tree.contains_leaf(tdto.active_pane_id) {
+        tdto.active_pane_id
+    } else {
+        tree.first_leaf() ?? 1u64
+    }
+
+    let jpanes: Vec<moss.PerfPaneStateJson> = if pane_tabs_json.trim().is_empty() {
+        []
+    } else {
+        try {
+            std.json.decode<Vec<moss.PerfPaneStateJson>>(pane_tabs_json)?
+        } catch {
+            std.json.Bad { .. } => []
+        }
+    }
+
+    let new_panes: Vec<moss.EditorPaneState> = []
+    for li in 0u64..leaf_ids.len() {
+        let lid = leaf_ids[li]
+        let found_pi: Option<u64> = .None
+        for pi in 0u64..jpanes.len() {
+            if jpanes[pi].pane_id == lid {
+                found_pi = .Some(pi)
+                break
+            }
+        }
+        let tabs: Vec<u64> = []
+        let tab_cursors: Vec<moss.Pos> = []
+        let tab_scroll_lines: Vec<u64> = []
+        let tab_scroll_cols: Vec<u64> = []
+        let pane_active_tab: u64 = 0u64
+        let pane_scroll_line: u64 = 0u64
+        let pane_scroll_col: u64 = 0u64
+        let pane_cursor = moss.Pos.zero()
+
+        if found_pi is .Some(pi) {
+            pane_active_tab = jpanes[pi].active_tab
+            pane_scroll_line = jpanes[pi].scroll_line
+            pane_scroll_col = jpanes[pi].scroll_col
+            pane_cursor = moss.Pos.new(jpanes[pi].cursor_line, jpanes[pi].cursor_col)
+            for ti in 0u64..jpanes[pi].tabs.len() {
+                let tpath = jpanes[pi].tabs[ti].path.clone()
+                let tbi_opt: Option<u64> = .None
+                if !tpath.is_empty() {
+                    for bi in 0u64..app.buffers.len() {
+                        if app.buffers[bi].path == tpath {
+                            tbi_opt = .Some(bi)
+                            break
+                        }
+                    }
+                } else if jpanes[pi].tabs[ti].buf_idx < app.buffers.len() {
+                    tbi_opt = .Some(jpanes[pi].tabs[ti].buf_idx)
+                }
+                if tbi_opt is .Some(bi) && !tabs.contains(bi) {
+                    let clamped_c = app.buffers[bi].clamp_pos(moss.Pos.new(
+                        jpanes[pi].tabs[ti].cursor_line,
+                        jpanes[pi].tabs[ti].cursor_col,
+                    ))
+                    tabs.push(bi)
+                    tab_cursors.push(clamped_c)
+                    tab_scroll_lines.push(jpanes[pi].tabs[ti].scroll_line)
+                    tab_scroll_cols.push(jpanes[pi].tabs[ti].scroll_col)
+                }
+            }
+        }
+        if tabs.is_empty() && app.buffers.len() > 0u64 {
+            let fb = if app.active_buf < app.buffers.len() { app.active_buf } else { 0u64 }
+            tabs.push(fb)
+            tab_cursors.push(app.buffers[fb].cursor)
+            tab_scroll_lines.push(pane_scroll_line)
+            tab_scroll_cols.push(pane_scroll_col)
+            pane_active_tab = 0u64
+        }
+        if !tabs.is_empty() && pane_active_tab >= tabs.len() {
+            pane_active_tab = tabs.len() - 1u64
+        }
+        if !tabs.is_empty() && pane_active_tab < tab_cursors.len() {
+            pane_cursor = tab_cursors[pane_active_tab]
+            pane_scroll_line = tab_scroll_lines[pane_active_tab]
+            pane_scroll_col = tab_scroll_cols[pane_active_tab]
+        }
+        new_panes.push(moss.EditorPaneState {
+            pane_id: lid
+            tabs: move tabs
+            tab_cursors: move tab_cursors
+            tab_scroll_lines: move tab_scroll_lines
+            tab_scroll_cols: move tab_scroll_cols
+            active_tab: pane_active_tab
+            scroll_line: pane_scroll_line
+            scroll_col: pane_scroll_col
+            cursor: pane_cursor
+        })
+    }
+
+    app.editor_split_tree = move tree
+    app.active_pane_id = next_active
+    app.next_editor_pane_id = max_leaf + 1u64
+    app.editor_panes = move new_panes
+
+    for pi in 0u64..app.editor_panes.len() {
+        if app.editor_panes[pi].pane_id == app.active_pane_id {
+            app.scroll_line = app.editor_panes[pi].scroll_line
+            app.scroll_col = app.editor_panes[pi].scroll_col
+            if app.editor_panes[pi].active_tab < app.editor_panes[pi].tabs.len() {
+                let bi = app.editor_panes[pi].tabs[app.editor_panes[pi].active_tab]
+                if bi < app.buffers.len() {
+                    app.active_buf = bi
+                    app.buffers[bi].cursor = app.buffers[bi].clamp_pos(app.editor_panes[pi].cursor)
+                    app.buffers[bi].preferred_col = app.buffers[bi].cursor.col
+                }
+            }
+            break
+        }
+    }
+    app.dirty_frame = true
+    true
+}
+
+// ============================================================================
+// 2. Incremental Syntax Lexer, Fast Myers Git Diff & O(vis_lines) Wrap Scroll
+// ============================================================================
+
+/// Marks buffer `bi`'s incremental syntax cache dirty starting at `line`.
+pub fn app_mark_cache_dirty_from(mut app: moss.App, bi: u64, line: u64) {
+    if bi >= app.buf_caches.len() { return }
+    if line < app.buf_caches[bi].dirty_from_line {
+        app.buf_caches[bi].dirty_from_line = line
+    }
+}
+
+/// Ensures syntax tokens, lexer states, plugin overlays, and comment tags for buffer `bi`
+/// are up-to-date using incremental re-lexing (or viewport-only lexing for files > 50,000 lines).
+pub fn app_ensure_cache_incremental(mut app: moss.App, bi: u64) {
+    if bi >= app.buffers.len() { return }
+    while app.buf_caches.len() <= bi {
+        app.buf_caches.push(moss.BufferCache {})
+    }
+    let buf_ver = app.buffers[bi].edit_version
+    let lang = moss.lang_from_name(app.buffers[bi].lang_hint) ?? moss.detect_lang(app.buffers[bi].path)
+    let line_count = app.buffers[bi].line_count()
+    let buf_path = app.buffers[bi].path.clone()
+
+    // Large-file mode (> 50,000 lines): viewport-only lexing to avoid multi-second stalls.
+    if line_count > moss.PERF_LARGE_FILE_LINES {
+        let vp_start = if app.scroll_line > 16u64 { app.scroll_line - 16u64 } else { 0u64 }
+        let vp_end = std.num.min(line_count, app.scroll_line + moss.PERF_VIEWPORT_LEX_WINDOW)
+        let empty_toks: Vec<Vec<moss.SyntaxToken>> = []
+        let empty_states: Vec<moss.LexState> = []
+        let toks = std.mem.replace(mut app.buf_caches[bi].tokens, move empty_toks)
+        let states = std.mem.replace(mut app.buf_caches[bi].end_states, move empty_states)
+        if app.buf_caches[bi].lang != lang {
+            toks.clear()
+            states.clear()
+        }
+        while toks.len() < line_count {
+            toks.push([])
+        }
+        while toks.len() > line_count {
+            let _ = toks.pop() catch { NotFound { .. } => [] }
+        }
+        while states.len() < line_count {
+            states.push(moss.LexState.initial())
+        }
+        while states.len() > line_count {
+            let _ = states.pop() catch { NotFound { .. } => moss.LexState.initial() }
+        }
+        let st = if vp_start > 0u64 { states[vp_start - 1u64] } else { moss.LexState.initial() }
+        for ln in vp_start..vp_end {
+            let (lt, next_st) = moss.lex_line(lang, app.buffers[bi].line(ln), st)
+            toks[ln] = move lt
+            states[ln] = next_st
+            st = next_st
+        }
+        let ovs = moss.perf_plugin_overlays_for_path(app, buf_path)
+        moss.perf_apply_overlays_in_range(ovs.view_of(), app.buffers[bi].lines.view_of(), vp_start, vp_end, mut toks)
+        let new_tags = moss.perf_splice_comment_tags(
+            app.buf_caches[bi].tags.view_of(),
+            buf_path,
+            app.buffers[bi].lines.view_of(),
+            toks.view_of(),
+            vp_start,
+            vp_end,
+            app.buf_caches[bi].cached_line_count == line_count,
+        )
+        app.buf_caches[bi].tokens = move toks
+        app.buf_caches[bi].end_states = move states
+        app.buf_caches[bi].tags = move new_tags
+        app.buf_caches[bi].edit_version = buf_ver
+        app.buf_caches[bi].lang = lang
+        app.buf_caches[bi].cached_line_count = line_count
+        app.buf_caches[bi].dirty_from_line = line_count
+        return
+    }
+
+    // Fast no-op check when already cached at current version, lang, and line count.
+    if app.buf_caches[bi].edit_version == buf_ver
+        && app.buf_caches[bi].lang == lang
+        && app.buf_caches[bi].tokens.len() == line_count
+        && app.buf_caches[bi].end_states.len() == line_count
+        && app.buf_caches[bi].cached_line_count == line_count {
+        return
+    }
+
+    // Plugin custom language fallback for `.Plain` buffers.
+    if lang == moss.Lang.Plain && !app.plugin_mgr.langs.is_empty() {
+        let pspecs = moss.perf_plugin_lang_specs(app)
+        if moss.match_plugin_lang(buf_path, pspecs.view_of()) is .Some(pi) {
+            let toks = Vec.with_capacity<Vec<moss.SyntaxToken>>(line_count)
+            let states = Vec.with_capacity<moss.LexState>(line_count)
+            let st = moss.LexState.initial()
+            for ln in 0u64..line_count {
+                let (lt, next_st) = moss.lex_plugin_line(pspecs[pi], app.buffers[bi].line(ln), st)
+                toks.push(move lt)
+                states.push(next_st)
+                st = next_st
+            }
+            let ovs = moss.perf_plugin_overlays_for_path(app, buf_path)
+            moss.perf_apply_overlays_in_range(ovs.view_of(), app.buffers[bi].lines.view_of(), 0u64, line_count, mut toks)
+            let tags = moss.scan_buffer_comment_tags(buf_path, app.buffers[bi].lines.view_of(), toks.view_of())
+            app.buf_caches[bi] = moss.BufferCache {
+                edit_version: buf_ver
+                lang
+                tokens: move toks
+                end_states: move states
+                dirty_from_line: line_count
+                cached_line_count: line_count
+                tags: move tags
+            }
+            return
+        }
+    }
+
+    let need_full = app.buf_caches[bi].tokens.is_empty()
+        || app.buf_caches[bi].end_states.is_empty()
+        || app.buf_caches[bi].lang != lang
+
+    let ovs = moss.perf_plugin_overlays_for_path(app, buf_path)
+
+    if need_full {
+        let res = moss.lex_lines_with_states(lang, app.buffers[bi].lines.view_of())
+        let moss.IncrementalLexResult { tokens: toks, end_states: states } = move res
+        moss.perf_apply_overlays_in_range(ovs.view_of(), app.buffers[bi].lines.view_of(), 0u64, line_count, mut toks)
+        let tags = moss.scan_buffer_comment_tags(buf_path, app.buffers[bi].lines.view_of(), toks.view_of())
+        app.buf_caches[bi] = moss.BufferCache {
+            edit_version: buf_ver
+            lang
+            tokens: move toks
+            end_states: move states
+            dirty_from_line: line_count
+            cached_line_count: line_count
+            tags: move tags
+        }
+        return
+    }
+
+    // Incremental re-lex from `dirty_from` until lexer state converges.
+    let same_len = app.buf_caches[bi].cached_line_count == line_count
+        && app.buf_caches[bi].tokens.len() == line_count
+        && app.buf_caches[bi].end_states.len() == line_count
+
+    let dirty_from = app.buf_caches[bi].dirty_from_line
+    if dirty_from >= line_count {
+        // Infer minimal dirty line from latest undo delta when edit_version advanced by 1.
+        if buf_ver == app.buf_caches[bi].edit_version + 1u64 && !app.buffers[bi].undo_stack.is_empty() {
+            let ulast = app.buffers[bi].undo_stack.len() - 1u64
+            let dlen = app.buffers[bi].undo_stack[ulast].deltas.len()
+            if dlen > 0u64 {
+                let min_ln = app.buffers[bi].undo_stack[ulast].deltas[0u64].start_line
+                for di in 1u64..dlen {
+                    let sl = app.buffers[bi].undo_stack[ulast].deltas[di].start_line
+                    if sl < min_ln { min_ln = sl }
+                }
+                dirty_from = if min_ln < line_count { min_ln } else { 0u64 }
+            } else {
+                dirty_from = 0u64
+            }
+        } else {
+            dirty_from = 0u64
+        }
+    }
+
+    let empty_toks: Vec<Vec<moss.SyntaxToken>> = []
+    let empty_states: Vec<moss.LexState> = []
+    let toks = std.mem.replace(mut app.buf_caches[bi].tokens, move empty_toks)
+    let states = std.mem.replace(mut app.buf_caches[bi].end_states, move empty_states)
+    let end_relex = moss.relex_lines_incremental(
+        lang,
+        app.buffers[bi].lines.view_of(),
+        dirty_from,
+        mut toks,
+        mut states,
+    )
+    let new_tags = moss.perf_splice_comment_tags(
+        app.buf_caches[bi].tags.view_of(),
+        buf_path,
+        app.buffers[bi].lines.view_of(),
+        toks.view_of(),
+        dirty_from,
+        end_relex,
+        same_len,
+    )
+    moss.perf_apply_overlays_in_range(ovs.view_of(), app.buffers[bi].lines.view_of(), dirty_from, end_relex, mut toks)
+    app.buf_caches[bi].tokens = move toks
+    app.buf_caches[bi].end_states = move states
+    app.buf_caches[bi].tags = move new_tags
+    app.buf_caches[bi].edit_version = buf_ver
+    app.buf_caches[bi].lang = lang
+    app.buf_caches[bi].cached_line_count = line_count
+    app.buf_caches[bi].dirty_from_line = line_count
+}
+
+/// Recomputes inline Git diff for buffer `bi` directly against cached `HEAD` lines via
+/// `compute_lines_diff` without allocating a flattened `b.to_text()` string.
+pub fn app_recompute_git_diff_fast(mut app: moss.App, bi: u64) {
+    if bi >= app.buffers.len() { return }
+    let path = app.buffers[bi].path.clone()
+    if path.is_empty() { return }
+    let ver = app.buffers[bi].edit_version
+    for i in 0u64..app.git_head_paths.len() {
+        if app.git_head_paths[i] == path {
+            let diff = if app.git_head_found[i] {
+                let head_lines = moss.perf_split_git_lines(app.git_head_texts[i])
+                let all_work = app.buffers[bi].lines.view_of()
+                let work_len = if all_work.len() > 0u64 && all_work[all_work.len() - 1u64].is_empty() {
+                    all_work.len() - 1u64
+                } else {
+                    all_work.len()
+                }
+                let work_slice = all_work[0u64..work_len]
+                moss.compute_lines_diff(head_lines.view_of(), work_slice)
+            } else {
+                moss.FileDiff {}
+            }
+            moss.perf_store_git_diff_cache(mut app, path, ver, move diff)
+            return
+        }
+    }
+}
+
+/// Ensures the active cursor in buffer `bi` is visible within `vis_lines` rows.
+/// When `cfg.wrap == true`, walks backward from `cur_line` summing wrapped rows
+/// (`wrap_line_segments_with_tab`) in O(`vis_lines`) instead of O(`Δlines × vis_lines`).
+pub fn app_ensure_scroll_visible_fast(mut app: moss.App, bi: u64, vis_lines: u64, max_cols: u64) {
+    if bi >= app.buffers.len() || vis_lines == 0u64 { return }
+    let lc = app.buffers[bi].line_count()
+    if lc == 0u64 { return }
+    let cur = if app.buffers[bi].cursor.line < lc { app.buffers[bi].cursor.line } else { lc - 1u64 }
+    let half = vis_lines / 2u64
+    let so = if app.cfg.scrolloff < half { app.cfg.scrolloff } else { half }
+
+    if !app.cfg.wrap {
+        if cur < app.scroll_line + so {
+            app.scroll_line = if cur > so { cur - so } else { 0u64 }
+        } else if cur + so + 1u64 > app.scroll_line + vis_lines {
+            app.scroll_line = (cur + so + 1u64) - vis_lines
+        }
+        if app.scroll_line >= lc {
+            app.scroll_line = lc - 1u64
+        }
+        return
+    }
+
+    let cols = if max_cols == 0u64 { 80u64 } else { max_cols }
+    let tw = moss.app_effective_tab_width(app, bi)
+    app.scroll_col = 0u64
+
+    if cur < app.scroll_line + so {
+        app.scroll_line = if cur > so { cur - so } else { 0u64 }
+        return
+    }
+
+    let cur_col = app.buffers[bi].cursor.col
+    let cur_segs = moss.wrap_line_segments_with_tab(app.buffers[bi].line(cur), cols, tw)
+    let cur_seg_idx: u64 = 0u64
+    for si in 0u64..cur_segs.len() {
+        let (s0, s1) = cur_segs[si]
+        if cur_col >= s0 && (cur_col < s1 || si + 1u64 == cur_segs.len()) {
+            cur_seg_idx = si
+            break
+        }
+    }
+
+    let budget = if vis_lines > so { vis_lines - so } else { 1u64 }
+
+    // Bounded O(vis_lines) check: is cursor already visible from current `scroll_line`?
+    let rows_used: u64 = 0u64
+    let ln = app.scroll_line
+    while ln < cur && rows_used + cur_seg_idx + 1u64 <= budget {
+        let seg_n = moss.wrap_line_segments_with_tab(app.buffers[bi].line(ln), cols, tw).len()
+        rows_used += if seg_n == 0u64 { 1u64 } else { seg_n }
+        ln += 1u64
+    }
+    if ln == cur && rows_used + cur_seg_idx + 1u64 <= budget {
+        return
+    }
+
+    // O(vis_lines) backward walk from `cur` to find the highest top line keeping cursor inside `budget`.
+    let rows: u64 = cur_seg_idx + 1u64
+    let top: u64 = cur
+    while top > 0u64 && rows < budget {
+        let prev_ln = top - 1u64
+        let seg_n = moss.wrap_line_segments_with_tab(app.buffers[bi].line(prev_ln), cols, tw).len()
+        let seg_rows = if seg_n == 0u64 { 1u64 } else { seg_n }
+        if rows + seg_rows > budget {
+            break
+        }
+        rows += seg_rows
+        top = prev_ln
+    }
+    app.scroll_line = top
+}
+
+// ============================================================================
+// 3. In-File Find & Replace Controller + Editor Visual Overlays
+// ============================================================================
+
+priv struct PerfRegexToken {
+    kind: u8 = 0u8
+    lit: u8 = 0u8
+    negated: bool = false
+    quant: u8 = 0u8
+    class_chars: Vec<u8> = []
+    class_ranges: Vec<(u8, u8)> = []
+}
+
+priv struct PerfRegexBranch {
+    anchor_start: bool = false
+    anchor_end: bool = false
+    tokens: Vec<moss.PerfRegexToken> = []
+}
+
+priv fn perf_split_regex_alternations(pat: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = pat.len()
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    let in_class = false
+    while i < n {
+        let b = pat.byte(i)
+        if b == 92u8 && i + 1u64 < n {
+            i += 2u64
+            continue
+        }
+        if b == 91u8 && !in_class {
+            in_class = true
+        } else if b == 93u8 && in_class {
+            in_class = false
+        } else if b == 124u8 && !in_class {
+            out.push(moss.str_slice(pat, start, i))
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    out.push(moss.str_slice(pat, start, n))
+    move out
+}
+
+priv fn perf_compile_regex_branch(pat: str) -> moss.PerfRegexBranch {
+    let n = pat.len()
+    let i: u64 = 0u64
+    let anchor_start = false
+    let anchor_end = false
+    if n > 0u64 && pat.byte(0u64) == 94u8 {
+        anchor_start = true
+        i = 1u64
+    }
+    let end = n
+    if end > i && pat.byte(end - 1u64) == 36u8 {
+        // Count preceding backslashes to ensure `$` is unescaped.
+        let bs: u64 = 0u64
+        let k = end - 1u64
+        while k > i && pat.byte(k - 1u64) == 92u8 {
+            bs += 1u64
+            k -= 1u64
+        }
+        if (bs % 2u64) == 0u64 {
+            anchor_end = true
+            end -= 1u64
+        }
+    }
+
+    let tokens: Vec<moss.PerfRegexToken> = []
+    while i < end {
+        let b = pat.byte(i)
+        let tok = moss.PerfRegexToken {}
+        if b == 92u8 && i + 1u64 < end {
+            let nx = pat.byte(i + 1u64)
+            i += 2u64
+            if nx == 100u8 {
+                tok.kind = 2u8 // \d
+            } else if nx == 68u8 {
+                tok.kind = 3u8 // \D
+            } else if nx == 119u8 {
+                tok.kind = 4u8 // \w
+            } else if nx == 87u8 {
+                tok.kind = 5u8 // \W
+            } else if nx == 115u8 {
+                tok.kind = 6u8 // \s
+            } else if nx == 83u8 {
+                tok.kind = 7u8 // \S
+            } else if nx == 116u8 {
+                tok.kind = 0u8
+                tok.lit = 9u8
+            } else {
+                tok.kind = 0u8
+                tok.lit = nx
+            }
+        } else if b == 46u8 {
+            tok.kind = 1u8 // .
+            i += 1u64
+        } else if b == 91u8 {
+            // Character class [...]
+            tok.kind = 8u8
+            i += 1u64
+            if i < end && pat.byte(i) == 94u8 {
+                tok.negated = true
+                i += 1u64
+            }
+            let first_in_class = true
+            while i < end {
+                let cb = pat.byte(i)
+                if cb == 93u8 && !first_in_class {
+                    i += 1u64
+                    break
+                }
+                first_in_class = false
+                let ch = if cb == 92u8 && i + 1u64 < end {
+                    i += 2u64
+                    pat.byte(i - 1u64)
+                } else {
+                    i += 1u64
+                    cb
+                }
+                if i + 1u64 < end && pat.byte(i) == 45u8 && pat.byte(i + 1u64) != 93u8 {
+                    i += 1u64
+                    let rb = if pat.byte(i) == 92u8 && i + 1u64 < end {
+                        i += 2u64
+                        pat.byte(i - 1u64)
+                    } else {
+                        i += 1u64
+                        pat.byte(i - 1u64)
+                    }
+                    tok.class_ranges.push((ch, rb))
+                } else {
+                    tok.class_chars.push(ch)
+                }
+            }
+        } else {
+            tok.kind = 0u8
+            tok.lit = b
+            i += 1u64
+        }
+
+        if i < end {
+            let qb = pat.byte(i)
+            if qb == 42u8 {
+                tok.quant = 1u8 // *
+                i += 1u64
+            } else if qb == 43u8 {
+                tok.quant = 2u8 // +
+                i += 1u64
+            } else if qb == 63u8 {
+                tok.quant = 3u8 // ?
+                i += 1u64
+            }
+        }
+        tokens.push(move tok)
+    }
+
+    moss.PerfRegexBranch {
+        anchor_start
+        anchor_end
+        tokens: move tokens
+    }
+}
+
+priv fn perf_regex_atom_matches(tokens: [moss.PerfRegexToken], ti: u64, ch: u8, case_sens: bool) -> bool {
+    let k = tokens[ti].kind
+    if k == 0u8 {
+        if case_sens { ch == tokens[ti].lit } else { moss.perf_ascii_lower_byte(ch) == moss.perf_ascii_lower_byte(tokens[ti].lit) }
+    } else if k == 1u8 {
+        ch != 10u8 && ch != 13u8
+    } else if k == 2u8 {
+        ch >= 48u8 && ch <= 57u8
+    } else if k == 3u8 {
+        !(ch >= 48u8 && ch <= 57u8)
+    } else if k == 4u8 {
+        moss.is_word_byte(ch)
+    } else if k == 5u8 {
+        !moss.is_word_byte(ch)
+    } else if k == 6u8 {
+        moss.is_ws_byte(ch)
+    } else if k == 7u8 {
+        !moss.is_ws_byte(ch)
+    } else {
+        let matched = false
+        let lc = if case_sens { ch } else { moss.perf_ascii_lower_byte(ch) }
+        for ci in 0u64..tokens[ti].class_chars.len() {
+            let tc = tokens[ti].class_chars[ci]
+            let cmp = if case_sens { tc } else { moss.perf_ascii_lower_byte(tc) }
+            if lc == cmp { matched = true; break }
+        }
+        if !matched {
+            for ri in 0u64..tokens[ti].class_ranges.len() {
+                let (lo, hi) = tokens[ti].class_ranges[ri]
+                let llo = if case_sens { lo } else { moss.perf_ascii_lower_byte(lo) }
+                let lhi = if case_sens { hi } else { moss.perf_ascii_lower_byte(hi) }
+                if lc >= llo && lc <= lhi { matched = true; break }
+            }
+        }
+        if tokens[ti].negated { !matched } else { matched }
+    }
+}
+
+priv fn perf_regex_match_from(
+    line: str,
+    tokens: [moss.PerfRegexToken],
+    ti: u64,
+    pos: u64,
+    anchor_end: bool,
+    case_sens: bool,
+    mut steps: u64,
+) -> Option<u64> {
+    if steps >= moss.PERF_REGEX_MAX_STEPS { return .None }
+    steps += 1u64
+    let tlen = tokens.len()
+    let n = line.len()
+    if ti >= tlen {
+        if anchor_end && pos != n { return .None }
+        return .Some(pos)
+    }
+    let q = tokens[ti].quant
+    if q == 0u8 {
+        if pos < n && moss.perf_regex_atom_matches(tokens, ti, line.byte(pos), case_sens) {
+            return moss.perf_regex_match_from(line, tokens, ti + 1u64, pos + 1u64, anchor_end, case_sens, mut steps)
+        }
+        return .None
+    }
+    if q == 3u8 {
+        // Greedy `?`: try matching 1 then 0.
+        if pos < n && moss.perf_regex_atom_matches(tokens, ti, line.byte(pos), case_sens) {
+            if moss.perf_regex_match_from(line, tokens, ti + 1u64, pos + 1u64, anchor_end, case_sens, mut steps) is .Some(end_p) {
+                return .Some(end_p)
+            }
+        }
+        return moss.perf_regex_match_from(line, tokens, ti + 1u64, pos, anchor_end, case_sens, mut steps)
+    }
+    // Greedy `*` (min 0) or `+` (min 1).
+    let min_rep: u64 = if q == 2u8 { 1u64 } else { 0u64 }
+    let max_pos = pos
+    while max_pos < n && moss.perf_regex_atom_matches(tokens, ti, line.byte(max_pos), case_sens) {
+        max_pos += 1u64
+    }
+    let count = max_pos - pos
+    if count < min_rep { return .None }
+    let try_pos = max_pos
+    loop {
+        if moss.perf_regex_match_from(line, tokens, ti + 1u64, try_pos, anchor_end, case_sens, mut steps) is .Some(end_p) {
+            return .Some(end_p)
+        }
+        if steps >= moss.PERF_REGEX_MAX_STEPS { return .None }
+        if try_pos <= pos + min_rep { break }
+        try_pos -= 1u64
+    }
+    .None
+}
+
+priv fn perf_find_matches_in_line_regex(
+    line: str,
+    line_idx: u64,
+    branches: [moss.PerfRegexBranch],
+    case_sens: bool,
+    whole_word: bool,
+    max_matches: u64,
+    mut out: Vec<moss.Range>,
+) {
+    let n = line.len()
+    let ci: u64 = 0u64
+    while ci <= n && out.len() < max_matches {
+        let best_end: Option<u64> = .None
+        for bi in 0u64..branches.len() {
+            if branches[bi].anchor_start && ci != 0u64 { continue }
+            let steps: u64 = 0u64
+            if moss.perf_regex_match_from(
+                line,
+                branches[bi].tokens.view_of(),
+                0u64,
+                ci,
+                branches[bi].anchor_end,
+                case_sens,
+                mut steps,
+            ) is .Some(end_p) {
+                if end_p > ci {
+                    let valid_word = !whole_word || moss.perf_is_word_boundary(line, ci, end_p)
+                    if valid_word {
+                        if best_end is .Some(cur_best) {
+                            if end_p > cur_best { best_end = .Some(end_p) }
+                        } else {
+                            best_end = .Some(end_p)
+                        }
+                    }
+                }
+            }
+        }
+        if best_end is .Some(end_p) {
+            let safe_s = line.floor_char_boundary(ci)
+            let safe_e = if end_p >= n { n } else { line.floor_char_boundary(end_p) }
+            if safe_e > safe_s {
+                out.push(moss.Range.new(moss.Pos.new(line_idx, safe_s), moss.Pos.new(line_idx, safe_e)))
+            }
+            ci = if end_p > ci { end_p } else { ci + 1u64 }
+        } else {
+            if ci >= n { break }
+            ci = moss.next_char_col(line, ci)
+        }
+    }
+}
+
+/// Opens the in-file Find (or Find & Replace) bar, pre-filling the query from a single-line
+/// active selection if present.
+pub fn app_open_find_replace(mut app: moss.App, with_replace: bool) {
+    app.find_replace.open = true
+    app.find_replace.replace_open = with_replace
+    app.find_replace.focus_replace = false
+
+    if app.active_buf < app.buffers.len() {
+        let bi = app.active_buf
+        if app.buffers[bi].selection_anchor is .Some(anc) {
+            let cur = app.buffers[bi].cursor
+            let nr = moss.normalize_range(moss.Range.new(anc, cur))
+            if nr.start.line == nr.end.line {
+                let line_s = app.buffers[bi].line(nr.start.line)
+                let end_col = if app.vim.mode == moss.EditorMode.Visual {
+                    moss.next_char_col(line_s, nr.end.col)
+                } else {
+                    moss.clamp_char_col(line_s, nr.end.col)
+                }
+                let sel_txt = moss.str_slice(line_s, nr.start.col, end_col)
+                if !sel_txt.is_empty() {
+                    app.find_replace.query = sel_txt
+                }
+            }
+        }
+    }
+    moss.app_recompute_find_matches(mut app)
+    app.dirty_frame = true
+}
+
+/// Closes the in-file Find & Replace bar and clears search highlights.
+pub fn app_close_find_replace(mut app: moss.App) {
+    app.find_replace.open = false
+    app.find_replace.focus_replace = false
+    app.find_replace.match_count = 0u64
+    app.find_replace.match_index = 0u64
+    app.vim.search_highlighted = false
+    app.vim.search_matches.clear()
+    app.dirty_frame = true
+}
+
+/// Recomputes all in-file matches for `app.find_replace.query` honoring `case_sensitive`,
+/// `whole_word`, and `use_regex`, syncing `app.vim.search_matches`, `search_highlighted`,
+/// `match_count`, and `match_index`.
+pub fn app_recompute_find_matches(mut app: moss.App) {
+    if app.active_buf >= app.buffers.len() || app.find_replace.query.is_empty() {
+        app.vim.search_matches.clear()
+        app.vim.search_highlighted = false
+        app.find_replace.match_count = 0u64
+        app.find_replace.match_index = 0u64
+        app.dirty_frame = true
+        return
+    }
+
+    let bi = app.active_buf
+    let query = app.find_replace.query.clone()
+    let case_sens = app.find_replace.case_sensitive
+    let whole_word = app.find_replace.whole_word
+    let use_regex = app.find_replace.use_regex
+    let lc = app.buffers[bi].line_count()
+
+    let matches: Vec<moss.Range> = []
+    if use_regex {
+        let raw_branches = moss.perf_split_regex_alternations(query)
+        let branches: Vec<moss.PerfRegexBranch> = []
+        for i in 0u64..raw_branches.len() {
+            branches.push(moss.perf_compile_regex_branch(raw_branches[i]))
+        }
+        for li in 0u64..lc {
+            if matches.len() >= moss.PERF_FIND_MAX_MATCHES { break }
+            let s = app.buffers[bi].line(li)
+            moss.perf_find_matches_in_line_regex(
+                s,
+                li,
+                branches.view_of(),
+                case_sens,
+                whole_word,
+                moss.PERF_FIND_MAX_MATCHES,
+                mut matches,
+            )
+        }
+    } else {
+        let pn = query.len()
+        for li in 0u64..lc {
+            if matches.len() >= moss.PERF_FIND_MAX_MATCHES { break }
+            let s = app.buffers[bi].line(li)
+            let n = s.len()
+            if pn <= n {
+                let ci: u64 = 0u64
+                while ci + pn <= n && matches.len() < moss.PERF_FIND_MAX_MATCHES {
+                    if moss.matches_pat_at(s, ci, query, case_sens) {
+                        let valid_word = !whole_word || moss.perf_is_word_boundary(s, ci, ci + pn)
+                        if valid_word {
+                            matches.push(moss.Range.new(moss.Pos.new(li, ci), moss.Pos.new(li, ci + pn)))
+                            ci += pn
+                        } else {
+                            ci += 1u64
+                        }
+                    } else {
+                        ci += 1u64
+                    }
+                }
+            }
+        }
+    }
+
+    let cur = app.buffers[bi].cursor
+    let count = matches.len()
+    let best_idx: u64 = 0u64
+    if count > 0u64 {
+        let found = false
+        for mi in 0u64..count {
+            if moss.pos_cmp(matches[mi].end, cur) > 0i64 {
+                best_idx = mi
+                found = true
+                break
+            }
+        }
+        if !found { best_idx = 0u64 }
+    }
+
+    app.vim.last_search = query
+    app.vim.search_matches = move matches
+    app.vim.search_highlighted = true
+    app.find_replace.match_count = count
+    app.find_replace.match_index = best_idx
+    app.dirty_frame = true
+}
+
+/// Steps to the next (`forward == true`) or previous (`forward == false`) match with wrap-around
+/// and scrolls the cursor into view.
+pub fn app_find_step(mut app: moss.App, forward: bool) {
+    if app.active_buf >= app.buffers.len() { return }
+    if app.vim.search_matches.is_empty() && !app.find_replace.query.is_empty() {
+        moss.app_recompute_find_matches(mut app)
+    }
+    let n = app.vim.search_matches.len()
+    if n == 0u64 { return }
+
+    let cur_idx = if app.find_replace.match_index < n { app.find_replace.match_index } else { 0u64 }
+    let next_idx = if forward {
+        (cur_idx + 1u64) % n
+    } else if cur_idx == 0u64 {
+        n - 1u64
+    } else {
+        cur_idx - 1u64
+    }
+
+    app.find_replace.match_index = next_idx
+    app.find_replace.match_count = n
+    let bi = app.active_buf
+    let target = app.vim.search_matches[next_idx].start
+    let clamped = app.buffers[bi].clamp_pos(target)
+    app.buffers[bi].cursor = clamped
+    app.buffers[bi].preferred_col = clamped.col
+    app.buffers[bi].selection_anchor = .None
+    app.ensure_scroll_visible()
+    app.dirty_frame = true
+}
+
+/// Replaces the currently selected match in a single undo group and advances matches.
+pub fn app_replace_current(mut app: moss.App) -> bool {
+    if app.active_buf >= app.buffers.len() || app.find_replace.query.is_empty() { return false }
+    if app.vim.search_matches.is_empty() {
+        moss.app_recompute_find_matches(mut app)
+    }
+    let n = app.vim.search_matches.len()
+    if n == 0u64 { return false }
+
+    let idx = if app.find_replace.match_index < n { app.find_replace.match_index } else { 0u64 }
+    let target = app.vim.search_matches[idx]
+    let bi = app.active_buf
+    let repl = app.find_replace.replace_text.clone()
+
+    app.buffers[bi].begin_undo_group()
+    let after = app.buffers[bi].replace_range(target, repl)
+    app.buffers[bi].cursor = after
+    app.buffers[bi].preferred_col = after.col
+    app.buffers[bi].selection_anchor = .None
+    app.buffers[bi].end_undo_group()
+
+    moss.app_mark_cache_dirty_from(mut app, bi, target.start.line)
+    moss.app_recompute_find_matches(mut app)
+    if app.vim.search_matches.len() > 0u64 && app.find_replace.match_index < app.vim.search_matches.len() {
+        let next_pos = app.buffers[bi].clamp_pos(app.vim.search_matches[app.find_replace.match_index].start)
+        app.buffers[bi].cursor = next_pos
+        app.buffers[bi].preferred_col = next_pos.col
+        app.ensure_scroll_visible()
+    }
+    app.dirty_frame = true
+    true
+}
+
+/// Replaces every match in the active buffer inside a single undo group.
+/// Returns the number of replaced occurrences.
+pub fn app_replace_all(mut app: moss.App) -> u64 {
+    if app.active_buf >= app.buffers.len() || app.find_replace.query.is_empty() { return 0u64 }
+    moss.app_recompute_find_matches(mut app)
+    let count = app.vim.search_matches.len()
+    if count == 0u64 { return 0u64 }
+
+    let bi = app.active_buf
+    let repl = app.find_replace.replace_text.clone()
+    let matches = app.vim.search_matches.clone()
+    let min_line = matches[0u64].start.line
+
+    app.buffers[bi].begin_undo_group()
+    let i = count
+    while i > 0u64 {
+        i -= 1u64
+        let _ = app.buffers[bi].replace_range(matches[i], repl)
+    }
+    app.buffers[bi].selection_anchor = .None
+    app.buffers[bi].cursor = app.buffers[bi].clamp_pos(app.buffers[bi].cursor)
+    app.buffers[bi].preferred_col = app.buffers[bi].cursor.col
+    app.buffers[bi].end_undo_group()
+
+    moss.app_mark_cache_dirty_from(mut app, bi, min_line)
+    moss.app_recompute_find_matches(mut app)
+    app.status_msg = "Replaced $count occurrence(s)"
+    app.status_is_err = false
+    app.dirty_frame = true
+    count
+}
+
+/// Dispatches a pointer click hit inside the Find & Replace overlay bar.
+pub fn app_handle_find_replace_hit(mut app: moss.App, hit: moss.FindReplaceHit) -> bool {
+    match hit {
+        .None => false
+        .QueryInput => {
+            app.find_replace.focus_replace = false
+            app.dirty_frame = true
+            true
+        }
+        .ReplaceInput => {
+            app.find_replace.replace_open = true
+            app.find_replace.focus_replace = true
+            app.dirty_frame = true
+            true
+        }
+        .ToggleReplace => {
+            app.find_replace.replace_open = !app.find_replace.replace_open
+            if !app.find_replace.replace_open {
+                app.find_replace.focus_replace = false
+            }
+            app.dirty_frame = true
+            true
+        }
+        .ToggleCase => {
+            app.find_replace.case_sensitive = !app.find_replace.case_sensitive
+            moss.app_recompute_find_matches(mut app)
+            true
+        }
+        .ToggleRegex => {
+            app.find_replace.use_regex = !app.find_replace.use_regex
+            moss.app_recompute_find_matches(mut app)
+            true
+        }
+        .ToggleWholeWord => {
+            app.find_replace.whole_word = !app.find_replace.whole_word
+            moss.app_recompute_find_matches(mut app)
+            true
+        }
+        .Prev => {
+            moss.app_find_step(mut app, false)
+            true
+        }
+        .Next => {
+            moss.app_find_step(mut app, true)
+            true
+        }
+        .ReplaceOne => {
+            let _ = moss.app_replace_current(mut app)
+            true
+        }
+        .ReplaceAll => {
+            let _ = moss.app_replace_all(mut app)
+            true
+        }
+        .Close => {
+            moss.app_close_find_replace(mut app)
+            true
+        }
+    }
+}
+
+/// Handles keyboard input while the in-file Find & Replace bar is open.
+pub fn app_handle_find_replace_key(mut app: moss.App, ev: moss.KeyEvent) -> bool {
+    if !app.find_replace.open { return false }
+
+    if ev.code == moss.VIM_KEY_ESCAPE {
+        moss.app_close_find_replace(mut app)
+        return true
+    }
+    if ev.code == moss.VIM_KEY_TAB {
+        if app.find_replace.replace_open {
+            app.find_replace.focus_replace = !app.find_replace.focus_replace
+        } else {
+            app.find_replace.replace_open = true
+            app.find_replace.focus_replace = true
+        }
+        app.dirty_frame = true
+        return true
+    }
+    if ev.code == moss.VIM_KEY_ENTER {
+        if app.find_replace.replace_open && app.find_replace.focus_replace {
+            if ev.mods.super || ev.mods.alt || ev.mods.ctrl {
+                let _ = moss.app_replace_all(mut app)
+            } else {
+                let _ = moss.app_replace_current(mut app)
+            }
+        } else {
+            moss.app_find_step(mut app, !ev.mods.shift)
+        }
+        return true
+    }
+    if ev.code == moss.VIM_KEY_BACKSPACE {
+        if app.find_replace.focus_replace {
+            app.find_replace.replace_text = if ev.mods.super {
+                ""
+            } else {
+                moss.perf_pop_last_grapheme(app.find_replace.replace_text)
+            }
+        } else {
+            app.find_replace.query = if ev.mods.super {
+                ""
+            } else {
+                moss.perf_pop_last_grapheme(app.find_replace.query)
+            }
+            moss.app_recompute_find_matches(mut app)
+        }
+        app.dirty_frame = true
+        return true
+    }
+
+    let ktxt = moss.perf_key_text(ev)
+    if ev.mods.alt && !ev.mods.super && !ev.mods.ctrl && ktxt.len() == 1u64 {
+        let low = moss.perf_ascii_lower_byte(ktxt.byte(0u64))
+        if low == 99u8 {
+            app.find_replace.case_sensitive = !app.find_replace.case_sensitive
+            moss.app_recompute_find_matches(mut app)
+            return true
+        }
+        if low == 119u8 {
+            app.find_replace.whole_word = !app.find_replace.whole_word
+            moss.app_recompute_find_matches(mut app)
+            return true
+        }
+        if low == 114u8 {
+            app.find_replace.use_regex = !app.find_replace.use_regex
+            moss.app_recompute_find_matches(mut app)
+            return true
+        }
+    }
+
+    if !ev.mods.ctrl && !ev.mods.super && !ev.mods.alt && ktxt.len() > 0u64 {
+        let b0 = ktxt.byte(0u64)
+        if b0 >= 32u8 && b0 != 127u8 {
+            if app.find_replace.focus_replace {
+                app.find_replace.replace_text.push(ktxt)
+                app.dirty_frame = true
+            } else {
+                app.find_replace.query.push(ktxt)
+                moss.app_recompute_find_matches(mut app)
+            }
+        }
+    }
+    true
+}
+
+/// Populates per-line visual overlay fields on `CodeLineView`:
+/// - `search_matches` and `current_match` from `app.vim.search_matches` / `app.find_replace`
+/// - `bracket_cols` from `Buffer.matching_pair` around the cursor
+/// - `diag_unnecessary` and `diag_deprecated` from `Diagnostic.tags`
+pub fn app_populate_code_line_overlays(app: moss.App, bi: u64, line_idx: u64, mut lv: moss.CodeLineView) {
+    if bi >= app.buffers.len() || line_idx >= app.buffers[bi].line_count() { return }
+    let line_text = app.buffers[bi].line(line_idx)
+    let line_len = line_text.len()
+
+    // 1. Search matches & current match highlight
+    lv.search_matches.clear()
+    lv.current_match = .None
+    if app.vim.search_highlighted && !app.vim.search_matches.is_empty() {
+        let cur_m_idx: Option<u64> = if app.find_replace.open && app.find_replace.match_index < app.vim.search_matches.len() {
+            .Some(app.find_replace.match_index)
+        } else {
+            let found_m: Option<u64> = .None
+            for mi in 0u64..app.vim.search_matches.len() {
+                if app.vim.search_matches[mi].start == app.buffers[bi].cursor {
+                    found_m = .Some(mi)
+                    break
+                }
+            }
+            found_m
+        }
+        for mi in 0u64..app.vim.search_matches.len() {
+            let r = app.vim.search_matches[mi]
+            if line_idx >= r.start.line && line_idx <= r.end.line {
+                let s0 = if line_idx == r.start.line { moss.clamp_char_col(line_text, r.start.col) } else { 0u64 }
+                let s1 = if line_idx == r.end.line { moss.clamp_char_col(line_text, r.end.col) } else { line_len }
+                if s1 > s0 {
+                    lv.search_matches.push((s0, s1))
+                    if cur_m_idx == .Some(mi) {
+                        lv.current_match = .Some((s0, s1))
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Matching bracket highlights around the active cursor
+    lv.bracket_cols.clear()
+    let cur = app.buffers[bi].clamp_pos(app.buffers[bi].cursor)
+    let cur_line = app.buffers[bi].line(cur.line)
+    let probe_opt: Option<moss.Pos> = if cur.col < cur_line.len() && moss.perf_is_bracket_byte(cur_line.byte(cur.col)) {
+        .Some(cur)
+    } else if cur.col > 0u64 && cur.col - 1u64 < cur_line.len() && moss.perf_is_bracket_byte(cur_line.byte(cur.col - 1u64)) {
+        .Some(moss.Pos.new(cur.line, cur.col - 1u64))
+    } else {
+        .None
+    }
+    if probe_opt is .Some(probe) {
+        if app.buffers[bi].matching_pair(probe) is .Some(partner) {
+            if probe.line == line_idx {
+                lv.bracket_cols.push(probe.col)
+            }
+            if partner.line == line_idx && !lv.bracket_cols.contains(partner.col) {
+                lv.bracket_cols.push(partner.col)
+            }
+        }
+    }
+
+    // 3. Diagnostic tag spans (Unnecessary fade / Deprecated strikethrough)
+    lv.diag_unnecessary.clear()
+    lv.diag_deprecated.clear()
+    for di in 0u64..app.buffers[bi].diagnostics.len() {
+        let tags = app.buffers[bi].diagnostics[di].tags
+        if tags == 0u64 { continue }
+        let nr = moss.normalize_range(app.buffers[bi].diagnostics[di].range)
+        if line_idx >= nr.start.line && line_idx <= nr.end.line {
+            let s0 = if line_idx == nr.start.line { moss.clamp_char_col(line_text, nr.start.col) } else { 0u64 }
+            let s1 = if line_idx == nr.end.line { moss.clamp_char_col(line_text, nr.end.col) } else { line_len }
+            let e1 = if s1 <= s0 && s0 < line_len { moss.next_char_col(line_text, s0) } else { s1 }
+            if e1 > s0 {
+                if (tags & moss.DIAG_TAG_UNNECESSARY) != 0u64 {
+                    lv.diag_unnecessary.push((s0, e1))
+                }
+                if (tags & moss.DIAG_TAG_DEPRECATED) != 0u64 {
+                    lv.diag_deprecated.push((s0, e1))
+                }
+            }
+        }
+    }
+}
+
+// ============================================================================
+// 4. Core Editor UX Upgrades (Multi-Click, Multi-Cursor Clipboard, Hunk Staging)
+// ============================================================================
+
+/// Detects double-click (<400ms same pos -> selects word under cursor) and triple-click
+/// (<400ms same line -> selects whole line in VisualLine). Returns `true` if handled as
+/// a multi-click selection, `false` for a normal single click.
+pub fn app_handle_editor_multi_click(mut app: moss.App, bi: u64, pos: moss.Pos, now_ms: u64) -> bool {
+    if bi >= app.buffers.len() { return false }
+    let p = app.buffers[bi].clamp_pos(pos)
+    let within_time = app.editor_click_count > 0u64
+        && now_ms >= app.editor_last_click_ms
+        && (now_ms - app.editor_last_click_ms) < moss.PERF_MULTI_CLICK_MS
+
+    if within_time && app.editor_click_count == 1u64 && p == app.editor_last_click_pos {
+        // Double-click: select word under cursor
+        app.editor_click_count = 2u64
+        app.editor_last_click_ms = now_ms
+        app.editor_last_click_pos = p
+
+        let line_s = app.buffers[bi].line(p.line)
+        let (wr, word_txt) = app.buffers[bi].word_under_cursor(p)
+        if !word_txt.is_empty() && !moss.Range.is_empty(wr) {
+            app.buffers[bi].selection_anchor = .Some(wr.start)
+            if app.cfg.vim_mode {
+                app.vim.mode = moss.EditorMode.Visual
+                let incl_end = if wr.end.col > wr.start.col {
+                    moss.prev_char_col(line_s, wr.end.col)
+                } else {
+                    wr.start.col
+                }
+                app.buffers[bi].cursor = moss.Pos.new(p.line, incl_end)
+            } else {
+                app.buffers[bi].cursor = wr.end
+            }
+        } else if line_s.len() > 0u64 {
+            let start = if p.col >= line_s.len() { moss.prev_char_col(line_s, line_s.len()) } else { p.col }
+            let end = moss.next_char_col(line_s, start)
+            app.buffers[bi].selection_anchor = .Some(moss.Pos.new(p.line, start))
+            if app.cfg.vim_mode {
+                app.vim.mode = moss.EditorMode.Visual
+                app.buffers[bi].cursor = moss.Pos.new(p.line, start)
+            } else {
+                app.buffers[bi].cursor = moss.Pos.new(p.line, end)
+            }
+        } else {
+            app.buffers[bi].cursor = p
+            app.buffers[bi].selection_anchor = .None
+        }
+        app.buffers[bi].preferred_col = app.buffers[bi].cursor.col
+        app.dirty_frame = true
+        return true
+    }
+
+    if within_time && app.editor_click_count == 2u64 && p.line == app.editor_last_click_pos.line {
+        // Triple-click: select whole line in VisualLine
+        app.editor_click_count = 3u64
+        app.editor_last_click_ms = now_ms
+        app.editor_last_click_pos = p
+
+        let line_s = app.buffers[bi].line(p.line)
+        let n = line_s.len()
+        app.vim.mode = moss.EditorMode.VisualLine
+        app.buffers[bi].selection_anchor = .Some(moss.Pos.new(p.line, 0u64))
+        let end_col = if n == 0u64 {
+            0u64
+        } else if app.cfg.vim_mode {
+            moss.prev_char_col(line_s, n)
+        } else {
+            n
+        }
+        app.buffers[bi].cursor = moss.Pos.new(p.line, end_col)
+        app.buffers[bi].preferred_col = end_col
+        app.dirty_frame = true
+        return true
+    }
+
+    // Single click (or expired / moved sequence)
+    app.editor_click_count = 1u64
+    app.editor_last_click_ms = now_ms
+    app.editor_last_click_pos = p
+    false
+}
+
+priv fn perf_cursor_range_for_copy(b: moss.Buffer, pos: moss.Pos, anc_opt: Option<moss.Pos>) -> (moss.Range, bool) {
+    let p = b.clamp_pos(pos)
+    if anc_opt is .Some(a) {
+        let ca = b.clamp_pos(a)
+        if ca != p {
+            return (moss.normalize_range(moss.Range.new(ca, p)), false)
+        }
+    }
+    let line_len = b.line(p.line).len()
+    (moss.Range.new(moss.Pos.new(p.line, 0u64), moss.Pos.new(p.line, line_len)), true)
+}
+
+/// Copies text across primary + all extra cursors in document order, joined by `\n`.
+/// Returns `.None` when there are no extra cursors (caller falls back to single-cursor copy).
+pub fn app_multi_cursor_copy(app: moss.App) -> Option<str> {
+    if app.active_buf >= app.buffers.len() { return .None }
+    let bi = app.active_buf
+    if app.buffers[bi].extra_cursors.is_empty() { return .None }
+
+    let ranges: Vec<moss.Range> = []
+    let (r0, _) = moss.perf_cursor_range_for_copy(app.buffers[bi], app.buffers[bi].cursor, app.buffers[bi].selection_anchor)
+    ranges.push(r0)
+    for i in 0u64..app.buffers[bi].extra_cursors.len() {
+        let ec = app.buffers[bi].extra_cursors[i]
+        let (ri, _) = moss.perf_cursor_range_for_copy(app.buffers[bi], ec.pos, ec.anchor)
+        ranges.push(ri)
+    }
+    ranges.sort_by { a, b =>
+        let c = moss.pos_cmp(a.start, b.start)
+        if c < 0i64 { .Less } else if c > 0i64 { .Greater } else { .Equal }
+    }
+
+    let out = ""
+    for i in 0u64..ranges.len() {
+        if i > 0u64 { out.push("\n") }
+        out.push(app.buffers[bi].slice_range(ranges[i]))
+    }
+    .Some(out)
+}
+
+/// Cuts text across primary + all extra cursors in a single undo group and returns the
+/// document-ordered text joined by `\n`. Returns `.None` when there are no extra cursors.
+pub fn app_multi_cursor_cut(mut app: moss.App) -> Option<str> {
+    if app.active_buf >= app.buffers.len() { return .None }
+    let bi = app.active_buf
+    if app.buffers[bi].extra_cursors.is_empty() { return .None }
+
+    // 1. Capture document-ordered clipboard text before mutating.
+    let copied_opt = moss.app_multi_cursor_copy(app)
+    let .Some(copied) = copied_opt else { return .None }
+
+    // 2. Collect `(is_prim, idx, range)` for every cursor.
+    let entries: Vec<(bool, u64, moss.Range)> = []
+    let (r0, _) = moss.perf_cursor_range_for_copy(app.buffers[bi], app.buffers[bi].cursor, app.buffers[bi].selection_anchor)
+    entries.push((true, 0u64, r0))
+    let final_prim = r0.start
+    let final_extras: Vec<moss.Pos> = []
+    for i in 0u64..app.buffers[bi].extra_cursors.len() {
+        let ec = app.buffers[bi].extra_cursors[i]
+        let (ri, _) = moss.perf_cursor_range_for_copy(app.buffers[bi], ec.pos, ec.anchor)
+        entries.push((false, i, ri))
+        final_extras.push(ri.start)
+    }
+
+    // 3. Sort DESCENDING so bottom/right cuts never shift earlier coordinates.
+    entries.sort_by { a, b =>
+        let c = moss.pos_cmp(a.2.start, b.2.start)
+        if c > 0i64 { .Less } else if c < 0i64 { .Greater } else { .Equal }
+    }
+
+    let min_line = entries[entries.len() - 1u64].2.start.line
+    app.buffers[bi].begin_undo_group()
+    for i in 0u64..entries.len() {
+        let (is_prim, idx, rng) = entries[i]
+        let same_as_prev = i > 0u64 && rng == entries[i - 1u64].2
+        if !same_as_prev && !moss.Range.is_empty(rng) {
+            let _ = app.buffers[bi].delete_range(rng)
+            let line_delta = rng.start.line.to_i64() - rng.end.line.to_i64()
+            let col_delta = rng.start.col.to_i64() - rng.end.col.to_i64()
+            for j in 0u64..i {
+                let (prev_prim, prev_idx, _) = entries[j]
+                if prev_prim {
+                    if final_prim.line == rng.end.line && final_prim.col >= rng.end.col {
+                        let nl = final_prim.line.to_i64() + line_delta
+                        let nc = final_prim.col.to_i64() + col_delta
+                        final_prim = moss.Pos.new(if nl < 0i64 { 0u64 } else { nl.to_u64() }, if nc < 0i64 { 0u64 } else { nc.to_u64() })
+                    } else if line_delta != 0i64 && final_prim.line > rng.end.line {
+                        let nl = final_prim.line.to_i64() + line_delta
+                        final_prim = moss.Pos.new(if nl < 0i64 { 0u64 } else { nl.to_u64() }, final_prim.col)
+                    }
+                } else if prev_idx < final_extras.len() {
+                    let pep = final_extras[prev_idx]
+                    if pep.line == rng.end.line && pep.col >= rng.end.col {
+                        let nl = pep.line.to_i64() + line_delta
+                        let nc = pep.col.to_i64() + col_delta
+                        final_extras[prev_idx] = moss.Pos.new(if nl < 0i64 { 0u64 } else { nl.to_u64() }, if nc < 0i64 { 0u64 } else { nc.to_u64() })
+                    } else if line_delta != 0i64 && pep.line > rng.end.line {
+                        let nl = pep.line.to_i64() + line_delta
+                        final_extras[prev_idx] = moss.Pos.new(if nl < 0i64 { 0u64 } else { nl.to_u64() }, pep.col)
+                    }
+                }
+            }
+        }
+        if is_prim {
+            final_prim = rng.start
+        } else if idx < final_extras.len() {
+            final_extras[idx] = rng.start
+        }
+    }
+
+    app.buffers[bi].cursor = app.buffers[bi].clamp_pos(final_prim)
+    app.buffers[bi].selection_anchor = .None
+    app.buffers[bi].preferred_col = app.buffers[bi].cursor.col
+    let next_extras: Vec<moss.ExtraCursor> = []
+    for k in 0u64..final_extras.len() {
+        let ep = app.buffers[bi].clamp_pos(final_extras[k])
+        if ep == app.buffers[bi].cursor { continue }
+        let dup = false
+        for m in 0u64..next_extras.len() {
+            if next_extras[m].pos == ep { dup = true; break }
+        }
+        if !dup {
+            next_extras.push(moss.ExtraCursor { pos: ep, anchor: .None })
+        }
+    }
+    app.buffers[bi].extra_cursors = move next_extras
+    app.buffers[bi].end_undo_group()
+
+    moss.app_mark_cache_dirty_from(mut app, bi, min_line)
+    app.dirty_frame = true
+    .Some(copied)
+}
+
+/// Pastes `clip` across primary + all extra cursors in a single undo group.
+/// When `clip`'s line count equals the cursor count, pastes 1 line per cursor in document order;
+/// otherwise pastes the full `clip` into every cursor. Returns `false` if no extra cursors exist.
+pub fn app_multi_cursor_paste(mut app: moss.App, clip: str) -> bool {
+    if app.active_buf >= app.buffers.len() { return false }
+    let bi = app.active_buf
+    if app.buffers[bi].extra_cursors.is_empty() { return false }
+
+    // 1. Collect all cursors and sort ASCENDING to assign per-cursor paste strings in document order.
+    let entries: Vec<(bool, u64, moss.Pos, Option<moss.Pos>)> = [
+        (true, 0u64, app.buffers[bi].cursor, app.buffers[bi].selection_anchor)
+    ]
+    let final_prim = app.buffers[bi].cursor
+    let final_extras: Vec<moss.Pos> = []
+    for i in 0u64..app.buffers[bi].extra_cursors.len() {
+        let ec = app.buffers[bi].extra_cursors[i]
+        entries.push((false, i, ec.pos, ec.anchor))
+        final_extras.push(ec.pos)
+    }
+    entries.sort_by { a, b =>
+        let c = moss.pos_cmp(a.2, b.2)
+        if c < 0i64 { .Less } else if c > 0i64 { .Greater } else { .Equal }
+    }
+
+    let cursor_count = entries.len()
+    let clip_lines = moss.split_lines_preserve_empty(clip)
+    let per_cursor = clip_lines.len() == cursor_count
+    let assigned_texts: Vec<str> = []
+    for i in 0u64..cursor_count {
+        if per_cursor {
+            assigned_texts.push(clip_lines[i].clone())
+        } else {
+            assigned_texts.push(clip.clone())
+        }
+    }
+
+    // 2. Apply bottom-to-top in a single undo group so earlier coordinates remain valid.
+    let min_line = entries[0u64].2.line
+    app.buffers[bi].begin_undo_group()
+    let rev_i = cursor_count
+    while rev_i > 0u64 {
+        rev_i -= 1u64
+        let (is_prim, idx, raw_p, anc_opt) = entries[rev_i]
+        let p = app.buffers[bi].clamp_pos(raw_p)
+        let has_sel = match anc_opt {
+            .Some(a) => a != p
+            .None => false
+        }
+        let old_end = if has_sel {
+            moss.normalize_range(moss.Range.new(anc_opt ?? p, p)).end
+        } else {
+            p
+        }
+        let end_p = if has_sel {
+            let nr = moss.normalize_range(moss.Range.new(anc_opt ?? p, p))
+            app.buffers[bi].replace_range(nr, assigned_texts[rev_i])
+        } else {
+            app.buffers[bi].insert_text(p, assigned_texts[rev_i])
+        }
+
+        let line_delta = end_p.line.to_i64() - old_end.line.to_i64()
+        let col_delta = end_p.col.to_i64() - old_end.col.to_i64()
+        if line_delta != 0i64 || col_delta != 0i64 {
+            for j in (rev_i + 1u64)..cursor_count {
+                let (prev_prim, prev_idx, _, _) = entries[j]
+                if prev_prim {
+                    if final_prim.line == old_end.line && final_prim.col >= old_end.col {
+                        let nl = final_prim.line.to_i64() + line_delta
+                        let nc = final_prim.col.to_i64() + col_delta
+                        final_prim = moss.Pos.new(if nl < 0i64 { 0u64 } else { nl.to_u64() }, if nc < 0i64 { 0u64 } else { nc.to_u64() })
+                    } else if line_delta != 0i64 && final_prim.line > old_end.line {
+                        let nl = final_prim.line.to_i64() + line_delta
+                        final_prim = moss.Pos.new(if nl < 0i64 { 0u64 } else { nl.to_u64() }, final_prim.col)
+                    }
+                } else if prev_idx < final_extras.len() {
+                    let pep = final_extras[prev_idx]
+                    if pep.line == old_end.line && pep.col >= old_end.col {
+                        let nl = pep.line.to_i64() + line_delta
+                        let nc = pep.col.to_i64() + col_delta
+                        final_extras[prev_idx] = moss.Pos.new(if nl < 0i64 { 0u64 } else { nl.to_u64() }, if nc < 0i64 { 0u64 } else { nc.to_u64() })
+                    } else if line_delta != 0i64 && pep.line > old_end.line {
+                        let nl = pep.line.to_i64() + line_delta
+                        final_extras[prev_idx] = moss.Pos.new(if nl < 0i64 { 0u64 } else { nl.to_u64() }, pep.col)
+                    }
+                }
+            }
+        }
+
+        if is_prim {
+            final_prim = end_p
+        } else if idx < final_extras.len() {
+            final_extras[idx] = end_p
+        }
+    }
+
+    app.buffers[bi].cursor = app.buffers[bi].clamp_pos(final_prim)
+    app.buffers[bi].selection_anchor = .None
+    app.buffers[bi].preferred_col = app.buffers[bi].cursor.col
+    let next_extras: Vec<moss.ExtraCursor> = []
+    for k in 0u64..final_extras.len() {
+        let ep = app.buffers[bi].clamp_pos(final_extras[k])
+        if ep == app.buffers[bi].cursor { continue }
+        let dup = false
+        for m in 0u64..next_extras.len() {
+            if next_extras[m].pos == ep { dup = true; break }
+        }
+        if !dup {
+            next_extras.push(moss.ExtraCursor { pos: ep, anchor: .None })
+        }
+    }
+    app.buffers[bi].extra_cursors = move next_extras
+    app.buffers[bi].end_undo_group()
+
+    moss.app_mark_cache_dirty_from(mut app, bi, min_line)
+    app.dirty_frame = true
+    true
+}
+
+/// Stages ONLY the diff hunk containing 0-based `line` in `path` via `git_stage_hunk`.
+pub fn app_stage_hunk_at_line(mut app: moss.App, path: str, line: u64) -> bool needs { std.sys.Process } {
+    if app.git_repo_root.is_empty() || path.is_empty() { return false }
+    let bi_opt: Option<u64> = .None
+    for i in 0u64..app.buffers.len() {
+        if app.buffers[i].path == path {
+            bi_opt = .Some(i)
+            break
+        }
+    }
+    let diff_opt = app.git_diff_for_path(path)
+    if diff_opt.is_none() && bi_opt is .Some(bi) {
+        app.ensure_git_diff_for_buf(bi)
+        diff_opt = app.git_diff_for_path(path)
+    }
+    let .Some(diff) = diff_opt else {
+        app.status_msg = "No diff hunk at line ${line + 1u64}"
+        app.status_is_err = false
+        app.dirty_frame = true
+        return false
+    }
+    let .Some(hunk) = moss.hunk_at_line(diff, line) else {
+        app.status_msg = "No diff hunk at line ${line + 1u64}"
+        app.status_is_err = false
+        app.dirty_frame = true
+        return false
+    }
+
+    let head_text = ""
+    let found_head = false
+    for i in 0u64..app.git_head_paths.len() {
+        if app.git_head_paths[i] == path {
+            found_head = app.git_head_found[i]
+            head_text = app.git_head_texts[i].clone()
+            break
+        }
+    }
+    if !found_head {
+        if moss.git_head_file_text(app.git_repo_root, path) is .Some(ht) {
+            head_text = ht
+        }
+    }
+    let old_lines = moss.perf_split_git_lines(head_text)
+    let rel_path = moss.perf_git_rel_path(app.git_repo_root, path)
+
+    let ok = if bi_opt is .Some(bi) {
+        let all_work = app.buffers[bi].lines.view_of()
+        let work_len = if all_work.len() > 0u64 && all_work[all_work.len() - 1u64].is_empty() {
+            all_work.len() - 1u64
+        } else {
+            all_work.len()
+        }
+        moss.git_stage_hunk(app.git_repo_root, rel_path, old_lines.view_of(), all_work[0u64..work_len], hunk)
+    } else {
+        let empty_work: Vec<str> = []
+        moss.git_stage_hunk(app.git_repo_root, rel_path, old_lines.view_of(), empty_work.view_of(), hunk)
+    }
+
+    if ok {
+        app.refresh_git_status()
+        app.close_hunk_peek()
+        app.status_msg = "Staged hunk in $rel_path"
+        app.status_is_err = false
+    } else {
+        app.status_msg = "Failed to stage hunk in $rel_path"
+        app.status_is_err = true
+    }
+    app.dirty_frame = true
+    ok
+}
+
+/// Safely discards tracked or untracked changes for `rel_path` via `git_discard_path`.
+pub fn app_discard_git_entry_safe(mut app: moss.App, rel_path: str, is_untracked: bool) -> bool needs { std.sys.Fs, std.sys.Process } {
+    if app.git_repo_root.is_empty() || rel_path.is_empty() { return false }
+    let ok = moss.git_discard_path(app.git_repo_root, rel_path, is_untracked)
+    if ok {
+        app.refresh_git_status()
+        app.refresh_tree()
+        app.status_msg = "Discarded $rel_path"
+        app.status_is_err = false
+    } else {
+        app.status_msg = "Failed to discard $rel_path"
+        app.status_is_err = true
+    }
+    app.dirty_frame = true
+    ok
+}
+
+// ============================================================================
+// 5. Non-Blocking Background Subprocess Runner (`BgSubproc`)
+// ============================================================================
+
+/// Non-blocking background subprocess handle wrapping `std.sys.IoChild` for async
+/// `git_status`, `git_head`, `rg_todos`, and `rg_grep` work without stalling the GUI loop.
+pub linear struct BgSubproc {
+    pub kind: str
+    pub target: str
+    pub stdout: std.bytes.Bytes
+    pub started_ms: u64
+    pub timeout_ms: u64
+    child: std.sys.IoChild
+    finished: bool
+}
+
+/// Spawns a non-blocking background subprocess via `std.sys.spawn_io` with `own_group: true`.
+pub fn bg_subproc_spawn(
+    kind: str,
+    target: str,
+    program: str,
+    args: Vec<str>,
+    cwd: str,
+    timeout_ms: u64,
+    now_ms: u64,
+) -> moss.BgSubproc needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.Command {
+        program: program.clone()
+        args: args.clone()
+        cwd: cwd.clone()
+        stdout: std.sys.Stream.Capture
+        stderr: std.sys.Stream.Capture
+        timeout_ns: if timeout_ms > 0u64 { timeout_ms * 1_000_000u64 } else { 0u64 }
+    }
+    let opts = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Null
+        stdout: std.sys.Stream.Capture
+        stderr: std.sys.Stream.Capture
+        own_group: true
+        reset_sigpipe: false
+        detached: false
+    }
+    let child = std.sys.spawn_io(cmd, opts)?
+    moss.BgSubproc {
+        kind: kind.clone()
+        target: target.clone()
+        stdout: std.bytes.Bytes.new()
+        started_ms: now_ms
+        timeout_ms
+        child: move child
+        finished: false
+    }
+}
+
+priv fn bg_subproc_drain(mut p: moss.BgSubproc) {
+    let chunk = std.bytes.Bytes.with_capacity(4096u64)
+    for _ in 0u64..moss.PERF_BG_DRAIN_ITERS {
+        chunk.clear()
+        let res = try { p.child.read_stdout_within(mut chunk, 0u64)? }
+        match res {
+            .Ok(0u64) => { break }
+            .Ok(_) => {
+                if p.stdout.len() < moss.PERF_BG_MAX_STDOUT_BYTES {
+                    let avail = moss.PERF_BG_MAX_STDOUT_BYTES - p.stdout.len()
+                    let raw = chunk.view_of()
+                    let take = if raw.len() < avail { raw.len() } else { avail }
+                    if take > 0u64 {
+                        p.stdout.push_bytes(raw[0u64..take])
+                    }
+                }
+            }
+            .Err(std.sys.IoError { kind: .TimedOut, .. }) => { break }
+            .Err(std.sys.IoError { kind: .WouldBlock, .. }) => { break }
+            .Err(_) => { break }
+        }
+    }
+    // Drain stderr non-blockingly so child never blocks on a full stderr pipe.
+    let err_chunk = std.bytes.Bytes.with_capacity(4096u64)
+    for _ in 0u64..moss.PERF_BG_DRAIN_ITERS {
+        err_chunk.clear()
+        let eres = try { p.child.read_stderr_within(mut err_chunk, 0u64)? }
+        match eres {
+            .Ok(0u64) => { break }
+            .Ok(_) => {}
+            .Err(_) => { break }
+        }
+    }
+}
+
+priv fn bg_bytes_to_str(raw: [u8]) -> str {
+    let tmp = std.bytes.Bytes.with_capacity(raw.len())
+    if raw.len() > 0u64 {
+        tmp.push_bytes(raw)
+    }
+    tmp.into_str_lossy()
+}
+
+/// Polls a running `BgSubproc` without blocking the GUI thread.
+/// Returns `.Some((exit_code, stdout_text, timed_out))` when exited or timed out, else `.None`.
+/// Call `p.stop()` (or `bg_subproc_stop(move p)`) once done or to cancel early.
+pub fn bg_subproc_poll(mut p: moss.BgSubproc, now_ms: u64) -> Option<(i32, str, bool)> {
+    if p.finished { return .None }
+    moss.bg_subproc_drain(mut p)
+
+    let exit_opt: Option<std.sys.Exit> = try {
+        p.child.try_wait()?
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+    if exit_opt is .Some(exit_status) {
+        moss.bg_subproc_drain(mut p)
+        p.finished = true
+        let exit_code: i32 = match exit_status {
+            std.sys.Exit.Code { code } => code.to_i32()
+            _ => 1i32
+        }
+        let out_str = moss.bg_bytes_to_str(p.stdout.view_of())
+        return .Some((exit_code, out_str, false))
+    }
+
+    if p.timeout_ms > 0u64 && now_ms >= p.started_ms && (now_ms - p.started_ms) >= p.timeout_ms {
+        p.finished = true
+        let out_str = moss.bg_bytes_to_str(p.stdout.view_of())
+        return .Some((-1i32, out_str, true))
+    }
+    .None
+}
+
+/// Kills (if still running) and reaps the child process group for `p`.
+pub fn BgSubproc.stop(move p: moss.BgSubproc) needs { std.sys.Process } {
+    let moss.BgSubproc {
+        kind: _,
+        target: _,
+        stdout: _,
+        started_ms: _,
+        timeout_ms: _,
+        child,
+        finished: _,
+    } = move p
+    child.close_stdin()
+    child.abort()
+}
+
+/// Free-function alias for `BgSubproc.stop`.
+pub fn bg_subproc_stop(move p: moss.BgSubproc) needs { std.sys.Process } {
+    p.stop()
+}

@@ -1,0 +1,780 @@
+/// Unit tests for Wave 3C modular core editor, data-safety, incremental cache,
+/// Find/Replace, visual overlays, multi-click, multi-cursor clipboard, hunk staging,
+/// and non-blocking `BgSubproc` polling (`src/app_editor_perf.blood`).
+namespace moss
+
+test "app_check_file_openable_text rejects binary, invalid UTF-8, missing, and dir; accepts valid UTF-8" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("moss-openable-")?
+        defer td.close_quiet()
+        let root = td.path()
+
+        // Valid UTF-8 text file succeeds
+        let ok_path = std.path.join(root, "good.blood")
+        moss.write_file_text(ok_path, "namespace ok\npub fn f() -> u64 { 1u64 }\n")?
+        let ok_res = moss.app_check_file_openable_text(ok_path)
+        assert ok_res.is_ok()
+        let ok_txt = match ok_res {
+            .Ok(s) => s
+            .Err(_) => ""
+        }
+        assert ok_txt.contains("pub fn f()")
+
+        // Binary file with NUL byte is rejected with clear error (never silently "")
+        let bin_path = std.path.join(root, "blob.bin")
+        let bin_bytes: Vec<u8> = [0x89u8, 0x50u8, 0x4Eu8, 0x47u8, 0x00u8, 0x0Du8, 0x0Au8]
+        std.sys.Fs.write(bin_path, bin_bytes)?
+        let bin_res = moss.app_check_file_openable_text(bin_path)
+        assert bin_res.is_err()
+        let bin_err = match bin_res {
+            .Ok(_) => ""
+            .Err(e) => e
+        }
+        assert bin_err.contains("Binary")
+
+        // Invalid UTF-8 (without NUL) is rejected with clear error
+        let bad_utf8_path = std.path.join(root, "bad.txt")
+        let bad_bytes: Vec<u8> = [0x61u8, 0xFFu8, 0xFEu8, 0x62u8]
+        std.sys.Fs.write(bad_utf8_path, bad_bytes)?
+        let utf8_res = moss.app_check_file_openable_text(bad_utf8_path)
+        assert utf8_res.is_err()
+        let utf8_err = match utf8_res {
+            .Ok(_) => ""
+            .Err(e) => e
+        }
+        assert utf8_err.contains("UTF-8")
+
+        // Directory and missing file are rejected
+        assert moss.app_check_file_openable_text(root).is_err()
+        assert moss.app_check_file_openable_text(std.path.join(root, "missing.blood")).is_err()
+        assert moss.app_check_file_openable_text("").is_err()
+    }
+}
+
+test "app_save_buffer_safe preserves CRLF, formats once with undo, marks saved, and refuses untitled" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("moss-save-safe-")?
+        defer td.close_quiet()
+        let root = td.path()
+
+        let cfg = moss.default_config()
+        let theme = moss.theme_moss_dark()
+        let app = moss.App.new(cfg, theme, root)
+
+        // Untitled buffer must be refused cleanly without mutating dirty
+        app.buffers[0u64].dirty = true
+        assert !moss.app_save_buffer_safe(mut app, 0u64, true)
+        assert app.buffers[0u64].dirty
+
+        // CRLF `.blood` buffer formats once in-memory, preserves CRLF on disk, marks saved, records undo
+        let fpath = std.path.join(root, "crlf.blood")
+        let unformatted = "pub fn f()->u64{\r\n1u64\r\n}\r\n"
+        moss.write_file_text(fpath, unformatted)?
+        let b = moss.Buffer.from_text(fpath, unformatted)
+        b.dirty = true
+        assert b.line_ending == "\r\n"
+        app.buffers[0u64] = move b
+
+        let saved = moss.app_save_buffer_safe(mut app, 0u64, true)
+        assert saved
+        assert !app.buffers[0u64].dirty
+        assert app.buffers[0u64].saved_edit_id == app.buffers[0u64].current_edit_id
+        assert app.buffers[0u64].disk_mtime_ns > 0u64
+        assert app.buffers[0u64].line_ending == "\r\n"
+
+        let disk_txt = moss.read_file_text(fpath)?
+        assert disk_txt == "pub fn f() -> u64 {\r\n    1u64\r\n}\r\n"
+        assert disk_txt.contains("\r\n")
+
+        // Undo reverts the format edit and marks buffer dirty again
+        let undone = app.buffers[0u64].undo()
+        assert undone.is_some()
+        assert app.buffers[0u64].dirty
+        assert app.buffers[0u64].line(0u64) == "pub fn f()->u64{"
+    }
+}
+
+test "app_save_dirty_matching_safe aborts immediately on untitled buffer and saves matching named buffers" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("moss-save-match-")?
+        defer td.close_quiet()
+        let root = td.path()
+
+        let cfg = moss.default_config()
+        let theme = moss.theme_moss_dark()
+        let app = moss.App.new(cfg, theme, root)
+
+        let p0 = std.path.join(root, "a.txt")
+        let p1 = std.path.join(root, "b.txt")
+        moss.write_file_text(p0, "old0\n")?
+        moss.write_file_text(p1, "old1\n")?
+
+        let b0 = moss.Buffer.from_text(p0, "new0\n")
+        b0.dirty = true
+        let b1 = moss.Buffer.from_text(p1, "new1\n")
+        b1.dirty = true
+        let b2 = moss.Buffer.new_empty()
+        let _ = b2.insert_text(moss.Pos.zero(), "unsaved scratch")
+        assert b2.dirty && b2.path.is_empty()
+
+        app.buffers = [move b0, move b1, move b2]
+        app.buf_caches = [moss.BufferCache {}, moss.BufferCache {}, moss.BufferCache {}]
+
+        // Saving `"all"` must abort and return false because buffer 2 is untitled
+        assert !moss.app_save_dirty_matching_safe(mut app, "all", 0u64)
+        assert app.buffers[2u64].dirty
+
+        // Reset dirty on b0 & b1, test `"single"` on b1 succeeds cleanly
+        app.buffers[0u64].dirty = true
+        app.buffers[1u64].dirty = true
+        assert moss.app_save_dirty_matching_safe(mut app, "single", 1u64)
+        assert !app.buffers[1u64].dirty
+        assert app.buffers[0u64].dirty
+        assert moss.read_file_text(p1)? == "new1\n"
+
+        // Saving `"others"` keeping index 2 (the untitled one) succeeds and saves b0!
+        assert moss.app_save_dirty_matching_safe(mut app, "others", 2u64)
+        assert !app.buffers[0u64].dirty
+        assert moss.read_file_text(p0)? == "new0\n"
+        assert app.buffers[2u64].dirty
+    }
+}
+
+test "app_save_hot_exit_backups and app_restore_hot_exit_backups round-trip dirty and untitled buffers" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("moss-hotexit-")?
+        defer td.close_quiet()
+        let root = td.path()
+        defer moss.clear_dirty_backups(root)
+
+        let cfg = moss.default_config()
+        let theme = moss.theme_moss_dark()
+        let app1 = moss.App.new(cfg, theme, root)
+
+        let fpath = std.path.join(root, "work.blood")
+        moss.write_file_text(fpath, "original\n")?
+
+        let b0 = moss.Buffer.from_text(fpath, "edited line 0\nedited line 1\n")
+        b0.dirty = true
+        b0.cursor = moss.Pos.new(1u64, 6u64)
+        b0.disk_mtime_ns = 12345u64
+
+        let b1 = moss.Buffer.new_empty()
+        b1.title = "Scratch"
+        let _ = b1.insert_text(moss.Pos.zero(), "untitled notes")
+        b1.cursor = moss.Pos.new(0u64, 8u64)
+
+        app1.buffers = [move b0, move b1]
+        app1.buf_caches = [moss.BufferCache {}, moss.BufferCache {}]
+
+        moss.app_save_hot_exit_backups(app1)
+
+        // Fresh App restores both dirty file-backed buffer and untitled buffer
+        let app2 = moss.App.new(cfg, theme, root)
+        let restored = moss.app_restore_hot_exit_backups(mut app2)
+        assert restored == 2u64
+        assert app2.buffers.len() == 2u64
+        assert app2.buffers[0u64].path == fpath
+        assert app2.buffers[0u64].dirty
+        assert app2.buffers[0u64].line(1u64) == "edited line 1"
+        assert app2.buffers[0u64].cursor == moss.Pos.new(1u64, 6u64)
+        assert app2.buffers[0u64].disk_mtime_ns == 12345u64
+        assert app2.buffers[1u64].path.is_empty()
+        assert app2.buffers[1u64].title == "Scratch"
+        assert app2.buffers[1u64].line(0u64) == "untitled notes"
+        assert app2.buffers[1u64].cursor == moss.Pos.new(0u64, 8u64)
+
+        // Backup file was cleared after restore
+        let app3 = moss.App.new(cfg, theme, root)
+        assert moss.app_restore_hot_exit_backups(mut app3) == 0u64
+    }
+}
+
+test "app_serialize_split_session and app_restore_split_session round-trip split tree and pane tabs" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("moss-split-sess-")?
+        defer td.close_quiet()
+        let root = td.path()
+
+        let cfg = moss.default_config()
+        let theme = moss.theme_moss_dark()
+        let app1 = moss.App.new(cfg, theme, root)
+
+        let pa = std.path.join(root, "a.blood")
+        let pb = std.path.join(root, "b.blood")
+        moss.write_file_text(pa, "line0\nline1\nline2\n")?
+        moss.write_file_text(pb, "beta0\nbeta1\nbeta2\nbeta3\n")?
+
+        let ba = moss.Buffer.from_text(pa, "line0\nline1\nline2\n")
+        let bb = moss.Buffer.from_text(pb, "beta0\nbeta1\nbeta2\nbeta3\n")
+        app1.buffers = [move ba, move bb]
+        app1.buf_caches = [moss.BufferCache {}, moss.BufferCache {}]
+
+        let tree = moss.SplitTree.new(1u64)
+        assert tree.split_leaf(1u64, 2u64, moss.SplitAxis.Columns, 0.4)
+        assert tree.split_leaf(2u64, 3u64, moss.SplitAxis.Rows, 0.65)
+        app1.editor_split_tree = move tree
+        app1.active_pane_id = 3u64
+        app1.editor_panes = [
+            moss.EditorPaneState {
+                pane_id: 1u64
+                tabs: [0u64]
+                tab_cursors: [moss.Pos.new(1u64, 2u64)]
+                tab_scroll_lines: [1u64]
+                tab_scroll_cols: [0u64]
+                active_tab: 0u64
+                scroll_line: 1u64
+                cursor: moss.Pos.new(1u64, 2u64)
+            },
+            moss.EditorPaneState {
+                pane_id: 2u64
+                tabs: [0u64, 1u64]
+                tab_cursors: [moss.Pos.new(0u64, 1u64), moss.Pos.new(2u64, 3u64)]
+                tab_scroll_lines: [0u64, 2u64]
+                tab_scroll_cols: [0u64, 4u64]
+                active_tab: 1u64
+                scroll_line: 2u64
+                scroll_col: 4u64
+                cursor: moss.Pos.new(2u64, 3u64)
+            },
+            moss.EditorPaneState {
+                pane_id: 3u64
+                tabs: [1u64]
+                tab_cursors: [moss.Pos.new(3u64, 1u64)]
+                tab_scroll_lines: [2u64]
+                tab_scroll_cols: [0u64]
+                active_tab: 0u64
+                scroll_line: 2u64
+                cursor: moss.Pos.new(3u64, 1u64)
+            },
+        ]
+
+        let (split_json, pane_json) = moss.app_serialize_split_session(app1)
+        assert !split_json.is_empty()
+        assert !pane_json.is_empty()
+
+        let app2 = moss.App.new(cfg, theme, root)
+        app2.buffers = [
+            moss.Buffer.from_text(pa, "line0\nline1\nline2\n"),
+            moss.Buffer.from_text(pb, "beta0\nbeta1\nbeta2\nbeta3\n"),
+        ]
+        app2.buf_caches = [moss.BufferCache {}, moss.BufferCache {}]
+
+        assert moss.app_restore_split_session(mut app2, split_json, pane_json)
+        assert app2.editor_split_tree.leaf_count() == 3u64
+        assert app2.active_pane_id == 3u64
+        assert app2.next_editor_pane_id == 4u64
+        assert app2.active_buf == 1u64
+        assert app2.scroll_line == 2u64
+        assert app2.buffers[1u64].cursor == moss.Pos.new(3u64, 1u64)
+        assert app2.editor_panes.len() == 3u64
+        assert app2.editor_panes[1u64].tabs.len() == 2u64
+        assert app2.editor_panes[1u64].active_tab == 1u64
+        assert app2.editor_panes[1u64].scroll_col == 4u64
+
+        // Malformed or empty JSON safely returns false
+        assert !moss.app_restore_split_session(mut app2, "", "")
+        assert !moss.app_restore_split_session(mut app2, "{not valid json", "[]")
+    }
+}
+
+test "app_ensure_cache_incremental converges early, splices tags, and merges targeted overlays" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("moss-cache-inc-")?
+        defer td.close_quiet()
+        let root = td.path()
+
+        let cfg = moss.default_config()
+        let theme = moss.theme_moss_dark()
+        let app = moss.App.new(cfg, theme, root)
+
+        let fpath = std.path.join(root, "mod.blood")
+        let src = "// TODO: top task\npub fn demo() {\n    let x = 1\n    // FIXME: bottom bug\n}\n"
+        app.buffers[0u64] = moss.Buffer.from_text(fpath, src)
+        app.buf_caches[0u64] = moss.BufferCache {}
+
+        // Register a plugin syntax overlay on line 2 only
+        app.plugin_mgr.overlays.push(moss.PluginSyntaxOverlayReg {
+            plugin_id: "demo"
+            path: fpath.clone()
+            line: 2u64
+            start: 8u64
+            end: 9u64
+            kind: "macro"
+        })
+
+        moss.app_ensure_cache_incremental(mut app, 0u64)
+        assert app.buf_caches[0u64].tokens.len() == app.buffers[0u64].line_count()
+        assert app.buf_caches[0u64].end_states.len() == app.buffers[0u64].line_count()
+        assert app.buf_caches[0u64].tags.len() == 2u64
+        assert app.buf_caches[0u64].tags[0u64].label == "TODO"
+        assert app.buf_caches[0u64].tags[1u64].label == "FIXME"
+
+        // Verify overlay applied on line 2
+        let saw_macro = false
+        for ti in 0u64..app.buf_caches[0u64].tokens[2u64].len() {
+            if app.buf_caches[0u64].tokens[2u64][ti].kind == moss.TokenKind.Macro {
+                saw_macro = true
+            }
+        }
+        assert saw_macro
+
+        // Edit line 2 only, mark dirty from line 2, re-lex incrementally
+        let _ = app.buffers[0u64].replace_range(
+            moss.Range.new(moss.Pos.new(2u64, 0u64), moss.Pos.new(2u64, app.buffers[0u64].line(2u64).len())),
+            "    // HACK: inline tweak",
+        )
+        moss.app_mark_cache_dirty_from(mut app, 0u64, 2u64)
+        moss.app_ensure_cache_incremental(mut app, 0u64)
+
+        // All 3 tags (original line 0, new line 2, preserved line 3) present in order!
+        assert app.buf_caches[0u64].tags.len() == 3u64
+        assert app.buf_caches[0u64].tags[0u64].line == 0u64
+        assert app.buf_caches[0u64].tags[1u64].line == 2u64
+        assert app.buf_caches[0u64].tags[1u64].label == "HACK"
+        assert app.buf_caches[0u64].tags[2u64].line == 3u64
+        assert app.buf_caches[0u64].tags[2u64].label == "FIXME"
+    }
+}
+
+test "app_recompute_git_diff_fast computes Myers hunks directly from Buffer.lines" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("moss-diff-fast-")?
+        defer td.close_quiet()
+        let root = td.path()
+
+        let cfg = moss.default_config()
+        let theme = moss.theme_moss_dark()
+        let app = moss.App.new(cfg, theme, root)
+
+        let fpath = std.path.join(root, "diff.blood")
+        let head_txt = "line0\nline1\nline2\nline3\n"
+        let work_txt = "line0\nline1_mod\nline2\nline3\nline4_add\n"
+        app.buffers[0u64] = moss.Buffer.from_text(fpath, work_txt)
+        app.git_head_paths.push(fpath.clone())
+        app.git_head_texts.push(head_txt)
+        app.git_head_found.push(true)
+
+        moss.app_recompute_git_diff_fast(mut app, 0u64)
+        let diff_opt = app.git_diff_for_path(fpath)
+        let .Some(diff) = diff_opt else { assert false }
+        assert diff.hunks.len() == 2u64
+        assert diff.hunks[0u64].new_start == 1u64
+        assert diff.hunks[1u64].new_start == 4u64
+    }
+}
+
+test "app_ensure_scroll_visible_fast jumps in O(vis_lines) on 10,000-line wrapped buffer and app_effective_tab_width" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("moss-wrap-scroll-")?
+        defer td.close_quiet()
+        let root = td.path()
+
+        let cfg = moss.default_config()
+        cfg.wrap = true
+        cfg.scrolloff = 4u64
+        cfg.tab_width = 2u64
+        cfg.blood_tab_width = 4u64
+        let theme = moss.theme_moss_dark()
+        let app = moss.App.new(cfg, theme, root)
+
+        // Effective tab width precedence: indent_width > blood_tab_width > cfg.tab_width (clamped >= 1)
+        let b_blood = moss.Buffer.from_text(std.path.join(root, "x.blood"), "let x = 1\n")
+        app.buffers[0u64] = move b_blood
+        assert moss.app_effective_tab_width(app, 0u64) == 4u64
+        app.buffers[0u64].indent_width = .Some(8u64)
+        assert moss.app_effective_tab_width(app, 0u64) == 8u64
+        app.buffers[0u64].indent_width = .Some(0u64)
+        assert moss.app_effective_tab_width(app, 0u64) == 1u64
+        app.buffers[0u64].indent_width = .None
+
+        // Build a 10,000-line buffer where each line wraps into 2 rows at max_cols = 40
+        let big_lines = Vec.with_capacity<str>(10_000u64)
+        let long_line = "abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+        for _ in 0u64..10_000u64 {
+            big_lines.push(long_line.clone())
+        }
+        app.buffers[0u64].lines = move big_lines
+        app.scroll_line = 0u64
+        app.buffers[0u64].cursor = moss.Pos.new(9_999u64, 5u64)
+
+        // vis_lines = 40, scrolloff = 4 -> budget = 36 rows; each line is 2 wrapped rows -> ~18 lines fit
+        moss.app_ensure_scroll_visible_fast(mut app, 0u64, 40u64, 40u64)
+        assert app.scroll_line >= 9_975u64
+        assert app.scroll_line <= 9_999u64
+        assert app.scroll_col == 0u64
+
+        // Jumping back to top scrolls immediately up to 0
+        app.buffers[0u64].cursor = moss.Pos.new(2u64, 0u64)
+        moss.app_ensure_scroll_visible_fast(mut app, 0u64, 40u64, 40u64)
+        assert app.scroll_line == 0u64
+    }
+}
+
+test "find and replace supports search, step, replace one, replace all + undo, whole-word, case-sensitive, regex, hits and keys" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("moss-findrep-")?
+        defer td.close_quiet()
+        let root = td.path()
+
+        let cfg = moss.default_config()
+        let theme = moss.theme_moss_dark()
+        let app = moss.App.new(cfg, theme, root)
+
+        let src = "foo bar Foo foobar\nfoo FOO foo_2\n"
+        app.buffers[0u64] = moss.Buffer.from_text(std.path.join(root, "f.txt"), src)
+        app.buffers[0u64].selection_anchor = .Some(moss.Pos.new(0u64, 0u64))
+        app.buffers[0u64].cursor = moss.Pos.new(0u64, 2u64)
+        app.vim.mode = moss.EditorMode.Visual
+
+        // Opening pre-fills query from single-line Visual selection ("foo")
+        moss.app_open_find_replace(mut app, true)
+        assert app.find_replace.open && app.find_replace.replace_open
+        assert app.find_replace.query == "foo"
+        assert app.vim.search_highlighted
+        // Case-insensitive, non-whole-word: foo, Foo, foo(bar), foo, FOO, foo(_2) => 6 matches
+        assert app.find_replace.match_count == 6u64
+
+        // Toggle whole-word via hit handler: foo, Foo, foo, FOO => 4 matches (excludes foobar and foo_2)
+        assert moss.app_handle_find_replace_hit(mut app, moss.FindReplaceHit.ToggleWholeWord)
+        assert app.find_replace.whole_word
+        assert app.find_replace.match_count == 4u64
+
+        // Toggle case-sensitive via hit handler: foo, foo => 2 matches
+        assert moss.app_handle_find_replace_hit(mut app, moss.FindReplaceHit.ToggleCase)
+        assert app.find_replace.case_sensitive
+        assert app.find_replace.match_count == 2u64
+
+        // Step forward and backward with wrap-around
+        let idx0 = app.find_replace.match_index
+        moss.app_find_step(mut app, true)
+        assert app.find_replace.match_index == (idx0 + 1u64) % 2u64
+        moss.app_find_step(mut app, false)
+        assert app.find_replace.match_index == idx0
+
+        // Replace current match (line 0 col 0 "foo" -> "baz")
+        app.find_replace.replace_text = "baz"
+        assert moss.app_replace_current(mut app)
+        assert app.buffers[0u64].line(0u64) == "baz bar Foo foobar"
+        assert app.find_replace.match_count == 1u64
+
+        // Undo restores the single replace
+        assert app.buffers[0u64].undo().is_some()
+        assert app.buffers[0u64].line(0u64) == "foo bar Foo foobar"
+
+        // Replace all inside a single undo group
+        app.find_replace.replace_text = "qux"
+        let replaced = moss.app_replace_all(mut app)
+        assert replaced == 2u64
+        assert app.buffers[0u64].line(0u64) == "qux bar Foo foobar"
+        assert app.buffers[0u64].line(1u64) == "qux FOO foo_2"
+
+        // One single undo reverts all replacements!
+        assert app.buffers[0u64].undo().is_some()
+        assert app.buffers[0u64].line(0u64) == "foo bar Foo foobar"
+        assert app.buffers[0u64].line(1u64) == "foo FOO foo_2"
+
+        // Regex search mode (`foo_[0-9]+`)
+        app.find_replace.whole_word = false
+        app.find_replace.case_sensitive = true
+        app.find_replace.use_regex = true
+        app.find_replace.query = "foo_[0-9]+"
+        moss.app_recompute_find_matches(mut app)
+        assert app.find_replace.match_count == 1u64
+        assert app.vim.search_matches[0u64].start == moss.Pos.new(1u64, 8u64)
+
+        // Keyboard input: Tab switches focus, Escape closes bar
+        assert moss.app_handle_find_replace_key(mut app, moss.KeyEvent { code: moss.VIM_KEY_TAB })
+        assert app.find_replace.focus_replace
+        assert moss.app_handle_find_replace_key(mut app, moss.KeyEvent { code: moss.VIM_KEY_ESCAPE })
+        assert !app.find_replace.open
+        assert !app.vim.search_highlighted
+    }
+}
+
+test "app_populate_code_line_overlays populates search matches, bracket pairs, and diagnostic tags" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("moss-overlays-")?
+        defer td.close_quiet()
+        let root = td.path()
+
+        let cfg = moss.default_config()
+        let theme = moss.theme_moss_dark()
+        let app = moss.App.new(cfg, theme, root)
+
+        let src = "fn demo(alpha: u64) {\n    let unused = alpha\n}\n"
+        app.buffers[0u64] = moss.Buffer.from_text(std.path.join(root, "ov.blood"), src)
+
+        // Attach Unnecessary + Deprecated diagnostics on line 1
+        app.buffers[0u64].diagnostics.push(moss.Diagnostic {
+            range: moss.Range.new(moss.Pos.new(1u64, 8u64), moss.Pos.new(1u64, 14u64))
+            severity: moss.DiagSeverity.Warning
+            message: "unused variable"
+            tags: moss.DIAG_TAG_UNNECESSARY
+        })
+        app.buffers[0u64].diagnostics.push(moss.Diagnostic {
+            range: moss.Range.new(moss.Pos.new(1u64, 17u64), moss.Pos.new(1u64, 22u64))
+            severity: moss.DiagSeverity.Hint
+            message: "deprecated"
+            tags: moss.DIAG_TAG_DEPRECATED
+        })
+
+        // Search for "alpha"
+        app.find_replace.open = true
+        app.find_replace.query = "alpha"
+        moss.app_recompute_find_matches(mut app)
+        assert app.find_replace.match_count == 2u64
+
+        // Place cursor on '(' at line 0 col 7 -> matches ')' at line 0 col 18
+        app.buffers[0u64].cursor = moss.Pos.new(0u64, 7u64)
+        let lv0 = moss.CodeLineView { line_num: 0u64, text: app.buffers[0u64].line(0u64) }
+        moss.app_populate_code_line_overlays(app, 0u64, 0u64, mut lv0)
+        assert lv0.search_matches.len() == 1u64
+        assert lv0.search_matches[0u64] == (8u64, 13u64)
+        assert lv0.current_match == .Some((8u64, 13u64))
+        assert lv0.bracket_cols.len() == 2u64
+        assert lv0.bracket_cols.contains(7u64)
+        assert lv0.bracket_cols.contains(18u64)
+
+        // Check line 1 diagnostics tags + search match
+        let lv1 = moss.CodeLineView { line_num: 1u64, text: app.buffers[0u64].line(1u64) }
+        moss.app_populate_code_line_overlays(app, 0u64, 1u64, mut lv1)
+        assert lv1.search_matches.len() == 1u64
+        assert lv1.search_matches[0u64] == (17u64, 22u64)
+        assert lv1.diag_unnecessary.len() == 1u64
+        assert lv1.diag_unnecessary[0u64] == (8u64, 14u64)
+        assert lv1.diag_deprecated.len() == 1u64
+        assert lv1.diag_deprecated[0u64] == (17u64, 22u64)
+    }
+}
+
+test "app_handle_editor_multi_click detects double-click word and triple-click VisualLine" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("moss-mclick-")?
+        defer td.close_quiet()
+        let root = td.path()
+
+        let cfg = moss.default_config()
+        let theme = moss.theme_moss_dark()
+        let app = moss.App.new(cfg, theme, root)
+        app.buffers[0u64] = moss.Buffer.from_text("", "let hello_world = 42\nsecond line\n")
+
+        let click_pos = moss.Pos.new(0u64, 6u64)
+
+        // 1st click: single click (returns false)
+        assert !moss.app_handle_editor_multi_click(mut app, 0u64, click_pos, 1000u64)
+        assert app.editor_click_count == 1u64
+
+        // 2nd click within 400ms at same pos: selects "hello_world" [4..15)
+        assert moss.app_handle_editor_multi_click(mut app, 0u64, click_pos, 1200u64)
+        assert app.editor_click_count == 2u64
+        assert app.vim.mode == moss.EditorMode.Visual
+        assert app.buffers[0u64].selection_anchor == .Some(moss.Pos.new(0u64, 4u64))
+        assert app.buffers[0u64].cursor == moss.Pos.new(0u64, 14u64)
+
+        // 3rd click within 400ms on same line: selects whole line in VisualLine
+        assert moss.app_handle_editor_multi_click(mut app, 0u64, moss.Pos.new(0u64, 10u64), 1400u64)
+        assert app.editor_click_count == 3u64
+        assert app.vim.mode == moss.EditorMode.VisualLine
+        assert app.buffers[0u64].selection_anchor == .Some(moss.Pos.new(0u64, 0u64))
+        assert app.buffers[0u64].cursor == moss.Pos.new(0u64, 19u64)
+
+        // Expired click (> 400ms later) resets back to single click
+        assert !moss.app_handle_editor_multi_click(mut app, 0u64, click_pos, 2000u64)
+        assert app.editor_click_count == 1u64
+    }
+}
+
+test "multi-cursor copy, cut, and paste work across cursors in a single undo group" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("moss-mclip-")?
+        defer td.close_quiet()
+        let root = td.path()
+
+        let cfg = moss.default_config()
+        let theme = moss.theme_moss_dark()
+        let app = moss.App.new(cfg, theme, root)
+        app.buffers[0u64] = moss.Buffer.from_text("", "alpha = 1\nbeta = 2\ngamma = 3\n")
+
+        // Single cursor returns None / false (caller falls back to normal clipboard)
+        assert moss.app_multi_cursor_copy(app).is_none()
+        assert moss.app_multi_cursor_cut(mut app).is_none()
+        assert !moss.app_multi_cursor_paste(mut app, "x")
+
+        // Select "alpha", "beta", "gamma" across 3 cursors
+        app.buffers[0u64].selection_anchor = .Some(moss.Pos.new(0u64, 0u64))
+        app.buffers[0u64].cursor = moss.Pos.new(0u64, 5u64)
+        app.buffers[0u64].extra_cursors = [
+            moss.ExtraCursor { pos: moss.Pos.new(2u64, 5u64), anchor: .Some(moss.Pos.new(2u64, 0u64)) },
+            moss.ExtraCursor { pos: moss.Pos.new(1u64, 4u64), anchor: .Some(moss.Pos.new(1u64, 0u64)) },
+        ]
+
+        // Copy joins in document order regardless of extra_cursors insertion order
+        let copied = moss.app_multi_cursor_copy(app)
+        assert copied == .Some("alpha\nbeta\ngamma")
+
+        // Cut deletes all 3 selections in one undo group and returns joined text
+        let cut = moss.app_multi_cursor_cut(mut app)
+        assert cut == .Some("alpha\nbeta\ngamma")
+        assert app.buffers[0u64].line(0u64) == " = 1"
+        assert app.buffers[0u64].line(1u64) == " = 2"
+        assert app.buffers[0u64].line(2u64) == " = 3"
+
+        // Paste 3 lines -> 1 line per cursor in document order!
+        assert moss.app_multi_cursor_paste(mut app, "ONE\nTWO\nTHREE")
+        assert app.buffers[0u64].line(0u64) == "ONE = 1"
+        assert app.buffers[0u64].line(1u64) == "TWO = 2"
+        assert app.buffers[0u64].line(2u64) == "THREE = 3"
+
+        // Single undo reverts the multi-cursor paste cleanly
+        assert app.buffers[0u64].undo().is_some()
+        assert app.buffers[0u64].line(0u64) == " = 1"
+        assert app.buffers[0u64].line(1u64) == " = 2"
+        assert app.buffers[0u64].line(2u64) == " = 3"
+
+        // Paste single text (line count != cursor count) duplicates into every cursor!
+        assert moss.app_multi_cursor_paste(mut app, "VAR")
+        assert app.buffers[0u64].line(0u64) == "VAR = 1"
+        assert app.buffers[0u64].line(1u64) == "VAR = 2"
+        assert app.buffers[0u64].line(2u64) == "VAR = 3"
+    }
+}
+
+test "BgSubproc spawns non-blockingly, drains stdout, reports exit codes, and enforces timeouts" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("moss-bgsub-")?
+        defer td.close_quiet()
+        let root = td.path()
+
+        // 1. Successful echo command
+        let p_ok = moss.bg_subproc_spawn(
+            "rg_grep",
+            root,
+            "echo",
+            ["wave3c-bg-ok"],
+            root,
+            5_000u64,
+            100u64,
+        )?
+        let res_ok: Option<(i32, str, bool)> = .None
+        for _ in 0u64..200u64 {
+            if moss.bg_subproc_poll(mut p_ok, 150u64) is .Some(r) {
+                res_ok = .Some(r)
+                break
+            }
+            std.sys.Clock.sleep(std.time.Duration { ns: 5_000_000i64 })
+        }
+        p_ok.stop()
+        let .Some((code_ok, out_ok, to_ok)) = res_ok else { assert false }
+        assert code_ok == 0i32
+        assert !to_ok
+        assert out_ok.trim() == "wave3c-bg-ok"
+
+        // 2. Non-zero exit status
+        let p_fail = moss.bg_subproc_spawn(
+            "git_status",
+            root,
+            "false",
+            [],
+            root,
+            5_000u64,
+            200u64,
+        )?
+        let res_fail: Option<(i32, str, bool)> = .None
+        for _ in 0u64..200u64 {
+            if moss.bg_subproc_poll(mut p_fail, 250u64) is .Some(r) {
+                res_fail = .Some(r)
+                break
+            }
+            std.sys.Clock.sleep(std.time.Duration { ns: 5_000_000i64 })
+        }
+        moss.bg_subproc_stop(move p_fail)
+        let .Some((code_fail, _, to_fail)) = res_fail else { assert false }
+        assert code_fail != 0i32
+        assert !to_fail
+
+        // 3. Timeout fires non-blockingly and stop() kills & reaps process group
+        let p_slow = moss.bg_subproc_spawn(
+            "rg_todos",
+            root,
+            "sleep",
+            ["5"],
+            root,
+            200u64,
+            1_000u64,
+        )?
+        assert moss.bg_subproc_poll(mut p_slow, 1_050u64).is_none()
+        let res_to = moss.bg_subproc_poll(mut p_slow, 1_250u64)
+        p_slow.stop()
+        let .Some((code_to, _, to_flag)) = res_to else { assert false }
+        assert code_to == -1i32
+        assert to_flag
+    }
+}
+
+priv fn perf_test_git_run(root: str, args: [str]) needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let cmd = std.sys.command("git")
+    cmd.args.push("-C")
+    cmd.args.push(root.clone())
+    for i in 0u64..args.len() {
+        cmd.args.push(args[i].clone())
+    }
+    let _ = std.sys.Process.run(cmd)?
+}
+
+test "app_stage_hunk_at_line stages single hunk and app_discard_git_entry_safe removes untracked file" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("moss-hunkstage-")?
+        defer td.close_quiet()
+        let root = td.path()
+
+        let init_a: Vec<str> = ["init"]
+        let cfg_n: Vec<str> = ["config", "user.name", "Moss Test"]
+        let cfg_e: Vec<str> = ["config", "user.email", "moss@example.com"]
+        moss.perf_test_git_run(root, init_a.view_of())?
+        moss.perf_test_git_run(root, cfg_n.view_of())?
+        moss.perf_test_git_run(root, cfg_e.view_of())?
+
+        let fpath = std.path.join(root, "demo.txt")
+        moss.write_file_text(fpath, "a\nb\nc\nd\ne\nf\n")?
+        let add_a: Vec<str> = ["add", "demo.txt"]
+        let com_a: Vec<str> = ["commit", "-m", "init"]
+        moss.perf_test_git_run(root, add_a.view_of())?
+        moss.perf_test_git_run(root, com_a.view_of())?
+
+        // Modify two separate hunks (line 1 and line 4)
+        let edited = "a\nB_MOD\nc\nd\nE_MOD\nf\n"
+        moss.write_file_text(fpath, edited)?
+
+        let cfg = moss.default_config()
+        let theme = moss.theme_moss_dark()
+        let app = moss.App.new(cfg, theme, root)
+        app.git_repo_root = root.clone()
+        app.buffers[0u64] = moss.Buffer.from_text(fpath, edited)
+        app.git_head_paths.push(fpath.clone())
+        app.git_head_texts.push("a\nb\nc\nd\ne\nf\n")
+        app.git_head_found.push(true)
+        moss.app_recompute_git_diff_fast(mut app, 0u64)
+
+        // Stage ONLY hunk at line 1
+        assert moss.app_stage_hunk_at_line(mut app, fpath, 1u64)
+
+        // Verify cached diff contains B_MOD but NOT E_MOD
+        let diff_cmd = std.sys.command("git")
+        diff_cmd.args.push("-C")
+        diff_cmd.args.push(root.clone())
+        diff_cmd.args.push("diff")
+        diff_cmd.args.push("--cached")
+        let diff_out = std.sys.Process.run(diff_cmd)?
+        let cached_txt = diff_out.stdout
+        assert cached_txt.contains("+B_MOD")
+        assert !cached_txt.contains("+E_MOD")
+
+        // Untracked file discard removes the file safely
+        let untracked = std.path.join(root, "scratch.tmp")
+        moss.write_file_text(untracked, "temp\n")?
+        assert std.sys.Fs.exists(untracked)?
+        assert moss.app_discard_git_entry_safe(mut app, "scratch.tmp", true)
+        assert !std.sys.Fs.exists(untracked)?
+    }
+}
