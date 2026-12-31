@@ -661,6 +661,413 @@ pub fn plugin_http_request_in(
 }
 
 // ---------------------------------------------------------------------------
+// Non-Blocking Async Subprocess Runner for Plugin Tasks & Allowlisted HTTPS
+// ---------------------------------------------------------------------------
+
+pub const PLUGIN_HTTP_MAX_HEADER_BYTES: u64 = 4096u64
+priv const PLUGIN_ASYNC_DRAIN_ITERS: u64 = 64u64
+
+@derive(Copy, Eq, Show)
+pub enum PluginAsyncKind {
+    Task
+    Http
+}
+
+@derive(Eq, Show)
+pub struct PluginAsyncError {
+    pub message: str = ""
+}
+
+@derive(Eq, Show)
+pub struct PluginAsyncResult {
+    pub kind: moss.PluginAsyncKind = moss.PluginAsyncKind.Task
+    pub plugin_id: str = ""
+    pub callback_id: u64 = 0u64
+    pub ok: bool = false
+    pub exit_code: i32 = -1i32
+    pub stdout: str = ""
+    pub stderr: str = ""
+    pub error: str = ""
+    pub timed_out: bool = false
+}
+
+/// Non-blocking child-process handle for plugin tasks and allowlisted HTTPS requests.
+/// Poll with `plugin_async_job_poll(mut job, now_ms)` on GUI tick and release with `job.stop()`.
+pub linear struct PluginAsyncJob {
+    pub kind: moss.PluginAsyncKind
+    pub plugin_id: str
+    pub callback_id: u64
+    pub started_ms: u64
+    pub timeout_ms: u64
+    pub max_output_bytes: u64
+    child: std.sys.IoChild
+    stdout_buf: std.bytes.Bytes
+    stderr_buf: std.bytes.Bytes
+    finished: bool
+}
+
+priv fn pc_is_header_name_char(b: u8) -> bool {
+    (b >= 97u8 && b <= 122u8)
+        || (b >= 65u8 && b <= 90u8)
+        || (b >= 48u8 && b <= 57u8)
+        || b == 45u8
+        || b == 95u8
+}
+
+/// Validates a single `Name: Value` HTTP header for `moss.http.*`, rejecting CRLF/NUL
+/// injection, malformed names, and hop-by-hop / host-override headers.
+pub fn validate_http_header(header: str) -> Result<(), str> {
+    if header.is_empty() || header.len() > moss.PLUGIN_HTTP_MAX_HEADER_BYTES {
+        return .Err("HTTP header length must be 1..4096 bytes")
+    }
+    let colon_opt: Option<u64> = .None
+    for i in 0u64..header.len() {
+        let b = header.byte(i)
+        if b == 0u8 || b == 10u8 || b == 13u8 {
+            return .Err("HTTP header contains disallowed control character")
+        }
+        if b == 58u8 && colon_opt.is_none() {
+            colon_opt = .Some(i)
+        }
+    }
+    let .Some(colon) = colon_opt else {
+        return .Err("HTTP header must use 'Name: Value' format")
+    }
+    if colon == 0u64 {
+        return .Err("HTTP header name must not be empty")
+    }
+    for i in 0u64..colon {
+        if !moss.pc_is_header_name_char(header.byte(i)) {
+            return .Err("HTTP header name contains invalid character")
+        }
+    }
+    let name_low = std.text.ascii_lower_str(header[0u64..colon].clone())
+    if name_low == "host"
+        || name_low == "proxy-authorization"
+        || name_low == "content-length"
+        || name_low == "transfer-encoding"
+        || name_low == "connection"
+        || name_low == "te" {
+        return .Err("HTTP header '$name_low' is forbidden")
+    }
+    .Ok(())
+}
+
+/// Spawns a validated manifest task template non-blockingly via `std.sys.spawn_io`
+/// (arg arrays only, zero shell interpolation, `own_group: true`).
+pub fn plugin_task_spawn_in(
+    spec: moss.PluginTaskContrib,
+    workspace_root: str,
+    started_ms: u64 = 0u64,
+    plugin_id: str = "",
+    callback_id: u64 = 0u64,
+) -> moss.PluginAsyncJob needs { std.sys.Fs, std.sys.Process } fails { moss.PluginAsyncError } {
+    if moss.validate_task_template(spec) is .Err(msg) {
+        fail moss.PluginAsyncError { message: msg }
+    }
+    let cwd = if spec.cwd.trim().is_empty() {
+        workspace_root.clone()
+    } else {
+        match moss.resolve_jailed_path(workspace_root, spec.cwd) {
+            .Ok(p) => p
+            .Err(msg) => { fail moss.PluginAsyncError { message: msg } }
+        }
+    }
+    let raw_ms = if spec.timeout_ms == 0u64 { moss.PLUGIN_TASK_DEFAULT_TIMEOUT_MS } else { spec.timeout_ms }
+    let clamped_ms = if raw_ms > moss.PLUGIN_TASK_MAX_TIMEOUT_MS { moss.PLUGIN_TASK_MAX_TIMEOUT_MS } else { raw_ms }
+    let cmd = std.sys.Command {
+        program: spec.binary.clone(),
+        args: spec.args.clone(),
+        cwd,
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Capture,
+        timeout_ns: clamped_ms * 1_000_000u64,
+    }
+    let opts = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Null
+        stdout: std.sys.Stream.Capture
+        stderr: std.sys.Stream.Capture
+        own_group: true
+        reset_sigpipe: false
+        detached: false
+    }
+    let child = std.sys.spawn_io(cmd, opts) catch {
+        std.sys.IoError { kind, path } => {
+            fail moss.PluginAsyncError { message: "task failed to start '$path' ($kind)" }
+        }
+    }
+    moss.PluginAsyncJob {
+        kind: moss.PluginAsyncKind.Task
+        plugin_id: plugin_id.clone()
+        callback_id
+        started_ms
+        timeout_ms: clamped_ms
+        max_output_bytes: moss.PLUGIN_TASK_MAX_OUTPUT_BYTES
+        child: move child
+        stdout_buf: std.bytes.Bytes.new()
+        stderr_buf: std.bytes.Bytes.new()
+        finished: false
+    }
+}
+
+/// Spawns an allowlisted HTTPS `curl` request non-blockingly via `std.sys.spawn_io`
+/// (`--proto =https --proto-redir =https`, SSRF/allowlist checks, header validation, body cap, `own_group: true`).
+pub fn plugin_http_spawn_in(
+    method: str,
+    url: str,
+    body: str,
+    permissions: [str],
+    headers: Vec<str> = [],
+    started_ms: u64 = 0u64,
+    plugin_id: str = "",
+    callback_id: u64 = 0u64,
+) -> moss.PluginAsyncJob needs { std.sys.Process } fails { moss.PluginAsyncError } {
+    if moss.check_http_permission(url, permissions) is .Err(msg) {
+        fail moss.PluginAsyncError { message: msg }
+    }
+    let m = std.text.ascii_upper_str(method.trim())
+    let valid_m = m == "GET" || m == "POST" || m == "PUT" || m == "PATCH" || m == "DELETE" || m == "HEAD"
+    if !valid_m {
+        fail moss.PluginAsyncError { message: "disallowed HTTP method '$method'" }
+    }
+    if body.len() > moss.PLUGIN_HTTP_MAX_BYTES {
+        fail moss.PluginAsyncError { message: "HTTP request body exceeds 1 MiB limit" }
+    }
+    for i in 0u64..headers.len() {
+        if moss.validate_http_header(headers[i]) is .Err(msg) {
+            fail moss.PluginAsyncError { message: msg }
+        }
+    }
+    let args: Vec<str> = [
+        "-fsS",
+        "--proto", "=https",
+        "--proto-redir", "=https",
+        "--max-redirs", "0",
+        "--max-filesize", "1048576",
+        "--max-time", "10",
+        "-X", m,
+    ]
+    for i in 0u64..headers.len() {
+        args.push("-H")
+        args.push(headers[i].clone())
+    }
+    if !body.is_empty() {
+        args.push("--data-raw")
+        args.push(body.clone())
+    }
+    args.push("--")
+    args.push(url.clone())
+    let timeout_ms = (moss.PLUGIN_HTTP_MAX_TIMEOUT_SEC + 2u64) * 1000u64
+    let cmd = std.sys.Command {
+        program: "curl",
+        args,
+        cwd: "",
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Capture,
+        timeout_ns: timeout_ms * 1_000_000u64,
+    }
+    let opts = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Null
+        stdout: std.sys.Stream.Capture
+        stderr: std.sys.Stream.Capture
+        own_group: true
+        reset_sigpipe: false
+        detached: false
+    }
+    let child = std.sys.spawn_io(cmd, opts) catch {
+        std.sys.IoError { kind, path } => {
+            fail moss.PluginAsyncError { message: "failed to execute '$path' ($kind)" }
+        }
+    }
+    moss.PluginAsyncJob {
+        kind: moss.PluginAsyncKind.Http
+        plugin_id: plugin_id.clone()
+        callback_id
+        started_ms
+        timeout_ms
+        max_output_bytes: moss.PLUGIN_HTTP_MAX_BYTES
+        child: move child
+        stdout_buf: std.bytes.Bytes.new()
+        stderr_buf: std.bytes.Bytes.new()
+        finished: false
+    }
+}
+
+priv fn pc_drain_async_pipes(mut job: moss.PluginAsyncJob) {
+    let chunk = std.bytes.Bytes.with_capacity(4096u64)
+    for _ in 0u64..moss.PLUGIN_ASYNC_DRAIN_ITERS {
+        chunk.clear()
+        let res = try { job.child.read_stdout_within(mut chunk, 0u64)? }
+        match res {
+            .Ok(0u64) => { break }
+            .Ok(_) => {
+                if job.stdout_buf.len() < job.max_output_bytes {
+                    let avail = job.max_output_bytes - job.stdout_buf.len()
+                    let raw = chunk.view_of()
+                    let take = if raw.len() < avail { raw.len() } else { avail }
+                    if take > 0u64 {
+                        job.stdout_buf.push_bytes(raw[0u64..take])
+                    }
+                }
+            }
+            .Err(std.sys.IoError { kind: .TimedOut, .. }) => { break }
+            .Err(std.sys.IoError { kind: .WouldBlock, .. }) => { break }
+            .Err(_) => { break }
+        }
+    }
+    let err_chunk = std.bytes.Bytes.with_capacity(4096u64)
+    for _ in 0u64..moss.PLUGIN_ASYNC_DRAIN_ITERS {
+        err_chunk.clear()
+        let eres = try { job.child.read_stderr_within(mut err_chunk, 0u64)? }
+        match eres {
+            .Ok(0u64) => { break }
+            .Ok(_) => {
+                if job.stderr_buf.len() < job.max_output_bytes {
+                    let avail = job.max_output_bytes - job.stderr_buf.len()
+                    let raw = err_chunk.view_of()
+                    let take = if raw.len() < avail { raw.len() } else { avail }
+                    if take > 0u64 {
+                        job.stderr_buf.push_bytes(raw[0u64..take])
+                    }
+                }
+            }
+            .Err(std.sys.IoError { kind: .TimedOut, .. }) => { break }
+            .Err(std.sys.IoError { kind: .WouldBlock, .. }) => { break }
+            .Err(_) => { break }
+        }
+    }
+}
+
+priv fn pc_bytes_to_str_capped(raw: [u8], max_bytes: u64) -> str {
+    let limit = if raw.len() > max_bytes { max_bytes } else { raw.len() }
+    let tmp = std.bytes.Bytes.with_capacity(limit)
+    if limit > 0u64 {
+        tmp.push_bytes(raw[0u64..limit])
+    }
+    moss.pc_truncate_bytes(tmp.into_str_lossy(), max_bytes)
+}
+
+/// Non-blocking poll for a running `PluginAsyncJob`.
+/// Drains stdout/stderr without blocking the GUI thread and returns `.Some(result)` once
+/// the child has exited or its `timeout_ms` deadline has elapsed. Call `job.stop()` once
+/// `.Some` is returned (or to cancel early) so the child process group is reaped cleanly.
+pub fn plugin_async_job_poll(mut job: moss.PluginAsyncJob, now_ms: u64) -> Option<moss.PluginAsyncResult> {
+    if job.finished { return .None }
+    moss.pc_drain_async_pipes(mut job)
+
+    let exit_opt: Option<std.sys.Exit> = try {
+        job.child.try_wait()?
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+    if exit_opt is .Some(exit_status) {
+        // Drain any remaining buffered bytes emitted right before process exit.
+        moss.pc_drain_async_pipes(mut job)
+        job.finished = true
+        let exit_code: i32 = match exit_status {
+            std.sys.Exit.Code { code } => code.to_i32()
+            _ => 1i32
+        }
+        let stdout_s = moss.pc_bytes_to_str_capped(job.stdout_buf.view_of(), job.max_output_bytes)
+        let stderr_s = moss.pc_bytes_to_str_capped(job.stderr_buf.view_of(), job.max_output_bytes)
+        let ok = exit_code == 0i32
+        let error = if job.kind == moss.PluginAsyncKind.Http && !ok {
+            let trimmed = stderr_s.trim()
+            if trimmed.is_empty() { "HTTP request failed" } else { trimmed }
+        } else {
+            ""
+        }
+        return .Some(moss.PluginAsyncResult {
+            kind: job.kind
+            plugin_id: job.plugin_id.clone()
+            callback_id: job.callback_id
+            ok
+            exit_code
+            stdout: stdout_s
+            stderr: stderr_s
+            error
+            timed_out: false
+        })
+    }
+
+    if job.timeout_ms > 0u64 && now_ms >= job.started_ms && (now_ms - job.started_ms) >= job.timeout_ms {
+        job.finished = true
+        let stdout_s = moss.pc_bytes_to_str_capped(job.stdout_buf.view_of(), job.max_output_bytes)
+        let stderr_s = moss.pc_bytes_to_str_capped(job.stderr_buf.view_of(), job.max_output_bytes)
+        return .Some(moss.PluginAsyncResult {
+            kind: job.kind
+            plugin_id: job.plugin_id.clone()
+            callback_id: job.callback_id
+            ok: false
+            exit_code: -1i32
+            stdout: stdout_s
+            stderr: stderr_s
+            error: "timed out after ${job.timeout_ms}ms"
+            timed_out: true
+        })
+    }
+    .None
+}
+
+/// Method alias for `plugin_async_job_poll`.
+pub fn PluginAsyncJob.poll(mut job: moss.PluginAsyncJob, now_ms: u64) -> Option<moss.PluginAsyncResult> {
+    moss.plugin_async_job_poll(mut job, now_ms)
+}
+
+/// Kills (if still running) and reaps the child process group for `job`.
+pub fn PluginAsyncJob.stop(move job: moss.PluginAsyncJob) needs { std.sys.Process } {
+    let moss.PluginAsyncJob {
+        kind: _,
+        plugin_id: _,
+        callback_id: _,
+        started_ms: _,
+        timeout_ms: _,
+        max_output_bytes: _,
+        child,
+        stdout_buf: _,
+        stderr_buf: _,
+        finished: _,
+    } = move job
+    child.close_stdin()
+    child.abort()
+}
+
+/// Free-function alias for `PluginAsyncJob.stop`.
+pub fn plugin_async_job_stop(move job: moss.PluginAsyncJob) needs { std.sys.Process } {
+    job.stop()
+}
+
+/// Encodes a `PluginAsyncResult` into the callback JSON payload expected by Lua plugin callbacks.
+pub fn PluginAsyncResult.to_callback_json(res: moss.PluginAsyncResult) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    if res.kind == moss.PluginAsyncKind.Http {
+        if res.ok {
+            w.field_bool("ok", true)
+            w.field_str("body", res.stdout)
+        } else {
+            w.field_bool("ok", false)
+            let msg = if res.error.is_empty() { "HTTP request failed" } else { res.error }
+            w.field_str("error", msg)
+            if res.timed_out { w.field_bool("timed_out", true) }
+        }
+    } else {
+        w.field_bool("ok", res.ok)
+        if res.timed_out {
+            w.field_bool("timed_out", true)
+            w.field_str("error", res.error)
+        } else if !res.error.is_empty() && !res.ok {
+            w.field_str("error", res.error)
+        }
+        w.field_i64("code", res.exit_code.to_i64())
+        w.field_str("stdout", res.stdout)
+        w.field_str("stderr", res.stderr)
+    }
+    w.end_object()
+    w.finish()
+}
+
+// ---------------------------------------------------------------------------
 // MOSS-98: Plugin Test Runner (`<plugin_dir>/tests/*_test.lua`)
 // ---------------------------------------------------------------------------
 

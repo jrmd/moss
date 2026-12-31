@@ -750,3 +750,167 @@ test "plugins v2: plugin_run_tests_in executes isolated tests" {
         assert stdout.trim() == "hello-v2"
     }
 }
+
+test "plugins v2: async task/http spawn security checks, non-blocking poll, and timeout" {
+    // Header validation
+    assert moss.validate_http_header("Accept: application/json").is_ok()
+    assert moss.validate_http_header("X-Moss-Plugin: demo").is_ok()
+    assert moss.validate_http_header("").is_err()
+    assert moss.validate_http_header("NoColonHeader").is_err()
+    assert moss.validate_http_header(": empty-name").is_err()
+    assert moss.validate_http_header("X-Bad: a\r\nHost: evil.com").is_err()
+    assert moss.validate_http_header("X-Bad: a\nb").is_err()
+    assert moss.validate_http_header("Host: evil.com").is_err()
+    assert moss.validate_http_header("Transfer-Encoding: chunked").is_err()
+    assert moss.validate_http_header("Proxy-Authorization: Basic abc").is_err()
+
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("moss-pv2-async-")?
+        defer td.close()?
+
+        // 1. Task spawn rejects shell wrappers and path-traversal cwd
+        let bad_shell = try {
+            let j = moss.plugin_task_spawn_in(
+                moss.PluginTaskContrib { id: "sh", binary: "sh", args: ["-c", "echo hi"] },
+                td.path(),
+            )?
+            j.stop()
+            false
+        } catch {
+            moss.PluginAsyncError { .. } => true
+        }
+        assert bad_shell
+
+        let bad_cwd = try {
+            let j = moss.plugin_task_spawn_in(
+                moss.PluginTaskContrib { id: "esc", binary: "echo", args: ["hi"], cwd: "../escape" },
+                td.path(),
+            )?
+            j.stop()
+            false
+        } catch {
+            moss.PluginAsyncError { .. } => true
+        }
+        assert bad_cwd
+
+        // 2. HTTP spawn enforces HTTPS-only, host allowlist, SSRF guard, method, and header checks
+        let perms: [str] = ["net:api.wordpress.org"]
+        let bad_http_scheme = try {
+            let j = moss.plugin_http_spawn_in("GET", "http://api.wordpress.org/", "", perms)?
+            j.stop()
+            false
+        } catch {
+            moss.PluginAsyncError { .. } => true
+        }
+        assert bad_http_scheme
+
+        let bad_http_host = try {
+            let j = moss.plugin_http_spawn_in("GET", "https://evil.example/", "", perms)?
+            j.stop()
+            false
+        } catch {
+            moss.PluginAsyncError { .. } => true
+        }
+        assert bad_http_host
+
+        let bad_http_ssrf = try {
+            let j = moss.plugin_http_spawn_in("GET", "https://127.0.0.1/", "", perms)?
+            j.stop()
+            false
+        } catch {
+            moss.PluginAsyncError { .. } => true
+        }
+        assert bad_http_ssrf
+
+        let bad_http_method = try {
+            let j = moss.plugin_http_spawn_in("TRACE", "https://api.wordpress.org/", "", perms)?
+            j.stop()
+            false
+        } catch {
+            moss.PluginAsyncError { .. } => true
+        }
+        assert bad_http_method
+
+        let bad_http_hdr = try {
+            let j = moss.plugin_http_spawn_in(
+                "GET",
+                "https://api.wordpress.org/",
+                "",
+                perms,
+                ["Host: attacker.com"],
+            )?
+            j.stop()
+            false
+        } catch {
+            moss.PluginAsyncError { .. } => true
+        }
+        assert bad_http_hdr
+
+        // 3. Real async task spawn & non-blocking poll completes with stdout and exit code 0
+        let job_ok = moss.plugin_task_spawn_in(
+            moss.PluginTaskContrib { id: "say", binary: "echo", args: ["async-hello"], timeout_ms: 5_000u64 },
+            td.path(),
+            100u64,
+            "demo",
+            7u64,
+        )?
+        let res_ok: Option<moss.PluginAsyncResult> = .None
+        for _ in 0u64..200u64 {
+            if moss.plugin_async_job_poll(mut job_ok, 150u64) is .Some(r) {
+                res_ok = .Some(r)
+                break
+            }
+            std.sys.Clock.sleep(std.time.Duration { ns: 5_000_000i64 })
+        }
+        job_ok.stop()
+        let .Some(r_ok) = res_ok else { assert false }
+        assert r_ok.ok
+        assert r_ok.exit_code == 0i32
+        assert !r_ok.timed_out
+        assert r_ok.stdout.trim() == "async-hello"
+        assert r_ok.plugin_id == "demo"
+        assert r_ok.callback_id == 7u64
+        let cb_json = r_ok.to_callback_json()
+        assert cb_json.contains("\"ok\":true")
+        assert cb_json.contains("async-hello")
+
+        // 4. Non-zero exit code reported cleanly
+        let job_fail = moss.plugin_task_spawn_in(
+            moss.PluginTaskContrib { id: "fail", binary: "false", args: [], timeout_ms: 5_000u64 },
+            td.path(),
+            200u64,
+            "demo",
+            8u64,
+        )?
+        let res_fail: Option<moss.PluginAsyncResult> = .None
+        for _ in 0u64..200u64 {
+            if job_fail.poll(250u64) is .Some(r) {
+                res_fail = .Some(r)
+                break
+            }
+            std.sys.Clock.sleep(std.time.Duration { ns: 5_000_000i64 })
+        }
+        job_fail.stop()
+        let .Some(r_fail) = res_fail else { assert false }
+        assert !r_fail.ok
+        assert r_fail.exit_code != 0i32
+        assert !r_fail.timed_out
+
+        // 5. Timeout triggers non-blockingly and stop() kills & reaps the child group
+        let job_slow = moss.plugin_task_spawn_in(
+            moss.PluginTaskContrib { id: "slow", binary: "sleep", args: ["5"], timeout_ms: 200u64 },
+            td.path(),
+            1_000u64,
+            "demo",
+            9u64,
+        )?
+        assert moss.plugin_async_job_poll(mut job_slow, 1_050u64).is_none()
+        let res_to = moss.plugin_async_job_poll(mut job_slow, 1_250u64)
+        moss.plugin_async_job_stop(move job_slow)
+        let .Some(r_to) = res_to else { assert false }
+        assert !r_to.ok
+        assert r_to.timed_out
+        assert r_to.error.contains("timed out")
+        assert r_to.to_callback_json().contains("\"timed_out\":true")
+    }
+}

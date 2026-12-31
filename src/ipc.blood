@@ -237,3 +237,55 @@ pub fn ipc_poll_requests(dir: str) -> Vec<moss.IpcRequest> needs { std.sys.Fs } 
     }
     out
 }
+
+/// Returns the IPC inbox directory's modification timestamp in nanoseconds (`0` if missing/unreadable).
+pub fn ipc_dir_mtime_ns(dir: str) -> u64 needs { std.sys.Fs } {
+    if dir.is_empty() { return 0u64 }
+    let st_opt: Option<std.sys.Stat> = try {
+        .Some(std.sys.Fs.stat(dir)?)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+    let .Some(st) = st_opt else { return 0u64 }
+    if st.modified.ns <= 0 { return 0u64 }
+    st.modified.ns.to_u64()
+}
+
+/// Fast-path IPC poller that checks directory mtime via `Fs.stat` and skips `Fs.list`
+/// (and `Vec<DirEntry>` allocation) whenever `dir` has not changed since `last_mtime_ns`.
+/// Always scans on the first tick (`last_mtime_ns == 0`) and refreshes `last_mtime_ns` after draining.
+pub fn ipc_poll_requests_if_changed(dir: str, mut last_mtime_ns: u64) -> Vec<moss.IpcRequest> needs { std.sys.Fs } {
+    let cur_mtime = moss.ipc_dir_mtime_ns(dir)
+    if cur_mtime == 0u64 {
+        return []
+    }
+    if last_mtime_ns != 0u64 && cur_mtime == last_mtime_ns {
+        return []
+    }
+    let reqs = moss.ipc_poll_requests(dir)
+    last_mtime_ns = moss.ipc_dir_mtime_ns(dir)
+    reqs
+}
+
+/// Fast-path IPC poller with a periodic fallback interval (`fallback_ticks`) so coarse-grained
+/// filesystem mtime resolution can never leave a request stranded if enqueued within the same tick quantum.
+pub fn ipc_poll_requests_with_fallback(
+    dir: str,
+    mut last_mtime_ns: u64,
+    mut ticks_since_scan: u64,
+    fallback_ticks: u64,
+) -> Vec<moss.IpcRequest> needs { std.sys.Fs } {
+    let cur_mtime = moss.ipc_dir_mtime_ns(dir)
+    if cur_mtime == 0u64 {
+        return []
+    }
+    let due_fallback = fallback_ticks > 0u64 && ticks_since_scan >= fallback_ticks
+    if last_mtime_ns != 0u64 && cur_mtime == last_mtime_ns && !due_fallback {
+        ticks_since_scan += 1u64
+        return []
+    }
+    ticks_since_scan = 0u64
+    let reqs = moss.ipc_poll_requests(dir)
+    last_mtime_ns = moss.ipc_dir_mtime_ns(dir)
+    reqs
+}

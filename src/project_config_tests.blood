@@ -930,3 +930,168 @@ test "grep_cached_files, parse_rg_vimgrep_output, and grep_project_opts support 
         }
     }
 }
+
+test "write_file_text_atomic creates parents, overwrites atomically, and leaves no temp files" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("moss-atomic-")?
+        defer td.close_quiet()
+        let nested_dir = std.path.join(td.path(), "a/b/c")
+        let fp = std.path.join(nested_dir, "notes.txt")
+
+        moss.write_file_text_atomic(fp, "first version\n")?
+        assert moss.read_file_text(fp)? == "first version\n"
+
+        moss.write_file_text_atomic(fp, "second version — utf8 ✓\n")?
+        assert moss.read_file_text(fp)? == "second version — utf8 ✓\n"
+
+        let entries = std.sys.Fs.list(nested_dir)?
+        assert entries.len() == 1u64
+        assert entries[0u64].name == "notes.txt"
+
+        // parse_config / serialize_config round-trip
+        let cfg = moss.parse_config(r#"{"theme":"one-dark","tab_width":4}"#)
+        assert cfg.theme == "one-dark"
+        assert cfg.tab_width == 4u64
+        let serialized = moss.serialize_config(cfg)?
+        let reparsed = moss.parse_config(serialized)
+        assert reparsed.theme == "one-dark"
+        assert reparsed.tab_width == 4u64
+    }
+}
+
+test "session state split_tree_json and pane_tabs_json round-trip with legacy default" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("moss-sess-splits-")?
+        defer td.close_quiet()
+        let spath = std.path.join(td.path(), "session.json")
+
+        let legacy = r#"{"project_name":"old","roots":["/tmp/old"],"tabs":[],"active_tab_path":"","show_sidebar":true,"show_term":true,"term_h":200.0}"#
+        moss.write_file_text_atomic(spath, legacy)?
+        let loaded_legacy = moss.load_session(spath)
+        assert loaded_legacy.is_some()
+        if loaded_legacy is .Some(s) {
+            assert s.split_tree_json.is_empty()
+            assert s.pane_tabs_json.is_empty()
+        }
+
+        let state = moss.SessionState {
+            project_name: "bled"
+            roots: ["/tmp/bled"]
+            tabs: [moss.SessionTab { path: "/tmp/bled/src/main.blood", line: 4u64, col: 1u64 }]
+            active_tab_path: "/tmp/bled/src/main.blood"
+            show_sidebar: true
+            show_term: false
+            term_h: 220.0
+            split_tree_json: r#"{"dir":"v","ratio":0.5,"left":0,"right":1}"#
+            pane_tabs_json: r#"{"0":["/tmp/bled/src/main.blood"],"1":["/tmp/bled/src/config.blood"]}"#
+        }
+        moss.save_session(state, spath)?
+        let reloaded = moss.load_session(spath)
+        assert reloaded == .Some(state)
+    }
+}
+
+test "dirty backup save, load, clear round-trip and slug uniqueness" {
+    let s1 = moss.project_backup_slug("/tmp/a/app")
+    let s2 = moss.project_backup_slug("/tmp/b/app")
+    assert s1 != s2
+    assert !s1.contains("/")
+    assert moss.project_backup_slug("") == "default-0000000000000000"
+
+    provide { std.sys.Host } {
+        let def_path = moss.dirty_backups_path("/tmp/demo")
+        assert def_path.contains("backups/")
+        assert def_path.ends_with(".json")
+
+        let td = std.r#test.TempDir.with_prefix("moss-backups-")?
+        defer td.close_quiet()
+        let bdir = std.path.join(td.path(), "backups")
+
+        // Missing backup returns empty list
+        assert moss.load_dirty_backups_at(bdir).is_empty()
+
+        let b1 = moss.DirtyBackup {
+            path: "/tmp/demo/src/main.blood"
+            title: "main.blood"
+            text: "fn main() { /* unsaved */ }\n"
+            cursor_line: 12u64
+            cursor_col: 4u64
+            saved_mtime_ns: 1_700_000_000_000_000_000u64
+        }
+        let b2 = moss.DirtyBackup {
+            path: ""
+            title: "[No Name]"
+            text: "scratchpad notes"
+            cursor_line: 0u64
+            cursor_col: 10u64
+            saved_mtime_ns: 0u64
+        }
+        moss.save_dirty_backups_at(bdir, [b1.clone(), b2.clone()])
+        let loaded = moss.load_dirty_backups_at(bdir)
+        assert loaded.len() == 2u64
+        assert loaded[0u64] == b1
+        assert loaded[1u64] == b2
+
+        // Clear removes persisted backup file
+        moss.clear_dirty_backups_at(bdir)
+        assert moss.load_dirty_backups_at(bdir).is_empty()
+
+        // Saving to an explicit `.json` file path and clearing via empty slice
+        let explicit_file = std.path.join(td.path(), "proj-slug.json")
+        moss.save_dirty_backups_at(explicit_file, [b1.clone()])
+        assert moss.load_dirty_backups_at(explicit_file) == [b1]
+        moss.save_dirty_backups_at(explicit_file, [])
+        assert moss.load_dirty_backups_at(explicit_file).is_empty()
+    }
+}
+
+test "ipc_dir_mtime_ns and ipc_poll_requests_if_changed fast-path and fallback" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("moss-ipc-fast-")?
+        defer td.close_quiet()
+        let dir = std.path.join(td.path(), "ipc")
+
+        // Nonexistent directory reports 0 mtime and fast-paths cleanly
+        assert moss.ipc_dir_mtime_ns(dir) == 0u64
+        let last_mtime: u64 = 0u64
+        assert moss.ipc_poll_requests_if_changed(dir, mut last_mtime).is_empty()
+        assert last_mtime == 0u64
+
+        // First poll with last_mtime == 0 drains queued request and records directory mtime
+        let r1 = moss.IpcRequest { cmd: "open", paths: ["one.blood"], cwd: "/tmp", line: 3u64, col: 1u64, theme: "" }
+        let _ = moss.ipc_enqueue_request(dir, "0001", r1)?
+        assert moss.ipc_dir_mtime_ns(dir) > 0u64
+
+        let got1 = moss.ipc_poll_requests_if_changed(dir, mut last_mtime)
+        assert got1.len() == 1u64
+        assert got1[0u64] == r1
+        assert last_mtime > 0u64
+
+        // Unchanged directory skips re-listing and returns empty
+        let mtime_before = last_mtime
+        assert moss.ipc_poll_requests_if_changed(dir, mut last_mtime).is_empty()
+        assert last_mtime == mtime_before
+
+        // Enqueue another request after brief delay so mtime advances
+        std.sys.Clock.sleep(std.time.Duration { ns: 15_000_000i64 })
+        let r2 = moss.IpcRequest { cmd: "open", paths: ["two.blood"], cwd: "/tmp", line: 9u64, col: 2u64, theme: "" }
+        let _ = moss.ipc_enqueue_request(dir, "0002", r2)?
+        let got2 = moss.ipc_poll_requests_if_changed(dir, mut last_mtime)
+        assert got2.len() == 1u64
+        assert got2[0u64] == r2
+
+        // Fallback scanner forces a drain after `fallback_ticks` even if caller holds a matching mtime
+        let r3 = moss.IpcRequest { cmd: "open", paths: ["three.blood"], cwd: "/tmp", line: 1u64, col: 0u64, theme: "" }
+        let _ = moss.ipc_enqueue_request(dir, "0003", r3)?
+        let fake_mtime = moss.ipc_dir_mtime_ns(dir)
+        let ticks: u64 = 0u64
+        assert moss.ipc_poll_requests_with_fallback(dir, mut fake_mtime, mut ticks, 2u64).is_empty()
+        assert ticks == 1u64
+        assert moss.ipc_poll_requests_with_fallback(dir, mut fake_mtime, mut ticks, 2u64).is_empty()
+        assert ticks == 2u64
+        let got3 = moss.ipc_poll_requests_with_fallback(dir, mut fake_mtime, mut ticks, 2u64)
+        assert got3.len() == 1u64
+        assert got3[0u64] == r3
+        assert ticks == 0u64
+    }
+}

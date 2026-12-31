@@ -33,6 +33,8 @@ pub fn default_config() -> moss.Config {
         wrap: false
         scrolloff: 4u64
         cursor_line: true
+        indent_guides: true
+        column_ruler: 0u64
         auto_save: false
         format_on_save: false
         lint_on_save: true
@@ -45,6 +47,7 @@ pub fn default_config() -> moss.Config {
         swift_lsp_path: ""
         disabled_lsps: []
         lsp_command_overrides: []
+        lsp_settings_json: ""
         formatter_overrides: []
         linter_overrides: []
         terminal_shell: "/bin/zsh"
@@ -93,6 +96,7 @@ pub fn clamp_config(cfg: moss.Config) -> moss.Config {
     out.tab_width = cfg_clamp_u64(out.tab_width, moss.TAB_WIDTH_MIN, moss.TAB_WIDTH_MAX)
     out.blood_tab_width = cfg_clamp_u64(out.blood_tab_width, moss.TAB_WIDTH_MIN, moss.TAB_WIDTH_MAX)
     out.scrolloff = cfg_clamp_u64(out.scrolloff, 0u64, moss.SCROLLOFF_MAX)
+    out.column_ruler = cfg_clamp_u64(out.column_ruler, 0u64, 300u64)
     out.terminal_scrollback = cfg_clamp_u64(out.terminal_scrollback, moss.SCROLLBACK_MIN, moss.SCROLLBACK_MAX)
     if out.font_family.trim().is_empty() {
         out.font_family = "JetBrains Mono"
@@ -124,19 +128,56 @@ pub fn clamp_config(cfg: moss.Config) -> moss.Config {
     out
 }
 
-/// Resolves the global config file path (`$XDG_CONFIG_HOME/moss/config.json` or `~/.config/moss/config.json`).
-pub fn config_path() -> str needs { std.sys.Env } {
+/// Resolves the Moss configuration directory (`$XDG_CONFIG_HOME/moss` or `~/.config/moss`).
+pub fn moss_config_dir() -> str needs { std.sys.Env } {
     if std.sys.Env.var("XDG_CONFIG_HOME") is .Some(xdg) {
         if !xdg.trim().is_empty() {
-            return std.path.join(xdg, "moss/config.json")
+            return std.path.join(xdg, "moss")
         }
     }
     if std.sys.Env.var("HOME") is .Some(home) {
         if !home.trim().is_empty() {
-            return std.path.join(home, ".config/moss/config.json")
+            return std.path.join(home, ".config/moss")
         }
     }
-    ".config/moss/config.json"
+    ".config/moss"
+}
+
+/// Atomically writes UTF-8 `text` to `path` via a sibling temporary file and atomic rename.
+/// Creates missing parent directories and cleans up the temporary file on error.
+pub fn write_file_text_atomic(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let parent_opt: Option<str> = try {
+        .Some(std.path.parent(path)?)
+    } catch {
+        NotFound { .. } => .None
+    }
+    if parent_opt is .Some(parent) {
+        if !parent.is_empty() {
+            std.sys.Fs.make_dir_all(parent)?
+        }
+    }
+    let raw = std.bytes.of_str(text)
+    std.sys.Fs.write_atomic(path, raw.view_of())?
+}
+
+/// Parses a JSON config object string onto `default_config()`, clamping all values safely.
+pub fn parse_config(json_text: str) -> moss.Config {
+    moss.merge_config_json(moss.default_config(), json_text)
+}
+
+/// Serializes a clamped `Config` as pretty-printed JSON with a trailing newline.
+pub fn serialize_config(cfg: moss.Config) -> str fails { std.json.Bad } {
+    let clean = moss.clamp_config(cfg)
+    let compact = std.json.encode(clean)
+    let pretty = std.json.format_pretty(compact)?
+    let out = pretty
+    out.push("\n")
+    out
+}
+
+/// Resolves the global config file path (`$XDG_CONFIG_HOME/moss/config.json` or `~/.config/moss/config.json`).
+pub fn config_path() -> str needs { std.sys.Env } {
+    std.path.join(moss.moss_config_dir(), "config.json")
 }
 
 /// Resolves the optional project-local config path (`<project_root>/.moss/config.json`).
@@ -211,6 +252,10 @@ priv fn merge_config_field(mut cfg: moss.Config, key: str, val: std.json.Cursor)
         if cursor_try_u64(val) is .Some(n) { cfg.scrolloff = n }
     } else if key == "cursor_line" {
         if cursor_try_bool(val) is .Some(b) { cfg.cursor_line = b }
+    } else if key == "indent_guides" {
+        if cursor_try_bool(val) is .Some(b) { cfg.indent_guides = b }
+    } else if key == "column_ruler" {
+        if cursor_try_u64(val) is .Some(n) { cfg.column_ruler = n }
     } else if key == "auto_save" {
         if cursor_try_bool(val) is .Some(b) { cfg.auto_save = b }
     } else if key == "format_on_save" {
@@ -249,6 +294,8 @@ priv fn merge_config_field(mut cfg: moss.Config, key: str, val: std.json.Cursor)
         if parsed is .Some(list) {
             cfg.lsp_command_overrides = list
         }
+    } else if key == "lsp_settings_json" {
+        if cursor_try_str(val) is .Some(s) { cfg.lsp_settings_json = s }
     } else if key == "formatter_overrides" {
         let parsed: Option<Vec<moss.FormatterOverride>> = try {
             .Some(val.decode<Vec<moss.FormatterOverride>>()?)
@@ -412,6 +459,8 @@ pub fn encode_config_diff_json(base: moss.Config, target: moss.Config) -> str {
     if t.wrap != b.wrap { w.field_bool("wrap", t.wrap) }
     if t.scrolloff != b.scrolloff { w.field_u64("scrolloff", t.scrolloff) }
     if t.cursor_line != b.cursor_line { w.field_bool("cursor_line", t.cursor_line) }
+    if t.indent_guides != b.indent_guides { w.field_bool("indent_guides", t.indent_guides) }
+    if t.column_ruler != b.column_ruler { w.field_u64("column_ruler", t.column_ruler) }
     if t.auto_save != b.auto_save { w.field_bool("auto_save", t.auto_save) }
     if t.format_on_save != b.format_on_save { w.field_bool("format_on_save", t.format_on_save) }
     if t.lint_on_save != b.lint_on_save { w.field_bool("lint_on_save", t.lint_on_save) }
@@ -424,6 +473,7 @@ pub fn encode_config_diff_json(base: moss.Config, target: moss.Config) -> str {
     if t.swift_lsp_path != b.swift_lsp_path { w.field_str("swift_lsp_path", t.swift_lsp_path) }
     if t.disabled_lsps != b.disabled_lsps { w.field("disabled_lsps", t.disabled_lsps) }
     if t.lsp_command_overrides != b.lsp_command_overrides { w.field("lsp_command_overrides", t.lsp_command_overrides) }
+    if t.lsp_settings_json != b.lsp_settings_json { w.field_str("lsp_settings_json", t.lsp_settings_json) }
     if t.formatter_overrides != b.formatter_overrides { w.field("formatter_overrides", t.formatter_overrides) }
     if t.linter_overrides != b.linter_overrides { w.field("linter_overrides", t.linter_overrides) }
     if t.terminal_shell != b.terminal_shell { w.field_str("terminal_shell", t.terminal_shell) }
@@ -452,22 +502,8 @@ pub fn encode_config_diff_json(base: moss.Config, target: moss.Config) -> str {
 
 /// Saves `cfg` as pretty-printed JSON to `path`, creating parent directories as needed.
 pub fn save_config(cfg: moss.Config, path: str) needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad } {
-    let parent_opt: Option<str> = try {
-        .Some(std.path.parent(path)?)
-    } catch {
-        NotFound { .. } => .None
-    }
-    if parent_opt is .Some(parent) {
-        if !parent.is_empty() {
-            std.sys.Fs.make_dir_all(parent)?
-        }
-    }
-    let clean = moss.clamp_config(cfg)
-    let compact = std.json.encode(clean)
-    let pretty = std.json.format_pretty(compact)?
-    let out = pretty
-    out.push("\n")
-    std.sys.write_text(path, out)?
+    let out = moss.serialize_config(cfg)?
+    moss.write_file_text_atomic(path, out)?
 }
 
 /// Creates the global default config file if missing and returns its path.
@@ -585,7 +621,7 @@ pub fn save_recent_projects(list: [str], path: str) needs { std.sys.Fs } fails {
     let pretty = std.json.format_pretty(compact)?
     let out = pretty
     out.push("\n")
-    std.sys.write_text(path, out)?
+    moss.write_file_text_atomic(path, out)?
 }
 
 /// Explicit named project that starts with one folder and may contain multiple root folders.
@@ -671,7 +707,7 @@ pub fn save_projects(list: [moss.ProjectDef], path: str) needs { std.sys.Fs } fa
     let pretty = std.json.format_pretty(compact)?
     let out = pretty
     out.push("\n")
-    std.sys.write_text(path, out)?
+    moss.write_file_text_atomic(path, out)?
 }
 
 /// Inserts or updates `proj` at the front of `list` (matched by case-insensitive name).
@@ -752,21 +788,13 @@ pub struct SessionState {
     show_sidebar: bool = true
     show_term: bool = true
     term_h: f32 = 184.0
+    split_tree_json: str = ""
+    pane_tabs_json: str = ""
 }
 
 /// Resolves the session JSON path (`~/.config/moss/session.json`).
 pub fn session_path() -> str needs { std.sys.Env } {
-    if std.sys.Env.var("XDG_CONFIG_HOME") is .Some(xdg) {
-        if !xdg.trim().is_empty() {
-            return std.path.join(xdg, "moss/session.json")
-        }
-    }
-    if std.sys.Env.var("HOME") is .Some(home) {
-        if !home.trim().is_empty() {
-            return std.path.join(home, ".config/moss/session.json")
-        }
-    }
-    ".config/moss/session.json"
+    std.path.join(moss.moss_config_dir(), "session.json")
 }
 
 /// Loads persisted session state from `path` (`.None` if missing or invalid).
@@ -788,21 +816,164 @@ pub fn load_session(path: str) -> Option<moss.SessionState> needs { std.sys.Fs }
     }
 }
 
-/// Persists session state as pretty JSON.
+/// Persists session state as pretty JSON atomically.
 pub fn save_session(state: moss.SessionState, path: str) needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad } {
-    let parent_opt: Option<str> = try {
-        .Some(std.path.parent(path)?)
-    } catch {
-        NotFound { .. } => .None
-    }
-    if parent_opt is .Some(parent) {
-        if !parent.is_empty() {
-            std.sys.Fs.make_dir_all(parent)?
-        }
-    }
     let compact = std.json.encode(state)
     let pretty = std.json.format_pretty(compact)?
     let out = pretty
     out.push("\n")
-    std.sys.write_text(path, out)?
+    moss.write_file_text_atomic(path, out)?
+}
+
+// ============================================================================
+// Crash-Recovery / Hot-Exit Dirty-Buffer Backups
+// ============================================================================
+
+/// Persisted snapshot of a single unsaved/dirty buffer for crash recovery or hot exit.
+@derive(Eq, Show, std.Json)
+pub struct DirtyBackup {
+    pub path: str = ""
+    pub title: str = ""
+    pub text: str = ""
+    pub cursor_line: u64 = 0u64
+    pub cursor_col: u64 = 0u64
+    pub saved_mtime_ns: u64 = 0u64
+}
+
+@overflow(wrap)
+priv fn cfg_fnv1a64(s: str) -> u64 {
+    let h: u64 = 0xCBF29CE484222325u64
+    for i in 0u64..s.len() {
+        h = h ^ s.byte(i).to_u64()
+        h = h * 0x100000001B3u64
+    }
+    h
+}
+
+priv fn cfg_hex_u64(v: u64) -> str {
+    let digits = "0123456789abcdef"
+    let b = std.bytes.Bytes.with_capacity(16u64)
+    for i in 0u64..16u64 {
+        let shift = (15u64 - i) * 4u64
+        let nib = (v >> shift) & 0xFu64
+        b.push_byte(digits.byte(nib))
+    }
+    try { b.to_str()? } catch { std.Malformed { .. } => "0000000000000000" }
+}
+
+/// Computes a deterministic filesystem-safe slug for a project root path.
+pub fn project_backup_slug(project_root: str) -> str {
+    let trimmed = project_root.trim()
+    if trimmed.is_empty() { return "default-0000000000000000" }
+    let norm = std.path.normalize(trimmed)
+    let end = norm.len()
+    while end > 1u64 && norm.byte(end - 1u64) == '/' {
+        end -= 1u64
+    }
+    let clean = norm[0u64..end].clone()
+    let b = std.bytes.Bytes.new()
+    for i in 0u64..clean.len() {
+        let c = clean.byte(i)
+        let is_ok = (c >= 'a' && c <= 'z')
+            || (c >= 'A' && c <= 'Z')
+            || (c >= '0' && c <= '9')
+            || c == '-'
+            || c == '_'
+        b.push_byte(if is_ok { c } else { '_' })
+    }
+    let s = try { b.to_str()? } catch { std.Malformed { .. } => "default" }
+    let short_s = if s.len() > 48u64 { s[(s.len() - 48u64)..s.len()].clone() } else { s }
+    let hash = cfg_hex_u64(cfg_fnv1a64(clean))
+    "${short_s}-${hash}"
+}
+
+/// Resolves the default crash-recovery backup file path (`~/.config/moss/backups/<project-slug>.json`).
+pub fn dirty_backups_path(project_root: str) -> str needs { std.sys.Env } {
+    let backups_dir = std.path.join(moss.moss_config_dir(), "backups")
+    std.path.join(backups_dir, "${moss.project_backup_slug(project_root)}.json")
+}
+
+priv fn dirty_backup_target_path(dir_or_file: str) -> str {
+    let trimmed = dir_or_file.trim()
+    if trimmed.is_empty() { return "" }
+    if trimmed.ends_with(".json") { return trimmed }
+    std.path.join(trimmed, "dirty_backups.json")
+}
+
+/// Atomically persists dirty-buffer backups inside `dir` (or directly to `dir` if it ends with `.json`).
+/// Passing an empty slice clears any previously saved backups.
+pub fn save_dirty_backups_at(dir: str, backups: [moss.DirtyBackup]) needs { std.sys.Fs } {
+    let target = dirty_backup_target_path(dir)
+    if target.is_empty() { return }
+    if backups.len() == 0u64 {
+        moss.clear_dirty_backups_at(dir)
+        return
+    }
+    let items: Vec<moss.DirtyBackup> = []
+    for i in 0u64..backups.len() {
+        items.push(backups[i].clone())
+    }
+    let compact = std.json.encode(items)
+    let out = try {
+        std.json.format_pretty(compact)?
+    } catch {
+        std.json.Bad { .. } => compact
+    }
+    out.push("\n")
+    let _ = try {
+        moss.write_file_text_atomic(target, out)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+/// Loads persisted dirty-buffer backups from `dir` (empty list if missing or invalid).
+pub fn load_dirty_backups_at(dir: str) -> Vec<moss.DirtyBackup> needs { std.sys.Fs } {
+    let target = dirty_backup_target_path(dir)
+    if target.is_empty() { return [] }
+    let exists = std.sys.Fs.exists(target) catch { std.sys.IoError { .. } => false }
+    if !exists { return [] }
+    let txt_opt: Option<str> = try {
+        .Some(std.sys.Fs.read_text(target)?)
+    } catch {
+        std.sys.IoError { .. } => .None
+        std.Malformed { .. } => .None
+    }
+    let .Some(txt) = txt_opt else { return [] }
+    try {
+        std.json.decode<Vec<moss.DirtyBackup>>(txt)?
+    } catch {
+        std.json.Bad { .. } => []
+    }
+}
+
+/// Removes persisted dirty-buffer backups from `dir` if present.
+pub fn clear_dirty_backups_at(dir: str) needs { std.sys.Fs } {
+    let target = dirty_backup_target_path(dir)
+    if target.is_empty() { return }
+    let exists = std.sys.Fs.exists(target) catch { std.sys.IoError { .. } => false }
+    if exists {
+        let _ = try {
+            std.sys.Fs.remove(target)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+    }
+}
+
+/// Saves dirty-buffer backups for `project_root` under `~/.config/moss/backups/<project-slug>.json`.
+pub fn save_dirty_backups(project_root: str, backups: [moss.DirtyBackup]) needs { std.sys.Env, std.sys.Fs } {
+    moss.save_dirty_backups_at(moss.dirty_backups_path(project_root), backups)
+}
+
+/// Loads dirty-buffer backups for `project_root` from `~/.config/moss/backups/<project-slug>.json`.
+pub fn load_dirty_backups(project_root: str) -> Vec<moss.DirtyBackup> needs { std.sys.Env, std.sys.Fs } {
+    moss.load_dirty_backups_at(moss.dirty_backups_path(project_root))
+}
+
+/// Clears dirty-buffer backups for `project_root` from `~/.config/moss/backups/<project-slug>.json`.
+pub fn clear_dirty_backups(project_root: str) needs { std.sys.Env, std.sys.Fs } {
+    moss.clear_dirty_backups_at(moss.dirty_backups_path(project_root))
 }
