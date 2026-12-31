@@ -301,6 +301,16 @@ static CGImageSourceRef moss_get_cached_image_source(NSString *nsPath) {
     return src;
 }
 
+void moss_release_backdrop_cache(void) {
+    @autoreleasepool {
+        if (s_cached_backdrop_src != NULL) {
+            CFRelease(s_cached_backdrop_src);
+            s_cached_backdrop_src = NULL;
+        }
+        s_cached_backdrop_path = nil;
+    }
+}
+
 int moss_probe_backdrop_frames(const char *path) {
     if (path == NULL || path[0] == '\0') return 0;
     @autoreleasepool {
@@ -385,7 +395,11 @@ int moss_load_backdrop_frame_rgba(
         if (out_delay_ms != NULL) {
             *out_delay_ms = moss_extract_frame_delay_ms(src, idx);
         }
-        CGImageRef cg = CGImageSourceCreateImageAtIndex(src, idx, NULL);
+        NSDictionary *decodeOpts = @{
+            (id)kCGImageSourceShouldCache: @NO,
+            (id)kCGImageSourceShouldCacheImmediately: @NO,
+        };
+        CGImageRef cg = CGImageSourceCreateImageAtIndex(src, idx, (__bridge CFDictionaryRef)decodeOpts);
         if (!cg) return 0;
 
         size_t stride = (size_t)dst_w * 4u;
@@ -524,7 +538,11 @@ int moss_load_loading_sprite_frame_rgba(
             }
         }
 
-        CGImageRef cg = CGImageSourceCreateImageAtIndex(src, idx, NULL);
+        NSDictionary *decodeOpts = @{
+            (id)kCGImageSourceShouldCache: @NO,
+            (id)kCGImageSourceShouldCacheImmediately: @NO,
+        };
+        CGImageRef cg = CGImageSourceCreateImageAtIndex(src, idx, (__bridge CFDictionaryRef)decodeOpts);
         if (!cg) return 0;
 
         size_t stride = (size_t)dst_size * 4u;

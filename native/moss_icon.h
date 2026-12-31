@@ -74,6 +74,9 @@ int moss_load_backdrop_rgba(
     unsigned char *out_rgba
 );
 
+/* Releases any cached ImageIO backdrop source to reclaim memory once frames are uploaded. */
+void moss_release_backdrop_cache(void);
+
 /* Probes the embedded animated growing-moss loading sprite frame count (`1..=16`). */
 int moss_probe_loading_sprite_frames(void);
 
