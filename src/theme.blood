@@ -1161,6 +1161,361 @@ pub fn parse_vscode_theme(jsonc: str, fallback_name: str) -> moss.Theme fails { 
 }
 
 // ============================================================================
+// Antigravity Theme Plugin Loader (`~/.gemini/config/plugins/*/themes/*.json`)
+// ============================================================================
+
+/// Composites an sRGB color with alpha over an opaque background into an opaque `0xRRGGBBFF` color.
+fn blend_over_opaque(fg: u32, bg: u32) -> u32 {
+    let a = (fg & 0xFFu32).to_u64()
+    if a >= 255u64 { return fg }
+    if a == 0u64 { return bg | 0xFFu32 }
+    let inv = 255u64 - a
+    let fr = ((fg >> 24u32) & 0xFFu32).to_u64()
+    let fg_c = ((fg >> 16u32) & 0xFFu32).to_u64()
+    let fb = ((fg >> 8u32) & 0xFFu32).to_u64()
+    let br = ((bg >> 24u32) & 0xFFu32).to_u64()
+    let bg_c = ((bg >> 16u32) & 0xFFu32).to_u64()
+    let bb = ((bg >> 8u32) & 0xFFu32).to_u64()
+    let r = ((fr * a + br * inv + 127u64) / 255u64).to_u8()
+    let g = ((fg_c * a + bg_c * inv + 127u64) / 255u64).to_u8()
+    let b = ((fb * a + bb * inv + 127u64) / 255u64).to_u8()
+    moss.rgb(r, g, b)
+}
+
+/// Returns true if `rel` is a safe relative asset path inside a plugin root (no `..`, no leading `/`).
+fn agy_safe_rel_asset(rel: str) -> bool {
+    let s = rel.trim()
+    if s.is_empty() || s.starts_with("/") || s.starts_with("\\") { return false }
+    let parts = s.split("/")
+    for p in parts {
+        if p.is_empty() || p == "." || p == ".." { return false }
+    }
+    true
+}
+
+/// Safely resolves a relative wallpaper asset path inside `plugin_dir`.
+fn agy_resolve_wallpaper_path(plugin_dir: str, rel: str) -> str {
+    if plugin_dir.trim().is_empty() || !agy_safe_rel_asset(rel) { return "" }
+    let root = std.path.normalize(plugin_dir)
+    let joined = std.path.normalize(std.path.join(root, rel.trim()))
+    let prefix = if root.ends_with("/") { root.clone() } else { "${root}/" }
+    if !joined.starts_with(prefix) { return "" }
+    joined
+}
+
+fn agy_parse_wallpaper_slot(slot: std.json.Cursor, plugin_dir: str, default_opacity: f32) -> (str, f32) fails { std.json.Bad } {
+    if !(slot.kind()? is .Object) { return ("", default_opacity) }
+    let path = ""
+    if slot.opt_str("src")? is .Some(src_s) {
+        path = agy_resolve_wallpaper_path(plugin_dir, src_s)
+    }
+    let op = default_opacity
+    if slot.opt_field("opacity")? is .Some(op_cur) {
+        if op_cur.kind()? is .Number {
+            let v = op_cur.as_f64()?.to_f32()
+            if v >= 0.0 && v <= 1.0 { op = v }
+        }
+    }
+    (path, op)
+}
+
+/// Parses an Antigravity UI theme JSON (`seeds`, `syntax`, `wallpapers`) into a `moss.Theme`.
+pub fn parse_antigravity_theme(json_text: str, plugin_dir: str, fallback_name: str) -> moss.Theme fails { std.json.Bad } {
+    let cleaned = moss.strip_jsonc(json_text)
+    let raw_bytes = std.bytes.of_str(cleaned)
+    let root = std.json.Cursor.new(raw_bytes.view_of())
+    if !(root.kind()? is .Object) {
+        return moss.theme_night_canopy()
+    }
+
+    let is_light = false
+    if root.opt_str("mode")? is .Some(mode_s) {
+        if std.text.ascii_lower_str(mode_s) == "light" { is_light = true }
+    }
+
+    let t = if is_light { moss.theme_one_light() } else { moss.theme_night_canopy() }
+    t.is_light = is_light
+    t.name = if root.opt_str("id")? is .Some(id_s) && !id_s.trim().is_empty() {
+        id_s.trim().clone()
+    } else if root.opt_str("label")? is .Some(lbl_s) && !lbl_s.trim().is_empty() {
+        lbl_s.trim().clone()
+    } else {
+        fallback_name.clone()
+    }
+
+    if root.opt_field("seeds")? is .Some(seeds) {
+        if seeds.kind()? is .Object {
+            let s = seeds
+            if s.opt_str("background")? is .Some(v) {
+                if moss.parse_hex_color(v) is .Some(col) {
+                    let c = col | 0xFFu32
+                    t.bg = c
+                    t.bg_tab_active = c
+                }
+            }
+            if s.opt_str("sidebar")? is .Some(v) {
+                if moss.parse_hex_color(v) is .Some(col) {
+                    let c = col | 0xFFu32
+                    t.bg_sidebar = c
+                    t.term_bg = c
+                }
+            }
+            if s.opt_str("sidebarStrong")? is .Some(v) {
+                if moss.parse_hex_color(v) is .Some(col) {
+                    let c = col | 0xFFu32
+                    t.bg_dark = c
+                    t.bg_status = c
+                    t.bg_tab_bar = c
+                }
+            } else {
+                t.bg_dark = t.bg_sidebar
+                t.bg_status = t.bg_sidebar
+                t.bg_tab_bar = t.bg_sidebar
+            }
+            if s.opt_str("card")? is .Some(v) {
+                if moss.parse_hex_color(v) is .Some(col) {
+                    let c = blend_over_opaque(col, t.bg)
+                    t.bg_popup = c
+                    t.bg_cursor_line = c
+                }
+            }
+            if s.opt_str("cardStrong")? is .Some(v) {
+                if moss.parse_hex_color(v) is .Some(col) {
+                    let c = blend_over_opaque(col, t.bg)
+                    t.bg_selection = c
+                }
+            }
+            if s.opt_str("border")? is .Some(v) {
+                if moss.parse_hex_color(v) is .Some(col) {
+                    t.border = blend_over_opaque(col, t.bg)
+                }
+            }
+            if s.opt_str("foreground")? is .Some(v) {
+                if moss.parse_hex_color(v) is .Some(col) {
+                    let c = col | 0xFFu32
+                    t.fg = c
+                    t.fg_gutter_active = c
+                    t.term_fg = c
+                    t.syn_variable = c
+                }
+            }
+            if s.opt_str("primary")? is .Some(v) {
+                if moss.parse_hex_color(v) is .Some(col) {
+                    let c = col | 0xFFu32
+                    t.accent = c
+                    t.cursor = c
+                    t.cursor_insert = c
+                    t.cursor_visual = c
+                    t.term_cursor = c
+                    t.diag_hint = c
+                    t.bg_search_current = c
+                    t.bg_search_match = (c & 0xFFFFFF00u32) | 0x48u32
+                }
+            }
+            if s.opt_str("codeForeground")? is .Some(v) {
+                if moss.parse_hex_color(v) is .Some(col) {
+                    t.syn_string_interp = col | 0xFFu32
+                }
+            }
+            if s.opt_str("link")? is .Some(v) {
+                if moss.parse_hex_color(v) is .Some(col) {
+                    t.diag_info = col | 0xFFu32
+                }
+            }
+            if s.opt_str("success")? is .Some(v) {
+                if moss.parse_hex_color(v) is .Some(col) {
+                    t.git_add = col | 0xFFu32
+                }
+            }
+            if s.opt_str("warning")? is .Some(v) {
+                if moss.parse_hex_color(v) is .Some(col) {
+                    let c = col | 0xFFu32
+                    t.diag_warning = c
+                    t.git_change = c
+                    t.syn_warning = c
+                }
+            }
+            if s.opt_str("error")? is .Some(v) {
+                if moss.parse_hex_color(v) is .Some(col) {
+                    let c = col | 0xFFu32
+                    t.diag_error = c
+                    t.git_delete = c
+                    t.syn_error = c
+                }
+            }
+        }
+    }
+
+    if root.opt_field("syntax")? is .Some(syn) {
+        if syn.kind()? is .Object {
+            let s = syn
+            if s.opt_str("comment")? is .Some(v) {
+                if moss.parse_hex_color(v) is .Some(col) {
+                    let c = col | 0xFFu32
+                    t.syn_comment = c
+                    t.syn_doc_comment = c
+                    t.fg_gutter = c
+                    t.inlay_hint = c
+                }
+            }
+            if s.opt_str("operator")? is .Some(v) {
+                if moss.parse_hex_color(v) is .Some(col) {
+                    let c = col | 0xFFu32
+                    t.syn_operator = c
+                    t.fg_muted = c
+                }
+            }
+            if s.opt_str("punctuation")? is .Some(v) {
+                if moss.parse_hex_color(v) is .Some(col) {
+                    t.syn_punctuation = col | 0xFFu32
+                }
+            }
+            if s.opt_str("property")? is .Some(v) {
+                if moss.parse_hex_color(v) is .Some(col) {
+                    let c = col | 0xFFu32
+                    t.syn_field = c
+                    t.syn_attribute = c
+                }
+            }
+            if s.opt_str("tag")? is .Some(v) {
+                if moss.parse_hex_color(v) is .Some(col) {
+                    t.syn_variant = col | 0xFFu32
+                }
+            }
+            if s.opt_str("constant")? is .Some(v) {
+                if moss.parse_hex_color(v) is .Some(col) {
+                    let c = col | 0xFFu32
+                    t.syn_constant = c
+                    t.syn_bool = c
+                    t.syn_keyword_effect = c
+                }
+            }
+            if s.opt_str("number")? is .Some(v) {
+                if moss.parse_hex_color(v) is .Some(col) {
+                    t.syn_number = col | 0xFFu32
+                }
+            }
+            if s.opt_str("string")? is .Some(v) {
+                if moss.parse_hex_color(v) is .Some(col) {
+                    let c = col | 0xFFu32
+                    t.syn_string = c
+                    t.syn_char = c
+                }
+            }
+            if s.opt_str("keyword")? is .Some(v) {
+                if moss.parse_hex_color(v) is .Some(col) {
+                    let c = col | 0xFFu32
+                    t.syn_keyword = c
+                    t.syn_keyword_control = c
+                }
+            }
+            if s.opt_str("function")? is .Some(v) {
+                if moss.parse_hex_color(v) is .Some(col) {
+                    let c = col | 0xFFu32
+                    t.syn_function = c
+                    t.syn_method = c
+                    t.syn_macro = c
+                }
+            }
+            if s.opt_str("className")? is .Some(v) {
+                if moss.parse_hex_color(v) is .Some(col) {
+                    let c = col | 0xFFu32
+                    t.syn_type = c
+                    t.syn_trait = c
+                }
+            }
+            if s.opt_str("builtin")? is .Some(v) {
+                if moss.parse_hex_color(v) is .Some(col) {
+                    t.syn_parameter = col | 0xFFu32
+                }
+            }
+            if s.opt_str("variable")? is .Some(v) {
+                if moss.parse_hex_color(v) is .Some(col) {
+                    t.syn_variable = col | 0xFFu32
+                }
+            }
+        }
+    }
+
+    if root.opt_field("wallpapers")? is .Some(wps) {
+        if wps.kind()? is .Object {
+            if wps.opt_field("home")? is .Some(hc) {
+                let (hp, ho) = agy_parse_wallpaper_slot(hc, plugin_dir, 0.88)?
+                t.wallpaper_home = hp
+                t.wallpaper_home_opacity = ho
+            }
+            if wps.opt_field("chat")? is .Some(cc) {
+                let (cp, co) = agy_parse_wallpaper_slot(cc, plugin_dir, 0.78)?
+                t.wallpaper_chat = cp
+                t.wallpaper_chat_opacity = co
+            }
+        }
+    }
+
+    // Harmonize terminal ANSI palette with imported theme semantics.
+    t.term_palette[0] = t.bg_popup
+    t.term_palette[1] = t.diag_error
+    t.term_palette[2] = t.git_add
+    t.term_palette[3] = t.accent
+    t.term_palette[4] = t.diag_info
+    t.term_palette[5] = t.syn_keyword
+    t.term_palette[6] = t.syn_type
+    t.term_palette[7] = t.fg_muted
+    t.term_palette[8] = t.fg_gutter
+    t.term_palette[9] = t.diag_error
+    t.term_palette[10] = t.git_add
+    t.term_palette[11] = t.diag_warning
+    t.term_palette[12] = t.diag_info
+    t.term_palette[13] = t.syn_constant
+    t.term_palette[14] = t.syn_type
+    t.term_palette[15] = t.fg
+
+    t
+}
+
+fn is_antigravity_theme_json(text: str) -> bool {
+    text.contains("\"seeds\"") && (text.contains("\"background\"") || text.contains("\"primary\""))
+}
+
+fn antigravity_plugin_roots() -> Vec<str> needs { std.sys.Env } {
+    let out: Vec<str> = []
+    if std.sys.Env.var("ANTIGRAVITY_PLUGINS_DIR") is .Some(custom) {
+        if !custom.trim().is_empty() {
+            out.push(custom.trim().clone())
+        }
+    }
+    if std.sys.Env.var("HOME") is .Some(home) {
+        if !home.trim().is_empty() {
+            out.push(std.path.join(home, ".gemini/config/plugins"))
+        }
+    }
+    out
+}
+
+/// Discovers Antigravity theme plugins under `~/.gemini/config/plugins/*/themes/*.json`.
+/// Returns `(theme_id, theme_json_path, plugin_dir)` tuples.
+pub fn discover_antigravity_themes() -> Vec<(str, str, str)> needs { std.sys.Fs, std.sys.Env } {
+    let out: Vec<(str, str, str)> = []
+    let roots = antigravity_plugin_roots()
+    for root in roots {
+        let plugins = std.sys.Fs.list(root) catch { std.sys.IoError { .. } => continue }
+        for pe in plugins {
+            if pe.name.starts_with(".") { continue }
+            let pdir = std.path.join(root, pe.name)
+            let tdir = std.path.join(pdir, "themes")
+            let tfiles = std.sys.Fs.list(tdir) catch { std.sys.IoError { .. } => continue }
+            for tf in tfiles {
+                if !is_theme_filename(tf.name) { continue }
+                let full_p = std.path.join(tdir, tf.name)
+                let id = strip_theme_ext(tf.name)
+                out.push((id, full_p, pdir.clone()))
+            }
+        }
+    }
+    out
+}
+
+// ============================================================================
 // Theme Discovery & Loading
 // ============================================================================
 
@@ -1201,9 +1556,14 @@ fn push_unique(mut list: Vec<str>, item: str) {
     list.push(item.clone())
 }
 
-/// Lists bundled themes plus any `.json`/`.jsonc` themes discovered in `extra_dirs` and `~/.config/moss/themes/`.
+/// Lists bundled themes plus discovered Antigravity themes and VS Code `.json`/`.jsonc` themes.
 pub fn discover_themes(extra_dirs: [str]) -> Vec<str> needs { std.sys.Fs, std.sys.Env } {
     let out = moss.list_themes()
+    let agy = moss.discover_antigravity_themes()
+    for i in 0u64..agy.len() {
+        let (tid, _, _) = agy[i].clone()
+        push_unique(mut out, tid)
+    }
     let dirs = default_theme_dirs()
     for d in extra_dirs { dirs.push(d.clone()) }
     for dir in dirs {
@@ -1217,12 +1577,25 @@ pub fn discover_themes(extra_dirs: [str]) -> Vec<str> needs { std.sys.Fs, std.sy
     out
 }
 
-fn try_load_theme_file(path: str, fallback_name: str) -> Option<moss.Theme> needs { std.sys.Fs } {
+fn try_load_theme_file(path: str, fallback_name: str, plugin_dir: str) -> Option<moss.Theme> needs { std.sys.Fs } {
     let exists = std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false }
     if !exists { return .None }
     let text = std.sys.Fs.read_text(path) catch {
         std.sys.IoError { .. } => return .None
         std.Malformed { .. } => return .None
+    }
+    if is_antigravity_theme_json(text) {
+        let pdir = if !plugin_dir.is_empty() {
+            plugin_dir.clone()
+        } else {
+            // If loaded directly from `<plugin>/themes/<file>.json`, resolve parent plugin dir.
+            let tdir = std.path.parent(path) catch { _ => "" }
+            if !tdir.is_empty() { std.path.parent(tdir) catch { _ => "" } } else { "" }
+        }
+        let parsed = moss.parse_antigravity_theme(text, pdir, fallback_name) catch {
+            std.json.Bad { .. } => return .None
+        }
+        return .Some(parsed)
     }
     let parsed = moss.parse_vscode_theme(text, fallback_name) catch {
         std.json.Bad { .. } => return .None
@@ -1230,8 +1603,8 @@ fn try_load_theme_file(path: str, fallback_name: str) -> Option<moss.Theme> need
     .Some(parsed)
 }
 
-/// Loads a theme by bundled name, explicit `.json`/`.jsonc` path, or file name under
-/// `extra_dirs` / `~/.config/moss/themes/`. Falls back to `night-canopy`.
+/// Loads a theme by bundled name, discovered Antigravity theme ID, explicit `.json`/`.jsonc` path,
+/// or file name under `extra_dirs` / `~/.config/moss/themes/`. Falls back to `night-canopy`.
 pub fn load_theme(name_or_path: str, extra_dirs: [str]) -> moss.Theme needs { std.sys.Fs, std.sys.Env } {
     let trimmed = name_or_path.trim()
     if trimmed.len() == 0u64 {
@@ -1241,19 +1614,30 @@ pub fn load_theme(name_or_path: str, extra_dirs: [str]) -> moss.Theme needs { st
         return t
     }
     if is_theme_filename(trimmed) || trimmed.contains("/") {
-        if try_load_theme_file(trimmed, strip_theme_ext(trimmed)) is .Some(t) {
+        if try_load_theme_file(trimmed, strip_theme_ext(trimmed), "") is .Some(t) {
             return t
+        }
+    }
+    let lower_q = std.text.ascii_lower_str(trimmed)
+    let agy = moss.discover_antigravity_themes()
+    for i in 0u64..agy.len() {
+        let (tid, tpath, pdir) = agy[i].clone()
+        let tl = std.text.ascii_lower_str(tid)
+        if tl == lower_q || tl == "${lower_q}-dark" {
+            if try_load_theme_file(tpath, tid, pdir) is .Some(t) {
+                return t
+            }
         }
     }
     let dirs = default_theme_dirs()
     for d in extra_dirs { dirs.push(d.clone()) }
     for dir in dirs {
         let p_json = std.path.join(dir, "$trimmed.json")
-        if try_load_theme_file(p_json, trimmed) is .Some(t) {
+        if try_load_theme_file(p_json, trimmed, "") is .Some(t) {
             return t
         }
         let p_jsonc = std.path.join(dir, "$trimmed.jsonc")
-        if try_load_theme_file(p_jsonc, trimmed) is .Some(t) {
+        if try_load_theme_file(p_jsonc, trimmed, "") is .Some(t) {
             return t
         }
     }
