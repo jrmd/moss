@@ -692,3 +692,54 @@ test "acp clicking file:/// link opens cross-project file in a new editor tab" {
         assert app.pending_open_url == "https://example.com/guide"
     }
 }
+
+test "acp model picker Cmd+1 shortcut and async subagent launch ack lifecycle" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("moss_mp_sa_")?
+        defer td.close()?
+        let app = moss.App.new(moss.default_config(), moss.theme_moss_dark(), td.path())
+        app.ensure_acp_initialized()
+        app.acp_mode = moss.AcpViewMode.FullScreen
+        app.acp_focused = true
+        let vis = moss.acp_visible_providers(app.acp_providers.view_of(), true)
+        assert vis.len() > 0u64
+        let pid = vis[0u64].id.clone()
+        // Seed 2 models on the first visible provider so Cmd+2 switches cleanly.
+        for pi in 0u64..app.acp_providers.len() {
+            if app.acp_providers[pi].id == pid {
+                app.acp_providers[pi].acp_loaded = true
+                app.acp_providers[pi].models = [
+                    moss.AcpModelDef { id: "m-one", label: "Model One", description: "first" },
+                    moss.AcpModelDef { id: "m-two", label: "Model Two", description: "second" },
+                ]
+                app.acp_providers[pi].current_model_id = "m-one"
+                break
+            }
+        }
+        app.acp_tabs[0u64].provider_id = pid.clone()
+        app.acp_tabs[0u64].model_id = "m-one"
+        app.acp_picker_provider_idx = 0u64
+        app.acp_popover = moss.AcpPopover.ModelPicker
+
+        let cmd2 = moss.KeyEvent { code: 50u32, text: "2", mods: moss.KeyMod { ctrl: false, alt: false, shift: false, super: true } }
+        assert app.handle_acp_key(cmd2)
+        assert app.acp_popover == moss.AcpPopover.None
+        assert app.acp_tabs[0u64].model_id == "m-two"
+
+        // Subagent launch ack ("Started lsp-explorer") must keep subagent Running until real completion or TurnDone!
+        app.acp_tabs[0u64].session_id = "s-sa"
+        app.acp_tabs[0u64].status = moss.AcpThreadStatus.Streaming
+        app.acp_tabs[0u64].turns = [moss.AcpTurn { id: 1u64, parts: [moss.AcpPromptPart { kind: moss.AcpPromptPartKind.Text, text: "Explore" }] }]
+        app.apply_acp_parsed_event(pid.clone(), "s-sa", 0u64, moss.AcpEvent.SubagentStart("sa-1", "Starting lsp-explorer", "Explore LSP"))
+        assert app.acp_tabs[0u64].turns[0u64].subagents.len() == 1u64
+        assert app.acp_tabs[0u64].turns[0u64].subagents[0u64].name == "lsp-explorer"
+        assert app.acp_tabs[0u64].turns[0u64].subagents[0u64].status == moss.AcpTaskStatus.Running
+
+        app.apply_acp_parsed_event(pid.clone(), "s-sa", 0u64, moss.AcpEvent.ToolUpdate("sa-1", "Started lsp-explorer", moss.AcpTaskStatus.Done, 12u64, true))
+        assert app.acp_tabs[0u64].turns[0u64].subagents[0u64].status == moss.AcpTaskStatus.Running
+        assert app.acp_tabs[0u64].turns[0u64].subagents[0u64].summary.is_empty()
+
+        app.apply_acp_parsed_event(pid, "s-sa", 0u64, moss.AcpEvent.TurnDone)
+        assert app.acp_tabs[0u64].turns[0u64].subagents[0u64].status == moss.AcpTaskStatus.Done
+    }
+}
