@@ -1918,9 +1918,17 @@ priv fn find_pill_rect_ex(tab_bar: moss.Rect) -> moss.Rect {
     moss.Rect.new(st.x - ICON_BTN_GAP - FIND_BTN_W, tab_bar.y + (tab_bar.h - ICON_BTN_SIZE) * 0.5, FIND_BTN_W, ICON_BTN_SIZE)
 }
 
-priv fn tab_strip_bounds_ex(tab_bar: moss.Rect, sidebar_w: f32) -> (f32, f32) {
+priv fn ade_btn_rect(tab_bar: moss.Rect) -> moss.Rect {
     let fp = find_pill_rect_ex(tab_bar)
-    let right_edge = if fp.w > 0.0 { fp.x - 10.0 } else { tab_bar.right() - 12.0 }
+    if fp.w <= 0.0 || tab_bar.w <= 440.0 { return moss.Rect.zero() }
+    let w: f32 = 72.0
+    moss.Rect.new(fp.x - ICON_BTN_GAP - w, tab_bar.y + (tab_bar.h - ICON_BTN_SIZE) * 0.5, w, ICON_BTN_SIZE)
+}
+
+priv fn tab_strip_bounds_ex(tab_bar: moss.Rect, sidebar_w: f32) -> (f32, f32) {
+    let ade = ade_btn_rect(tab_bar)
+    let fp = find_pill_rect_ex(tab_bar)
+    let right_edge = if ade.w > 0.0 { ade.x - 10.0 } else if fp.w > 0.0 { fp.x - 10.0 } else { tab_bar.right() - 12.0 }
     let x0 = tab_bar.x + left_col_w(tab_bar, sidebar_w)
     (x0, max_f32(right_edge - x0, 0.0))
 }
@@ -2210,6 +2218,10 @@ pub fn hit_settings_btn(layout: moss.EditorLayout, x: f32, y: f32) -> bool {
 
 pub fn hit_agent_btn(layout: moss.EditorLayout, x: f32, y: f32) -> bool {
     agent_btn_rect(layout.tab_bar).contains(x, y)
+}
+
+pub fn hit_ade_btn(layout: moss.EditorLayout, x: f32, y: f32) -> bool {
+    ade_btn_rect(layout.tab_bar).contains(x, y)
 }
 
 pub fn hit_theme_pill(_layout: moss.EditorLayout, _x: f32, _y: f32, _theme_name: str) -> bool {
@@ -3508,6 +3520,22 @@ priv fn draw_tab_bar(
         dl.quad(fp, px.bg_pill, theme.border, 1.0, 5.0, bar)
         dl.icon(moss.Rect.new(fp.x + 8.0, fp.y + (fp.h - 11.0) * 0.5, 11.0, 11.0), fp, "magnifyingglass", 10.0, 1u8, theme.fg_gutter, false)
         dl.text_run(moss.Rect.new(fp.x + 23.0, fp.y, max_f32(fp.w - 27.0, 0.0), fp.h), fp, "⌘K", 10.5, moss.FACE_UI_MEDIUM, theme.fg_muted)
+    }
+    let ade = ade_btn_rect(bar)
+    if ade.w > 0.0 {
+        let ade_active = if scene.acp is .Some(av) { av.mode == moss.AcpViewMode.FullScreen } else { false }
+        let ade_bg = if ade_active { px.accent_dim } else { px.bg_pill }
+        let ade_bd = if ade_active { color_with_alpha(theme.accent, 140u8) } else { theme.border }
+        let ade_fg = if ade_active { theme.accent } else { theme.fg_muted }
+        dl.quad(ade, ade_bg, ade_bd, 1.0, 5.0, bar)
+        dl.icon(moss.Rect.new(ade.x + 7.0, ade.y + (ade.h - 11.0) * 0.5, 11.0, 11.0), ade, "sparkles", 10.0, 1u8, if ade_active { theme.accent } else { theme.fg_gutter }, false)
+        dl.text_run(moss.Rect.new(ade.x + 21.0, ade.y, max_f32(ade.w - 25.0, 0.0), ade.h), ade, "Agents", 10.5, moss.FACE_UI_MEDIUM, ade_fg)
+        if !ade_active {
+            if scene.acp_attention is .Some((ast, _)) {
+                let dcol = acp_status_color(theme, ast)
+                dl.quad(moss.Rect.new(ade.right() - 6.0, ade.y + 2.0, 5.5, 5.5), dcol, theme.bg_status, 1.0, 2.75, bar)
+            }
+        }
     }
 
     // Flush left-aligned horizontally scrollable tabs strictly clipped inside `strip_clip` (never bleed onto ⌘K).
@@ -8972,8 +9000,24 @@ priv fn acp_sidebar_find_or_add_group(
     groups.len() - 1u64
 }
 
-/// Groups open ACP threads AND non-archived saved history threads under their owning project.
-/// Zen rule: ONLY includes projects that actually contain at least one thread (zero empty project clutter!).
+/// Collects actively running (or queued) subagents for a thread as `(turn_idx, sub_idx, name)`.
+/// Completed subagents are omitted so the sidebar tree stays clean once they finish.
+priv fn acp_thread_running_subagents(th: moss.AcpThread) -> Vec<(u64, u64, str)> {
+    let out: Vec<(u64, u64, str)> = []
+    for ti in 0u64..th.turns.len() {
+        for si in 0u64..th.turns[ti].subagents.len() {
+            let sa = th.turns[ti].subagents[si].clone()
+            if moss.acp_task_is_active(sa.status) {
+                let nm = if !sa.name.trim().is_empty() { sa.name.trim() } else { "Subagent" }
+                out.push((ti, si, nm))
+            }
+        }
+    }
+    move out
+}
+
+/// Groups open ACP threads (with at least 1 sent turn) AND non-archived saved history threads under their owning project.
+/// Zen rule: ONLY includes projects that actually contain at least one real thread (zero empty project or draft clutter!).
 pub fn acp_sidebar_project_groups(av: moss.AcpDrawerView) -> Vec<moss.AcpSidebarProjectGroup> {
     let groups: Vec<moss.AcpSidebarProjectGroup> = []
     let ws_name = av.project_name.trim()
@@ -8985,10 +9029,10 @@ pub fn acp_sidebar_project_groups(av: moss.AcpDrawerView) -> Vec<moss.AcpSidebar
             break
         }
     }
-    // 1. Place matching non-archived open tabs under their project (archived threads stay in ARCHIVED while being read!).
+    // 1. Place matching non-archived, non-draft open tabs under their project (empty drafts stay out of project folders!).
     for ti in 0u64..av.tabs.len() {
         let th = av.tabs[ti].clone()
-        if th.archived || !acp_thread_matches_search(th.clone(), av.full_search) { continue }
+        if th.archived || th.turns.len() == 0u64 || !acp_thread_matches_search(th.clone(), av.full_search) { continue }
         let gi = acp_sidebar_find_or_add_group(mut groups, th.project_name, th.project_root, ws_name, ws_root)
         groups[gi].open_tabs.push(ti)
     }
@@ -9034,8 +9078,8 @@ pub fn acp_full_sidebar_max_scroll(layout: moss.LayoutMetrics, av: moss.AcpDrawe
                     let ti = g.open_tabs[k]
                     h += ACP_SB_TAB_H + 1.0
                     if ti < av.tabs.len() {
-                        let (sa_tot, _, _) = acp_thread_subagent_counts(av.tabs[ti].clone())
-                        if sa_tot > 0u64 { h += 22.0 }
+                        let running_sas = acp_thread_running_subagents(av.tabs[ti].clone())
+                        h += running_sas.len().to_f32() * 21.0
                     }
                 }
                 h += g.saved_hist.len().to_f32() * (ACP_SB_HIST_H + 1.0)
@@ -9139,24 +9183,23 @@ pub fn hit_acp_full_action(layout: moss.LayoutMetrics, av: moss.AcpDrawerView, p
                             if y + ACP_SB_TAB_H > fl.sidebar_list.y {
                                 let rr = moss.Rect.new(fl.sidebar_list.x + 22.0, y, max_f32(fl.sidebar_list.w - 28.0, 0.0), ACP_SB_TAB_H)
                                 if rr.contains(px, py) {
-                                    let xr = moss.Rect.new(rr.right() - 20.0, rr.y + 6.0, 18.0, 18.0)
-                                    if xr.contains(px, py) { return "tab_close:${ti}" }
-                                    if ti < av.tabs.len() && av.tabs[ti].turns.len() > 0u64 {
-                                        let ar = moss.Rect.new(rr.right() - 39.0, rr.y + 6.0, 18.0, 18.0)
-                                        if ar.contains(px, py) { return "tab_arch:${ti}" }
-                                    }
+                                    let dr = moss.Rect.new(rr.right() - 20.0, rr.y + 5.0, 18.0, 20.0)
+                                    if dr.contains(px, py) { return "tab_del:${ti}" }
+                                    let ar = moss.Rect.new(rr.right() - 39.0, rr.y + 5.0, 18.0, 20.0)
+                                    if ar.contains(px, py) { return "tab_arch:${ti}" }
                                     return "tab:${ti}"
                                 }
                             }
                             y += ACP_SB_TAB_H + 1.0
                             if ti < av.tabs.len() {
-                                let (sa_tot, _, _) = acp_thread_subagent_counts(av.tabs[ti].clone())
-                                if sa_tot > 0u64 {
-                                    if y < fl.sidebar_list.bottom() && y + 22.0 > fl.sidebar_list.y {
-                                        let sr = moss.Rect.new(fl.sidebar_list.x + 26.0, y, max_f32(fl.sidebar_list.w - 32.0, 0.0), 22.0)
-                                        if sr.contains(px, py) { return "tab_subagents:${ti}" }
+                                let running_sas = acp_thread_running_subagents(av.tabs[ti].clone())
+                                for ri in 0u64..running_sas.len() {
+                                    let (sa_ti, sa_si, _) = running_sas[ri].clone()
+                                    if y < fl.sidebar_list.bottom() && y + 21.0 > fl.sidebar_list.y {
+                                        let sr = moss.Rect.new(fl.sidebar_list.x + 28.0, y, max_f32(fl.sidebar_list.w - 34.0, 0.0), 21.0)
+                                        if sr.contains(px, py) { return "tab_subagent:${ti}:${sa_ti}:${sa_si}" }
                                     }
-                                    y += 22.0
+                                    y += 21.0
                                 }
                             }
                         }
@@ -9973,8 +10016,42 @@ priv fn acp_subagent_summary_lines(sa: moss.AcpSubagent, w: f32) -> (Vec<str>, u
         }
         return (out, wrapped.len() - cap)
     }
+    // Live nested tool activity preview when collapsed & running.
     if moss.acp_task_is_active(sa.status) {
-        return (["Working in background…"], 0u64)
+        if !sa.expanded && sa.tools.len() > 0u64 {
+            let last_t = sa.tools[sa.tools.len() - 1u64].clone()
+            let t_line = "↳ ${last_t.kind}: ${acp_single_line_preview(last_t.title, 120u64)}"
+            return (wrap_text_lines(t_line, text_w, 10.5, false), 0u64)
+        }
+        if !sa.role.trim().is_empty() {
+            let wrapped = wrap_text_lines(sa.role.trim(), text_w, 10.5, false)
+            let cap: u64 = if sa.expanded { 10u64 } else { 2u64 }
+            let out: Vec<str> = []
+            let take_n = if wrapped.len() < cap { wrapped.len() } else { cap }
+            for i in 0u64..take_n { out.push(wrapped[i].clone()) }
+            if sa.expanded { out.push("Running in background…") }
+            let extra = if wrapped.len() > cap { wrapped.len() - cap } else { 0u64 }
+            return (out, extra)
+        }
+        return (["Running in background…"], 0u64)
+    }
+    if sa.expanded {
+        let out: Vec<str> = []
+        if !sa.role.trim().is_empty() {
+            let wrapped = wrap_text_lines(sa.role.trim(), text_w, 10.5, false)
+            let take_n = if wrapped.len() < 10u64 { wrapped.len() } else { 10u64 }
+            for i in 0u64..take_n { out.push(wrapped[i].clone()) }
+        }
+        if sa.tools.len() == 0u64 {
+            out.push(if sa.status == moss.AcpTaskStatus.Done {
+                "Completed — result returned to parent agent."
+            } else if sa.status == moss.AcpTaskStatus.Failed {
+                "Subagent reported an error."
+            } else {
+                "Stopped."
+            })
+        }
+        return (out, 0u64)
     }
     ([], 0u64)
 }
@@ -15083,47 +15160,40 @@ priv fn draw_acp_full_screen(
                                     let rcx = min_f32(rr.x + 8.0 + (if rcw > 0.0 { rcw + 1.0 } else { 0.0 }), rr.right() - 6.0)
                                     dl.rect(moss.Rect.new(rcx, rr.y + 7.0, 1.5, 16.0), theme.accent, rclip)
                                 } else {
-                                    let can_arch = th.turns.len() > 0u64
-                                    let right_pad: f32 = if can_arch { 58.0 } else { 40.0 }
-                                    dl.text_run(moss.Rect.new(rr.x + 8.0, rr.y, max_f32(rr.w - right_pad, 0.0), rr.h), rclip, th.title, 11.0, if is_act { moss.FACE_UI_MEDIUM } else { moss.FACE_UI_REGULAR }, if is_act { theme.fg } else { theme.fg_muted })
+                                    let (p_ico, p_col) = acp_model_brand_icon_color(th.provider_id, th.model_id, th.model_label, theme)
+                                    dl.icon(moss.Rect.new(rr.x + 7.0, rr.y + 9.0, 12.0, 12.0), rclip, p_ico, 10.0, 1u8, if is_act { p_col } else { color_with_alpha(p_col, 195u8) }, false)
+                                    let right_pad: f32 = if th.status != moss.AcpThreadStatus.Idle { 74.0 } else { 64.0 }
+                                    dl.text_run(moss.Rect.new(rr.x + 23.0, rr.y, max_f32(rr.w - right_pad, 0.0), rr.h), rclip, th.title, 11.0, if is_act { moss.FACE_UI_MEDIUM } else { moss.FACE_UI_REGULAR }, if is_act { theme.fg } else { theme.fg_muted })
                                     if th.status != moss.AcpThreadStatus.Idle {
-                                        let dot_x = if can_arch { rr.right() - 48.0 } else { rr.right() - 28.0 }
-                                        dl.quad(moss.Rect.new(dot_x, rr.y + 12.0, 5.5, 5.5), acp_status_color(theme, th.status), 0u32, 0.0, 2.75, rclip)
+                                        dl.quad(moss.Rect.new(rr.right() - 48.0, rr.y + 12.0, 5.5, 5.5), acp_status_color(theme, th.status), 0u32, 0.0, 2.75, rclip)
                                     }
-                                    if can_arch {
-                                        let ar = moss.Rect.new(rr.right() - 39.0, rr.y + 6.0, 18.0, 18.0)
-                                        dl.icon(moss.Rect.new(ar.x + 3.5, ar.y + 3.5, 11.0, 11.0), rclip, "archivebox", 9.0, 1u8, if is_act { color_with_alpha(theme.fg_muted, 185u8) } else { color_with_alpha(theme.fg_gutter, 130u8) }, false)
-                                    }
-                                    let xr = moss.Rect.new(rr.right() - 20.0, rr.y + 6.0, 18.0, 18.0)
-                                    dl.icon(moss.Rect.new(xr.x + 4.5, xr.y + 4.5, 9.0, 9.0), rclip, "xmark", 8.0, 1u8, if is_act { theme.fg_muted } else { color_with_alpha(theme.fg_gutter, 120u8) }, false)
+                                    dl.icon(moss.Rect.new(rr.right() - 36.0, rr.y + 9.5, 11.0, 11.0), rclip, "archivebox", 9.0, 1u8, if is_act { color_with_alpha(theme.fg_muted, 190u8) } else { color_with_alpha(theme.fg_gutter, 145u8) }, false)
+                                    dl.icon(moss.Rect.new(rr.right() - 17.0, rr.y + 9.5, 11.0, 11.0), rclip, "trash", 9.0, 1u8, if is_act { color_with_alpha(theme.fg_muted, 165u8) } else { color_with_alpha(theme.fg_gutter, 130u8) }, false)
                                 }
                             }
                             y += ACP_SB_TAB_H + 1.0
-                            let (sa_tot, sa_run, sa_fail) = acp_thread_subagent_counts(th.clone())
-                            if sa_tot > 0u64 {
-                                let sr_sa = moss.Rect.new(lc.x + 26.0, y, max_f32(lc.w - 32.0, 0.0), 22.0)
-                                if sr_sa.y < lc.bottom() && sr_sa.bottom() > lc.y {
-                                    let sclip = intersect_rect(sr_sa, lc)
-                                    let scol = if sa_run > 0u64 {
-                                        theme.accent
-                                    } else if sa_fail > 0u64 {
-                                        theme.diag_error
-                                    } else {
-                                        theme.fg_muted
-                                    }
-                                    let slbl = if sa_tot == 1u64 {
-                                        if sa_run > 0u64 { "1 subagent · running" } else if sa_fail > 0u64 { "1 subagent · failed" } else { "1 subagent · done" }
-                                    } else if sa_run > 0u64 {
-                                        "${sa_tot} subagents · ${sa_run} running"
-                                    } else if sa_fail > 0u64 {
-                                        "${sa_tot} subagents · ${sa_fail} failed"
-                                    } else {
-                                        "${sa_tot} subagents · done"
-                                    }
-                                    dl.icon(moss.Rect.new(sr_sa.x + 2.0, sr_sa.y + 6.5, 9.0, 9.0), sclip, "chevron.right", 8.0, 1u8, scol, false)
-                                    dl.text_run(moss.Rect.new(sr_sa.x + 15.0, sr_sa.y, max_f32(sr_sa.w - 18.0, 0.0), sr_sa.h), sclip, slbl, 10.0, if sa_run > 0u64 { moss.FACE_UI_MEDIUM } else { moss.FACE_UI_REGULAR }, scol)
+                            let running_sas = acp_thread_running_subagents(th.clone())
+                            if running_sas.len() > 0u64 {
+                                let tree_top = y - 2.0
+                                let trunk_x = lc.x + 31.0
+                                let last_mid_y = y + (running_sas.len() - 1u64).to_f32() * 21.0 + 10.5
+                                let ty0 = max_f32(tree_top, lc.y)
+                                let ty1 = min_f32(last_mid_y, lc.bottom())
+                                if ty1 > ty0 {
+                                    dl.rect(moss.Rect.new(trunk_x, ty0, 1.0, ty1 - ty0), color_with_alpha(theme.accent, 115u8), lc)
                                 }
-                                y += 22.0
+                                for ri in 0u64..running_sas.len() {
+                                    let (_, _, sa_name) = running_sas[ri].clone()
+                                    let sr_sa = moss.Rect.new(lc.x + 28.0, y, max_f32(lc.w - 34.0, 0.0), 21.0)
+                                    if sr_sa.y < lc.bottom() && sr_sa.bottom() > lc.y {
+                                        let sclip = intersect_rect(sr_sa, lc)
+                                        // Crisp horizontal tree branch (`├─` / `└─`) + live dot + subagent name
+                                        dl.rect(moss.Rect.new(trunk_x, sr_sa.y + 10.0, 9.0, 1.0), color_with_alpha(theme.accent, 115u8), lc)
+                                        dl.quad(moss.Rect.new(trunk_x + 11.0, sr_sa.y + 8.0, 5.0, 5.0), theme.accent, 0u32, 0.0, 2.5, sclip)
+                                        dl.text_run(moss.Rect.new(trunk_x + 20.0, sr_sa.y, max_f32(sr_sa.right() - (trunk_x + 22.0), 0.0), sr_sa.h), sclip, sa_name, 10.5, moss.FACE_UI_MEDIUM, theme.fg)
+                                    }
+                                    y += 21.0
+                                }
                             }
                         }
                         for k in 0u64..g.saved_hist.len() {
@@ -15133,7 +15203,9 @@ priv fn draw_acp_full_screen(
                             let rr = moss.Rect.new(lc.x + 22.0, y, max_f32(lc.w - 28.0, 0.0), ACP_SB_HIST_H)
                             if rr.y < lc.bottom() && rr.bottom() > lc.y {
                                 let rclip = intersect_rect(rr, lc)
-                                dl.text_run(moss.Rect.new(rr.x + 8.0, rr.y, max_f32(rr.w - 86.0, 0.0), rr.h), rclip, h.title, 11.0, moss.FACE_UI_REGULAR, theme.fg_muted)
+                                let (p_ico, p_col) = acp_model_brand_icon_color(h.provider_id, "", "", theme)
+                                dl.icon(moss.Rect.new(rr.x + 7.0, rr.y + 8.0, 12.0, 12.0), rclip, p_ico, 10.0, 1u8, color_with_alpha(p_col, 185u8), false)
+                                dl.text_run(moss.Rect.new(rr.x + 23.0, rr.y, max_f32(rr.w - 101.0, 0.0), rr.h), rclip, h.title, 11.0, moss.FACE_UI_REGULAR, theme.fg_muted)
                                 if !h.updated_label.is_empty() {
                                     dl.text_run(moss.Rect.new(rr.right() - 76.0, rr.y, 34.0, rr.h), rclip, h.updated_label, 9.5, code_face, color_with_alpha(theme.fg_gutter, 165u8))
                                 }
@@ -15183,7 +15255,9 @@ priv fn draw_acp_full_screen(
                             if is_viewing {
                                 dl.quad(rr, color_with_alpha(theme.bg_cursor_line, 200u8), 0u32, 0.0, 6.0, lc)
                             }
-                            dl.text_run(moss.Rect.new(rr.x + 8.0, rr.y, max_f32(rr.w - 58.0, 0.0), rr.h), rclip, h.title, 11.0, if is_viewing { moss.FACE_UI_MEDIUM } else { moss.FACE_UI_REGULAR }, if is_viewing { theme.fg } else { color_with_alpha(theme.fg_muted, 175u8) })
+                            let (p_ico, p_col) = acp_model_brand_icon_color(h.provider_id, "", "", theme)
+                            dl.icon(moss.Rect.new(rr.x + 7.0, rr.y + 8.0, 12.0, 12.0), rclip, p_ico, 10.0, 1u8, color_with_alpha(p_col, 165u8), false)
+                            dl.text_run(moss.Rect.new(rr.x + 23.0, rr.y, max_f32(rr.w - 73.0, 0.0), rr.h), rclip, h.title, 11.0, if is_viewing { moss.FACE_UI_MEDIUM } else { moss.FACE_UI_REGULAR }, if is_viewing { theme.fg } else { color_with_alpha(theme.fg_muted, 175u8) })
                             dl.icon(moss.Rect.new(rr.right() - 39.0, rr.y + 8.5, 11.0, 11.0), rclip, "tray.and.arrow.up", 9.5, 1u8, color_with_alpha(theme.accent, 210u8), false)
                             dl.icon(moss.Rect.new(rr.right() - 19.0, rr.y + 8.5, 11.0, 11.0), rclip, "trash", 9.5, 1u8, color_with_alpha(theme.fg_gutter, 145u8), false)
                         }
