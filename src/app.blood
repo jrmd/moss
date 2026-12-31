@@ -386,6 +386,7 @@ pub struct App {
     acp_focused: bool = false
     acp_resizing: bool = false
     acp_show_full_sidebar: bool = true
+    acp_show_archived: bool = false
     acp_full_search: str = ""
     acp_full_search_focused: bool = false
     acp_full_search_caret_w: f32 = 0.0
@@ -514,6 +515,8 @@ pub struct App {
     wallpaper_chat_frame_idx: u64 = 0u64
     wallpaper_home_last_ms: u64 = 0u64
     wallpaper_chat_last_ms: u64 = 0u64
+    wallpaper_home_total_frames: u64 = 0u64
+    wallpaper_chat_total_frames: u64 = 0u64
     agy_theme_swatches: Vec<moss.AgyThemeSwatch> = []
     nerd_font_path: str = ""
     nerd_face_ready: bool = false
@@ -9626,6 +9629,11 @@ pub fn render_app_frame(mut app: moss.App, win_w: f32, win_h: f32) -> moss.DrawL
     move dl
 }
 
+/// Number of open ACP agent tabs displayed in the unified top tab bar.
+pub fn App.visible_agent_tab_count(app: moss.App) -> u64 {
+    app.acp_tabs.len()
+}
+
 /// Builds the complete `DrawList` in-place into `dl`, reusing its backing buffers across frames.
 pub fn render_app_frame_into(mut app: moss.App, win_w: f32, win_h: f32, mut dl: moss.DrawList) {
     app.win_w = win_w
@@ -9636,12 +9644,25 @@ pub fn render_app_frame_into(mut app: moss.App, win_w: f32, win_h: f32, mut dl: 
     let layout = moss.compute_layout_ex(m, show_cmd, line_count, app.term_maximized)
 
     let show_welcome = app.is_welcome_state()
+    let is_acp_full = app.acp_mode == moss.AcpViewMode.FullScreen
     let tabs: Vec<moss.TabView> = []
     if !show_welcome {
         for i in 0..app.buffers.len() {
             let b = app.buffers[i]
-            tabs.push(moss.TabView { title: b.title.clone(), active: !app.settings_active && i == app.active_buf, dirty: b.dirty })
+            tabs.push(moss.TabView { title: b.title.clone(), active: !app.settings_active && !is_acp_full && i == app.active_buf, dirty: b.dirty })
         }
+    }
+    let agent_tab_count = app.visible_agent_tab_count()
+    for ai in 0u64..agent_tab_count {
+        let th = app.acp_tabs[ai]
+        tabs.push(moss.TabView {
+            title: th.title.clone()
+            active: !app.settings_active && is_acp_full && ai == app.acp_active_tab
+            dirty: false
+            is_agent: true
+            agent_provider: th.provider_id.clone()
+            agent_status: th.status
+        })
     }
     if app.settings_active {
         tabs.push(moss.TabView { title: "Settings", active: true, dirty: false })
@@ -11910,51 +11931,62 @@ priv fn refresh_agy_theme_swatches(mut app: moss.App) needs { std.sys.Fs, std.sy
     app.agy_theme_swatches = move out
 }
 
-priv fn upload_backdrop_sequence(
+priv fn upload_single_backdrop_frame(
+    mut sh: ui.Window,
+    path: str,
+    frame_idx: u64,
+    total_frames: u64,
+    accent_rgb: u32,
+    bg_rgb: u32,
+) -> Option<(u32, u64)> needs { moss.MossIconSys, ui.WindowHost, std.mem.Arena } {
+    let cstr_opt: Option<std.ffi.CStr> = try { .Some(std.ffi.CStr.from_str(path)?) } catch { _ => .None }
+    let .Some(cstr) = cstr_opt else { return .None }
+    // Static wallpapers decode at crisp 1280×720; animated WebP/GIF decodes fast at 768×432.
+    let w: u64 = if total_frames > 1u64 { 768u64 } else { 1280u64 }
+    let h: u64 = if total_frames > 1u64 { 432u64 } else { 720u64 }
+    let byte_len = w * h * 4u64
+    let rgba: Vec<u8> = Vec.filled<u8>(byte_len, 0u8)
+    let delay_buf: Vec<i32> = Vec.filled<i32>(1u64, 80i32)
+    let ok = moss.MossIconSys.load_backdrop_frame_rgba(
+        cstr,
+        frame_idx.to_i32(),
+        w.to_i32(),
+        h.to_i32(),
+        2i32,
+        accent_rgb,
+        bg_rgb,
+        mut rgba.items.slice_mut(0u64, byte_len),
+        mut delay_buf.items.slice_mut(0u64, 1u64),
+    )
+    if ok != 1i32 { return .None }
+    let img_id = sh.upload_image(rgba.view_of(), w, h)
+    if img_id.raw == 0u32 { return .None }
+    let d_ms = if delay_buf[0u64] < 33i32 { 33u64 } else { delay_buf[0u64].to_u64() }
+    .Some((img_id.raw, d_ms))
+}
+
+priv fn init_backdrop_lazy(
     mut sh: ui.Window,
     path: str,
     accent_rgb: u32,
     bg_rgb: u32,
-) -> (Vec<u32>, Vec<u64>) needs { std.sys.Fs, moss.MossIconSys, ui.WindowHost, std.mem.Arena } {
+) -> (Vec<u32>, Vec<u64>, u64) needs { std.sys.Fs, moss.MossIconSys, ui.WindowHost, std.mem.Arena } {
     let ids: Vec<u32> = []
     let delays: Vec<u64> = []
     if path.is_empty() || !(std.sys.Fs.exists(path) catch { _ => false }) {
-        return (move ids, move delays)
+        return (move ids, move delays, 0u64)
     }
     let cstr_opt: Option<std.ffi.CStr> = try { .Some(std.ffi.CStr.from_str(path)?) } catch { _ => .None }
-    let .Some(cstr) = cstr_opt else { return (move ids, move delays) }
-    let frame_count_i = moss.MossIconSys.probe_backdrop_frames(cstr)
-    if frame_count_i <= 0i32 { return (move ids, move delays) }
-    let frame_count = frame_count_i.to_u64()
-    // Static wallpapers load crisp 1280×720; animated WebP/GIF loads smooth 768×432 across all frames.
-    let w: u64 = if frame_count > 1u64 { 768u64 } else { 1280u64 }
-    let h: u64 = if frame_count > 1u64 { 432u64 } else { 720u64 }
-    let byte_len = w * h * 4u64
-    let rgba: Vec<u8> = Vec.filled<u8>(byte_len, 0u8)
-    let delay_buf: Vec<i32> = Vec.filled<i32>(1u64, 80i32)
-    for fi in 0u64..frame_count {
-        delay_buf[0u64] = 80i32
-        let ok = moss.MossIconSys.load_backdrop_frame_rgba(
-            cstr,
-            fi.to_i32(),
-            w.to_i32(),
-            h.to_i32(),
-            2i32,
-            accent_rgb,
-            bg_rgb,
-            mut rgba.items.slice_mut(0u64, byte_len),
-            mut delay_buf.items.slice_mut(0u64, 1u64),
-        )
-        if ok == 1i32 {
-            let img_id = sh.upload_image(rgba.view_of(), w, h)
-            if img_id.raw != 0u32 {
-                ids.push(img_id.raw)
-                let d_ms = if delay_buf[0u64] < 33i32 { 33u64 } else { delay_buf[0u64].to_u64() }
-                delays.push(d_ms)
-            }
-        }
+    let .Some(cstr) = cstr_opt else { return (move ids, move delays, 0u64) }
+    let total_i = moss.MossIconSys.probe_backdrop_frames(cstr)
+    if total_i <= 0i32 { return (move ids, move delays, 0u64) }
+    let total = total_i.to_u64()
+    // Decode ONLY frame 0 synchronously (<15ms!) so theme switches feel instant; remaining frames stream 1/tick.
+    if upload_single_backdrop_frame(mut sh, path, 0u64, total, accent_rgb, bg_rgb) is .Some((id0, d0)) {
+        ids.push(id0)
+        delays.push(d0)
     }
-    (move ids, move delays)
+    (move ids, move delays, total)
 }
 
 priv fn try_sync_theme_wallpapers(mut sh: ui.Window, mut app: moss.App) needs { std.sys.Fs, moss.MossIconSys, ui.WindowHost, std.mem.Arena } {
@@ -11980,28 +12012,51 @@ priv fn try_sync_theme_wallpapers(mut sh: ui.Window, mut app: moss.App) needs { 
     app.wallpaper_chat_frame_idx = 0u64
     app.wallpaper_home_last_ms = 0u64
     app.wallpaper_chat_last_ms = 0u64
+    app.wallpaper_home_total_frames = 0u64
+    app.wallpaper_chat_total_frames = 0u64
 
     let accent_rgb = (app.theme.accent >> 8u32) & 0xFFFFFFu32
     let bg_rgb = (app.theme.bg_dark >> 8u32) & 0xFFFFFFu32
 
-    // Only load real theme wallpapers (e.g. Corvanib animated WebP, Golden Yggdrasil JPG);
-    // built-in themes stay crisp & clean without synthetic stripes.
-    let (h_ids, h_delays) = upload_backdrop_sequence(mut sh, app.theme.wallpaper_home, accent_rgb, bg_rgb)
+    let (h_ids, h_delays, h_tot) = init_backdrop_lazy(mut sh, app.theme.wallpaper_home, accent_rgb, bg_rgb)
     if h_ids.len() > 0u64 {
         app.wallpaper_home_id = h_ids[0u64]
         app.wallpaper_home_frames = move h_ids
         app.wallpaper_home_delays_ms = move h_delays
+        app.wallpaper_home_total_frames = h_tot
     }
-    let (c_ids, c_delays) = upload_backdrop_sequence(mut sh, app.theme.wallpaper_chat, accent_rgb, bg_rgb)
+    let (c_ids, c_delays, c_tot) = init_backdrop_lazy(mut sh, app.theme.wallpaper_chat, accent_rgb, bg_rgb)
     if c_ids.len() > 0u64 {
         app.wallpaper_chat_id = c_ids[0u64]
         app.wallpaper_chat_frames = move c_ids
         app.wallpaper_chat_delays_ms = move c_delays
+        app.wallpaper_chat_total_frames = c_tot
     }
 }
 
-priv fn step_animated_wallpapers(mut app: moss.App, now_ms: u64) {
+priv fn step_animated_wallpapers(mut sh: ui.Window, mut app: moss.App, now_ms: u64) needs { moss.MossIconSys, ui.WindowHost, std.mem.Arena } {
     if app.acp_mode == moss.AcpViewMode.Closed { return }
+    let accent_rgb = (app.theme.accent >> 8u32) & 0xFFFFFFu32
+    let bg_rgb = (app.theme.bg_dark >> 8u32) & 0xFFFFFFu32
+    // Lazily decode 1 pending frame per tick so Corvanib starts instantly and ramps smoothly to full 30fps.
+    if app.wallpaper_home_frames.len() < app.wallpaper_home_total_frames && !app.theme.wallpaper_home.is_empty() {
+        let next_fi = app.wallpaper_home_frames.len()
+        if upload_single_backdrop_frame(mut sh, app.theme.wallpaper_home, next_fi, app.wallpaper_home_total_frames, accent_rgb, bg_rgb) is .Some((nid, nd)) {
+            app.wallpaper_home_frames.push(nid)
+            app.wallpaper_home_delays_ms.push(nd)
+        } else {
+            app.wallpaper_home_total_frames = app.wallpaper_home_frames.len()
+        }
+    } else if app.wallpaper_chat_frames.len() < app.wallpaper_chat_total_frames && !app.theme.wallpaper_chat.is_empty() {
+        let next_fi = app.wallpaper_chat_frames.len()
+        if upload_single_backdrop_frame(mut sh, app.theme.wallpaper_chat, next_fi, app.wallpaper_chat_total_frames, accent_rgb, bg_rgb) is .Some((nid, nd)) {
+            app.wallpaper_chat_frames.push(nid)
+            app.wallpaper_chat_delays_ms.push(nd)
+        } else {
+            app.wallpaper_chat_total_frames = app.wallpaper_chat_frames.len()
+        }
+    }
+
     if app.wallpaper_home_frames.len() > 1u64 {
         let idx = app.wallpaper_home_frame_idx % app.wallpaper_home_frames.len()
         let d_ms = if idx < app.wallpaper_home_delays_ms.len() { app.wallpaper_home_delays_ms[idx] } else { 80u64 }
@@ -12108,9 +12163,10 @@ pub fn should_window_be_movable(app: moss.App, px: f32, py: f32) -> bool {
         return false
     }
     let is_split = app.editor_split_tree.leaf_count() > 1u64 && !app.editor_maximized
-    let show_global_tab_bar = app.settings_active || !is_split
+    let is_acp_full = app.acp_mode == moss.AcpViewMode.FullScreen
+    let show_global_tab_bar = app.settings_active || is_acp_full || !is_split
     let is_welcome = app.is_welcome_state()
-    let tab_count = (if is_welcome { 0u64 } else { app.buffers.len() }) + (if app.settings_active { 1u64 } else { 0u64 })
+    let tab_count = (if is_welcome { 0u64 } else { app.buffers.len() }) + app.visible_agent_tab_count() + (if app.settings_active { 1u64 } else { 0u64 })
     if show_global_tab_bar && moss.hit_tab_scrolled(layout, px, py, tab_count, app.tab_scroll_x).is_some() {
         return false
     }
@@ -13215,7 +13271,7 @@ pub fn run_gui(args: moss.CliArgs) -> u8 needs { std.sys.Host, std.os.Libc, ui.W
             app.dirty_frame = true
         }
         app.service_plugins_tick_async(mut plugin_async_jobs, std.sys.Clock.now() / 1_000_000u64)
-        step_animated_wallpapers(mut app, std.sys.Clock.now() / 1_000_000u64)
+        step_animated_wallpapers(mut sh, mut app, std.sys.Clock.now() / 1_000_000u64)
         if app.picker_active && app.picker_kind == moss.PickerKind.Files && app.all_files_dirty {
             app.all_files_dirty = false
             if app.resolve_rg_bin() is .Some(rg_bin) {
@@ -13553,7 +13609,7 @@ pub fn run_gui(args: moss.CliArgs) -> u8 needs { std.sys.Host, std.os.Libc, ui.W
             }
         }
         let has_anim_wallpaper = app.acp_mode != moss.AcpViewMode.Closed
-            && (app.wallpaper_home_frames.len() > 1u64 || app.wallpaper_chat_frames.len() > 1u64)
+            && (app.wallpaper_home_total_frames > 1u64 || app.wallpaper_chat_total_frames > 1u64)
         let is_active_loop = app.dirty_frame
             || has_anim_wallpaper
             || app.editor_dragging
@@ -13982,7 +14038,9 @@ pub fn run_gui(args: moss.CliArgs) -> u8 needs { std.sys.Host, std.os.Libc, ui.W
                     let is_acp_full = app.acp_mode == moss.AcpViewMode.FullScreen
                     let show_global_tab_bar = app.settings_active || is_acp_full || !is_split
                     let is_welcome = app.is_welcome_state()
-                    let tab_count = (if is_welcome { 0u64 } else { app.buffers.len() }) + (if app.settings_active { 1u64 } else { 0u64 })
+                    let code_tab_count = if is_welcome { 0u64 } else { app.buffers.len() }
+                    let agent_tab_count = app.visible_agent_tab_count()
+                    let tab_count = code_tab_count + agent_tab_count + (if app.settings_active { 1u64 } else { 0u64 })
                     let consumed = false
                     if app.is_cmd_bar_visible() {
                         if layout.cmd_bar.contains(px, py) {
@@ -14133,8 +14191,21 @@ pub fn run_gui(args: moss.CliArgs) -> u8 needs { std.sys.Host, std.os.Libc, ui.W
                             app.open_editor_ctx_menu(px, py)
                         }
                     } else if btn == ui.Button.Middle && !app.settings_active && app.acp_mode != moss.AcpViewMode.Closed && app.handle_acp_middle_click(layout, px, py) {
-                    } else if btn == ui.Button.Middle && !is_acp_full && show_global_tab_bar && !is_welcome && moss.hit_tab_scrolled(layout, px, py, tab_count, app.tab_scroll_x) is .Some(mi) {
-                        if mi < app.buffers.len() { app.request_close_buffer(mi) }
+                    } else if btn == ui.Button.Middle && show_global_tab_bar && moss.hit_tab_scrolled(layout, px, py, tab_count, app.tab_scroll_x) is .Some(mi) {
+                        if mi < code_tab_count {
+                            app.request_close_buffer(mi)
+                        } else if mi < code_tab_count + agent_tab_count {
+                            let ai = mi - code_tab_count
+                            if app.acp_tabs.len() <= 1u64 && ai < app.acp_tabs.len() && app.acp_tabs[ai].turns.len() == 0u64 {
+                                app.acp_tabs = []
+                                app.acp_active_tab = 0u64
+                                app.acp_mode = moss.AcpViewMode.Closed
+                                app.acp_focused = false
+                                app.dirty_frame = true
+                            } else {
+                                app.close_acp_thread(ai)
+                            }
+                        }
                     } else if btn == ui.Button.Middle && !is_acp_full && !app.settings_active && is_split && layout.editor_pane.contains(px, py) {
                         if app.editor_split_tree.leaf_at(layout.editor_pane, 80.0, 1.0, px, py) is .Some(pid) {
                             if app.editor_split_tree.leaf_rect(layout.editor_pane, 80.0, 1.0, pid) is .Some(pr) {
@@ -14172,17 +14243,45 @@ pub fn run_gui(args: moss.CliArgs) -> u8 needs { std.sys.Host, std.os.Libc, ui.W
                     } else if !app.settings_active && app.acp_mode != moss.AcpViewMode.Closed && app.handle_acp_click(layout, px, py) {
                     } else if show_global_tab_bar && moss.hit_tab_close_scrolled(layout, px, py, tab_count, app.tab_scroll_x) is .Some(ci) {
                         app.term_focused = false
-                        if (is_welcome && app.settings_active && ci == 0u64) || (app.settings_active && ci == app.buffers.len()) {
+                        if app.settings_active && ci == code_tab_count + agent_tab_count {
                             app.settings_active = false
                             app.dirty_frame = true
-                        } else if !is_welcome && ci < app.buffers.len() {
+                        } else if ci >= code_tab_count && ci < code_tab_count + agent_tab_count {
+                            let ai = ci - code_tab_count
+                            if app.acp_tabs.len() <= 1u64 && ai < app.acp_tabs.len() && app.acp_tabs[ai].turns.len() == 0u64 {
+                                app.acp_tabs = []
+                                app.acp_active_tab = 0u64
+                                app.acp_mode = moss.AcpViewMode.Closed
+                                app.acp_focused = false
+                                app.dirty_frame = true
+                            } else {
+                                app.close_acp_thread(ai)
+                            }
+                        } else if ci < code_tab_count {
                             app.request_close_buffer(ci)
                         }
                     } else if show_global_tab_bar && moss.hit_tab_scrolled(layout, px, py, tab_count, app.tab_scroll_x) is .Some(ti) {
                         app.term_focused = false
-                        if (is_welcome && app.settings_active && ti == 0u64) || (app.settings_active && ti == app.buffers.len()) {
+                        if app.settings_active && ti == code_tab_count + agent_tab_count {
                             app.dirty_frame = true
-                        } else if !is_welcome && ti < app.buffers.len() {
+                        } else if ti >= code_tab_count && ti < code_tab_count + agent_tab_count {
+                            let ai = ti - code_tab_count
+                            if ai < app.acp_tabs.len() {
+                                app.settings_active = false
+                                app.sidebar_focused = false
+                                app.acp_active_tab = ai
+                                app.acp_mode = moss.AcpViewMode.FullScreen
+                                app.acp_sub_view = moss.AcpSubView.Chat
+                                app.acp_popover = moss.AcpPopover.None
+                                app.acp_full_search_focused = false
+                                app.acp_focused = true
+                                app.clear_active_done_unread()
+                                app.acp_scroll_y = 0.0
+                                app.acp_follow_bottom = true
+                                app.refresh_acp_skills()
+                                app.dirty_frame = true
+                            }
+                        } else if ti < code_tab_count {
                             app.switch_buffer(ti)
                             app.begin_tab_drag(0u64, ti, ti, px, py)
                         }
@@ -16497,6 +16596,13 @@ pub fn App.delete_acp_history_idx(mut app: moss.App, hidx: u64) needs { std.sys.
     app.dirty_frame = true
 }
 
+pub fn App.toggle_archive_acp_history(mut app: moss.App, hidx: u64) needs { std.sys.Env, std.sys.Fs } {
+    if hidx >= app.acp_history.len() { return }
+    app.acp_history[hidx].archived = !app.acp_history[hidx].archived
+    app.save_acp_history_file()
+    app.dirty_frame = true
+}
+
 pub fn App.toggle_acp_popout(mut app: moss.App) needs { std.sys.Env, std.sys.Fs } {
     match app.acp_mode {
         .Drawer => {
@@ -16568,6 +16674,7 @@ pub fn App.build_acp_view(app: moss.App) -> moss.AcpDrawerView {
             is_open
             is_active
             is_streaming
+            archived: app.acp_history[hi].archived
         })
     }
     let vis = moss.acp_visible_providers(app.acp_providers.view_of(), true)
@@ -16604,6 +16711,7 @@ pub fn App.build_acp_view(app: moss.App) -> moss.AcpDrawerView {
         width: app.cfg.acp_drawer_w
         focused: app.acp_focused
         show_full_sidebar: app.acp_show_full_sidebar
+        show_archived: app.acp_show_archived
         full_search: app.acp_full_search.clone()
         full_search_focused: app.acp_full_search_focused
         full_search_caret_w: app.acp_full_search_caret_w
@@ -17313,6 +17421,7 @@ pub fn App.submit_acp_prompt(mut app: moss.App) needs { std.sys.Env, std.sys.Fs 
     if app.acp_now_unix_secs > 0u64 {
         app.acp_tabs[idx].updated_at = app.acp_now_unix_secs
     }
+    app.upsert_acp_history(app.acp_tabs[idx].clone())
     let tid_send = app.acp_tabs[idx].id.clone()
     if !app.acp_pending_send_tabs.contains(tid_send) {
         app.acp_pending_send_tabs.push(tid_send)
@@ -18039,6 +18148,25 @@ priv fn App.handle_acp_full_click(mut app: moss.App, px: f32, py: f32) -> bool n
             if acp_parse_suffix_u64(act, 10u64) is .Some(ti) {
                 app.close_acp_thread(ti)
             }
+        } else if act.starts_with("tab_subagents:") {
+            if acp_parse_suffix_u64(act, 14u64) is .Some(ti) {
+                if ti < app.acp_tabs.len() {
+                    app.acp_active_tab = ti
+                    app.clear_active_done_unread()
+                    app.acp_sub_view = moss.AcpSubView.Tasks
+                    app.acp_popover = moss.AcpPopover.None
+                    app.acp_full_search_focused = false
+                    app.acp_focused = true
+                    app.acp_follow_bottom = true
+                    // Auto-expand all subagents in the active thread so their full output is visible!
+                    for k in 0u64..app.acp_tabs[ti].turns.len() {
+                        for si in 0u64..app.acp_tabs[ti].turns[k].subagents.len() {
+                            app.acp_tabs[ti].turns[k].subagents[si].expanded = true
+                        }
+                    }
+                    app.refresh_acp_skills()
+                }
+            }
         } else if act.starts_with("tab:") {
             if acp_parse_suffix_u64(act, 4u64) is .Some(ti) {
                 if ti < app.acp_tabs.len() {
@@ -18053,6 +18181,12 @@ priv fn App.handle_acp_full_click(mut app: moss.App, px: f32, py: f32) -> bool n
                     app.refresh_acp_skills()
                 }
             }
+        } else if act.starts_with("hist_arch:") {
+            if acp_parse_suffix_u64(act, 10u64) is .Some(hi) {
+                app.toggle_archive_acp_history(hi)
+            }
+        } else if act == "toggle_archived" {
+            app.acp_show_archived = !app.acp_show_archived
         } else if act.starts_with("hist_del:") {
             if acp_parse_suffix_u64(act, 9u64) is .Some(hi) {
                 app.delete_acp_history_idx(hi)
@@ -18614,6 +18748,19 @@ pub fn App.apply_acp_event(mut app: moss.App, provider_id: str, move ev: moss.Ac
     app.apply_acp_parsed_event(provider_id, sid, 0u64, move ev)
 }
 
+priv fn acp_merge_subagent_summary(existing: str, incoming: str) -> str {
+    let inc = incoming.trim()
+    if inc.is_empty() { return existing.clone() }
+    let cur = existing.trim()
+    if cur.is_empty() { return inc }
+    if inc == cur || cur.ends_with(inc) { return existing.clone() }
+    if inc.starts_with(cur) { return inc }
+    let combined = "${cur}\n${inc}"
+    if combined.len() <= 6000u64 { return combined }
+    let start = combined.floor_char_boundary(combined.len() - 6000u64)
+    "${combined[start..combined.len()]}"
+}
+
 /// Applies one parsed `AcpEvent` correlated by `(provider_id, session_id, req_id)`.
 pub fn App.apply_acp_parsed_event(mut app: moss.App, provider_id: str, session_id: str, req_id: u64, move ev: moss.AcpEvent) needs { std.sys.Fs } {
     if ev is .Initialized {
@@ -19027,7 +19174,9 @@ pub fn App.apply_acp_parsed_event(mut app: moss.App, provider_id: str, session_i
                         for si in 0u64..app.acp_tabs[idx].turns[ti].subagents.len() {
                             if app.acp_tabs[idx].turns[ti].subagents[si].id == tid {
                                 app.acp_tabs[idx].turns[ti].subagents[si].status = st
-                                if !out_txt.is_empty() { app.acp_tabs[idx].turns[ti].subagents[si].summary = out_txt.clone() }
+                                if !out_txt.is_empty() {
+                                    app.acp_tabs[idx].turns[ti].subagents[si].summary = acp_merge_subagent_summary(app.acp_tabs[idx].turns[ti].subagents[si].summary, out_txt)
+                                }
                                 if elapsed_ms > 0u64 { app.acp_tabs[idx].turns[ti].subagents[si].elapsed_secs = elapsed_ms / 1000u64 }
                                 if !moss.acp_task_is_active(st) {
                                     for sj in 0u64..app.acp_tabs[idx].turns[ti].subagents[si].tools.len() {
@@ -19048,16 +19197,30 @@ pub fn App.apply_acp_parsed_event(mut app: moss.App, provider_id: str, session_i
         .SubagentStart(sid, name, role) => {
             if !suppress_replay {
                 if last_t is .Some(ti) {
-                    app.acp_tabs[idx].turns[ti].subagents.push(moss.AcpSubagent {
-                        id: move sid
-                        name: move name
-                        role: move role
-                        status: moss.AcpTaskStatus.Running
-                        summary: ""
-                        elapsed_secs: 0u64
-                        tools: []
-                        expanded: true
-                    })
+                    let dup = false
+                    if !sid.is_empty() {
+                        for si in 0u64..app.acp_tabs[idx].turns[ti].subagents.len() {
+                            if app.acp_tabs[idx].turns[ti].subagents[si].id == sid {
+                                if !name.is_empty() { app.acp_tabs[idx].turns[ti].subagents[si].name = name.clone() }
+                                if !role.is_empty() { app.acp_tabs[idx].turns[ti].subagents[si].role = role.clone() }
+                                app.acp_tabs[idx].turns[ti].subagents[si].status = moss.AcpTaskStatus.Running
+                                dup = true
+                                break
+                            }
+                        }
+                    }
+                    if !dup {
+                        app.acp_tabs[idx].turns[ti].subagents.push(moss.AcpSubagent {
+                            id: move sid
+                            name: move name
+                            role: move role
+                            status: moss.AcpTaskStatus.Running
+                            summary: ""
+                            elapsed_secs: 0u64
+                            tools: []
+                            expanded: true
+                        })
+                    }
                     want_follow = true
                 }
             }
@@ -19065,10 +19228,13 @@ pub fn App.apply_acp_parsed_event(mut app: moss.App, provider_id: str, session_i
         .SubagentUpdate(sid, st, summary, elapsed_secs) => {
             if !suppress_replay {
                 if last_t is .Some(ti) {
+                    let matched = false
                     for si in 0u64..app.acp_tabs[idx].turns[ti].subagents.len() {
                         if app.acp_tabs[idx].turns[ti].subagents[si].id == sid {
                             app.acp_tabs[idx].turns[ti].subagents[si].status = st
-                            if !summary.is_empty() { app.acp_tabs[idx].turns[ti].subagents[si].summary = summary.clone() }
+                            if !summary.is_empty() {
+                                app.acp_tabs[idx].turns[ti].subagents[si].summary = acp_merge_subagent_summary(app.acp_tabs[idx].turns[ti].subagents[si].summary, summary)
+                            }
                             if elapsed_secs > 0u64 { app.acp_tabs[idx].turns[ti].subagents[si].elapsed_secs = elapsed_secs }
                             if !moss.acp_task_is_active(st) {
                                 for sj in 0u64..app.acp_tabs[idx].turns[ti].subagents[si].tools.len() {
@@ -19078,8 +19244,21 @@ pub fn App.apply_acp_parsed_event(mut app: moss.App, provider_id: str, session_i
                                     }
                                 }
                             }
+                            matched = true
                             break
                         }
+                    }
+                    if !matched && !sid.is_empty() {
+                        app.acp_tabs[idx].turns[ti].subagents.push(moss.AcpSubagent {
+                            id: move sid
+                            name: "Subagent"
+                            role: ""
+                            status: st
+                            summary: move summary
+                            elapsed_secs
+                            tools: []
+                            expanded: true
+                        })
                     }
                     want_follow = true
                 }

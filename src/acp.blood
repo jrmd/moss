@@ -1517,19 +1517,19 @@ pub fn acp_effective_thought_levels(provider: moss.AcpProviderDef, model_id: str
 /// Normalizes a raw ACP tool kind string into a calm sentence-case display label.
 pub fn normalize_tool_kind(raw_kind: str, title: str) -> str {
     let k = std.text.ascii_lower_str(raw_kind.trim())
-    if k == "subagent" || k == "task" || k == "agent" || k == "delegate" { return "Subagent" }
+    if k == "subagent" || k == "sub-agent" || k == "sub_agent" || k == "task" || k == "agent" || k == "delegate" || k == "invoke_subagent" || k == "spawn_subagent" || k == "spawn_agent" { return "Subagent" }
     if k == "read" || k == "view" || k == "open" { return "Read" }
     if k == "edit" || k == "write" || k == "patch" || k == "replace" { return "Edit" }
     if k == "search" || k == "grep" || k == "find" || k == "glob" { return "Search" }
     if k == "shell" || k == "bash" || k == "execute" || k == "command" || k == "run" { return "Shell" }
     if k == "mcp" || k.starts_with("mcp") { return "MCP" }
     let tlo = std.text.ascii_lower_str(title)
+    if tlo.starts_with("subagent") || tlo.starts_with("agent ") || tlo.contains("subagent") || tlo.contains("sub-agent") || tlo.contains("invoke_subagent") || tlo.starts_with("agent:") { return "Subagent" }
     if tlo.starts_with("read ") || tlo.starts_with("view ") { return "Read" }
     if tlo.starts_with("edit ") || tlo.starts_with("write ") || tlo.starts_with("patch ") { return "Edit" }
     if tlo.starts_with("search ") || tlo.starts_with("grep ") || tlo.starts_with("find ") { return "Search" }
     if tlo.starts_with("run ") || tlo.starts_with("ran ") || tlo.starts_with("exec ") || tlo.starts_with("blood ") || tlo.starts_with("git ") { return "Shell" }
     if tlo.starts_with("mcp ") || tlo.contains("mcp__") { return "MCP" }
-    if tlo.starts_with("subagent") || tlo.starts_with("agent ") { return "Subagent" }
     if !raw_kind.trim().is_empty() { return raw_kind.trim().clone() }
     "Tool"
 }
@@ -1695,6 +1695,32 @@ pub fn classify_acp_risk(kind: str, cmd: str) -> moss.AcpRisk {
         return moss.AcpRisk.Low
     }
     moss.AcpRisk.Medium
+}
+
+/// Extracts human-readable text from any ACP JSON value (string, object with text/output/summary/result/message/content, or array of text blocks).
+priv fn acp_extract_value_text(v: view std.json.Value) -> str {
+    if v.as_str() is .Some(s) {
+        return s.clone()
+    }
+    if v.is_array() {
+        let parts: Vec<str> = []
+        for i in 0u64..v.len() {
+            let .Some(it) = v.at_view(i) else { continue }
+            let sub = acp_extract_value_text(it)
+            if !sub.trim().is_empty() {
+                parts.push(sub)
+            }
+        }
+        return std.text.join(parts, "\n")
+    }
+    let keys: [str; 10] = ["text", "summary", "output", "message", "response", "result", "stdout", "rawOutput", "delta", "content"]
+    for i in 0u64..10u64 {
+        if v.get_view(keys[i]) is .Some(sub) {
+            let s = acp_extract_value_text(sub)
+            if !s.trim().is_empty() { return s }
+        }
+    }
+    ""
 }
 
 /// Helper to safely read an optional string field from a `std.json.Value`.
@@ -2057,7 +2083,7 @@ pub fn parse_acp_event(json_text: str, provider_id: str) -> moss.AcpParsedEvent 
             let sid = acp_json_str(upd, "subagentId") ?? (acp_json_str(upd, "toolCallId") ?? "")
             let st_raw = if tag == "subagent_done" { "completed" } else { acp_json_str(upd, "status") ?? "running" }
             let st = moss.parse_task_status(st_raw)
-            let summary = acp_json_str(upd, "summary") ?? (acp_json_str(upd, "rawOutput") ?? "")
+            let summary = acp_extract_value_text(upd)
             let elapsed = acp_json_u64(upd, "elapsedSecs") ?? ((acp_json_u64(upd, "elapsedMs") ?? 0u64) / 1000u64)
             return moss.AcpParsedEvent { session_id, req_id, event: moss.AcpEvent.SubagentUpdate(sid, st, summary, elapsed) }
         } else if tag == "tool_call" {
@@ -2084,9 +2110,26 @@ pub fn parse_acp_event(json_text: str, provider_id: str) -> moss.AcpParsedEvent 
         } else if tag == "tool_call_update" {
             let tid = acp_json_str(upd, "toolCallId") ?? ""
             let raw_kind = acp_json_str(upd, "kind") ?? ""
+            let upd_title = acp_json_str(upd, "title") ?? ""
             let st_raw = acp_json_str(upd, "status") ?? "completed"
             let st = moss.parse_task_status(st_raw)
-            let out_txt = acp_json_str(upd, "rawOutput") ?? (acp_json_str(upd, "output") ?? "")
+            let out_chunks: Vec<str> = []
+            if upd.get_view("rawOutput") is .Some(ro) {
+                let s = acp_extract_value_text(ro)
+                if !s.trim().is_empty() { out_chunks.push(s) }
+            }
+            if out_chunks.len() == 0u64 {
+                if upd.get_view("output") is .Some(ov) {
+                    let s = acp_extract_value_text(ov)
+                    if !s.trim().is_empty() { out_chunks.push(s) }
+                }
+            }
+            if out_chunks.len() == 0u64 {
+                if upd.get_view("summary") is .Some(sv) {
+                    let s = acp_extract_value_text(sv)
+                    if !s.trim().is_empty() { out_chunks.push(s) }
+                }
+            }
             let diffs: Vec<moss.AcpDiffItem> = []
             if upd.get_view("content") is .Some(c) {
                 if c.is_array() {
@@ -2112,22 +2155,22 @@ pub fn parse_acp_event(json_text: str, provider_id: str) -> moss.AcpParsedEvent 
                                     rejected: false
                                 })
                             }
-                        } else if out_txt.is_empty() && (ctype == "text" || ctype == "content") {
-                            let ct = acp_json_str(cit, "text") ?? ""
-                            if !ct.is_empty() {
-                                out_txt = ct
-                            } else if cit.get_view("content") is .Some(inner) {
-                                if acp_json_str(inner, "text") is .Some(ict) { out_txt = ict }
+                        } else {
+                            let ct = acp_extract_value_text(cit)
+                            if !ct.trim().is_empty() {
+                                out_chunks.push(ct)
                             }
                         }
                     }
-                } else if out_txt.is_empty() {
-                    if acp_json_str(c, "text") is .Some(ct) { out_txt = ct }
+                } else {
+                    let ct = acp_extract_value_text(c)
+                    if !ct.trim().is_empty() { out_chunks.push(ct) }
                 }
             }
+            let out_txt = std.text.join(out_chunks, "\n")
             let elapsed_ms = acp_json_u64(upd, "elapsedMs") ?? (acp_json_u64(upd, "durationMs") ?? 0u64)
             let ok = st != moss.AcpTaskStatus.Failed && st != moss.AcpTaskStatus.Canceled
-            if moss.normalize_tool_kind(raw_kind, "") == "Subagent" {
+            if moss.normalize_tool_kind(raw_kind, upd_title) == "Subagent" {
                 return moss.AcpParsedEvent { session_id, req_id, event: moss.AcpEvent.SubagentUpdate(tid, st, out_txt, elapsed_ms / 1000u64), diffs: move diffs }
             }
             return moss.AcpParsedEvent { session_id, req_id, event: moss.AcpEvent.ToolUpdate(tid, out_txt, st, elapsed_ms, ok), diffs: move diffs }

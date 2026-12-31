@@ -277,16 +277,36 @@ int moss_load_svg_atlas_rgba(
     }
 }
 
+static NSString *s_cached_backdrop_path = nil;
+static CGImageSourceRef s_cached_backdrop_src = NULL;
+
+static CGImageSourceRef moss_get_cached_image_source(NSString *nsPath) {
+    if (!nsPath) return NULL;
+    if (s_cached_backdrop_src != NULL && s_cached_backdrop_path != nil && [s_cached_backdrop_path isEqualToString:nsPath]) {
+        return s_cached_backdrop_src;
+    }
+    if (s_cached_backdrop_src != NULL) {
+        CFRelease(s_cached_backdrop_src);
+        s_cached_backdrop_src = NULL;
+    }
+    s_cached_backdrop_path = nil;
+    if (![[NSFileManager defaultManager] fileExistsAtPath:nsPath]) return NULL;
+    NSURL *url = [NSURL fileURLWithPath:nsPath];
+    CGImageSourceRef src = CGImageSourceCreateWithURL((__bridge CFURLRef)url, NULL);
+    if (src) {
+        s_cached_backdrop_src = src;
+        s_cached_backdrop_path = [nsPath copy];
+    }
+    return src;
+}
+
 int moss_probe_backdrop_frames(const char *path) {
     if (path == NULL || path[0] == '\0') return 0;
     @autoreleasepool {
         NSString *nsPath = [NSString stringWithUTF8String:path];
-        if (!nsPath || ![[NSFileManager defaultManager] fileExistsAtPath:nsPath]) return 0;
-        NSURL *url = [NSURL fileURLWithPath:nsPath];
-        CGImageSourceRef src = CGImageSourceCreateWithURL((__bridge CFURLRef)url, NULL);
+        CGImageSourceRef src = moss_get_cached_image_source(nsPath);
         if (!src) return 0;
         size_t count = CGImageSourceGetCount(src);
-        CFRelease(src);
         if (count == 0) return 0;
         if (count > 32) count = 32;
         return (int)count;
@@ -355,24 +375,16 @@ int moss_load_backdrop_frame_rgba(
         (void)accent_rgb;
 
         NSString *nsPath = [NSString stringWithUTF8String:path];
-        if (!nsPath || ![[NSFileManager defaultManager] fileExistsAtPath:nsPath]) {
-            return 0;
-        }
-        NSURL *url = [NSURL fileURLWithPath:nsPath];
-        CGImageSourceRef src = CGImageSourceCreateWithURL((__bridge CFURLRef)url, NULL);
+        CGImageSourceRef src = moss_get_cached_image_source(nsPath);
         if (!src) return 0;
         size_t count = CGImageSourceGetCount(src);
-        if (count == 0) {
-            CFRelease(src);
-            return 0;
-        }
+        if (count == 0) return 0;
         size_t idx = (frame_idx < 0) ? 0u : (size_t)frame_idx;
         if (idx >= count) idx = idx % count;
         if (out_delay_ms != NULL) {
             *out_delay_ms = moss_extract_frame_delay_ms(src, idx);
         }
         CGImageRef cg = CGImageSourceCreateImageAtIndex(src, idx, NULL);
-        CFRelease(src);
         if (!cg) return 0;
 
         size_t stride = (size_t)dst_w * 4u;
