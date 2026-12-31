@@ -1582,7 +1582,7 @@ pub fn parse_task_status(raw: str) -> moss.AcpTaskStatus {
     if s == "pending" || s == "queued" || s == "waiting" { return moss.AcpTaskStatus.Pending }
     if s == "in_progress" || s == "running" || s == "active" || s == "streaming" { return moss.AcpTaskStatus.Running }
     if s == "failed" || s == "error" || s == "errored" { return moss.AcpTaskStatus.Failed }
-    if s == "canceled" || s == "cancelled" || s == "aborted" || s == "stopped" { return moss.AcpTaskStatus.Canceled }
+    if s == "canceled" || s == "cancelled" || s == "aborted" || s == "stopped" || s == "skipped" { return moss.AcpTaskStatus.Canceled }
     moss.AcpTaskStatus.Done
 }
 
@@ -1775,12 +1775,15 @@ priv fn acp_json_str(v: view std.json.Value, key: str) -> Option<str> {
 
 /// Extracts optional `(context_tokens, context_max, input_tokens, output_tokens, cache_tokens)`
 /// from an ACP `usage` / `tokenUsage` / `usage_update` JSON object.
+/// IMPORTANT: `context_tokens` is populated ONLY from explicit current-context-window fields
+/// (`used`, `contextTokens`, `context_tokens`, `contextUsed`, `context_used`) — never from
+/// cumulative billing totals (`totalTokens` or `input + output + cache` across multi-step turns).
 priv fn acp_parse_usage_fields(obj: view std.json.Value) -> Option<(u64, u64, u64, u64, u64)> {
     let inp = acp_json_u64(obj, "inputTokens") ?? (acp_json_u64(obj, "input_tokens") ?? (acp_json_u64(obj, "promptTokens") ?? (acp_json_u64(obj, "prompt_tokens") ?? 0u64)))
     let out = acp_json_u64(obj, "outputTokens") ?? (acp_json_u64(obj, "output_tokens") ?? (acp_json_u64(obj, "completionTokens") ?? (acp_json_u64(obj, "completion_tokens") ?? 0u64)))
     let cache = acp_json_u64(obj, "cachedReadTokens") ?? (acp_json_u64(obj, "cachedInputTokens") ?? (acp_json_u64(obj, "cacheReadInputTokens") ?? (acp_json_u64(obj, "cache_read_input_tokens") ?? (acp_json_u64(obj, "cachedTokens") ?? (acp_json_u64(obj, "cache_tokens") ?? 0u64)))))
-    let ctx = acp_json_u64(obj, "contextTokens") ?? (acp_json_u64(obj, "context_tokens") ?? (acp_json_u64(obj, "totalTokens") ?? (acp_json_u64(obj, "total_tokens") ?? (acp_json_u64(obj, "used") ?? 0u64))))
-    let ctx_max = acp_json_u64(obj, "contextWindow") ?? (acp_json_u64(obj, "context_window") ?? (acp_json_u64(obj, "maxContextTokens") ?? (acp_json_u64(obj, "size") ?? 0u64)))
+    let ctx = acp_json_u64(obj, "used") ?? (acp_json_u64(obj, "contextTokens") ?? (acp_json_u64(obj, "context_tokens") ?? (acp_json_u64(obj, "contextUsed") ?? (acp_json_u64(obj, "context_used") ?? (acp_json_u64(obj, "currentContextTokens") ?? 0u64)))))
+    let ctx_max = acp_json_u64(obj, "size") ?? (acp_json_u64(obj, "contextWindow") ?? (acp_json_u64(obj, "context_window") ?? (acp_json_u64(obj, "maxContextTokens") ?? 0u64)))
     if obj.get_view("_meta") is .Some(meta) {
         if inp == 0u64 {
             inp = acp_json_u64(meta, "promptTokens") ?? (acp_json_u64(meta, "inputTokens") ?? 0u64)
@@ -1791,12 +1794,17 @@ priv fn acp_parse_usage_fields(obj: view std.json.Value) -> Option<(u64, u64, u6
         if cache == 0u64 {
             cache = acp_json_u64(meta, "cachedTokens") ?? (acp_json_u64(meta, "cachedReadTokens") ?? 0u64)
         }
+        if ctx == 0u64 {
+            ctx = acp_json_u64(meta, "used") ?? (acp_json_u64(meta, "contextTokens") ?? 0u64)
+        }
+        if ctx_max == 0u64 {
+            ctx_max = acp_json_u64(meta, "size") ?? (acp_json_u64(meta, "contextWindow") ?? 0u64)
+        }
     }
     if inp == 0u64 && out == 0u64 && cache == 0u64 && ctx == 0u64 && ctx_max == 0u64 {
         return .None
     }
-    let eff_ctx = if ctx > 0u64 { ctx } else { inp + out + cache }
-    .Some((eff_ctx, ctx_max, inp, out, cache))
+    .Some((ctx, ctx_max, inp, out, cache))
 }
 
 /// Cleans an LLM-generated or raw thread title into a concise single-line title (`<= 42` bytes).
@@ -2338,6 +2346,63 @@ priv fn acp_extract_permission_details(tc: view std.json.Value) -> (Vec<str>, st
     (move locs, move diff_preview, move content_text)
 }
 
+/// Extracts checklist items from an `update_steps` (`steps: [{title, status}]`) or `TodoWrite` (`todos: [{content, status}]`) JSON input.
+priv fn acp_extract_plan_items_from_val(v: view std.json.Value) -> Vec<moss.AcpPlanItem> {
+    let entries: Vec<moss.AcpPlanItem> = []
+    if v.as_str() is .Some(raw_s) {
+        let parsed: Option<std.json.Value> = try { .Some(std.json.Value.parse(raw_s)?) } catch { _ => .None }
+        if parsed is .Some(pv) {
+            return acp_extract_plan_items_from_val(pv)
+        }
+        return move entries
+    }
+    let arr_opt: Option<view std.json.Value> = if v.get_view("steps") is .Some(s) {
+        .Some(s)
+    } else if v.get_view("todos") is .Some(t) {
+        .Some(t)
+    } else if v.get_view("entries") is .Some(e) {
+        .Some(e)
+    } else {
+        .None
+    }
+    let .Some(arr) = arr_opt else { return move entries }
+    if !arr.is_array() { return move entries }
+    for i in 0u64..arr.len() {
+        let .Some(it) = arr.at_view(i) else { continue }
+        let txt = (acp_json_str(it, "title") ?? (acp_json_str(it, "content") ?? (acp_json_str(it, "text") ?? ""))).trim()
+        if txt.is_empty() { continue }
+        let st_raw = acp_json_str(it, "status") ?? "pending"
+        entries.push(moss.AcpPlanItem { content: txt, status: moss.parse_task_status(st_raw) })
+    }
+    move entries
+}
+
+priv fn acp_is_steps_tool_title(title: str) -> bool {
+    let lo = std.text.ascii_lower_str(title.trim())
+    lo == "update_steps" || lo.contains("update_steps") || lo == "todowrite" || lo == "todo_write" || lo.contains("todo_write")
+}
+
+priv fn acp_is_focus_tool_title(title: str) -> bool {
+    let lo = std.text.ascii_lower_str(title.trim())
+    lo == "update_focus" || lo.contains("update_focus")
+}
+
+priv fn acp_extract_steps_from_update(upd: view std.json.Value) -> Vec<moss.AcpPlanItem> {
+    if upd.get_view("rawInput") is .Some(ri) {
+        let items = acp_extract_plan_items_from_val(ri)
+        if items.len() > 0u64 { return move items }
+    }
+    if upd.get_view("input") is .Some(iv) {
+        let items = acp_extract_plan_items_from_val(iv)
+        if items.len() > 0u64 { return move items }
+    }
+    if upd.get_view("args") is .Some(av) {
+        let items = acp_extract_plan_items_from_val(av)
+        if items.len() > 0u64 { return move items }
+    }
+    []
+}
+
 /// Parses one incoming ACP JSON line into a routed `AcpParsedEvent` (preserving `session_id` and `req_id`).
 pub fn parse_acp_event(json_text: str, provider_id: str) -> moss.AcpParsedEvent {
     let parsed: Option<std.json.Value> = try { .Some(std.json.Value.parse(json_text)?) } catch { _ => .None }
@@ -2480,6 +2545,14 @@ pub fn parse_acp_event(json_text: str, provider_id: str) -> moss.AcpParsedEvent 
             let raw_kind = acp_json_str(upd, "kind") ?? ""
             let kind = moss.normalize_tool_kind(raw_kind, title)
             let parent_id = acp_json_str(upd, "parentToolCallId") ?? (acp_json_str(upd, "parentId") ?? "")
+            // Intercept `update_steps` / `TodoWrite` and render them as Moss's native Steps checklist instead of raw JSON tool rows!
+            let step_entries = acp_extract_steps_from_update(upd)
+            if step_entries.len() > 0u64 {
+                return moss.AcpParsedEvent { session_id, req_id, event: moss.AcpEvent.PlanUpdate(move step_entries) }
+            }
+            if acp_is_steps_tool_title(title) || acp_is_focus_tool_title(title) {
+                return moss.AcpParsedEvent { session_id, req_id, event: moss.AcpEvent.None }
+            }
             let st_raw = (acp_json_str(upd, "status") ?? "").trim()
             let init_status = if st_raw.is_empty() { moss.AcpTaskStatus.Running } else { moss.parse_task_status(st_raw) }
             let args = if upd.get_view("rawInput") is .Some(ri) {
@@ -2527,6 +2600,13 @@ pub fn parse_acp_event(json_text: str, provider_id: str) -> moss.AcpParsedEvent 
             let tid = acp_json_str(upd, "toolCallId") ?? ""
             let raw_kind = acp_json_str(upd, "kind") ?? ""
             let upd_title = acp_json_str(upd, "title") ?? ""
+            let upd_steps = acp_extract_steps_from_update(upd)
+            if upd_steps.len() > 0u64 {
+                return moss.AcpParsedEvent { session_id, req_id, event: moss.AcpEvent.PlanUpdate(move upd_steps) }
+            }
+            if acp_is_steps_tool_title(upd_title) || acp_is_focus_tool_title(upd_title) {
+                return moss.AcpParsedEvent { session_id, req_id, event: moss.AcpEvent.None }
+            }
             let st_raw = acp_json_str(upd, "status") ?? "completed"
             let st = moss.parse_task_status(st_raw)
             let out_chunks: Vec<str> = []
