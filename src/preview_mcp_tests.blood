@@ -1,0 +1,327 @@
+/// Unit tests for `src/preview_ipc.blood` and `src/preview_mcp.blood`.
+namespace moss;
+
+priv fn pmcp_test_str(v: view std.json.Value, key: str) -> Option<str> {
+    let .Some(f) = v.get_view(key) else { return .None }
+    f.as_str()
+}
+
+priv fn pmcp_test_u64(v: view std.json.Value, key: str) -> Option<u64> {
+    let .Some(f) = v.get_view(key) else { return .None }
+    f.as_u64()
+}
+
+priv fn pmcp_test_i64(v: view std.json.Value, key: str) -> Option<i64> {
+    let .Some(f) = v.get_view(key) else { return .None }
+    f.as_i64()
+}
+
+priv fn pmcp_test_bool(v: view std.json.Value, key: str) -> Option<bool> {
+    let .Some(f) = v.get_view(key) else { return .None }
+    f.as_bool()
+}
+
+test "preview_ipc: preview_rpc_id_valid accepts safe IDs and rejects traversal or invalid chars" {
+    assert moss.preview_rpc_id_valid("mcp-1234-1")
+    assert moss.preview_rpc_id_valid("Abc_09-Z")
+    assert moss.preview_rpc_id_valid("a")
+    // Exactly 64 chars is valid; 65 chars is rejected.
+    let s64 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    let s65 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    assert s64.len() == 64u64
+    assert s65.len() == 65u64
+    assert moss.preview_rpc_id_valid(s64)
+    assert !moss.preview_rpc_id_valid(s65)
+
+    assert !moss.preview_rpc_id_valid("")
+    assert !moss.preview_rpc_id_valid("..")
+    assert !moss.preview_rpc_id_valid("../etc")
+    assert !moss.preview_rpc_id_valid("a/b")
+    assert !moss.preview_rpc_id_valid("a\\b")
+    assert !moss.preview_rpc_id_valid("has space")
+    assert !moss.preview_rpc_id_valid("id.json")
+    assert !moss.preview_rpc_id_valid("id\n1")
+}
+
+test "preview_ipc: preview_url_allowed accepts http, https, file and rejects unsafe schemes" {
+    assert moss.preview_url_allowed("http://localhost:3000")
+    assert moss.preview_url_allowed("https://example.com/app?x=1")
+    assert moss.preview_url_allowed("file:///Users/test/index.html")
+    assert moss.preview_url_allowed("  https://example.com  ")
+
+    assert !moss.preview_url_allowed("")
+    assert !moss.preview_url_allowed("   ")
+    assert !moss.preview_url_allowed("javascript:alert(1)")
+    assert !moss.preview_url_allowed("data:text/html,<h1>hi</h1>")
+    assert !moss.preview_url_allowed("ftp://example.com")
+    assert !moss.preview_url_allowed("/etc/passwd")
+}
+
+test "preview_ipc: full req/resp file queue round-trip in temp dir" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("moss-preview-rpc-")?
+        defer td.close_quiet()
+        let ipc_dir = td.path()
+
+        // Polling missing preview_rpc dir returns empty without error.
+        assert moss.preview_rpc_poll_reqs(ipc_dir).len() == 0u64
+
+        // Invalid IDs are rejected on write and return None on take.
+        let bad_req = moss.PreviewRpcReq { id: "../escape", op: "open", url: "http://localhost:3000" }
+        let bad_req_ok = try {
+            moss.preview_rpc_write_req(ipc_dir, bad_req)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        assert !bad_req_ok
+        let bad_resp = moss.PreviewRpcResp { id: "bad/id", ok: true }
+        let bad_resp_ok = try {
+            moss.preview_rpc_write_resp(ipc_dir, bad_resp)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        assert !bad_resp_ok
+        assert moss.preview_rpc_take_resp(ipc_dir, "../escape").is_none()
+
+        let r1 = moss.PreviewRpcReq {
+            id: "001-open"
+            op: "open"
+            url: "http://localhost:5173"
+            viewport: "desktop"
+        }
+        let r2 = moss.PreviewRpcReq {
+            id: "002-type"
+            op: "type"
+            selector: "#email"
+            text: "hi@example.com"
+            clear: true
+        }
+        moss.preview_rpc_write_req(ipc_dir, r1.clone())?
+        moss.preview_rpc_write_req(ipc_dir, r2.clone())?
+
+        let polled = moss.preview_rpc_poll_reqs(ipc_dir)
+        assert polled.len() == 2u64
+        assert polled[0u64] == r1
+        assert polled[1u64] == r2
+        // Requests are removed upon polling so a second poll returns empty.
+        assert moss.preview_rpc_poll_reqs(ipc_dir).len() == 0u64
+
+        let resp = moss.PreviewRpcResp {
+            id: "001-open"
+            ok: true
+            text: "Opened http://localhost:5173"
+            image_path: ""
+            error: ""
+        }
+        moss.preview_rpc_write_resp(ipc_dir, resp.clone())?
+        let taken = moss.preview_rpc_take_resp(ipc_dir, "001-open")
+        assert taken == .Some(resp)
+        // Taking again returns None because response file was consumed.
+        assert moss.preview_rpc_take_resp(ipc_dir, "001-open").is_none()
+    }
+}
+
+test "preview_ipc: JS snippet builders safely JSON-escape quotes, backslashes, and newlines" {
+    let tricky_sel = "button[data-label=\"a\\\"b\"][data-p='c\\d']\n#go"
+    let click_js = moss.preview_js_click(tricky_sel)
+    assert click_js.contains("document.querySelector(sel)")
+    assert click_js.contains(std.json.encode(tricky_sel))
+    assert !click_js.contains("\n")
+
+    let tricky_txt = "line1\n\"quoted\" \\ slash"
+    let type_js = moss.preview_js_type("input[name=\"q\"]", tricky_txt, true)
+    assert type_js.contains("HTMLInputElement")
+    assert type_js.contains("HTMLTextAreaElement")
+    assert type_js.contains("isContentEditable")
+    assert type_js.contains("var clr=true;")
+    assert type_js.contains(std.json.encode(tricky_txt))
+    assert !type_js.contains("\n")
+
+    let inspect_all = moss.preview_js_inspect("")
+    assert inspect_all.contains("document.querySelectorAll")
+    assert inspect_all.contains("interactive")
+
+    let inspect_one = moss.preview_js_inspect("div[title=\"x\ny\"]")
+    assert inspect_one.contains("getComputedStyle")
+    assert inspect_one.contains("outerHTML")
+    assert inspect_one.contains(std.json.encode("div[title=\"x\ny\"]"))
+    assert !inspect_one.contains("\n")
+}
+
+test "preview_mcp: initialize, notifications/initialized, ping, tools/list, and unknown method" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("moss-preview-mcp-proto-")?
+        defer td.close_quiet()
+        let ipc_dir = td.path()
+
+        // initialize
+        let init_opt = moss.preview_mcp_handle_line(
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#,
+            ipc_dir,
+            200u64,
+            1u64,
+        )
+        let .Some(init_raw) = init_opt else { assert false }
+        let init_v = std.json.Value.parse(init_raw)?
+        assert pmcp_test_u64(init_v, "id") == .Some(1u64)
+        let .Some(init_res) = init_v.get_view("result") else { assert false }
+        assert pmcp_test_str(init_res, "protocolVersion") == .Some("2024-11-05")
+        let .Some(sinfo) = init_res.get_view("serverInfo") else { assert false }
+        assert pmcp_test_str(sinfo, "name") == .Some("moss-preview")
+        assert pmcp_test_str(sinfo, "version") == .Some(moss.VERSION)
+
+        // notifications/initialized -> None
+        let notif_opt = moss.preview_mcp_handle_line(
+            r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
+            ipc_dir,
+            200u64,
+            2u64,
+        )
+        assert notif_opt.is_none()
+
+        // Missing or null id -> None
+        assert moss.preview_mcp_handle_line(
+            r#"{"jsonrpc":"2.0","id":null,"method":"ping"}"#,
+            ipc_dir,
+            200u64,
+            3u64,
+        ).is_none()
+
+        // ping
+        let ping_opt = moss.preview_mcp_handle_line(
+            r#"{"jsonrpc":"2.0","id":"p-1","method":"ping"}"#,
+            ipc_dir,
+            200u64,
+            4u64,
+        )
+        let .Some(ping_raw) = ping_opt else { assert false }
+        let ping_v = std.json.Value.parse(ping_raw)?
+        assert pmcp_test_str(ping_v, "id") == .Some("p-1")
+        assert ping_v.get_view("result").is_some()
+
+        // tools/list returns all 6 expected tools
+        let list_opt = moss.preview_mcp_handle_line(
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#,
+            ipc_dir,
+            200u64,
+            5u64,
+        )
+        let .Some(list_raw) = list_opt else { assert false }
+        let list_v = std.json.Value.parse(list_raw)?
+        let .Some(list_res) = list_v.get_view("result") else { assert false }
+        let .Some(tools) = list_res.get_view("tools") else { assert false }
+        assert tools.is_array()
+        assert tools.len() == 6u64
+        let names: Vec<str> = []
+        for i in 0u64..tools.len() {
+            let .Some(t) = tools.at_view(i) else { assert false }
+            let .Some(nm) = pmcp_test_str(t, "name") else { assert false }
+            names.push(nm)
+            assert t.get_view("inputSchema").is_some()
+        }
+        assert names.contains("preview_open")
+        assert names.contains("preview_screenshot")
+        assert names.contains("preview_click")
+        assert names.contains("preview_type")
+        assert names.contains("preview_inspect")
+        assert names.contains("preview_console")
+
+        // Unknown method -> JSON-RPC -32601
+        let unk_opt = moss.preview_mcp_handle_line(
+            r#"{"jsonrpc":"2.0","id":99,"method":"does/not/exist"}"#,
+            ipc_dir,
+            200u64,
+            6u64,
+        )
+        let .Some(unk_raw) = unk_opt else { assert false }
+        let unk_v = std.json.Value.parse(unk_raw)?
+        let .Some(err_obj) = unk_v.get_view("error") else { assert false }
+        assert pmcp_test_i64(err_obj, "code") == .Some(-32601i64)
+    }
+}
+
+test "preview_mcp: tools/call for preview_open, preview_screenshot (base64 image/png), bad args, and timeout" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("moss-preview-mcp-call-")?
+        defer td.close_quiet()
+        let ipc_dir = td.path()
+
+        // 1. preview_open with pre-seeded GUI response
+        let open_req_id = moss.preview_mcp_req_id(10u64)
+        moss.preview_rpc_write_resp(ipc_dir, moss.PreviewRpcResp {
+            id: open_req_id.clone()
+            ok: true
+            text: "Opened https://example.com in desktop viewport."
+        })?
+        let open_line = r#"{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"preview_open","arguments":{"url":"https://example.com","viewport":"desktop"}}}"#
+        let .Some(open_raw) = moss.preview_mcp_handle_line(open_line, ipc_dir, 500u64, 10u64) else { assert false }
+        let open_v = std.json.Value.parse(open_raw)?
+        let .Some(open_res) = open_v.get_view("result") else { assert false }
+        assert open_res.get_view("isError").is_none()
+        let .Some(open_content) = open_res.get_view("content") else { assert false }
+        assert open_content.len() == 1u64
+        let .Some(c0) = open_content.at_view(0u64) else { assert false }
+        assert pmcp_test_str(c0, "type") == .Some("text")
+        assert pmcp_test_str(c0, "text") == .Some("Opened https://example.com in desktop viewport.")
+        // Verify outbound PreviewRpcReq was written to preview_rpc_dir.
+        let open_reqs = moss.preview_rpc_poll_reqs(ipc_dir)
+        assert open_reqs.len() == 1u64
+        assert open_reqs[0u64].id == open_req_id
+        assert open_reqs[0u64].op == "open"
+        assert open_reqs[0u64].url == "https://example.com"
+        assert open_reqs[0u64].viewport == "desktop"
+
+        // 2. preview_screenshot with pre-seeded dummy PNG file -> base64 image/png MCP block
+        let png_path = std.path.join(ipc_dir, "shot-test.png")
+        let dummy_png: Vec<u8> = [137u8, 80u8, 78u8, 71u8, 13u8, 10u8, 26u8, 10u8, 77u8, 97u8, 110u8]
+        let expected_b64 = moss.acp_base64_encode(dummy_png.view_of())
+        std.sys.Fs.write_atomic(png_path, dummy_png.view_of())?
+
+        let shot_req_id = moss.preview_mcp_req_id(11u64)
+        moss.preview_rpc_write_resp(ipc_dir, moss.PreviewRpcResp {
+            id: shot_req_id.clone()
+            ok: true
+            text: "Captured 1280x800 PNG"
+            image_path: png_path.clone()
+        })?
+        let shot_line = r#"{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"preview_screenshot","arguments":{"viewport":"mobile"}}}"#
+        let .Some(shot_raw) = moss.preview_mcp_handle_line(shot_line, ipc_dir, 500u64, 11u64) else { assert false }
+        let shot_v = std.json.Value.parse(shot_raw)?
+        let .Some(shot_res) = shot_v.get_view("result") else { assert false }
+        let .Some(shot_content) = shot_res.get_view("content") else { assert false }
+        assert shot_content.len() == 2u64
+        let .Some(img_blk) = shot_content.at_view(0u64) else { assert false }
+        assert pmcp_test_str(img_blk, "type") == .Some("image")
+        assert pmcp_test_str(img_blk, "mimeType") == .Some("image/png")
+        assert pmcp_test_str(img_blk, "data") == .Some(expected_b64)
+        let .Some(txt_blk) = shot_content.at_view(1u64) else { assert false }
+        assert pmcp_test_str(txt_blk, "type") == .Some("text")
+        assert pmcp_test_str(txt_blk, "text") == .Some("Captured 1280x800 PNG")
+        // Verify temporary PNG file was cleaned up after reading.
+        assert !(std.sys.Fs.exists(png_path) catch { std.sys.IoError { .. } => true })
+        let shot_reqs = moss.preview_rpc_poll_reqs(ipc_dir)
+        assert shot_reqs.len() == 1u64
+        assert shot_reqs[0u64].op == "screenshot"
+        assert shot_reqs[0u64].viewport == "mobile"
+
+        // 3. Invalid arguments return MCP isError: true without crashing
+        let bad_url_line = r#"{"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"preview_open","arguments":{"url":"javascript:alert(1)"}}}"#
+        let .Some(bad_raw) = moss.preview_mcp_handle_line(bad_url_line, ipc_dir, 200u64, 12u64) else { assert false }
+        let bad_v = std.json.Value.parse(bad_raw)?
+        let .Some(bad_res) = bad_v.get_view("result") else { assert false }
+        assert pmcp_test_bool(bad_res, "isError") == .Some(true)
+
+        // 4. Timeout returns helpful isError: true message
+        let to_line = r#"{"jsonrpc":"2.0","id":13,"method":"tools/call","params":{"name":"preview_console","arguments":{}}}"#
+        let .Some(to_raw) = moss.preview_mcp_handle_line(to_line, ipc_dir, 0u64, 13u64) else { assert false }
+        let to_v = std.json.Value.parse(to_raw)?
+        let .Some(to_res) = to_v.get_view("result") else { assert false }
+        assert pmcp_test_bool(to_res, "isError") == .Some(true)
+        let .Some(to_content) = to_res.get_view("content") else { assert false }
+        let .Some(to_blk) = to_content.at_view(0u64) else { assert false }
+        let to_txt = pmcp_test_str(to_blk, "text") ?? ""
+        assert to_txt.contains("Timed out waiting for Moss GUI window")
+    }
+}

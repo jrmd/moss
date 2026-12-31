@@ -1,0 +1,574 @@
+/// Built-in stdio MCP server (`moss preview-mcp`) speaking newline-delimited JSON-RPC 2.0.
+/// Bridges AI coding agents to Moss's live native Preview Pane via `src/preview_ipc.blood`.
+namespace moss;
+
+priv fn pmcp_write_id(mut w: std.json.Writer, id_raw: Option<str>) {
+    if id_raw is .Some(rid) {
+        let clean = rid.trim()
+        if clean.is_empty() {
+            w.field_null("id")
+        } else {
+            let _ = try {
+                w.field_raw("id", clean)?
+                true
+            } catch {
+                _ => {
+                    w.field_null("id")
+                    false
+                }
+            }
+        }
+    } else {
+        w.field_null("id")
+    }
+}
+
+priv fn pmcp_error_response(id_raw: Option<str>, code: i64, msg: str) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("jsonrpc", "2.0")
+    pmcp_write_id(mut w, id_raw)
+    w.key("error")
+    w.begin_object()
+    w.field_i64("code", code)
+    w.field_str("message", msg)
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+priv fn pmcp_tool_text_response(id_raw: str, text: str, is_error: bool) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("jsonrpc", "2.0")
+    pmcp_write_id(mut w, .Some(id_raw.clone()))
+    w.key("result")
+    w.begin_object()
+    w.key("content")
+    w.begin_array()
+    w.begin_object()
+    w.field_str("type", "text")
+    w.field_str("text", text)
+    w.end_object()
+    w.end_array()
+    if is_error {
+        w.field_bool("isError", true)
+    }
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+priv fn pmcp_tool_image_response(id_raw: str, b64_data: str, mime_type: str, text: str) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("jsonrpc", "2.0")
+    pmcp_write_id(mut w, .Some(id_raw.clone()))
+    w.key("result")
+    w.begin_object()
+    w.key("content")
+    w.begin_array()
+    w.begin_object()
+    w.field_str("type", "image")
+    w.field_str("data", b64_data)
+    w.field_str("mimeType", mime_type)
+    w.end_object()
+    w.begin_object()
+    w.field_str("type", "text")
+    w.field_str("text", text)
+    w.end_object()
+    w.end_array()
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+priv fn pmcp_write_viewport_prop(mut w: std.json.Writer, desc: str) {
+    w.key("viewport")
+    w.begin_object()
+    w.field_str("type", "string")
+    w.key("enum")
+    w.begin_array()
+    w.str("desktop")
+    w.str("mobile")
+    w.end_array()
+    w.field_str("description", desc)
+    w.end_object()
+}
+
+/// Returns the JSON array describing the 6 MCP preview tools and their `inputSchema`s.
+pub fn preview_mcp_tools_json() -> str {
+    let w = std.json.Writer.new()
+    w.begin_array()
+
+    // 1. preview_open
+    w.begin_object()
+    w.field_str("name", "preview_open")
+    w.field_str("description", "Open a live URL (http://, https://, file://) or render raw HTML/SVG/JS in Moss's native Preview Pane.")
+    w.key("inputSchema")
+    w.begin_object()
+    w.field_str("type", "object")
+    w.key("properties")
+    w.begin_object()
+    w.key("url")
+    w.begin_object()
+    w.field_str("type", "string")
+    w.field_str("description", "Live URL to open (must start with http://, https://, or file://).")
+    w.end_object()
+    w.key("html")
+    w.begin_object()
+    w.field_str("type", "string")
+    w.field_str("description", "Raw HTML, SVG, or JS markup to render directly in the Preview Pane.")
+    w.end_object()
+    w.key("title")
+    w.begin_object()
+    w.field_str("type", "string")
+    w.field_str("description", "Optional title shown for the Preview Pane.")
+    w.end_object()
+    pmcp_write_viewport_prop(mut w, "Optional viewport preset: desktop or mobile.")
+    w.end_object()
+    w.end_object()
+    w.end_object()
+
+    // 2. preview_screenshot
+    w.begin_object()
+    w.field_str("name", "preview_screenshot")
+    w.field_str("description", "Capture a PNG screenshot of Moss's live Preview Pane and return it as a native image block so the agent can visually inspect layout, typography, contrast, and spacing.")
+    w.key("inputSchema")
+    w.begin_object()
+    w.field_str("type", "object")
+    w.key("properties")
+    w.begin_object()
+    pmcp_write_viewport_prop(mut w, "Optional viewport preset before capturing: desktop or mobile.")
+    w.end_object()
+    w.end_object()
+    w.end_object()
+
+    // 3. preview_click
+    w.begin_object()
+    w.field_str("name", "preview_click")
+    w.field_str("description", "Click a DOM element matching a CSS selector in the live Preview Pane.")
+    w.key("inputSchema")
+    w.begin_object()
+    w.field_str("type", "object")
+    w.key("properties")
+    w.begin_object()
+    w.key("selector")
+    w.begin_object()
+    w.field_str("type", "string")
+    w.field_str("description", "CSS selector of the element to click.")
+    w.end_object()
+    w.end_object()
+    w.key("required")
+    w.begin_array()
+    w.str("selector")
+    w.end_array()
+    w.end_object()
+    w.end_object()
+
+    // 4. preview_type
+    w.begin_object()
+    w.field_str("name", "preview_type")
+    w.field_str("description", "Type text into an input/textarea/contenteditable element matching a CSS selector in the live Preview Pane.")
+    w.key("inputSchema")
+    w.begin_object()
+    w.field_str("type", "object")
+    w.key("properties")
+    w.begin_object()
+    w.key("selector")
+    w.begin_object()
+    w.field_str("type", "string")
+    w.field_str("description", "CSS selector of the editable element.")
+    w.end_object()
+    w.key("text")
+    w.begin_object()
+    w.field_str("type", "string")
+    w.field_str("description", "Text to type into the element.")
+    w.end_object()
+    w.key("clear")
+    w.begin_object()
+    w.field_str("type", "boolean")
+    w.field_str("description", "Whether to clear existing contents before typing (default false).")
+    w.end_object()
+    w.end_object()
+    w.key("required")
+    w.begin_array()
+    w.str("selector")
+    w.str("text")
+    w.end_array()
+    w.end_object()
+    w.end_object()
+
+    // 5. preview_inspect
+    w.begin_object()
+    w.field_str("name", "preview_inspect")
+    w.field_str("description", "Inspect the live DOM, bounding boxes, computed styles, or interactive elements in Moss's Preview Pane.")
+    w.key("inputSchema")
+    w.begin_object()
+    w.field_str("type", "object")
+    w.key("properties")
+    w.begin_object()
+    w.key("selector")
+    w.begin_object()
+    w.field_str("type", "string")
+    w.field_str("description", "Optional CSS selector to inspect; omit for page summary and interactive elements.")
+    w.end_object()
+    w.end_object()
+    w.end_object()
+    w.end_object()
+
+    // 6. preview_console
+    w.begin_object()
+    w.field_str("name", "preview_console")
+    w.field_str("description", "Read and drain buffered console.log, console.warn, console.error, and uncaught JS exceptions from the live Preview Pane.")
+    w.key("inputSchema")
+    w.begin_object()
+    w.field_str("type", "object")
+    w.key("properties")
+    w.begin_object()
+    w.end_object()
+    w.end_object()
+    w.end_object()
+
+    w.end_array()
+    w.finish()
+}
+
+/// Builds a process-unique, `preview_rpc_id_valid`-safe request ID for sequence number `req_seq`.
+pub fn preview_mcp_req_id(req_seq: u64) -> str {
+    let pid = std.os.current_pid()
+    "mcp-$pid-$req_seq"
+}
+
+priv fn pmcp_arg_str(params: view std.json.Value, key: str) -> Option<str> {
+    let .Some(args) = params.get_view("arguments") else { return .None }
+    let .Some(val) = args.get_view(key) else { return .None }
+    val.as_str()
+}
+
+priv fn pmcp_arg_bool(params: view std.json.Value, key: str) -> Option<bool> {
+    let .Some(args) = params.get_view("arguments") else { return .None }
+    let .Some(val) = args.get_view(key) else { return .None }
+    val.as_bool()
+}
+
+priv fn pmcp_normalize_viewport(raw: str) -> Result<str, str> {
+    let t = std.text.ascii_lower_str(raw.trim())
+    if t.is_empty() || t == "desktop" || t == "mobile" {
+        return .Ok(t)
+    }
+    .Err("Invalid viewport '$raw'; expected 'desktop' or 'mobile'.")
+}
+
+priv fn pmcp_handle_tools_call(
+    rid: str,
+    root: view std.json.Value,
+    ipc_dir: str,
+    timeout_ms: u64,
+    req_seq: u64,
+) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let .Some(params) = root.get_view("params") else {
+        return pmcp_tool_text_response(rid, "Missing params for tools/call.", true)
+    }
+    let tool_name = if params.get_view("name") is .Some(nv) { nv.as_str() ?? "" } else { "" }
+    if tool_name.is_empty() {
+        return pmcp_tool_text_response(rid, "Missing tool name in tools/call.", true)
+    }
+    let req_id = moss.preview_mcp_req_id(req_seq)
+    let req = moss.PreviewRpcReq { id: req_id.clone() }
+
+    if tool_name == "preview_open" {
+        let url = pmcp_arg_str(params, "url") ?? ""
+        let html = pmcp_arg_str(params, "html") ?? ""
+        let title = pmcp_arg_str(params, "title") ?? ""
+        let vp_raw = pmcp_arg_str(params, "viewport") ?? ""
+        if url.trim().is_empty() && html.is_empty() {
+            return pmcp_tool_text_response(rid, "preview_open requires either 'url' or 'html'.", true)
+        }
+        if !url.trim().is_empty() && !moss.preview_url_allowed(url) {
+            return pmcp_tool_text_response(rid, "URL scheme not allowed; must start with http://, https://, or file://.", true)
+        }
+        let vp = match pmcp_normalize_viewport(vp_raw) {
+            .Ok(v) => v
+            .Err(err) => { return pmcp_tool_text_response(rid, err, true) }
+        }
+        req.op = "open"
+        req.url = url.trim()
+        req.html = html
+        req.title = title
+        req.viewport = vp
+    } else if tool_name == "preview_screenshot" {
+        let vp_raw = pmcp_arg_str(params, "viewport") ?? ""
+        let vp = match pmcp_normalize_viewport(vp_raw) {
+            .Ok(v) => v
+            .Err(err) => { return pmcp_tool_text_response(rid, err, true) }
+        }
+        req.op = "screenshot"
+        req.viewport = vp
+    } else if tool_name == "preview_click" {
+        let selector = pmcp_arg_str(params, "selector") ?? ""
+        if selector.trim().is_empty() {
+            return pmcp_tool_text_response(rid, "preview_click requires a non-empty 'selector'.", true)
+        }
+        req.op = "click"
+        req.selector = selector.clone()
+        req.js = moss.preview_js_click(selector)
+    } else if tool_name == "preview_type" {
+        let selector = pmcp_arg_str(params, "selector") ?? ""
+        if selector.trim().is_empty() {
+            return pmcp_tool_text_response(rid, "preview_type requires a non-empty 'selector'.", true)
+        }
+        let .Some(text) = pmcp_arg_str(params, "text") else {
+            return pmcp_tool_text_response(rid, "preview_type requires a 'text' string argument.", true)
+        }
+        let clear = pmcp_arg_bool(params, "clear") ?? false
+        req.op = "type"
+        req.selector = selector.clone()
+        req.text = text.clone()
+        req.clear = clear
+        req.js = moss.preview_js_type(selector, text, clear)
+    } else if tool_name == "preview_inspect" {
+        let selector = pmcp_arg_str(params, "selector") ?? ""
+        req.op = "inspect"
+        req.selector = selector.clone()
+        req.js = moss.preview_js_inspect(selector)
+    } else if tool_name == "preview_console" {
+        req.op = "console"
+    } else {
+        return pmcp_tool_text_response(rid, "Unknown tool: $tool_name", true)
+    }
+
+    let write_ok = try {
+        moss.preview_rpc_write_req(ipc_dir, req)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !write_ok {
+        return pmcp_tool_text_response(rid, "Failed to enqueue preview RPC request.", true)
+    }
+
+    let start_ns = std.sys.Clock.now()
+    let timeout_ns = timeout_ms * 1_000_000u64
+    let resp_opt: Option<moss.PreviewRpcResp> = .None
+    loop {
+        if moss.preview_rpc_take_resp(ipc_dir, req_id) is .Some(r) {
+            resp_opt = .Some(move r)
+            break
+        }
+        let now_ns = std.sys.Clock.now()
+        let elapsed_ns = if now_ns >= start_ns { now_ns - start_ns } else { 0u64 }
+        if elapsed_ns >= timeout_ns {
+            break
+        }
+        std.sys.Clock.sleep(std.time.Duration { ns: 25_000_000i64 })
+    }
+
+    let .Some(resp) = resp_opt else {
+        return pmcp_tool_text_response(
+            rid,
+            "Timed out waiting for Moss GUI window to respond. Make sure Moss is running.",
+            true,
+        )
+    }
+
+    if !resp.ok {
+        let err_msg = if !resp.error.trim().is_empty() {
+            resp.error.clone()
+        } else if !resp.text.trim().is_empty() {
+            resp.text.clone()
+        } else {
+            "Preview tool '$tool_name' failed."
+        }
+        return pmcp_tool_text_response(rid, err_msg, true)
+    }
+
+    if tool_name == "preview_screenshot" && resp.image_path.len() > 0u64 {
+        let img_bytes_opt: Option<Vec<u8>> = try {
+            .Some(std.sys.Fs.read(resp.image_path)?)
+        } catch {
+            std.sys.IoError { .. } => .None
+        }
+        let _ = try {
+            std.sys.Fs.remove(resp.image_path)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        let .Some(img_bytes) = img_bytes_opt else {
+            return pmcp_tool_text_response(rid, "Failed to read screenshot PNG from '${resp.image_path}'.", true)
+        }
+        let b64 = moss.acp_base64_encode(img_bytes.view_of())
+        let caption = if resp.text.is_empty() { "Preview screenshot captured." } else { resp.text.clone() }
+        return pmcp_tool_image_response(rid, b64, "image/png", caption)
+    }
+
+    pmcp_tool_text_response(rid, resp.text, false)
+}
+
+/// Processes a single newline-delimited JSON-RPC 2.0 MCP request line.
+/// Returns `.None` for notifications or messages without a non-null `id`.
+pub fn preview_mcp_handle_line(
+    line: str,
+    ipc_dir: str,
+    timeout_ms: u64,
+    req_seq: u64,
+) -> Option<str> needs { std.sys.Fs, std.sys.Clock } {
+    let trimmed = line.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    let root = try { std.json.Value.parse(trimmed)? } catch {
+        std.json.Bad { .. } => {
+            return .Some(pmcp_error_response(.None, -32700i64, "Parse error"))
+        }
+    }
+
+    let id_opt: Option<str> = if root.get_view("id") is .Some(idv) {
+        if idv.is_null() { .None } else { .Some(idv.encode()) }
+    } else {
+        .None
+    }
+    let method = if root.get_view("method") is .Some(mv) { mv.as_str() ?? "" } else { "" }
+
+    if method == "notifications/initialized" || id_opt.is_none() {
+        return .None
+    }
+    let .Some(rid) = id_opt else { return .None }
+
+    if method == "initialize" {
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_str("jsonrpc", "2.0")
+        pmcp_write_id(mut w, .Some(rid))
+        w.key("result")
+        w.begin_object()
+        w.field_str("protocolVersion", "2024-11-05")
+        w.key("capabilities")
+        w.begin_object()
+        w.key("tools")
+        w.begin_object()
+        w.end_object()
+        w.end_object()
+        w.key("serverInfo")
+        w.begin_object()
+        w.field_str("name", "moss-preview")
+        w.field_str("version", moss.VERSION)
+        w.end_object()
+        w.end_object()
+        w.end_object()
+        return .Some(w.finish())
+    }
+
+    if method == "ping" {
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_str("jsonrpc", "2.0")
+        pmcp_write_id(mut w, .Some(rid))
+        w.key("result")
+        w.begin_object()
+        w.end_object()
+        w.end_object()
+        return .Some(w.finish())
+    }
+
+    if method == "tools/list" {
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_str("jsonrpc", "2.0")
+        pmcp_write_id(mut w, .Some(rid))
+        w.key("result")
+        w.begin_object()
+        let tools_raw = moss.preview_mcp_tools_json()
+        let _ = try {
+            w.field_raw("tools", tools_raw)?
+            true
+        } catch {
+            _ => {
+                w.key("tools")
+                w.begin_array()
+                w.end_array()
+                false
+            }
+        }
+        w.end_object()
+        w.end_object()
+        return .Some(w.finish())
+    }
+
+    if method == "tools/call" {
+        return .Some(pmcp_handle_tools_call(rid, root, ipc_dir, timeout_ms, req_seq))
+    }
+
+    .Some(pmcp_error_response(.Some(rid), -32601i64, "Method not found"))
+}
+
+priv fn pmcp_write_stdout_line(resp: str) -> bool needs { std.sys.Stdio } {
+    let out = std.bytes.Bytes.with_capacity(resp.len() + 1u64)
+    out.push_str(resp)
+    out.push_byte('\n')
+    try {
+        std.sys.Stdio.write_out(out.view_of())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+/// Runs the built-in stdio MCP server (`moss preview-mcp`) until stdin reaches EOF.
+pub fn run_preview_mcp_server() -> u8 needs { std.sys.Host } {
+    let ipc_dir = moss.default_ipc_dir(std.sys.Env.var("USER") ?? "user")
+    let buf = std.bytes.Bytes.with_capacity(4096u64)
+    let chunk = std.bytes.Bytes.with_capacity(4096u64)
+    let seq: u64 = 0u64
+
+    loop {
+        let n = try { std.sys.Stdio.read_in(mut chunk)? } catch { std.sys.IoError { .. } => { return 1u8 } }
+        if n == 0u64 {
+            // Process any final non-newline-terminated line before exiting.
+            if buf.len() > 0u64 {
+                let tail_opt: Option<str> = try {
+                    .Some(buf.to_str_range(0u64, buf.len())?)
+                } catch {
+                    std.Malformed { .. } => .None
+                }
+                if tail_opt is .Some(tail) {
+                    seq += 1u64
+                    if moss.preview_mcp_handle_line(tail, ipc_dir, 10_000u64, seq) is .Some(resp) {
+                        let _ = pmcp_write_stdout_line(resp)
+                    }
+                }
+            }
+            return 0u8
+        }
+
+        buf.push_bytes(chunk.view_of())
+        chunk.clear()
+
+        loop {
+            let nl_opt: Option<u64> = .None
+            let total = buf.len()
+            for i in 0u64..total {
+                if buf.byte(i) == '\n' {
+                    nl_opt = .Some(i)
+                    break
+                }
+            }
+            let .Some(nl) = nl_opt else { break }
+            let line_end = if nl > 0u64 && buf.byte(nl - 1u64) == '\r' { nl - 1u64 } else { nl }
+            let line_opt: Option<str> = try {
+                .Some(buf.to_str_range(0u64, line_end)?)
+            } catch {
+                std.Malformed { .. } => .None
+            }
+            buf.consume(nl + 1u64)
+            let .Some(line) = line_opt else { continue }
+            seq += 1u64
+            if moss.preview_mcp_handle_line(line, ipc_dir, 10_000u64, seq) is .Some(resp) {
+                if !pmcp_write_stdout_line(resp) {
+                    return 1u8
+                }
+            }
+        }
+    }
+}
