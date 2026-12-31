@@ -3373,7 +3373,7 @@ pub fn acp_revert_diff_item(project_root: str, d: moss.AcpDiffItem) -> bool need
     moss.acp_revert_diff_item_checked(project_root, d).is_ok()
 }
 
-/// Parsed clickable `file:line[:col]` reference found inside assistant prose.
+/// Parsed clickable `file:line[:col]`, `file:///...`, or `https://...` reference found inside assistant prose.
 @derive(Eq, Show)
 pub struct AcpFileLineRef {
     path: str = ""
@@ -3382,6 +3382,209 @@ pub struct AcpFileLineRef {
     has_col: bool = false
     start: u64 = 0u64
     end: u64 = 0u64
+    is_file_uri: bool = false
+    url: str = ""
+}
+
+priv fn acp_hex_val(b: u8) -> i32 {
+    if b >= '0' && b <= '9' { return (b - '0').to_i32() }
+    if b >= 'a' && b <= 'f' { return (b - 'a').to_i32() + 10i32 }
+    if b >= 'A' && b <= 'F' { return (b - 'A').to_i32() + 10i32 }
+    -1i32
+}
+
+priv fn acp_percent_decode(s: str) -> str {
+    if !s.contains("%") { return s.clone() }
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let n = s.len()
+    let i: u64 = 0u64
+    while i < n {
+        let b = s.byte(i)
+        if b == '%' && i + 2u64 < n {
+            let hi = acp_hex_val(s.byte(i + 1u64))
+            let lo = acp_hex_val(s.byte(i + 2u64))
+            if hi >= 0i32 && lo >= 0i32 {
+                out.push_byte(((hi * 16i32) + lo).to_u8())
+                i += 3u64
+                continue
+            }
+        }
+        out.push_byte(b)
+        i += 1u64
+    }
+    try { out.to_str()? } catch { _ => s.clone() }
+}
+
+priv fn acp_path_has_parent_seg(p: str) -> bool {
+    let parts = p.split("/")
+    for i in 0u64..parts.len() {
+        if parts[i] == ".." { return true }
+    }
+    false
+}
+
+/// Parses a `#L12`, `#L12-L20`, `#L12C5`, `#12:5`, or `#12` fragment into `(line_zero, col_zero, has_col)`.
+priv fn acp_parse_uri_fragment(frag: str) -> (u64, u64, bool) {
+    let f = frag.trim()
+    if f.is_empty() { return (0u64, 0u64, false) }
+    // Handle `L12C5` or `l12c5`
+    let has_c: i64 = -1i64
+    if f.starts_with("L") || f.starts_with("l") {
+        for i in 1u64..f.len() {
+            let b = f.byte(i)
+            if b == 'C' || b == 'c' {
+                has_c = i.to_i64()
+                break
+            }
+        }
+    }
+    if has_c > 1i64 {
+        let ci = has_c.to_u64()
+        let lpart = f[1u64..ci].clone()
+        let cpart = f[(ci + 1u64)..f.len()].clone()
+        let dash = cpart.find("-") catch { std.NotFound { .. } => cpart.len() }
+        let cfirst = cpart[0u64..dash].clone()
+        if acp_parse_line_num_token(lpart) is .Some(ln) {
+            let lz = if ln > 0u64 { ln - 1u64 } else { 0u64 }
+            if acp_parse_line_num_token(cfirst) is .Some(cn) {
+                let cz = if cn > 0u64 { cn - 1u64 } else { 0u64 }
+                return (lz, cz, true)
+            }
+            return (lz, 0u64, false)
+        }
+    }
+    // Handle `L12:5` or `12:5`
+    let colon = f.find(":") catch { std.NotFound { .. } => f.len() }
+    if colon < f.len() {
+        let ltok = f[0u64..colon].clone()
+        let ctok = f[(colon + 1u64)..f.len()].clone()
+        if acp_parse_line_num_token(ltok) is .Some(ln) {
+            let lz = if ln > 0u64 { ln - 1u64 } else { 0u64 }
+            if acp_parse_line_num_token(ctok) is .Some(cn) {
+                let cz = if cn > 0u64 { cn - 1u64 } else { 0u64 }
+                return (lz, cz, true)
+            }
+            return (lz, 0u64, false)
+        }
+    }
+    // Handle `L12`, `L12-L20`, `12`
+    if acp_parse_line_num_token(f) is .Some(ln) {
+        return (if ln > 0u64 { ln - 1u64 } else { 0u64 }, 0u64, false)
+    }
+    (0u64, 0u64, false)
+}
+
+/// Parses a `file:///path/to/file[#L10[-L20]|:10[:5]]` URI into a clickable `AcpFileLineRef`.
+pub fn acp_parse_file_uri(raw_url: str) -> Option<moss.AcpFileLineRef> {
+    let t = raw_url.trim()
+    if !t.starts_with("file://") { return .None }
+    let rest = t[7u64..t.len()].clone()
+    if rest.starts_with("localhost/") {
+        rest = rest[9u64..rest.len()].clone()
+    }
+    if !rest.starts_with("/") { return .None }
+    let line_zero: u64 = 0u64
+    let col_zero: u64 = 0u64
+    let has_col = false
+    let path_raw = rest.clone()
+    let hash_pos = path_raw.find("#") catch { std.NotFound { .. } => path_raw.len() }
+    if hash_pos < path_raw.len() {
+        let frag = path_raw[(hash_pos + 1u64)..path_raw.len()].clone()
+        path_raw = path_raw[0u64..hash_pos].clone()
+        let (lz, cz, hc) = acp_parse_uri_fragment(frag)
+        line_zero = lz
+        col_zero = cz
+        has_col = hc
+    }
+    let q_pos = path_raw.find("?") catch { std.NotFound { .. } => path_raw.len() }
+    if q_pos < path_raw.len() {
+        path_raw = path_raw[0u64..q_pos].clone()
+    }
+    let decoded = acp_percent_decode(path_raw)
+    // Also support trailing `:line[:col]` when no `#fragment` gave a line.
+    if line_zero == 0u64 && !has_col && decoded.contains(":") {
+        if acp_parse_file_ref_inner(decoded.clone()) is .Some((bp, lz, cz, has_l, hc)) {
+            if has_l {
+                decoded = bp
+                line_zero = lz
+                col_zero = cz
+                has_col = hc
+            }
+        }
+    }
+    if acp_path_has_parent_seg(decoded) { return .None }
+    let end = decoded.len()
+    while end > 1u64 && decoded.byte(end - 1u64) == '/' {
+        end -= 1u64
+    }
+    let clean = decoded[0u64..end].clone()
+    if clean.is_empty() || clean == "/" { return .None }
+    .Some(moss.AcpFileLineRef {
+        path: clean
+        line: line_zero
+        col: col_zero
+        has_col
+        is_file_uri: true
+        url: t
+    })
+}
+
+/// Parses a Markdown link destination (`file:///...`, `https://...`, or relative `path/to/file.ext#L10`).
+pub fn acp_parse_md_link_target(raw_url: str) -> Option<moss.AcpFileLineRef> {
+    let t = raw_url.trim()
+    if t.is_empty() { return .None }
+    if t.starts_with("<") && t.ends_with(">") && t.len() > 2u64 {
+        t = t[1u64..(t.len() - 1u64)].trim()
+    }
+    if t.starts_with("file://") {
+        return moss.acp_parse_file_uri(t)
+    }
+    if t.starts_with("https://") || t.starts_with("http://") {
+        return .Some(moss.AcpFileLineRef { url: t })
+    }
+    if t.contains("://") || t.starts_with("mailto:") || t.starts_with("#") {
+        return .None
+    }
+    let line_zero: u64 = 0u64
+    let col_zero: u64 = 0u64
+    let has_col = false
+    let path_raw = t.clone()
+    let hash_pos = path_raw.find("#") catch { std.NotFound { .. } => path_raw.len() }
+    if hash_pos < path_raw.len() {
+        let frag = path_raw[(hash_pos + 1u64)..path_raw.len()].clone()
+        path_raw = path_raw[0u64..hash_pos].clone()
+        let (lz, cz, hc) = acp_parse_uri_fragment(frag)
+        line_zero = lz
+        col_zero = cz
+        has_col = hc
+    }
+    let decoded = acp_percent_decode(path_raw)
+    if line_zero == 0u64 && !has_col && decoded.contains(":") {
+        if acp_parse_file_ref_inner(decoded.clone()) is .Some((bp, lz, cz, has_l, hc)) {
+            if has_l {
+                decoded = bp
+                line_zero = lz
+                col_zero = cz
+                has_col = hc
+            }
+        }
+    }
+    if decoded.is_empty() || acp_path_has_parent_seg(decoded) { return .None }
+    let end = decoded.len()
+    while end > 1u64 && decoded.byte(end - 1u64) == '/' {
+        end -= 1u64
+    }
+    let clean = decoded[0u64..end].clone()
+    if clean.is_empty() || clean == "." || clean == ".." { return .None }
+    let is_abs = clean.starts_with("/")
+    .Some(moss.AcpFileLineRef {
+        path: clean
+        line: line_zero
+        col: col_zero
+        has_col
+        is_file_uri: is_abs
+        url: t
+    })
 }
 
 priv fn acp_parse_line_num_token(tok: str) -> Option<u64> {
@@ -3540,6 +3743,14 @@ pub fn acp_find_file_line_refs_in_text(text: str) -> Vec<moss.AcpFileLineRef> {
         }
         if s_start >= s_end { continue }
         let tok = text[s_start..s_end].clone()
+        if tok.starts_with("file://") {
+            if moss.acp_parse_file_uri(tok) is .Some(ur) {
+                ur.start = s_start
+                ur.end = s_end
+                out.push(ur)
+            }
+            continue
+        }
         if !tok.contains(":") { continue }
         if acp_parse_file_ref_inner(tok) is .Some((path, line, col, has_line, has_col)) {
             if !has_line { continue }

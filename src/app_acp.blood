@@ -1582,14 +1582,70 @@ pub fn acp_read_and_cleanup_temp_image(path: str) -> Result<Vec<u8>, str> needs 
     }
 }
 
-/// Resolves a parsed assistant prose `file:line[:col]` reference inside `app.project_root`,
-/// opens/focuses the file in the editor, and jumps to `(r.line, r.col)`.
+priv fn acp_ref_has_parent_traversal(p: str) -> bool {
+    let parts = p.split("/")
+    for i in 0u64..parts.len() {
+        if parts[i] == ".." { return true }
+    }
+    false
+}
+
+/// Resolves a parsed assistant prose link (`file:///...`, `https://...`, or relative `file:line[:col]`),
+/// opening local files in a new editor tab at `(r.line, r.col)` and queuing external URLs/folders.
 pub fn acp_open_prose_ref(mut app: moss.App, r: moss.AcpFileLineRef) -> bool needs { std.sys.Fs } {
-    let .Ok(full) = acp_resolve_confined_fs_path(app.project_root, r.path, false) else {
+    if r.path.is_empty() {
+        if r.url.starts_with("https://") || r.url.starts_with("http://") {
+            app.pending_open_url = r.url.clone()
+            app.status_msg = "Opening ${r.url}"
+            app.status_is_err = false
+            app.dirty_frame = true
+            return true
+        }
         return false
     }
+    let full = ""
+    if r.is_file_uri {
+        if acp_ref_has_parent_traversal(r.path) { return false }
+        let norm = std.path.normalize(r.path)
+        if norm.is_empty() || norm == "/" || !norm.starts_with("/") { return false }
+        full = norm
+    } else {
+        let roots: Vec<str> = []
+        if app.acp_active_tab < app.acp_tabs.len() {
+            let trs = app.acp_thread_roots(app.acp_active_tab)
+            for i in 0u64..trs.len() {
+                if !trs[i].is_empty() && !roots.contains(trs[i]) {
+                    roots.push(trs[i].clone())
+                }
+            }
+        }
+        for i in 0u64..app.project_roots.len() {
+            if !app.project_roots[i].is_empty() && !roots.contains(app.project_roots[i]) {
+                roots.push(app.project_roots[i].clone())
+            }
+        }
+        if !app.project_root.is_empty() && !roots.contains(app.project_root) {
+            roots.push(app.project_root.clone())
+        }
+        let .Ok(resolved) = acp_resolve_confined_fs_path_multi(roots.view_of(), r.path, false) else {
+            return false
+        }
+        full = resolved
+    }
     let exists = std.sys.Fs.exists(full) catch { std.sys.IoError { .. } => false }
-    if !exists { return false }
+    if !exists {
+        app.status_msg = "File not found: ${full}"
+        app.status_is_err = true
+        app.dirty_frame = true
+        return false
+    }
+    if moss.is_dir(full) {
+        app.pending_open_url = full.clone()
+        app.status_msg = "Opened folder: ${moss.buf_basename(full)}"
+        app.status_is_err = false
+        app.dirty_frame = true
+        return true
+    }
     if app.acp_mode == moss.AcpViewMode.FullScreen {
         app.acp_mode = moss.AcpViewMode.Drawer
     }
