@@ -4245,20 +4245,83 @@ priv fn acp_ws_slug(root: str) -> str {
     "${short_s}-${hash}"
 }
 
-pub fn acp_history_path(project_root: str) -> str needs { std.sys.Env } {
+/// Returns the base directory holding persisted ACP history JSON files (`~/.config/moss/acp_history`).
+pub fn acp_history_dir() -> str needs { std.sys.Env } {
     let base = if std.sys.Env.var("XDG_CONFIG_HOME") is .Some(xdg) {
         if !xdg.trim().is_empty() { std.path.join(xdg, "moss/acp_history") } else { "" }
     } else {
         ""
     }
-    let dir = if !base.is_empty() {
+    if !base.is_empty() {
         base
     } else if std.sys.Env.var("HOME") is .Some(home) {
         std.path.join(home, ".config/moss/acp_history")
     } else {
         ".config/moss/acp_history"
     }
-    std.path.join(dir, "${acp_ws_slug(project_root)}.json")
+}
+
+/// Returns the global ACP thread history path (`~/.config/moss/acp_history/global.json`).
+pub fn acp_global_history_path() -> str needs { std.sys.Env } {
+    std.path.join(moss.acp_history_dir(), "global.json")
+}
+
+/// Returns the legacy per-workspace ACP history path (retained for migration and compatibility).
+pub fn acp_history_path(project_root: str) -> str needs { std.sys.Env } {
+    std.path.join(moss.acp_history_dir(), "${acp_ws_slug(project_root)}.json")
+}
+
+/// Loads global ACP thread history from `global_path`.
+/// On first run when `global_path` does not exist yet, migrates and merges all legacy per-workspace
+/// `*.json` files in the same directory (re-IDing any colliding `t-N` IDs so zero threads are lost)
+/// and writes `global_path`.
+pub fn load_acp_global_history_at(global_path: str) -> Vec<moss.AcpThread> needs { std.sys.Fs } {
+    if global_path.is_empty() { return [] }
+    let exists = std.sys.Fs.exists(global_path) catch { std.sys.IoError { .. } => false }
+    if exists {
+        return moss.load_acp_history(global_path)
+    }
+    let parent_opt: Option<str> = try { .Some(std.path.parent(global_path)?) } catch { _ => .None }
+    let .Some(dir) = parent_opt else { return [] }
+    let listed_opt: Option<Vec<std.sys.DirEntry>> = try { .Some(std.sys.Fs.list(dir)?) } catch { _ => .None }
+    let .Some(entries) = listed_opt else { return [] }
+
+    let names: Vec<str> = []
+    for e in entries {
+        if e.kind == .File && e.name.ends_with(".json") && e.name != "global.json" {
+            names.push(e.name.clone())
+        }
+    }
+    names.sort_by { a, b => std.text.cmp(a, b) }
+    if names.is_empty() { return [] }
+
+    let merged: Vec<moss.AcpThread> = []
+    let seen_ids: Vec<str> = []
+    let next_mig_id: u64 = 1u64
+    for ni in 0u64..names.len() {
+        let fpath = std.path.join(dir, names[ni])
+        let items = moss.load_acp_history(fpath)
+        for ti in 0u64..items.len() {
+            let th = items[ti].clone()
+            if th.turns.len() == 0u64 { continue }
+            if th.id.trim().is_empty() || seen_ids.contains(th.id) {
+                loop {
+                    let cand = "t-mig-${next_mig_id}"
+                    next_mig_id += 1u64
+                    if !seen_ids.contains(cand) {
+                        th.id = cand
+                        break
+                    }
+                }
+            }
+            seen_ids.push(th.id.clone())
+            moss.acp_upsert_history(mut merged, th, 200u64)
+        }
+    }
+    if merged.len() > 0u64 {
+        moss.save_acp_history(merged.view_of(), global_path)
+    }
+    move merged
 }
 
 /// Maximum base64 image data size (bytes) kept verbatim in persisted ACP history JSON.

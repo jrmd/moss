@@ -4026,7 +4026,7 @@ priv fn App.finish_switch_project(mut app: moss.App, proj: moss.ProjectDef) need
         app.lsp_want_restart = true
         app.plugins_want_reload = true
         app.plugin_pending_events.push(("project.switch", "{\"root\":${app_json_str(app.project_root)}}"))
-        app.reset_acp_for_project()
+        app.sync_acp_for_project_switch()
     }
     let reloaded = moss.load_config(app.project_root)
     app.cfg = reloaded
@@ -16906,7 +16906,7 @@ pub fn App.upsert_acp_history(mut app: moss.App, th: moss.AcpThread) {
             copy.updated_at = max_ts + 1u64
         }
     }
-    moss.acp_upsert_history(mut app.acp_history, copy, 100u64)
+    moss.acp_upsert_history(mut app.acp_history, copy, 200u64)
     app.acp_history_dirty = true
 }
 
@@ -16970,29 +16970,52 @@ priv fn App.sync_acp_next_thread_num(mut app: moss.App) {
 pub fn App.archive_open_acp_tabs(mut app: moss.App) {
     for ti in 0u64..app.acp_tabs.len() {
         if app.acp_tabs[ti].turns.len() > 0u64 {
-            moss.acp_upsert_history(mut app.acp_history, app.acp_tabs[ti].clone(), 100u64)
+            moss.acp_upsert_history(mut app.acp_history, app.acp_tabs[ti].clone(), 200u64)
         }
     }
 }
 
 pub fn App.load_acp_history_file(mut app: moss.App) needs { std.sys.Env, std.sys.Fs } {
-    if app.project_root.is_empty() || app.project_root == "/" { return }
-    let hpath = moss.acp_history_path(app.project_root)
-    app.acp_history_root = std.path.normalize(app.project_root)
+    let hpath = if !app.acp_history_file.is_empty() {
+        app.acp_history_file.clone()
+    } else {
+        moss.acp_global_history_path()
+    }
+    app.acp_history_root = "global"
     app.acp_history_file = hpath.clone()
-    app.acp_history = moss.load_acp_history(hpath)
+    app.acp_history = moss.load_acp_global_history_at(hpath)
     app.sync_acp_next_thread_num()
     app.acp_history_dirty = false
 }
 
 pub fn App.save_acp_history_file(mut app: moss.App) needs { std.sys.Env, std.sys.Fs } {
     if app.acp_history_file.is_empty() {
-        if app.project_root.is_empty() || app.project_root == "/" { return }
-        app.acp_history_file = moss.acp_history_path(app.project_root)
-        app.acp_history_root = std.path.normalize(app.project_root)
+        app.acp_history_file = moss.acp_global_history_path()
+        app.acp_history_root = "global"
     }
     moss.save_acp_history(app.acp_history.view_of(), app.acp_history_file)
     app.acp_history_dirty = false
+}
+
+/// Keeps all global ACP threads, history, and running agents alive across editor project switches.
+/// Only clears the workspace probe-session cache (so new threads get the new project's cwd),
+/// refreshes project-local skills/MCPs, and re-stamps an empty untouched draft tab if active.
+pub fn App.sync_acp_for_project_switch(mut app: moss.App) needs { std.sys.Env, std.sys.Fs } {
+    app.acp_session_ids = []
+    app.acp_want_git_diff_ctx = false
+    if app.acp_history_root != "global" {
+        app.load_acp_history_file()
+    }
+    if app.acp_active_tab < app.acp_tabs.len() {
+        let cur = app.acp_tabs[app.acp_active_tab].clone()
+        if cur.turns.len() == 0u64 && cur.status == moss.AcpThreadStatus.Idle && cur.session_id.is_empty() {
+            app.stamp_acp_thread_project(mut app.acp_tabs[app.acp_active_tab])
+        }
+    }
+    if app.acp_providers.len() > 0u64 {
+        app.refresh_acp_skills()
+        app.refresh_acp_mcps()
+    }
 }
 
 pub fn App.reset_acp_for_project(mut app: moss.App) needs { std.sys.Env, std.sys.Fs } {
@@ -17352,8 +17375,7 @@ priv fn App.acp_known_projects(app: moss.App) -> Vec<(str, str)> {
 }
 
 pub fn App.ensure_acp_initialized(mut app: moss.App) needs { std.sys.Env, std.sys.Fs } {
-    let norm_root = if app.project_root.is_empty() { "" } else { std.path.normalize(app.project_root) }
-    if !norm_root.is_empty() && norm_root != "/" && app.acp_history_root != norm_root {
+    if app.acp_history_root != "global" {
         app.load_acp_history_file()
     }
     if app.acp_providers.len() == 0u64 {
