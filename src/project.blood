@@ -1068,17 +1068,29 @@ priv fn make_preview(line: str, max_len: u64) -> str {
     trimmed[0u64..end].clone()
 }
 
-/// Recursively searches text files under `root` for `query` (0-based `line` and `col`).
-pub fn grep_project(root: str, query: str, smart_case: bool, max_results: u64) -> Vec<moss.SearchHit> needs { std.sys.Fs } {
+/// Pure-Blood grep over a pre-scanned list of relative file paths under `root`.
+/// Skips binary files and files larger than 2 MiB; emits multiple hits per line (0-based `line` and `col`).
+pub fn grep_cached_files(
+    root: str,
+    rel_files: [str],
+    query: str,
+    case_insensitive: bool,
+    max_hits: u64,
+) -> Vec<moss.SearchHit> needs { std.sys.Fs } {
     let hits: Vec<moss.SearchHit> = []
-    if query.is_empty() || max_results == 0u64 { return hits }
-    let case_insensitive = smart_case && !proj_has_upper_ascii(query)
+    if query.is_empty() || max_hits == 0u64 || rel_files.len() == 0u64 { return hits }
     let needle = if case_insensitive { proj_to_lower_ascii(query) } else { query.clone() }
-    let tree = moss.scan_tree(root, 10000u64)
+    let nlen = needle.len()
+    let clean_root = if root.trim().is_empty() { "" } else { std.path.normalize(root) }
 
-    for rel in tree.all_files {
-        if hits.len() >= max_results { break }
-        let full = std.path.join(tree.root, rel)
+    for fi in 0u64..rel_files.len() {
+        if hits.len() >= max_hits { break }
+        let rel = rel_files[fi]
+        let full = if clean_root.is_empty() || is_abs_path(rel) {
+            rel.clone()
+        } else {
+            std.path.join(clean_root, rel)
+        }
         let st_opt: Option<std.sys.Stat> = try {
             .Some(std.sys.Fs.stat(full)?)
         } catch {
@@ -1104,25 +1116,184 @@ pub fn grep_project(root: str, query: str, smart_case: bool, max_results: u64) -
 
         let lines = text.lines()
         for line_idx in 0u64..lines.len() {
-            if hits.len() >= max_results { break }
+            if hits.len() >= max_hits { break }
             let line_str = lines[line_idx]
             let hay = if case_insensitive { proj_to_lower_ascii(line_str) } else { line_str.clone() }
-            let col_opt: Option<u64> = try {
-                .Some(hay.find(needle)?)
-            } catch {
-                NotFound { .. } => .None
-            }
-            if col_opt is .Some(col) {
+            let preview_cache = ""
+            let preview_ready = false
+            let search_from: u64 = 0u64
+            while hits.len() < max_hits && search_from < hay.len() {
+                let col_opt: Option<u64> = try {
+                    .Some(hay.find_from(needle, search_from)?)
+                } catch {
+                    NotFound { .. } => .None
+                }
+                let .Some(col) = col_opt else { break }
+                if !preview_ready {
+                    preview_cache = make_preview(line_str, 200u64)
+                    preview_ready = true
+                }
                 hits.push(moss.SearchHit {
                     path: full.clone()
                     line: line_idx
                     col
-                    preview: make_preview(line_str, 200u64)
+                    preview: preview_cache.clone()
                 })
+                search_from = col + nlen
             }
         }
     }
     hits
+}
+
+/// Parses `rg --vimgrep --no-heading --color never` output (`path:line:col:text`)
+/// into 0-based `SearchHit` entries, supporting multiple hits per line and colons in paths/code.
+pub fn parse_rg_vimgrep_output(output: str, root: str, max_hits: u64) -> Vec<moss.SearchHit> {
+    let hits: Vec<moss.SearchHit> = []
+    if output.is_empty() || max_hits == 0u64 { return hits }
+    let clean_root = if root.trim().is_empty() { "" } else { std.path.normalize(root) }
+    let lines = output.lines()
+    for i in 0u64..lines.len() {
+        if hits.len() >= max_hits { break }
+        let raw = lines[i]
+        let n = raw.len()
+        if n == 0u64 { continue }
+        // Scan left-to-right for `:<pos_line>:<pos_col>:` so colons inside matched code never confuse parsing.
+        let scan: u64 = if n >= 2u64 && is_win_drive_colon(raw, 1u64) { 2u64 } else { 0u64 }
+        while scan < n {
+            let c1_opt: Option<u64> = try { .Some(raw.find_from(":", scan)?) } catch { NotFound { .. } => .None }
+            let .Some(c1) = c1_opt else { break }
+            let c2_opt: Option<u64> = try { .Some(raw.find_from(":", c1 + 1u64)?) } catch { NotFound { .. } => .None }
+            let .Some(c2) = c2_opt else { break }
+            let c3_opt: Option<u64> = try { .Some(raw.find_from(":", c2 + 1u64)?) } catch { NotFound { .. } => .None }
+            let .Some(c3) = c3_opt else { break }
+
+            let line_tok = raw[(c1 + 1u64)..c2].clone()
+            let col_tok = raw[(c2 + 1u64)..c3].clone()
+            if parse_pos_u64_strict(line_tok) is .Some(line_1) {
+                if parse_pos_u64_strict(col_tok) is .Some(col_1) {
+                    let raw_path = raw[0u64..c1].clone()
+                    let full_path = if is_abs_path(raw_path) || clean_root.is_empty() {
+                        std.path.normalize(raw_path)
+                    } else {
+                        std.path.normalize(std.path.join(clean_root, raw_path))
+                    }
+                    let text_tail = if c3 + 1u64 <= n { raw[(c3 + 1u64)..n].clone() } else { "" }
+                    hits.push(moss.SearchHit {
+                        path: full_path
+                        line: line_1 - 1u64
+                        col: col_1 - 1u64
+                        preview: make_preview(text_tail, 200u64)
+                    })
+                    break
+                }
+            }
+            scan = c1 + 1u64
+        }
+    }
+    hits
+}
+
+/// Fast ripgrep-backed project search (`rg --vimgrep --no-heading --color never -m 50 ...`).
+/// Respects `.gitignore`, supports literal or regex queries, and returns multiple hits per line.
+/// Returns `.None` if `rg` cannot be invoked or exits with an error so callers can fall back.
+pub fn grep_project_rg(
+    root: str,
+    query: str,
+    case_insensitive: bool,
+    use_regex: bool,
+    max_hits: u64,
+    rg_bin: str,
+) -> Option<Vec<moss.SearchHit>> needs { std.sys.Fs, std.sys.Process } {
+    if query.is_empty() || max_hits == 0u64 { return .Some([]) }
+    if rg_bin.is_empty() { return .None }
+    let raw_root = root.trim()
+    if raw_root.is_empty() { return .Some([]) }
+    let clean_root = std.path.normalize(raw_root)
+    if clean_root.is_empty() || clean_root == "/" || !is_dir_quiet(clean_root) { return .Some([]) }
+
+    let cmd = std.sys.command(rg_bin)
+    cmd.timeout_ns = 3_000_000_000u64
+    cmd.args.push("--vimgrep")
+    cmd.args.push("--no-heading")
+    cmd.args.push("--color")
+    cmd.args.push("never")
+    cmd.args.push("--no-messages")
+    cmd.args.push("--max-filesize=2M")
+    cmd.args.push("-m")
+    cmd.args.push("50")
+    if case_insensitive {
+        cmd.args.push("-i")
+    } else {
+        cmd.args.push("-s")
+    }
+    if !use_regex {
+        cmd.args.push("-F")
+    }
+    let ignored = moss.default_ignored_dirs()
+    for i in 0u64..ignored.len() {
+        cmd.args.push("--glob=!${ignored[i]}")
+    }
+    cmd.args.push("-e")
+    cmd.args.push(query.clone())
+    cmd.args.push("--")
+    cmd.args.push(clean_root.clone())
+
+    let out_opt: Option<std.sys.Output> = try {
+        .Some(std.sys.Process.run(cmd)?)
+    } catch {
+        std.sys.Nonzero { output } => {
+            if output.status == (std.sys.Exit.Code { code: 1u8 }) {
+                return .Some([])
+            }
+            return .None
+        }
+        std.sys.IoError { .. } => {
+            return .None
+        }
+    }
+    let .Some(out) = out_opt else { return .None }
+    .Some(moss.parse_rg_vimgrep_output(out.stdout, clean_root, max_hits))
+}
+
+/// Searches `root` for `query` using ripgrep (`find_ripgrep()`) when available,
+/// falling back cleanly to the pure-Blood scanner when `rg` is unavailable.
+pub fn grep_project_opts(
+    root: str,
+    query: str,
+    case_insensitive: bool,
+    use_regex: bool,
+    max_hits: u64,
+) -> Vec<moss.SearchHit> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    if query.is_empty() || max_hits == 0u64 { return [] }
+    if moss.find_ripgrep() is .Some(rg_bin) {
+        if moss.grep_project_rg(root, query, case_insensitive, use_regex, max_hits, rg_bin) is .Some(hits) {
+            return hits
+        }
+    }
+    let tree = moss.scan_tree(root, 10000u64)
+    moss.grep_cached_files(tree.root, tree.all_files.view_of(), query, case_insensitive, max_hits)
+}
+
+/// Smart-case ripgrep-backed search convenience wrapper (pure-Blood fallback when `rg` is unavailable).
+pub fn grep_project_smart_rg(
+    root: str,
+    query: str,
+    smart_case: bool,
+    max_hits: u64,
+) -> Vec<moss.SearchHit> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    if query.is_empty() || max_hits == 0u64 { return [] }
+    let case_insensitive = smart_case && !proj_has_upper_ascii(query)
+    moss.grep_project_opts(root, query, case_insensitive, false, max_hits)
+}
+
+/// Recursively searches text files under `root` for `query` (0-based `line` and `col`).
+/// Pure-Blood (`needs { std.sys.Fs }`) scanner returning multiple hits per line.
+pub fn grep_project(root: str, query: str, smart_case: bool, max_results: u64) -> Vec<moss.SearchHit> needs { std.sys.Fs } {
+    if query.is_empty() || max_results == 0u64 { return [] }
+    let case_insensitive = smart_case && !proj_has_upper_ascii(query)
+    let tree = moss.scan_tree(root, 10000u64)
+    moss.grep_cached_files(tree.root, tree.all_files.view_of(), query, case_insensitive, max_results)
 }
 
 priv fn scan_file_comment_tags(

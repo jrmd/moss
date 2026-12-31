@@ -151,3 +151,81 @@ test "detect_run_tasks caps total returned tasks at 24" {
         assert tasks[0u64].command == "npm run s0"
     }
 }
+
+test "parse_composer_scripts handles string and array-valued scripts" {
+    let doc = r#"{
+      "scripts": {
+        "lint": "phpstan analyse",
+        "ci": ["@lint", "phpunit --testdox"],
+        "empty_arr": ["  "],
+        "ignored_num": 123
+      }
+    }"#
+    let pairs = moss.parse_composer_scripts(doc)
+    assert pairs.len() == 2u64
+    assert pairs[0u64] == ("lint", "phpstan analyse")
+    assert pairs[1u64] == ("ci", "@lint && phpunit --testdox")
+}
+
+test "parse_makefile_targets, parse_justfile_recipes, and parse_moss_tasks_json" {
+    let mf = ".PHONY: build test\nCC := clang\nFLAGS = -O2:foo\n\nbuild: deps\n\t$$(CC) main.c\n\n%.o: %.c\n\t$$(CC) -c $$<\n\ntest-all:\n\t./run_tests\n"
+    let mtargets = moss.parse_makefile_targets(mf)
+    assert mtargets == ["build", "test-all"]
+
+    let jf = "set shell := [\"bash\", \"-cu\"]\nver := \"1.0\"\nalias b := build\n\n# Public build\n@build target=\"release\":\n    cargo build\n\n_helper:\n    echo hi\n\n[private]\nsecret:\n    echo nope\n\ntest *args:\n    cargo test\n"
+    let jrecipes = moss.parse_justfile_recipes(jf)
+    assert jrecipes == ["build", "test"]
+
+    let moss_json = r#"{"tasks":[{"name":"dev","label":"Run Dev","command":"npm run dev","cwd":"apps/web"},{"name":"empty","command":"   "}]}"#
+    let utasks = moss.parse_moss_tasks_json(moss_json, "/repo")
+    assert utasks.len() == 1u64
+    assert utasks[0u64].name == "dev"
+    assert utasks[0u64].label == "Run Dev"
+    assert utasks[0u64].command == "npm run dev"
+    assert utasks[0u64].cwd == "/repo/apps/web"
+    assert utasks[0u64].source == ".moss/tasks.json"
+}
+
+test "detect_run_tasks discovers .moss/tasks.json, composer arrays, python, justfile, and Makefile" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("moss-tasks-ext-")?
+        defer td.close_quiet()
+
+        // .moss/tasks.json + array-valued composer.json
+        let custom_dir = std.path.join(td.path(), "custom")
+        moss.tasks_test_write(
+            std.path.join(custom_dir, ".moss/tasks.json"),
+            r#"{"tasks":[{"name":"serve","command":"./serve.sh"}]}"#,
+        )?
+        moss.tasks_test_write(
+            std.path.join(custom_dir, "composer.json"),
+            r#"{"scripts":{"ci":["phpstan","phpunit"]}}"#,
+        )?
+        let ctasks = moss.detect_run_tasks([custom_dir])
+        assert ctasks.len() == 2u64
+        assert ctasks[0u64].name == "serve" && ctasks[0u64].source == ".moss/tasks.json"
+        assert ctasks[1u64].name == "ci" && ctasks[1u64].command == "composer run ci"
+
+        // Python project with uv.lock + ruff + mypy
+        let py_dir = std.path.join(td.path(), "pyapp")
+        moss.tasks_test_write(std.path.join(py_dir, "uv.lock"), "")?
+        moss.tasks_test_write(
+            std.path.join(py_dir, "pyproject.toml"),
+            "[project]\nname = \"pyapp\"\n[tool.ruff]\n[tool.mypy]\n",
+        )?
+        let pytasks = moss.detect_run_tasks([py_dir])
+        assert pytasks.len() == 3u64
+        assert pytasks[0u64].command == "uv run pytest" && pytasks[0u64].source == "pyproject.toml"
+        assert pytasks[1u64].command == "uv run ruff check ."
+        assert pytasks[2u64].command == "uv run mypy ."
+
+        // Justfile + Makefile project
+        let mk_dir = std.path.join(td.path(), "ops")
+        moss.tasks_test_write(std.path.join(mk_dir, "justfile"), "deploy:\n    echo ok\n")?
+        moss.tasks_test_write(std.path.join(mk_dir, "Makefile"), ".PHONY: clean\nclean:\n\trm -rf dist\n")?
+        let mktasks = moss.detect_run_tasks([mk_dir])
+        assert mktasks.len() == 2u64
+        assert mktasks[0u64].command == "just deploy" && mktasks[0u64].source == "justfile"
+        assert mktasks[1u64].command == "make clean" && mktasks[1u64].source == "Makefile"
+    }
+}

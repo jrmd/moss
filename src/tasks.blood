@@ -1,4 +1,5 @@
-/// Auto-detected project run tasks for Blood, Node/JS, Composer/PHP, Rust, and Go workspaces.
+/// Auto-detected project run tasks for `.moss/tasks.json`, Blood, Node/JS, Composer/PHP,
+/// Rust, Go, Python, `justfile`, and `Makefile` workspaces.
 namespace moss
 
 priv const TASKS_MAX_COUNT: u64 = 24u64
@@ -312,6 +313,414 @@ pub fn parse_json_scripts(json_text: str) -> Vec<(str, str)> {
     []
 }
 
+/// Parses a JSON array of strings starting at `[`, returning `(non_empty_items, next_pos)`.
+/// Non-string items are safely skipped. Returns `.None` on malformed/unterminated array.
+priv fn tasks_parse_string_array(s: str, start: u64) -> Option<(Vec<str>, u64)> {
+    let n = s.len()
+    let i = moss.tasks_skip_ws(s, start)
+    if i >= n || s.byte(i) != 91u8 { return .None }
+    i = moss.tasks_skip_ws(s, i + 1u64)
+    let out: Vec<str> = []
+    if i < n && s.byte(i) == 93u8 { return .Some((out, i + 1u64)) }
+
+    while i < n {
+        if s.byte(i) == 34u8 {
+            let .Some((val, after_val)) = moss.tasks_parse_json_string(s, i) else { return .None }
+            if !val.trim().is_empty() {
+                out.push(val)
+            }
+            i = moss.tasks_skip_ws(s, after_val)
+        } else {
+            let .Some(after_val) = moss.tasks_skip_json_value(s, i) else { return .None }
+            i = moss.tasks_skip_ws(s, after_val)
+        }
+        if i >= n { return .None }
+        let sep = s.byte(i)
+        if sep == 44u8 {
+            i = moss.tasks_skip_ws(s, i + 1u64)
+            if i < n && s.byte(i) == 93u8 { return .Some((out, i + 1u64)) }
+        } else if sep == 93u8 {
+            return .Some((out, i + 1u64))
+        } else {
+            return .None
+        }
+    }
+    .None
+}
+
+/// Parses a `composer.json` `"scripts": { ... }` object supporting BOTH string values
+/// and array-of-string command lists (joined with `" && "`).
+priv fn tasks_parse_composer_scripts_object(s: str, start: u64) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let n = s.len()
+    let i = moss.tasks_skip_ws(s, start)
+    if i >= n || s.byte(i) != 123u8 { return out }
+    i = moss.tasks_skip_ws(s, i + 1u64)
+    if i < n && s.byte(i) == 125u8 { return out }
+
+    while i < n {
+        let .Some((key, after_key)) = moss.tasks_parse_json_string(s, i) else { break }
+        i = moss.tasks_skip_ws(s, after_key)
+        if i >= n || s.byte(i) != 58u8 { break }
+        i = moss.tasks_skip_ws(s, i + 1u64)
+        if i >= n { break }
+
+        let ch = s.byte(i)
+        if ch == 34u8 {
+            let .Some((val, after_val)) = moss.tasks_parse_json_string(s, i) else { break }
+            if !key.is_empty() && !val.trim().is_empty() {
+                out.push((key, val))
+            }
+            i = moss.tasks_skip_ws(s, after_val)
+        } else if ch == 91u8 {
+            let .Some((items, after_arr)) = moss.tasks_parse_string_array(s, i) else { break }
+            if !key.is_empty() && items.len() > 0u64 {
+                out.push((key, std.text.join(items, " && ")))
+            }
+            i = moss.tasks_skip_ws(s, after_arr)
+        } else {
+            let .Some(after_val) = moss.tasks_skip_json_value(s, i) else { break }
+            i = moss.tasks_skip_ws(s, after_val)
+        }
+
+        if i >= n { break }
+        let sep = s.byte(i)
+        if sep == 44u8 {
+            i = moss.tasks_skip_ws(s, i + 1u64)
+            if i < n && s.byte(i) == 125u8 { break }
+        } else if sep == 125u8 {
+            break
+        } else {
+            break
+        }
+    }
+    out
+}
+
+/// Pure JSON scanner for `composer.json` top-level `"scripts": { ... }` supporting both
+/// string values and array-valued script lists.
+pub fn parse_composer_scripts(json_text: str) -> Vec<(str, str)> {
+    let n = json_text.len()
+    let i = moss.tasks_skip_ws(json_text, 0u64)
+    if i >= n || json_text.byte(i) != 123u8 { return [] }
+    i = moss.tasks_skip_ws(json_text, i + 1u64)
+    if i < n && json_text.byte(i) == 125u8 { return [] }
+
+    while i < n {
+        let .Some((key, after_key)) = moss.tasks_parse_json_string(json_text, i) else { return [] }
+        i = moss.tasks_skip_ws(json_text, after_key)
+        if i >= n || json_text.byte(i) != 58u8 { return [] }
+        i = moss.tasks_skip_ws(json_text, i + 1u64)
+        if i >= n { return [] }
+
+        if key == "scripts" && json_text.byte(i) == 123u8 {
+            return moss.tasks_parse_composer_scripts_object(json_text, i)
+        }
+        let .Some(after_val) = moss.tasks_skip_json_value(json_text, i) else { return [] }
+        i = moss.tasks_skip_ws(json_text, after_val)
+        if i >= n { return [] }
+        let sep = json_text.byte(i)
+        if sep == 44u8 {
+            i = moss.tasks_skip_ws(json_text, i + 1u64)
+            if i < n && json_text.byte(i) == 125u8 { return [] }
+        } else {
+            return []
+        }
+    }
+    []
+}
+
+priv fn tasks_parse_task_object(s: str, start: u64, root: str) -> Option<(moss.RunTask, u64)> {
+    let n = s.len()
+    let i = moss.tasks_skip_ws(s, start)
+    if i >= n || s.byte(i) != 123u8 { return .None }
+    let .Some(obj_end) = moss.tasks_skip_json_value(s, i) else { return .None }
+    let fields = moss.tasks_parse_string_object(s, i)
+    let name = ""
+    let label = ""
+    let command = ""
+    let cwd = ""
+    let fi: u64 = 0u64
+    while fi < fields.len() {
+        let k = fields[fi].0.clone()
+        let v = fields[fi].1.clone()
+        if k == "name" { name = v }
+        else if k == "label" { label = v }
+        else if k == "command" { command = v }
+        else if k == "cwd" { cwd = v }
+        fi += 1u64
+    }
+    let clean_name = name.trim()
+    let clean_cmd = command.trim()
+    if clean_name.is_empty() || clean_cmd.is_empty() {
+        return .Some((moss.RunTask {}, obj_end))
+    }
+    let eff_label = if label.trim().is_empty() { clean_name.clone() } else { label.trim() }
+    let eff_cwd = if cwd.trim().is_empty() {
+        root.clone()
+    } else if cwd.trim().starts_with("/") {
+        std.path.normalize(cwd.trim())
+    } else if root.is_empty() {
+        std.path.normalize(cwd.trim())
+    } else {
+        std.path.normalize(std.path.join(root, cwd.trim()))
+    }
+    .Some((moss.RunTask {
+        name: clean_name
+        label: eff_label
+        command: clean_cmd
+        cwd: eff_cwd
+        source: ".moss/tasks.json"
+    }, obj_end))
+}
+
+priv fn tasks_parse_task_array(s: str, start: u64, root: str) -> Vec<moss.RunTask> {
+    let out: Vec<moss.RunTask> = []
+    let n = s.len()
+    let i = moss.tasks_skip_ws(s, start)
+    if i >= n || s.byte(i) != 91u8 { return out }
+    i = moss.tasks_skip_ws(s, i + 1u64)
+    if i < n && s.byte(i) == 93u8 { return out }
+
+    while i < n {
+        if s.byte(i) == 123u8 {
+            let .Some((task, after_obj)) = moss.tasks_parse_task_object(s, i, root) else { break }
+            if !task.name.is_empty() && !task.command.is_empty() {
+                out.push(task)
+            }
+            i = moss.tasks_skip_ws(s, after_obj)
+        } else {
+            let .Some(after_val) = moss.tasks_skip_json_value(s, i) else { break }
+            i = moss.tasks_skip_ws(s, after_val)
+        }
+        if i >= n { break }
+        let sep = s.byte(i)
+        if sep == 44u8 {
+            i = moss.tasks_skip_ws(s, i + 1u64)
+            if i < n && s.byte(i) == 93u8 { break }
+        } else if sep == 93u8 {
+            break
+        } else {
+            break
+        }
+    }
+    out
+}
+
+/// Parses user-defined `.moss/tasks.json` supporting:
+/// - `{ "tasks": [ { "name": "...", "command": "...", "label": "...", "cwd": "..." } ] }`
+/// - `[ { "name": "...", "command": "..." } ]`
+/// - `{ "scripts": { "name": "command" } }`
+pub fn parse_moss_tasks_json(json_text: str, root: str) -> Vec<moss.RunTask> {
+    let n = json_text.len()
+    let i = moss.tasks_skip_ws(json_text, 0u64)
+    if i >= n { return [] }
+    if json_text.byte(i) == 91u8 {
+        return moss.tasks_parse_task_array(json_text, i, root)
+    }
+    if json_text.byte(i) != 123u8 { return [] }
+    i = moss.tasks_skip_ws(json_text, i + 1u64)
+    if i < n && json_text.byte(i) == 125u8 { return [] }
+
+    while i < n {
+        let .Some((key, after_key)) = moss.tasks_parse_json_string(json_text, i) else { return [] }
+        i = moss.tasks_skip_ws(json_text, after_key)
+        if i >= n || json_text.byte(i) != 58u8 { return [] }
+        i = moss.tasks_skip_ws(json_text, i + 1u64)
+        if i >= n { return [] }
+
+        if key == "tasks" && json_text.byte(i) == 91u8 {
+            return moss.tasks_parse_task_array(json_text, i, root)
+        }
+        if key == "scripts" && json_text.byte(i) == 123u8 {
+            let pairs = moss.tasks_parse_string_object(json_text, i)
+            let out: Vec<moss.RunTask> = []
+            for pair in pairs {
+                let (nm, cmd_body) = pair
+                if nm.trim().is_empty() || cmd_body.trim().is_empty() { continue }
+                out.push(moss.RunTask {
+                    name: nm.trim()
+                    label: nm.trim()
+                    command: cmd_body.trim()
+                    cwd: root.clone()
+                    source: ".moss/tasks.json"
+                })
+            }
+            return out
+        }
+        let .Some(after_val) = moss.tasks_skip_json_value(json_text, i) else { return [] }
+        i = moss.tasks_skip_ws(json_text, after_val)
+        if i >= n { return [] }
+        let sep = json_text.byte(i)
+        if sep == 44u8 {
+            i = moss.tasks_skip_ws(json_text, i + 1u64)
+            if i < n && json_text.byte(i) == 125u8 { return [] }
+        } else {
+            return []
+        }
+    }
+    []
+}
+
+priv fn tasks_is_ident_char(b: u8, allow_dot: bool) -> bool {
+    (b >= 65u8 && b <= 90u8)
+        || (b >= 97u8 && b <= 122u8)
+        || (b >= 48u8 && b <= 57u8)
+        || b == 95u8
+        || b == 45u8
+        || (allow_dot && b == 46u8)
+}
+
+priv fn tasks_is_makefile_directive(tok: str) -> bool {
+    tok == "include" || tok == "-include" || tok == "sinclude"
+        || tok == "ifeq" || tok == "ifneq" || tok == "ifdef" || tok == "ifndef"
+        || tok == "else" || tok == "endif" || tok == "export" || tok == "unexport"
+        || tok == "override" || tok == "define" || tok == "endef" || tok == "vpath"
+}
+
+/// Extracts runnable top-level targets from a `Makefile` / `GNUmakefile`.
+/// Skips recipes, comments, variable assignments (`:=`, `=`, `?=`, `+=`), `.PHONY`/dot targets,
+/// pattern rules (`%`), and Makefile directives.
+pub fn parse_makefile_targets(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    let lines = text.lines()
+    for li in 0u64..lines.len() {
+        let line = lines[li]
+        let n = line.len()
+        if n == 0u64 { continue }
+        let first = line.byte(0u64)
+        if first == 9u8 || first == 32u8 || first == 35u8 || first == 46u8 { continue }
+
+        // Find first `:` not followed by `=` and before any `=` or `#`.
+        let colon: Option<u64> = .None
+        let i: u64 = 0u64
+        while i < n {
+            let b = line.byte(i)
+            if b == 35u8 || b == 61u8 { break }
+            if b == 58u8 {
+                if i + 1u64 < n && line.byte(i + 1u64) == 61u8 {
+                    // `:=` variable assignment
+                    break
+                }
+                colon = .Some(i)
+                break
+            }
+            i += 1u64
+        }
+        let .Some(cpos) = colon else { continue }
+        let lhs = line[0u64..cpos].trim()
+        if lhs.is_empty() || lhs.contains("%") || lhs.contains("$$") || lhs.contains("/") { continue }
+
+        let parts = lhs.split(" ")
+        for pi in 0u64..parts.len() {
+            let tok = parts[pi].trim()
+            if tok.is_empty() || tok.starts_with(".") || tok.starts_with("-") { continue }
+            if moss.tasks_is_makefile_directive(tok) { break }
+            let valid = true
+            for k in 0u64..tok.len() {
+                if !moss.tasks_is_ident_char(tok.byte(k), true) {
+                    valid = false
+                    break
+                }
+            }
+            if valid && seen.insert(tok.clone()) {
+                out.push(tok)
+            }
+        }
+    }
+    out
+}
+
+priv fn tasks_is_just_directive(line: str) -> bool {
+    line.starts_with("set ")
+        || line.starts_with("alias ")
+        || line.starts_with("export ")
+        || line.starts_with("import ")
+        || line.starts_with("mod ")
+}
+
+/// Extracts public recipe names from a `justfile` / `Justfile`.
+/// Skips comments, indented recipe bodies, attributes (`[private]`), `_private` recipes,
+/// directives (`set`, `alias`, `export`, `import`, `mod`), and variable assignments (`:=`).
+pub fn parse_justfile_recipes(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    let lines = text.lines()
+    let next_private = false
+
+    for li in 0u64..lines.len() {
+        let line = lines[li]
+        let n = line.len()
+        if n == 0u64 {
+            next_private = false
+            continue
+        }
+        let first = line.byte(0u64)
+        if first == 9u8 || first == 32u8 { continue }
+        let trimmed = line.trim()
+        if trimmed.is_empty() || trimmed.starts_with("#") { continue }
+        if trimmed.starts_with("[") {
+            if trimmed.contains("private") {
+                next_private = true
+            }
+            continue
+        }
+        if moss.tasks_is_just_directive(trimmed) {
+            next_private = false
+            continue
+        }
+
+        // Find `:` that is NOT `:=` (variable assignment).
+        let colon: Option<u64> = .None
+        let i: u64 = 0u64
+        while i < n {
+            let b = line.byte(i)
+            if b == 35u8 { break }
+            if b == 58u8 {
+                if i + 1u64 < n && line.byte(i + 1u64) == 61u8 {
+                    // Variable assignment `foo := bar`
+                    break
+                }
+                colon = .Some(i)
+                break
+            }
+            i += 1u64
+        }
+        let .Some(cpos) = colon else {
+            next_private = false
+            continue
+        }
+        let was_private = next_private
+        next_private = false
+        if was_private { continue }
+
+        let lhs = line[0u64..cpos].trim()
+        let start = if lhs.starts_with("@") { 1u64 } else { 0u64 }
+        let end = start
+        while end < lhs.len() && !moss.tasks_is_ws(lhs.byte(end)) {
+            end += 1u64
+        }
+        if end <= start { continue }
+        let name = lhs[start..end].clone()
+        if name.starts_with("_") { continue }
+        let nb0 = name.byte(0u64)
+        let starts_alpha = (nb0 >= 65u8 && nb0 <= 90u8) || (nb0 >= 97u8 && nb0 <= 122u8)
+        if !starts_alpha { continue }
+        let valid = true
+        for k in 0u64..name.len() {
+            if !moss.tasks_is_ident_char(name.byte(k), false) {
+                valid = false
+                break
+            }
+        }
+        if valid && seen.insert(name.clone()) {
+            out.push(name)
+        }
+    }
+    out
+}
+
 /// Detects the JS package manager for `root` by checking lockfiles in priority order:
 /// `bun.lock` / `bun.lockb` -> `"bun"`, `pnpm-lock.yaml` -> `"pnpm"`, `yarn.lock` -> `"yarn"`, else `"npm"`.
 pub fn detect_js_package_manager(root: str) -> str needs { std.sys.Fs } {
@@ -371,7 +780,8 @@ priv fn tasks_dedupe_roots(project_roots: [str]) -> Vec<str> {
     unique
 }
 
-/// Scans deduplicated `project_roots` for Blood, Node/JS, Composer/PHP, Rust, and Go run tasks.
+/// Scans deduplicated `project_roots` for `.moss/tasks.json`, Blood, Node/JS, Composer/PHP,
+/// Rust, Go, Python (`pyproject.toml`/`pytest`), `justfile`, and `Makefile` run tasks.
 /// Caps returned tasks at 24 and prefixes labels with root basename when multiple roots are provided.
 pub fn detect_run_tasks(project_roots: [str]) -> Vec<moss.RunTask> needs { std.sys.Fs } {
     let unique = moss.tasks_dedupe_roots(project_roots)
@@ -381,6 +791,22 @@ pub fn detect_run_tasks(project_roots: [str]) -> Vec<moss.RunTask> needs { std.s
     for root in unique {
         if out.len() >= moss.TASKS_MAX_COUNT { break }
         let root_name = moss.tasks_basename(root)
+
+        // User-defined `.moss/tasks.json` (highest priority)
+        let moss_tasks_path = std.path.join(root, ".moss/tasks.json")
+        if out.len() < moss.TASKS_MAX_COUNT && moss.tasks_exists(moss_tasks_path) {
+            let user_tasks = moss.parse_moss_tasks_json(moss.tasks_read_text(moss_tasks_path), root)
+            for ut in user_tasks {
+                if out.len() >= moss.TASKS_MAX_COUNT { break }
+                out.push(moss.RunTask {
+                    name: ut.name.clone()
+                    label: moss.tasks_make_label(root_name, ut.label, multi_root)
+                    command: ut.command.clone()
+                    cwd: ut.cwd.clone()
+                    source: ut.source.clone()
+                })
+            }
+        }
 
         // Blood project
         let blood_source = if moss.tasks_exists(std.path.join(root, "package.blood")) {
@@ -411,10 +837,10 @@ pub fn detect_run_tasks(project_roots: [str]) -> Vec<moss.RunTask> needs { std.s
             }
         }
 
-        // Composer / PHP project
+        // Composer / PHP project (supports both string and array-valued scripts)
         let composer_json = std.path.join(root, "composer.json")
         if out.len() < moss.TASKS_MAX_COUNT && moss.tasks_exists(composer_json) {
-            let scripts = moss.parse_json_scripts(moss.tasks_read_text(composer_json))
+            let scripts = moss.parse_composer_scripts(moss.tasks_read_text(composer_json))
             for pair in scripts {
                 if out.len() >= moss.TASKS_MAX_COUNT { break }
                 let (name, cmd_body) = pair
@@ -434,6 +860,65 @@ pub fn detect_run_tasks(project_roots: [str]) -> Vec<moss.RunTask> needs { std.s
         if out.len() < moss.TASKS_MAX_COUNT && moss.tasks_exists(std.path.join(root, "go.mod")) {
             moss.tasks_push_task(mut out, "build", "go build ./...", root, "go.mod", root_name, multi_root)
             moss.tasks_push_task(mut out, "test", "go test ./...", root, "go.mod", root_name, multi_root)
+        }
+
+        // Python project (`pyproject.toml` / `pytest.ini`)
+        let pyproject_path = std.path.join(root, "pyproject.toml")
+        let pytest_ini_path = std.path.join(root, "pytest.ini")
+        if out.len() < moss.TASKS_MAX_COUNT && moss.tasks_exists(pyproject_path) {
+            let py_text = moss.tasks_read_text(pyproject_path)
+            let runner = if moss.tasks_exists(std.path.join(root, "uv.lock")) {
+                "uv run "
+            } else if moss.tasks_exists(std.path.join(root, "poetry.lock")) {
+                "poetry run "
+            } else {
+                ""
+            }
+            moss.tasks_push_task(mut out, "test", "${runner}pytest", root, "pyproject.toml", root_name, multi_root)
+            if py_text.contains("ruff") {
+                moss.tasks_push_task(mut out, "lint", "${runner}ruff check .", root, "pyproject.toml", root_name, multi_root)
+            }
+            if py_text.contains("mypy") {
+                moss.tasks_push_task(mut out, "typecheck", "${runner}mypy .", root, "pyproject.toml", root_name, multi_root)
+            }
+        } else if out.len() < moss.TASKS_MAX_COUNT && moss.tasks_exists(pytest_ini_path) {
+            moss.tasks_push_task(mut out, "test", "pytest", root, "pytest.ini", root_name, multi_root)
+        }
+
+        // Justfile recipes
+        let just_source = if moss.tasks_exists(std.path.join(root, "justfile")) {
+            "justfile"
+        } else if moss.tasks_exists(std.path.join(root, "Justfile")) {
+            "Justfile"
+        } else if moss.tasks_exists(std.path.join(root, ".justfile")) {
+            ".justfile"
+        } else {
+            ""
+        }
+        if out.len() < moss.TASKS_MAX_COUNT && !just_source.is_empty() {
+            let recipes = moss.parse_justfile_recipes(moss.tasks_read_text(std.path.join(root, just_source)))
+            for recipe in recipes {
+                if out.len() >= moss.TASKS_MAX_COUNT { break }
+                moss.tasks_push_task(mut out, recipe, "just $recipe", root, just_source, root_name, multi_root)
+            }
+        }
+
+        // Makefile targets
+        let make_source = if moss.tasks_exists(std.path.join(root, "Makefile")) {
+            "Makefile"
+        } else if moss.tasks_exists(std.path.join(root, "GNUmakefile")) {
+            "GNUmakefile"
+        } else if moss.tasks_exists(std.path.join(root, "makefile")) {
+            "makefile"
+        } else {
+            ""
+        }
+        if out.len() < moss.TASKS_MAX_COUNT && !make_source.is_empty() {
+            let targets = moss.parse_makefile_targets(moss.tasks_read_text(std.path.join(root, make_source)))
+            for target in targets {
+                if out.len() >= moss.TASKS_MAX_COUNT { break }
+                moss.tasks_push_task(mut out, target, "make $target", root, make_source, root_name, multi_root)
+            }
         }
     }
 

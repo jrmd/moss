@@ -258,3 +258,95 @@ test "real temp-dir git repo end-to-end operations" {
         assert moss.git_status(root).branch == "main"
     }
 }
+
+test "compute_lines_diff Myers handles large files with small edits and binary-search mark_for_line" {
+    // 2000-line file with 2 scattered edits: Myers O((N+M)D) produces 2 exact hunks (old 250k DP would fall back!)
+    let old_lines: Vec<str> = []
+    let new_lines: Vec<str> = []
+    for i in 0u64..2000u64 {
+        old_lines.push("line_$i")
+        new_lines.push("line_$i")
+    }
+    new_lines[10u64] = "MODIFIED_10"
+    new_lines[1980u64] = "MODIFIED_1980"
+
+    let diff = moss.compute_lines_diff(old_lines.view_of(), new_lines.view_of())
+    assert diff.hunks.len() == 2u64
+    assert diff.hunks[0u64].old_start == 10u64 && diff.hunks[0u64].new_start == 10u64
+    assert diff.hunks[1u64].old_start == 1980u64 && diff.hunks[1u64].new_start == 1980u64
+    assert moss.mark_for_line(diff.marks.view_of(), 0u64).is_none()
+    assert moss.mark_for_line(diff.marks.view_of(), 10u64) == .Some(.Modified)
+    assert moss.mark_for_line(diff.marks.view_of(), 500u64).is_none()
+    assert moss.mark_for_line(diff.marks.view_of(), 1980u64) == .Some(.Modified)
+    assert moss.mark_for_line(diff.marks.view_of(), 1999u64).is_none()
+
+    // Binary search edge cases: empty and single element
+    let empty_marks: Vec<moss.DiffGutterMark> = []
+    assert moss.mark_for_line(empty_marks.view_of(), 0u64).is_none()
+    let one_mark: Vec<moss.DiffGutterMark> = [moss.DiffGutterMark { line: 5u64, kind: .Added }]
+    assert moss.mark_for_line(one_mark.view_of(), 4u64).is_none()
+    assert moss.mark_for_line(one_mark.view_of(), 5u64) == .Some(.Added)
+    assert moss.mark_for_line(one_mark.view_of(), 6u64).is_none()
+}
+
+test "build_hunk_patch, git_stage_hunk, git_discard_path, and non-ASCII git_status" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("moss-git-hunk-")?
+        defer td.close_quiet()
+
+        let dir = td.path()
+        moss.git_test_run(dir, ["init", "-b", "main"])?
+        moss.git_test_run(dir, ["config", "user.name", "Moss Test"])?
+        moss.git_test_run(dir, ["config", "user.email", "moss@example.com"])?
+        moss.git_test_run(dir, ["config", "commit.gpgsign", "false"])?
+
+        let .Some(root) = moss.git_repo_root(dir) else {
+            assert false
+            return
+        }
+
+        // Non-ASCII and space-containing paths must not be octal-escaped by git_status
+        let utf8_path = std.path.join(dir, "café note.txt")
+        std.sys.write_text(utf8_path, "hi\n")?
+        let st_utf8 = moss.git_status(root)
+        let saw_utf8 = false
+        for i in 0u64..st_utf8.unstaged.len() {
+            if st_utf8.unstaged[i].rel_path == "café note.txt" {
+                saw_utf8 = true
+            }
+        }
+        assert saw_utf8
+
+        // git_discard_path removes untracked file cleanly and rejects traversal
+        assert !moss.git_discard_path(root, "../escape.txt", true)
+        assert moss.git_discard_path(root, "café note.txt", true)
+        assert !(std.sys.Fs.exists(utf8_path) catch { std.sys.IoError { .. } => true })
+
+        // Create file with 2 independent hunks and stage ONLY hunk 0 via git_stage_hunk
+        let fp = std.path.join(dir, "multi.txt")
+        let old_text = "a\nb\nc\nd\ne\n"
+        let new_text = "a\nB\nc\nD\ne\n"
+        std.sys.write_text(fp, old_text)?
+        assert moss.git_stage_file(root, "multi.txt").ok
+        assert moss.git_commit(root, "base").ok
+        std.sys.write_text(fp, new_text)?
+
+        let old_lines: Vec<str> = ["a", "b", "c", "d", "e"]
+        let new_lines: Vec<str> = ["a", "B", "c", "D", "e"]
+        let diff = moss.compute_lines_diff(old_lines.view_of(), new_lines.view_of())
+        assert diff.hunks.len() == 2u64
+
+        let patch0 = moss.build_hunk_patch("multi.txt", old_lines.view_of(), new_lines.view_of(), diff.hunks[0u64])
+        assert patch0.contains("--- a/multi.txt\n+++ b/multi.txt\n@@ -2,1 +2,1 @@\n-b\n+B\n")
+
+        assert moss.git_stage_hunk(root, "multi.txt", old_lines.view_of(), new_lines.view_of(), diff.hunks[0u64])
+        let st_partial = moss.git_status(root)
+        assert st_partial.staged.len() == 1u64 && st_partial.staged[0u64].rel_path == "multi.txt"
+        assert st_partial.unstaged.len() == 1u64 && st_partial.unstaged[0u64].rel_path == "multi.txt"
+
+        // Discard remaining unstaged change on tracked file via git_discard_path
+        assert moss.git_discard_path(root, "multi.txt", false)
+        let after = std.sys.Fs.read_text(fp)?
+        assert after == "a\nB\nc\nd\ne\n"
+    }
+}

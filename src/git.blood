@@ -1,7 +1,7 @@
 /// Pure-Blood Git CLI service and inline line-diff/hunk engine for Moss.
 namespace moss
 
-priv const DIFF_MAX_DP_CELLS: u64 = 250000u64
+priv const DIFF_MAX_D: u64 = 1024u64
 
 /// Classification of a file's Git status in a porcelain v2 report.
 @derive(Copy, Eq, Show)
@@ -178,26 +178,29 @@ priv fn git_push_hunk(
     }
 }
 
-/// Computes inline gutter marks and unified-style hunks between `head_text` and `work_text`.
-/// Safe on unsaved buffers and falls back to a single replacement hunk for very large middle diffs.
-pub fn compute_file_diff(head_text: str, work_text: str) -> moss.FileDiff {
-    let diff = moss.FileDiff {}
-    if head_text == work_text { return diff }
+priv fn myers_trace_at(trace: [u32], d: u64, k: i64) -> i64 {
+    let base = d * (d + 1u64) / 2u64
+    let slot = ((k + d.to_i64()) / 2i64).to_u64()
+    trace[base + slot].to_i64()
+}
 
-    let head_lines = moss.git_split_lines(head_text)
-    let work_lines = moss.git_split_lines(work_text)
-    let old_len = head_lines.len()
-    let new_len = work_lines.len()
+/// Computes inline gutter marks and unified-style hunks directly from pre-split line slices
+/// using an O((N + M) D) Myers diff algorithm (falling back to a single replacement hunk
+/// when edit distance exceeds `DIFF_MAX_D`).
+pub fn compute_lines_diff(old_lines: [str], new_lines: [str]) -> moss.FileDiff {
+    let diff = moss.FileDiff {}
+    let old_len = old_lines.len()
+    let new_len = new_lines.len()
 
     let prefix = 0u64
-    while prefix < old_len && prefix < new_len && head_lines[prefix] == work_lines[prefix] {
+    while prefix < old_len && prefix < new_len && old_lines[prefix] == new_lines[prefix] {
         prefix += 1u64
     }
     if prefix == old_len && prefix == new_len { return diff }
 
     let suffix = 0u64
     let max_suffix = std.num.min(old_len - prefix, new_len - prefix)
-    while suffix < max_suffix && head_lines[old_len - 1u64 - suffix] == work_lines[new_len - 1u64 - suffix] {
+    while suffix < max_suffix && old_lines[old_len - 1u64 - suffix] == new_lines[new_len - 1u64 - suffix] {
         suffix += 1u64
     }
 
@@ -205,84 +208,148 @@ pub fn compute_file_diff(head_text: str, work_text: str) -> moss.FileDiff {
     let n = new_len - prefix - suffix
 
     if m == 0u64 || n == 0u64 {
-        moss.git_push_hunk(mut diff, head_lines, work_lines, prefix, m, prefix, n)
+        moss.git_push_hunk(mut diff, old_lines, new_lines, prefix, m, prefix, n)
         return diff
     }
 
-    let rows = m + 1u64
-    let cols = n + 1u64
-    if rows > moss.DIFF_MAX_DP_CELLS / cols {
-        moss.git_push_hunk(mut diff, head_lines, work_lines, prefix, m, prefix, n)
+    if m > 1000000000u64 || n > 1000000000u64 {
+        moss.git_push_hunk(mut diff, old_lines, new_lines, prefix, m, prefix, n)
         return diff
     }
 
-    let dp = Vec.filled<u32>(rows * cols, 0u32)
-    let i = m
-    while i > 0u64 {
-        i -= 1u64
-        let j = n
-        while j > 0u64 {
-            j -= 1u64
-            let cell = if head_lines[prefix + i] == work_lines[prefix + j] {
-                dp[(i + 1u64) * cols + (j + 1u64)] + 1u32
+    let max_d = std.num.min(m + n, moss.DIFF_MAX_D)
+    let m_i = m.to_i64()
+    let n_i = n.to_i64()
+    let off = max_d.to_i64()
+    let v = Vec.filled<i64>(2u64 * max_d + 1u64, 0i64)
+    let trace: Vec<u32> = []
+    let found_d: Option<u64> = .None
+
+    for d in 0u64..(max_d + 1u64) {
+        let di = d.to_i64()
+        let k = -di
+        while k <= di {
+            let x = if d == 0u64 {
+                0i64
+            } else if k == -di || (k != di && v[(k - 1i64 + off).to_u64()] < v[(k + 1i64 + off).to_u64()]) {
+                v[(k + 1i64 + off).to_u64()]
             } else {
-                let down = dp[(i + 1u64) * cols + j]
-                let right = dp[i * cols + (j + 1u64)]
-                if down >= right { down } else { right }
+                v[(k - 1i64 + off).to_u64()] + 1i64
             }
-            dp[i * cols + j] = cell
+            let y = x - k
+            while x >= 0i64 && y >= 0i64 && x < m_i && y < n_i
+                && old_lines[prefix + x.to_u64()] == new_lines[prefix + y.to_u64()] {
+                x += 1i64
+                y += 1i64
+            }
+            v[(k + off).to_u64()] = x
+            trace.push(x.to_u32())
+            if x == m_i && y == n_i {
+                found_d = .Some(d)
+                break
+            }
+            k += 2i64
         }
+        if found_d.is_some() { break }
     }
 
-    let oi = 0u64
-    let nj = 0u64
-    let hunk_oi = 0u64
-    let hunk_nj = 0u64
-    while oi < m && nj < n {
-        if head_lines[prefix + oi] == work_lines[prefix + nj] {
-            if oi > hunk_oi || nj > hunk_nj {
-                moss.git_push_hunk(
-                    mut diff,
-                    head_lines,
-                    work_lines,
-                    prefix + hunk_oi,
-                    oi - hunk_oi,
-                    prefix + hunk_nj,
-                    nj - hunk_nj
-                )
-            }
-            oi += 1u64
-            nj += 1u64
-            hunk_oi = oi
-            hunk_nj = nj
-        } else if dp[(oi + 1u64) * cols + nj] >= dp[oi * cols + (nj + 1u64)] {
-            oi += 1u64
-        } else {
-            nj += 1u64
-        }
+    let .Some(fd) = found_d else {
+        moss.git_push_hunk(mut diff, old_lines, new_lines, prefix, m, prefix, n)
+        return diff
     }
-    if m > hunk_oi || n > hunk_nj {
+
+    // Backtrack matching snakes from (m, n) back to (0, 0).
+    let snakes: Vec<(u64, u64, u64)> = []
+    let bx = m_i
+    let by = n_i
+    let bd = fd
+    while bd > 0u64 {
+        let bdi = bd.to_i64()
+        let bk = bx - by
+        let prev_d = bd - 1u64
+        let prev_k = if bk == -bdi
+            || (bk != bdi && moss.myers_trace_at(trace.view_of(), prev_d, bk - 1i64) < moss.myers_trace_at(trace.view_of(), prev_d, bk + 1i64)) {
+            bk + 1i64
+        } else {
+            bk - 1i64
+        }
+        let prev_x = moss.myers_trace_at(trace.view_of(), prev_d, prev_k)
+        let prev_y = prev_x - prev_k
+        let mid_x = if prev_k == bk + 1i64 { prev_x } else { prev_x + 1i64 }
+        if bx > mid_x {
+            let mid_y = if prev_k == bk + 1i64 { prev_y + 1i64 } else { prev_y }
+            snakes.push((mid_x.to_u64(), mid_y.to_u64(), (bx - mid_x).to_u64()))
+        }
+        bx = prev_x
+        by = prev_y
+        bd = prev_d
+    }
+    if bx > 0i64 {
+        snakes.push((0u64, 0u64, bx.to_u64()))
+    }
+
+    let cur_x = 0u64
+    let cur_y = 0u64
+    let si = snakes.len()
+    while si > 0u64 {
+        si -= 1u64
+        let (sx, sy, slen) = snakes[si]
+        if sx > cur_x || sy > cur_y {
+            moss.git_push_hunk(
+                mut diff,
+                old_lines,
+                new_lines,
+                prefix + cur_x,
+                sx - cur_x,
+                prefix + cur_y,
+                sy - cur_y
+            )
+        }
+        cur_x = sx + slen
+        cur_y = sy + slen
+    }
+    if m > cur_x || n > cur_y {
         moss.git_push_hunk(
             mut diff,
-            head_lines,
-            work_lines,
-            prefix + hunk_oi,
-            m - hunk_oi,
-            prefix + hunk_nj,
-            n - hunk_nj
+            old_lines,
+            new_lines,
+            prefix + cur_x,
+            m - cur_x,
+            prefix + cur_y,
+            n - cur_y
         )
     }
     diff
 }
 
-/// Returns the gutter mark kind for 0-based `line`, if any.
+/// Computes inline gutter marks and unified-style hunks between `head_text` and `work_text`.
+/// Safe on unsaved buffers and falls back to a single replacement hunk for huge unrelated diffs.
+pub fn compute_file_diff(head_text: str, work_text: str) -> moss.FileDiff {
+    if head_text == work_text { return moss.FileDiff {} }
+    let head_lines = moss.git_split_lines(head_text)
+    let work_lines = moss.git_split_lines(work_text)
+    moss.compute_lines_diff(head_lines.view_of(), work_lines.view_of())
+}
+
+/// Returns the gutter mark kind for 0-based `line`, if any (O(log N) binary search).
 pub fn mark_for_line(marks: [moss.DiffGutterMark], line: u64) -> Option<moss.DiffMarkKind> {
-    for i in 0u64..marks.len() {
-        if marks[i].line == line {
-            return .Some(marks[i].kind)
+    let n = marks.len()
+    if n == 0u64 { return .None }
+    let lo: u64 = 0u64
+    let hi: u64 = n
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if marks[mid].line < line {
+            lo = mid + 1u64
+        } else {
+            hi = mid
         }
     }
-    .None
+    if lo < n && marks[lo].line == line {
+        .Some(marks[lo].kind)
+    } else {
+        .None
+    }
 }
 
 /// Finds the diff hunk covering 0-based `line` (or adjacent to a deletion marker at `line`).
@@ -550,10 +617,13 @@ pub fn git_repo_root(dir: str) -> Option<str> needs { std.sys.Process } {
     if root.is_empty() { .None } else { .Some(root) }
 }
 
-/// Queries `git status --porcelain=v2 -b` for `root`. Returns `is_repo: false` on failure.
+/// Queries `git status --porcelain=v2 -b` for `root` with `core.quotepath=false`
+/// so non-ASCII and space-containing paths are returned verbatim. Returns `is_repo: false` on failure.
 pub fn git_status(root: str) -> moss.GitRepoStatus needs { std.sys.Process } {
     if root.is_empty() { return moss.GitRepoStatus {} }
     let cmd = moss.git_cmd(root)
+    cmd.args.push("-c")
+    cmd.args.push("core.quotepath=false")
     cmd.args.push("status")
     cmd.args.push("--porcelain=v2")
     cmd.args.push("-b")
@@ -629,6 +699,136 @@ pub fn git_discard_file(root: str, rel_path: str) -> moss.GitResult needs { std.
     cmd.args.push("--")
     cmd.args.push(rel_path.clone())
     moss.git_run_result(cmd, "Discarded changes in $rel_path")
+}
+
+priv fn git_is_safe_rel_path(rel_path: str) -> bool {
+    if rel_path.is_empty() || rel_path.byte(0u64) == 47u8 { return false }
+    for i in 0u64..rel_path.len() {
+        let b = rel_path.byte(i)
+        if b == 0u8 || b == 92u8 { return false }
+    }
+    let parts = rel_path.split("/")
+    for p in parts {
+        if p == ".." { return false }
+    }
+    true
+}
+
+priv fn git_path_inside_root(root_norm: str, candidate_norm: str) -> bool {
+    if root_norm.is_empty() || candidate_norm.is_empty() { return false }
+    let r = if root_norm.len() > 1u64 && root_norm.ends_with("/") {
+        root_norm[0u64..(root_norm.len() - 1u64)].clone()
+    } else {
+        root_norm.clone()
+    }
+    if candidate_norm == r { return false }
+    if r == "/" { return candidate_norm.starts_with("/") }
+    let prefix = r.clone()
+    prefix.push("/")
+    candidate_norm.starts_with(prefix)
+}
+
+/// Discards changes for `rel_path` inside `repo_root`.
+/// For untracked paths, removes the file/directory from disk instead of failing with `git restore`.
+pub fn git_discard_path(repo_root: str, rel_path: str, is_untracked: bool) -> bool needs { std.sys.Fs, std.sys.Process } {
+    if repo_root.is_empty() || rel_path.is_empty() { return false }
+    if !is_untracked {
+        return moss.git_discard_file(repo_root, rel_path).ok
+    }
+    let clean_rel = if rel_path.ends_with("/") && rel_path.len() > 1u64 {
+        rel_path[0u64..(rel_path.len() - 1u64)].clone()
+    } else {
+        rel_path.clone()
+    }
+    if !moss.git_is_safe_rel_path(clean_rel) { return false }
+    let root_norm = std.path.normalize(repo_root)
+    let full = std.path.normalize(std.path.join(root_norm, clean_rel))
+    if !moss.git_path_inside_root(root_norm, full) { return false }
+    let st_opt: Option<std.sys.Stat> = try { .Some(std.sys.Fs.stat(full)?) } catch { std.sys.IoError { .. } => .None }
+    let .Some(st) = st_opt else { return false }
+    if st.kind == .Dir {
+        try { std.sys.Fs.remove_tree(full)?; true } catch { std.sys.IoError { .. } => false }
+    } else {
+        try { std.sys.Fs.remove(full)?; true } catch { std.sys.IoError { .. } => false }
+    }
+}
+
+/// Builds a minimal zero-context unified diff patch (`--unidiff-zero`) for a single `DiffHunk`.
+pub fn build_hunk_patch(rel_path: str, old_lines: [str], new_lines: [str], hunk: moss.DiffHunk) -> str {
+    if rel_path.is_empty() || (hunk.old_count == 0u64 && hunk.new_count == 0u64) { return "" }
+    let header = moss.git_hunk_header(hunk.old_start, hunk.old_count, hunk.new_start, hunk.new_count)
+    let out = "--- a/$rel_path\n+++ b/$rel_path\n$header\n"
+    if hunk.removed.len() == hunk.old_count {
+        for i in 0u64..hunk.removed.len() {
+            out.push("-")
+            out.push(hunk.removed[i])
+            out.push("\n")
+        }
+    } else {
+        for i in 0u64..hunk.old_count {
+            let idx = hunk.old_start + i
+            if idx < old_lines.len() {
+                out.push("-")
+                out.push(old_lines[idx])
+                out.push("\n")
+            }
+        }
+    }
+    if hunk.added.len() == hunk.new_count {
+        for i in 0u64..hunk.added.len() {
+            out.push("+")
+            out.push(hunk.added[i])
+            out.push("\n")
+        }
+    } else {
+        for i in 0u64..hunk.new_count {
+            let idx = hunk.new_start + i
+            if idx < new_lines.len() {
+                out.push("+")
+                out.push(new_lines[idx])
+                out.push("\n")
+            }
+        }
+    }
+    out
+}
+
+/// Stages a single `DiffHunk` into the Git index via `git apply --cached --unidiff-zero -`.
+pub fn git_stage_hunk(
+    repo_root: str,
+    rel_path: str,
+    old_lines: [str],
+    new_lines: [str],
+    hunk: moss.DiffHunk,
+) -> bool needs { std.sys.Process } {
+    if repo_root.is_empty() || rel_path.is_empty() { return false }
+    let patch = moss.build_hunk_patch(rel_path, old_lines, new_lines, hunk)
+    if patch.is_empty() { return false }
+
+    let cmd = moss.git_cmd(repo_root)
+    cmd.args.push("apply")
+    cmd.args.push("--cached")
+    cmd.args.push("--unidiff-zero")
+    cmd.args.push("-")
+    cmd.stdout = std.sys.Stream.Capture
+    cmd.stderr = std.sys.Stream.Capture
+    let opts = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Pipe
+        stdout: std.sys.Stream.Capture
+        stderr: std.sys.Stream.Capture
+        own_group: false
+        reset_sigpipe: false
+        detached: false
+    }
+    let child = try { std.sys.spawn_io(cmd, opts)? } catch { _ => { return false } }
+    let input = std.bytes.of_str(patch)
+    let write_ok = try { child.write_all(input.view_of())?; true } catch { _ => false }
+    if !write_ok {
+        child.abort()
+        return false
+    }
+    let out = try { child.close()? } catch { _ => { return false } }
+    !out.timed_out && out.status == (std.sys.Exit.Code { code: 0u8 })
 }
 
 /// Stages all changes in `root` (`git add -A`).

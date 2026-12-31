@@ -675,3 +675,68 @@ test "php lexer handles html outside tags vars operators docblocks heredoc nowdo
     assert has_tok(lines[20], all[20].view_of(), "?>", .Macro)
     assert has_tok(lines[21], all[21].view_of(), "div", .Keyword)
 }
+
+test "lex_line caps long lines at 8192 bytes with trailing Plain span and UTF-8 safety" {
+    let buf = std.bytes.Bytes.with_capacity(9500u64)
+    buf.push_str("pub fn big() { let x = 42 ")
+    // Pad with ASCII and multi-byte UTF-8 right across the 8192-byte boundary
+    while buf.len() < 8190u64 {
+        buf.push_str("a ")
+    }
+    buf.push_str("🚀")
+    while buf.len() < 9200u64 {
+        buf.push_str("let y = 99 ")
+    }
+    let long_line = buf.to_str()?
+    assert long_line.len() > moss.LEX_MAX_LINE_BYTES
+
+    let (toks, st) = moss.lex_line(.Blood, long_line, moss.LexState.initial())
+    assert st.kind == .None
+    assert_tokens_valid(long_line, toks.view_of())
+    assert has_tok(long_line, toks.view_of(), "pub", .Keyword)
+    assert has_tok(long_line, toks.view_of(), "42", .Number)
+    let last = toks[toks.len() - 1u64]
+    assert last.kind == .Plain
+    assert last.start <= moss.LEX_MAX_LINE_BYTES
+    assert last.end == long_line.len()
+}
+
+test "lex_lines_with_states and relex_lines_incremental converge early and match full lex" {
+    let lines: Vec<str> = [
+        "pub fn demo() {",
+        "    let a = 1",
+        "    let b = 2",
+        "    let c = 3",
+        "    let d = 4",
+        "}",
+    ]
+    let res = moss.lex_lines_with_states(.Blood, lines.view_of())
+    assert res.tokens.len() == 6u64
+    assert res.end_states.len() == 6u64
+
+    // Single-line edit that keeps LexState unchanged stops after 1 line!
+    lines[1u64] = "    let a = 999"
+    let end1 = moss.relex_lines_incremental(.Blood, lines.view_of(), 1u64, mut res.tokens, mut res.end_states)
+    assert end1 == 2u64
+    assert has_tok(lines[1u64], res.tokens[1u64].view_of(), "999", .Number)
+
+    // Opening a multi-line raw string propagates until closing `"#` line, then stops!
+    lines[1u64] = "    let a = r#\"open"
+    lines[3u64] = "    close\"# let c = 3"
+    let end2 = moss.relex_lines_incremental(.Blood, lines.view_of(), 1u64, mut res.tokens, mut res.end_states)
+    assert end2 == 4u64
+    let full = moss.lex_lines(.Blood, lines.view_of())
+    for i in 0u64..lines.len() {
+        assert res.tokens[i] == full[i]
+    }
+
+    // Adding a line resizes caches and matches full lex
+    lines.push("// trailing")
+    let end3 = moss.relex_lines_incremental(.Blood, lines.view_of(), 5u64, mut res.tokens, mut res.end_states)
+    assert end3 == 7u64
+    assert res.tokens.len() == 7u64 && res.end_states.len() == 7u64
+    let full2 = moss.lex_lines(.Blood, lines.view_of())
+    for i in 0u64..lines.len() {
+        assert res.tokens[i] == full2[i]
+    }
+}

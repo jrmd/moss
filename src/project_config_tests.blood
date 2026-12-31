@@ -879,3 +879,54 @@ test "cli plugin subcommand collects args verbatim" {
 
     assert moss.help_text().contains("moss plugin list|install|pack|update|remove|enable|disable|reload|init")
 }
+
+test "grep_cached_files, parse_rg_vimgrep_output, and grep_project_opts support multiple hits per line and regex" {
+    // Pure vimgrep parser handles multiple hits per line, colons in code, and colons in paths
+    let sample = std.text.join([
+        "src/a.blood:2:5:let foo: u64 = foo + 1"
+        "src/a.blood:2:18:let foo: u64 = foo + 1"
+        "/abs/dir:v1/b.blood:10:1:foo:bar:baz"
+    ], "\n")
+    let parsed = moss.parse_rg_vimgrep_output(sample, "/repo", 10u64)
+    assert parsed.len() == 3u64
+    assert parsed[0u64].path == "/repo/src/a.blood" && parsed[0u64].line == 1u64 && parsed[0u64].col == 4u64
+    assert parsed[1u64].path == "/repo/src/a.blood" && parsed[1u64].line == 1u64 && parsed[1u64].col == 17u64
+    assert parsed[2u64].path == "/abs/dir:v1/b.blood" && parsed[2u64].line == 9u64 && parsed[2u64].col == 0u64
+    assert parsed[2u64].preview == "foo:bar:baz"
+    assert moss.parse_rg_vimgrep_output(sample, "/repo", 2u64).len() == 2u64
+
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("moss-grep-rg-")?
+        defer td.close_quiet()
+        let root = td.path()
+        moss.create_dir(std.path.join(root, "src"))?
+        moss.write_file_text(std.path.join(root, "src/multi.blood"), "foo and foo and FOO\nnum_42 here\n")?
+
+        // Pure-Blood grep_cached_files returns multiple hits per line
+        let cached = moss.grep_cached_files(root, ["src/multi.blood"], "foo", true, 10u64)
+        assert cached.len() == 3u64
+        assert cached[0u64].col == 0u64
+        assert cached[1u64].col == 8u64
+        assert cached[2u64].col == 16u64
+
+        // Nonexistent rg binary returns .None so fallback triggers cleanly
+        assert moss.grep_project_rg(root, "foo", true, false, 10u64, "/nonexistent/no-rg").is_none()
+
+        // grep_project_opts & grep_project_smart_rg work with rg or fallback
+        let opt_hits = moss.grep_project_opts(root, "foo", true, false, 10u64)
+        assert opt_hits.len() == 3u64
+        let smart_cs = moss.grep_project_smart_rg(root, "FOO", true, 10u64)
+        assert smart_cs.len() == 1u64 && smart_cs[0u64].col == 16u64
+
+        // When rg is installed, verify regex mode directly
+        if moss.find_ripgrep() is .Some(rg_bin) {
+            let rx_opt = moss.grep_project_rg(root, "num_[0-9]+", false, true, 10u64, rg_bin)
+            assert rx_opt.is_some()
+            if rx_opt is .Some(rx_hits) {
+                assert rx_hits.len() == 1u64
+                assert rx_hits[0u64].line == 1u64
+                assert rx_hits[0u64].col == 0u64
+            }
+        }
+    }
+}

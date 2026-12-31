@@ -3282,9 +3282,19 @@ fn lex_php_line(line: str, state: moss.LexState) -> (Vec<moss.SyntaxToken>, moss
 // Public Entry Points
 // ============================================================================
 
-/// Lexes a single line given the previous line's `LexState`.
-/// Guarantees tokens are sorted, non-overlapping, and bounded within `[0, line.len()]`.
-pub fn lex_line(lang: moss.Lang, line: str, state: moss.LexState) -> (Vec<moss.SyntaxToken>, moss.LexState) {
+/// Maximum byte length lexed per line before emitting a trailing `.Plain` span.
+/// Prevents pathological CPU/memory spikes on minified single-line files.
+pub const LEX_MAX_LINE_BYTES: u64 = 8192u64
+
+/// Result of lexing all lines while retaining per-line ending `LexState` values
+/// for incremental re-lexing on subsequent edits.
+@derive(Eq, Show)
+pub struct IncrementalLexResult {
+    pub tokens: Vec<Vec<moss.SyntaxToken>> = []
+    pub end_states: Vec<moss.LexState> = []
+}
+
+priv fn lex_line_dispatch(lang: moss.Lang, line: str, state: moss.LexState) -> (Vec<moss.SyntaxToken>, moss.LexState) {
     match lang {
         .Blood => lex_blood_line(line, state)
         .Json => lex_json_line(line, state)
@@ -3309,9 +3319,32 @@ pub fn lex_line(lang: moss.Lang, line: str, state: moss.LexState) -> (Vec<moss.S
     }
 }
 
+/// Lexes a single line given the previous line's `LexState`.
+/// Caps lexing at `LEX_MAX_LINE_BYTES` (8192 bytes) and emits a trailing `.Plain`
+/// span for any remainder so minified lines stay fast and bounded.
+/// Guarantees tokens are sorted, non-overlapping, and bounded within `[0, line.len()]`.
+pub fn lex_line(lang: moss.Lang, line: str, state: moss.LexState) -> (Vec<moss.SyntaxToken>, moss.LexState) {
+    let n = line.len()
+    if lang == .Plain {
+        let out: Vec<moss.SyntaxToken> = []
+        if n > 0u64 {
+            out.push(moss.SyntaxToken.new(0u64, n, .Plain))
+        }
+        return (out, moss.LexState.initial())
+    }
+    if n > moss.LEX_MAX_LINE_BYTES {
+        let cut = line.floor_char_boundary(moss.LEX_MAX_LINE_BYTES)
+        let prefix = line[0u64..cut].clone()
+        let (toks, next_state) = lex_line_dispatch(lang, prefix, state)
+        push_tok(mut toks, n, cut, n, .Plain)
+        return (toks, next_state)
+    }
+    lex_line_dispatch(lang, line, state)
+}
+
 /// Lexes a sequence of lines, threading `LexState` across line boundaries.
 pub fn lex_lines(lang: moss.Lang, lines: [str]) -> Vec<Vec<moss.SyntaxToken>> {
-    let out: Vec<Vec<moss.SyntaxToken>> = []
+    let out = Vec.with_capacity<Vec<moss.SyntaxToken>>(lines.len())
     let state = moss.LexState.initial()
     for line in lines {
         let (toks, next_state) = moss.lex_line(lang, line, state)
@@ -3319,6 +3352,82 @@ pub fn lex_lines(lang: moss.Lang, lines: [str]) -> Vec<Vec<moss.SyntaxToken>> {
         state = next_state
     }
     out
+}
+
+/// Lexes all `lines` and returns both per-line tokens and per-line ending `LexState`s.
+pub fn lex_lines_with_states(lang: moss.Lang, lines: [str]) -> moss.IncrementalLexResult {
+    let count = lines.len()
+    let tokens = Vec.with_capacity<Vec<moss.SyntaxToken>>(count)
+    let end_states = Vec.with_capacity<moss.LexState>(count)
+    let state = moss.LexState.initial()
+    for i in 0u64..count {
+        let (toks, next_state) = moss.lex_line(lang, lines[i], state)
+        tokens.push(move toks)
+        end_states.push(next_state)
+        state = next_state
+    }
+    moss.IncrementalLexResult { tokens, end_states }
+}
+
+/// Incrementally re-lexes `lines` starting at `start_line`, updating `tokens` and `end_states`
+/// in place. Stops as soon as a line's new `LexState` matches its previously cached `end_states[ln]`
+/// (when line count is unchanged), and returns the exclusive upper bound of re-lexed line indices.
+pub fn relex_lines_incremental(
+    lang: moss.Lang,
+    lines: [str],
+    start_line: u64,
+    mut tokens: Vec<Vec<moss.SyntaxToken>>,
+    mut end_states: Vec<moss.LexState>,
+) -> u64 {
+    let count = lines.len()
+    if count == 0u64 {
+        tokens.clear()
+        end_states.clear()
+        return 0u64
+    }
+
+    let same_len = tokens.len() == count && end_states.len() == count
+    while tokens.len() > count {
+        let _ = tokens.pop() catch { NotFound { .. } => [] }
+    }
+    while end_states.len() > count {
+        let _ = end_states.pop() catch { NotFound { .. } => moss.LexState.initial() }
+    }
+
+    let begin = start_line
+    if begin > tokens.len() { begin = tokens.len() }
+    if begin > end_states.len() { begin = end_states.len() }
+    if begin >= count {
+        return count
+    }
+
+    let state = if begin == 0u64 {
+        moss.LexState.initial()
+    } else {
+        end_states[begin - 1u64]
+    }
+
+    let last_relexed = begin
+    for ln in begin..count {
+        let (toks, next_state) = moss.lex_line(lang, lines[ln], state)
+        let converged = same_len && ln < end_states.len() && next_state == end_states[ln]
+        if ln < tokens.len() {
+            tokens[ln] = move toks
+        } else {
+            tokens.push(move toks)
+        }
+        if ln < end_states.len() {
+            end_states[ln] = next_state
+        } else {
+            end_states.push(next_state)
+        }
+        state = next_state
+        last_relexed = ln + 1u64
+        if converged {
+            break
+        }
+    }
+    last_relexed
 }
 
 // ============================================================================

@@ -207,25 +207,52 @@ priv fn ps_find_at(line: str, start: u64, needle: str) -> Option<u64> {
     .None
 }
 
-priv fn ps_list_contains(list: [str], word: str) -> bool {
-    for i in 0u64..list.len() {
-        if list[i] == word {
-            return true
+priv fn ps_list_contains_span(list: [str], line: str, start: u64, end: u64) -> bool {
+    let n = list.len()
+    if n == 0u64 { return false }
+    let wlen = end - start
+    if wlen == 0u64 { return false }
+    let b0 = line.byte(start)
+    for i in 0u64..n {
+        let item = list[i]
+        if item.len() != wlen || item.byte(0u64) != b0 { continue }
+        let ok = true
+        let k = 1u64
+        while k < wlen {
+            if line.byte(start + k) != item.byte(k) {
+                ok = false
+                break
+            }
+            k += 1u64
         }
+        if ok { return true }
     }
     false
 }
 
-priv fn ps_longest_match(line: str, pos: u64, list: [str]) -> u64 {
+priv fn ps_longest_match_idx(line: str, pos: u64, list: [str]) -> Option<u64> {
+    let n = list.len()
+    if n == 0u64 || pos >= line.len() { return .None }
+    let b0 = line.byte(pos)
     let best: u64 = 0u64
-    for i in 0u64..list.len() {
+    let best_idx: Option<u64> = .None
+    for i in 0u64..n {
         let item = list[i]
         let len = item.len()
-        if len > best && ps_starts_at(line, pos, item) {
+        if len > best && item.byte(0u64) == b0 && ps_starts_at(line, pos, item) {
             best = len
+            best_idx = .Some(i)
         }
     }
-    best
+    best_idx
+}
+
+priv fn ps_longest_match(line: str, pos: u64, list: [str]) -> u64 {
+    if ps_longest_match_idx(line, pos, list) is .Some(idx) {
+        list[idx].len()
+    } else {
+        0u64
+    }
 }
 
 priv fn ps_is_common_op(b: u8) -> bool {
@@ -241,9 +268,7 @@ priv fn ps_is_punct(b: u8) -> bool {
     b == '.' || b == ':' || b == '?'
 }
 
-/// Lexes a single line using a declarative `PluginLangSpec`.
-/// Guaranteed linear time, UTF-8 safe byte boundaries, and zero Lua execution.
-pub fn lex_plugin_line(
+priv fn lex_plugin_line_bounded(
     spec: moss.PluginLangSpec,
     line: str,
     state: moss.LexState,
@@ -272,6 +297,11 @@ pub fn lex_plugin_line(
         }
     }
 
+    let has_block_start = !spec.block_comment_start.is_empty()
+    let block_start_b0 = if has_block_start { spec.block_comment_start.byte(0u64) } else { 0u8 }
+    let has_attr = !spec.attr_prefix.is_empty()
+    let attr_b0 = if has_attr { spec.attr_prefix.byte(0u64) } else { 0u8 }
+
     while i < n {
         let b = line.byte(i)
 
@@ -282,7 +312,7 @@ pub fn lex_plugin_line(
         }
 
         // 2. Block comment start (checked before line comments so e.g. `--[[` beats `--`)
-        if !spec.block_comment_start.is_empty() && ps_starts_at(line, i, spec.block_comment_start) {
+        if has_block_start && b == block_start_b0 && ps_starts_at(line, i, spec.block_comment_start) {
             let start_len = spec.block_comment_start.len()
             if !spec.block_comment_end.is_empty() {
                 if ps_find_at(line, i + start_len, spec.block_comment_end) is .Some(end_pos) {
@@ -304,10 +334,11 @@ pub fn lex_plugin_line(
             return (tokens, next_state)
         }
 
-        // 4. Strings with backslash escape support
-        let sd_len = ps_longest_match(line, i, spec.string_delims.view_of())
-        if sd_len > 0u64 {
-            let delim = line[i..(i + sd_len)].clone()
+        // 4. Strings with backslash escape support (zero-alloc delimiter borrow)
+        if ps_longest_match_idx(line, i, spec.string_delims.view_of()) is .Some(sd_idx) {
+            let delim = spec.string_delims[sd_idx]
+            let sd_len = delim.len()
+            let delim_b0 = delim.byte(0u64)
             let j = i + sd_len
             while j < n {
                 let ch = line.byte(j)
@@ -315,7 +346,7 @@ pub fn lex_plugin_line(
                     j += 1u64 + ps_char_len(line, j + 1u64)
                     continue
                 }
-                if ps_starts_at(line, j, delim) {
+                if ch == delim_b0 && ps_starts_at(line, j, delim) {
                     j += sd_len
                     break
                 }
@@ -327,7 +358,7 @@ pub fn lex_plugin_line(
         }
 
         // 5. Attributes (e.g. `@derive`, `#derive`) when followed by identifier start
-        if !spec.attr_prefix.is_empty() && ps_starts_at(line, i, spec.attr_prefix) {
+        if has_attr && b == attr_b0 && ps_starts_at(line, i, spec.attr_prefix) {
             let after_pfx = i + spec.attr_prefix.len()
             if after_pfx < n && ps_is_ident_start(line.byte(after_pfx)) {
                 let j = after_pfx + 1u64
@@ -405,22 +436,22 @@ pub fn lex_plugin_line(
         }
 
         // 7. Identifiers, keywords, types, builtins, constants, and `ident(` calls
+        //    Zero-allocation span matching with O(1) length + first-byte rejection.
         if ps_is_ident_start(b) {
             let j = i + 1u64
             while j < n && ps_is_ident_cont(line.byte(j)) {
                 j += 1u64
             }
-            let word = line[i..j].clone()
             let kind = moss.TokenKind.Plain
-            if ps_list_contains(spec.control_keywords.view_of(), word) {
+            if ps_list_contains_span(spec.control_keywords.view_of(), line, i, j) {
                 kind = .KeywordControl
-            } else if ps_list_contains(spec.keywords.view_of(), word) {
+            } else if ps_list_contains_span(spec.keywords.view_of(), line, i, j) {
                 kind = .Keyword
-            } else if ps_list_contains(spec.types.view_of(), word) {
+            } else if ps_list_contains_span(spec.types.view_of(), line, i, j) {
                 kind = .Type
-            } else if ps_list_contains(spec.constants.view_of(), word) {
+            } else if ps_list_contains_span(spec.constants.view_of(), line, i, j) {
                 kind = .Constant
-            } else if ps_list_contains(spec.builtins.view_of(), word) {
+            } else if ps_list_contains_span(spec.builtins.view_of(), line, i, j) {
                 kind = .Function
             } else {
                 let k = j
@@ -465,6 +496,27 @@ pub fn lex_plugin_line(
     (tokens, next_state)
 }
 
+/// Lexes a single line using a declarative `PluginLangSpec`.
+/// Guaranteed linear time, UTF-8 safe byte boundaries, zero Lua execution, and
+/// capped at `LEX_MAX_LINE_BYTES` (8192 bytes) with a trailing `.Plain` span.
+pub fn lex_plugin_line(
+    spec: moss.PluginLangSpec,
+    line: str,
+    state: moss.LexState,
+) -> (Vec<moss.SyntaxToken>, moss.LexState) {
+    let n = line.len()
+    if n > moss.LEX_MAX_LINE_BYTES {
+        let cut = line.floor_char_boundary(moss.LEX_MAX_LINE_BYTES)
+        let prefix = line[0u64..cut].clone()
+        let (toks, next_state) = lex_plugin_line_bounded(spec, prefix, state)
+        if cut < n {
+            toks.push(moss.SyntaxToken.new(cut, n, .Plain))
+        }
+        return (toks, next_state)
+    }
+    lex_plugin_line_bounded(spec, line, state)
+}
+
 // ============================================================================
 // Semantic Overlay Merging (Clamped, Strictly Non-Overlapping)
 // ============================================================================
@@ -501,33 +553,62 @@ priv fn ps_carve_span(
     out
 }
 
-/// Merges plugin semantic overlays for `line` over `base` tokens.
-/// Clamps all spans to `[0, line_len]`, resolves overlapping overlays with
-/// last-writer-wins semantics, splits base tokens cleanly around overlays, and
-/// returns a sorted, strictly non-overlapping token list.
-pub fn merge_syntax_overlays(
+priv fn ps_clamp_base_fast(base: [moss.SyntaxToken], line_len: u64) -> Vec<moss.SyntaxToken> {
+    let out = Vec.with_capacity<moss.SyntaxToken>(base.len())
+    let prev_end: u64 = 0u64
+    let sorted = true
+    for i in 0u64..base.len() {
+        let bt = base[i]
+        let bs = if bt.start > line_len { line_len } else { bt.start }
+        let be = if bt.end > line_len { line_len } else { bt.end }
+        if bs >= be { continue }
+        if bs < prev_end { sorted = false }
+        prev_end = be
+        out.push(moss.SyntaxToken.new(bs, be, bt.kind))
+    }
+    if !sorted {
+        ps_sort_tokens(mut out)
+    }
+    out
+}
+
+/// Returns `true` if `overlays` contains at least one entry targeting `line`.
+pub fn has_overlays_for_line(overlays: [moss.PluginSyntaxOverlay], line: u64) -> bool {
+    for i in 0u64..overlays.len() {
+        if overlays[i].line == line { return true }
+    }
+    false
+}
+
+/// Merges pre-filtered overlays belonging to a single line over `base` tokens.
+/// Fast-paths immediately when `line_overlays` has no valid spans.
+pub fn merge_syntax_overlays_for_line(
     base: [moss.SyntaxToken],
-    overlays: [moss.PluginSyntaxOverlay],
-    line: u64,
+    line_overlays: [moss.PluginSyntaxOverlay],
     line_len: u64,
 ) -> Vec<moss.SyntaxToken> {
     if line_len == 0u64 { return [] }
+    if line_overlays.is_empty() {
+        return ps_clamp_base_fast(base, line_len)
+    }
 
-    // 1. Resolve matching overlays into strictly non-overlapping clamped spans (last-writer-wins).
+    // 1. Resolve overlays into strictly non-overlapping clamped spans (last-writer-wins).
     let resolved: Vec<moss.SyntaxToken> = []
-    for i in 0u64..overlays.len() {
-        let ov = overlays[i]
-        if ov.line != line { continue }
+    for i in 0u64..line_overlays.len() {
+        let ov = line_overlays[i]
         let s = if ov.start > line_len { line_len } else { ov.start }
         let e = if ov.end > line_len { line_len } else { ov.end }
         if s >= e { continue }
         resolved = ps_carve_span(resolved, s, e)
         resolved.push(moss.SyntaxToken.new(s, e, ov.kind))
     }
+    if resolved.is_empty() {
+        return ps_clamp_base_fast(base, line_len)
+    }
     ps_sort_tokens(mut resolved)
 
     // 2. Clamp base tokens and carve away every resolved overlay interval.
-    let out: Vec<moss.SyntaxToken> = []
+    let out = Vec.with_capacity<moss.SyntaxToken>(base.len() + resolved.len())
     for i in 0u64..base.len() {
         let bt = base[i]
         let bs = if bt.start > line_len { line_len } else { bt.start }
@@ -551,6 +632,36 @@ pub fn merge_syntax_overlays(
     }
     ps_sort_tokens(mut out)
     out
+}
+
+/// Merges plugin semantic overlays for `line` over `base` tokens.
+/// Clamps all spans to `[0, line_len]`, resolves overlapping overlays with
+/// last-writer-wins semantics, splits base tokens cleanly around overlays, and
+/// returns a sorted, strictly non-overlapping token list.
+/// Fast-paths lines with zero matching overlays to avoid carving and sorting work.
+pub fn merge_syntax_overlays(
+    base: [moss.SyntaxToken],
+    overlays: [moss.PluginSyntaxOverlay],
+    line: u64,
+    line_len: u64,
+) -> Vec<moss.SyntaxToken> {
+    if line_len == 0u64 { return [] }
+    if overlays.is_empty() {
+        return ps_clamp_base_fast(base, line_len)
+    }
+
+    // Collect only overlays matching `line` first; zero-overlay lines skip carving/sorting.
+    let matched: Vec<moss.PluginSyntaxOverlay> = []
+    for i in 0u64..overlays.len() {
+        let ov = overlays[i]
+        if ov.line == line {
+            matched.push(ov.clone())
+        }
+    }
+    if matched.is_empty() {
+        return ps_clamp_base_fast(base, line_len)
+    }
+    moss.merge_syntax_overlays_for_line(base, matched.view_of(), line_len)
 }
 
 // ============================================================================

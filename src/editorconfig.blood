@@ -3,6 +3,13 @@
 /// `insert_final_newline`, and `trim_trailing_whitespace`.
 namespace moss
 
+priv const EC_UNSET_INDENT_STYLE: u64 = 1u64
+priv const EC_UNSET_INDENT_SIZE: u64 = 2u64
+priv const EC_UNSET_TAB_WIDTH: u64 = 4u64
+priv const EC_UNSET_END_OF_LINE: u64 = 8u64
+priv const EC_UNSET_FINAL_NL: u64 = 16u64
+priv const EC_UNSET_TRIM_WS: u64 = 32u64
+
 @derive(Eq, Show)
 pub struct EditorConfigProps {
     indent_style: Option<str> = .None
@@ -11,6 +18,7 @@ pub struct EditorConfigProps {
     end_of_line: Option<str> = .None
     insert_final_newline: Option<bool> = .None
     trim_trailing_whitespace: Option<bool> = .None
+    unset_mask: u64 = 0u64
 }
 
 pub fn EditorConfigProps.empty() -> moss.EditorConfigProps {
@@ -44,31 +52,95 @@ priv fn ec_normalize_slashes(s: str) -> str {
     s.replace("\\", "/")
 }
 
-/// Expands top-level `{a,b,c}` brace alternatives into concrete glob patterns.
+priv fn ec_parse_strict_i64(s: str) -> Option<i64> {
+    let n = s.len()
+    if n == 0u64 { return .None }
+    let start: u64 = if s.byte(0u64) == 45u8 { 1u64 } else { 0u64 }
+    if start >= n { return .None }
+    for i in start..n {
+        let b = s.byte(i)
+        if b < 48u8 || b > 57u8 { return .None }
+    }
+    try {
+        .Some(std.num.parse_i64(s)?)
+    } catch {
+        Malformed { .. } => .None
+        std.Overflow { .. } => .None
+    }
+}
+
+/// Parses an EditorConfig numeric brace body `n1..n2` (allowing negative integers).
+priv fn ec_parse_num_range(body: str) -> Option<(i64, i64)> {
+    let dot_opt: Option<u64> = try { .Some(body.find("..")?) } catch { NotFound { .. } => .None }
+    let .Some(dot) = dot_opt else { return .None }
+    let left = moss.str_slice(body, 0u64, dot)
+    let right = moss.str_slice(body, dot + 2u64, body.len())
+    let .Some(n1) = ec_parse_strict_i64(left) else { return .None }
+    let .Some(n2) = ec_parse_strict_i64(right) else { return .None }
+    .Some((n1, n2))
+}
+
+/// Expands top-level `{a,b,c}` brace alternatives into concrete glob patterns,
+/// preserving numeric `{n1..n2}` ranges for direct matching in `ec_match_glob_rec`.
 priv fn ec_expand_braces(pat: str) -> Vec<str> {
     let n = pat.len()
+    let scan: u64 = 0u64
     let open_idx: u64 = n
     let close_idx: u64 = n
-    let depth: u64 = 0u64
-    let i: u64 = 0u64
-    while i < n {
-        let b = pat.byte(i)
-        if b == 92u8 && i + 1u64 < n {
-            i += 2u64
-            continue
+
+    while scan < n {
+        let depth: u64 = 0u64
+        let cur_open: u64 = n
+        let cur_close: u64 = n
+        let i: u64 = scan
+        while i < n {
+            let b = pat.byte(i)
+            if b == 92u8 && i + 1u64 < n {
+                i += 2u64
+                continue
+            }
+            if b == 123u8 {
+                if depth == 0u64 { cur_open = i }
+                depth += 1u64
+            } else if b == 125u8 && depth > 0u64 {
+                depth -= 1u64
+                if depth == 0u64 && cur_open < n {
+                    cur_close = i
+                    break
+                }
+            }
+            i += 1u64
         }
-        if b == 123u8 {
-            if depth == 0u64 { open_idx = i }
-            depth += 1u64
-        } else if b == 125u8 && depth > 0u64 {
-            depth -= 1u64
-            if depth == 0u64 && open_idx < n {
-                close_idx = i
+        if cur_open >= n || cur_close >= n { break }
+        let body = moss.str_slice(pat, cur_open + 1u64, cur_close)
+        // Check if this brace group has any top-level comma.
+        let has_comma = false
+        let d: u64 = 0u64
+        let j: u64 = 0u64
+        while j < body.len() {
+            let b = body.byte(j)
+            if b == 92u8 && j + 1u64 < body.len() {
+                j += 2u64
+                continue
+            }
+            if b == 123u8 { d += 1u64 }
+            else if b == 125u8 && d > 0u64 { d -= 1u64 }
+            else if b == 44u8 && d == 0u64 {
+                has_comma = true
                 break
             }
+            j += 1u64
         }
-        i += 1u64
+        if !has_comma && ec_parse_num_range(body).is_some() {
+            // Keep `{n1..n2}` intact for O(digits) matching in `ec_match_glob_rec`.
+            scan = cur_close + 1u64
+            continue
+        }
+        open_idx = cur_open
+        close_idx = cur_close
+        break
     }
+
     if open_idx >= n || close_idx >= n {
         return [pat.clone()]
     }
@@ -111,7 +183,8 @@ priv fn ec_expand_braces(pat: str) -> Vec<str> {
     move out
 }
 
-/// Matches a single brace-free EditorConfig glob `pat` against `text` (bytes).
+/// Matches a single EditorConfig glob `pat` (supporting `*`, `**`, `?`, `[...]`, and `{n1..n2}`)
+/// against `text` (bytes).
 priv fn ec_match_glob_rec(pat: str, pi: u64, text: str, ti: u64) -> bool {
     let pn = pat.len()
     let tn = text.len()
@@ -121,6 +194,38 @@ priv fn ec_match_glob_rec(pat: str, pi: u64, text: str, ti: u64) -> bool {
     if pb == 92u8 && pi + 1u64 < pn {
         if ti >= tn || text.byte(ti) != pat.byte(pi + 1u8.to_u64()) { return false }
         return ec_match_glob_rec(pat, pi + 2u64, text, ti + 1u64)
+    }
+    if pb == 123u8 {
+        let close = pi + 1u64
+        while close < pn && pat.byte(close) != 125u8 { close += 1u64 }
+        if close < pn {
+            let body = moss.str_slice(pat, pi + 1u64, close)
+            if ec_parse_num_range(body) is .Some((n1, n2)) {
+                if ti >= tn { return false }
+                let lo = if n1 <= n2 { n1 } else { n2 }
+                let hi = if n1 <= n2 { n2 } else { n1 }
+                let num_start = ti
+                let has_neg = text.byte(ti) == 45u8
+                if has_neg {
+                    if lo >= 0i64 { return false }
+                    num_start = ti + 1u64
+                }
+                if num_start >= tn { return false }
+                let end = num_start
+                while end < tn && text.byte(end) >= 48u8 && text.byte(end) <= 57u8 {
+                    end += 1u64
+                    let slice = moss.str_slice(text, ti, end)
+                    if ec_parse_strict_i64(slice) is .Some(val) {
+                        if val >= lo && val <= hi {
+                            if ec_match_glob_rec(pat, close + 1u64, text, end) {
+                                return true
+                            }
+                        }
+                    }
+                }
+                return false
+            }
+        }
     }
     if pb == 42u8 {
         if pi + 1u64 < pn && pat.byte(pi + 1u64) == 42u8 {
@@ -209,6 +314,12 @@ priv fn ec_parse_pos_u64(val: str) -> Option<u64> {
     .Some(n)
 }
 
+priv fn ec_clear_unset_bit(mut mask: u64, bit: u64) {
+    if (mask & bit) != 0u64 {
+        mask -= bit
+    }
+}
+
 /// Parses one `.editorconfig` file and returns `(is_root, matched_props)` for `rel_path`.
 pub fn parse_editorconfig(text: str, rel_path: str) -> (bool, moss.EditorConfigProps) {
     let is_root = false
@@ -236,46 +347,154 @@ pub fn parse_editorconfig(text: str, rel_path: str) -> (bool, moss.EditorConfigP
             if key == "root" && val == "true" { is_root = true }
             continue
         }
-        if !matched || val == "unset" { continue }
+        if !matched { continue }
+
+        if val == "unset" {
+            if key == "indent_style" {
+                props.indent_style = .None
+                props.unset_mask = props.unset_mask | EC_UNSET_INDENT_STYLE
+            } else if key == "indent_size" {
+                props.indent_size = .None
+                sec_indent_size_tab = false
+                props.unset_mask = props.unset_mask | EC_UNSET_INDENT_SIZE
+            } else if key == "tab_width" {
+                props.tab_width = .None
+                props.unset_mask = props.unset_mask | EC_UNSET_TAB_WIDTH
+            } else if key == "end_of_line" {
+                props.end_of_line = .None
+                props.unset_mask = props.unset_mask | EC_UNSET_END_OF_LINE
+            } else if key == "insert_final_newline" {
+                props.insert_final_newline = .None
+                props.unset_mask = props.unset_mask | EC_UNSET_FINAL_NL
+            } else if key == "trim_trailing_whitespace" {
+                props.trim_trailing_whitespace = .None
+                props.unset_mask = props.unset_mask | EC_UNSET_TRIM_WS
+            }
+            continue
+        }
 
         if key == "indent_style" {
             if val == "space" || val == "tab" {
                 props.indent_style = .Some(val)
+                ec_clear_unset_bit(mut props.unset_mask, EC_UNSET_INDENT_STYLE)
             }
         } else if key == "indent_size" {
             if val == "tab" {
                 sec_indent_size_tab = true
-                if props.tab_width is .Some(tw) { props.indent_size = .Some(tw) }
+                if props.tab_width is .Some(tw) {
+                    props.indent_size = .Some(tw)
+                    ec_clear_unset_bit(mut props.unset_mask, EC_UNSET_INDENT_SIZE)
+                }
             } else if ec_parse_pos_u64(val) is .Some(n) {
                 sec_indent_size_tab = false
                 props.indent_size = .Some(n)
+                ec_clear_unset_bit(mut props.unset_mask, EC_UNSET_INDENT_SIZE)
             }
         } else if key == "tab_width" {
             if ec_parse_pos_u64(val) is .Some(n) {
                 props.tab_width = .Some(n)
-                if sec_indent_size_tab { props.indent_size = .Some(n) }
+                ec_clear_unset_bit(mut props.unset_mask, EC_UNSET_TAB_WIDTH)
+                if sec_indent_size_tab {
+                    props.indent_size = .Some(n)
+                    ec_clear_unset_bit(mut props.unset_mask, EC_UNSET_INDENT_SIZE)
+                }
             }
         } else if key == "end_of_line" {
-            if val == "crlf" { props.end_of_line = .Some("\r\n") }
-            else if val == "lf" || val == "cr" { props.end_of_line = .Some("\n") }
+            if val == "crlf" {
+                props.end_of_line = .Some("\r\n")
+                ec_clear_unset_bit(mut props.unset_mask, EC_UNSET_END_OF_LINE)
+            } else if val == "lf" || val == "cr" {
+                props.end_of_line = .Some("\n")
+                ec_clear_unset_bit(mut props.unset_mask, EC_UNSET_END_OF_LINE)
+            }
         } else if key == "insert_final_newline" {
-            if ec_parse_bool(val) is .Some(b) { props.insert_final_newline = .Some(b) }
+            if ec_parse_bool(val) is .Some(b) {
+                props.insert_final_newline = .Some(b)
+                ec_clear_unset_bit(mut props.unset_mask, EC_UNSET_FINAL_NL)
+            }
         } else if key == "trim_trailing_whitespace" {
-            if ec_parse_bool(val) is .Some(b) { props.trim_trailing_whitespace = .Some(b) }
+            if ec_parse_bool(val) is .Some(b) {
+                props.trim_trailing_whitespace = .Some(b)
+                ec_clear_unset_bit(mut props.unset_mask, EC_UNSET_TRIM_WS)
+            }
         }
     }
     (is_root, props)
 }
 
-/// Overlays `inner` onto `base` (fields present in `inner` override `base`).
+/// Overlays `inner` onto `base` (fields set in `inner` override `base`, and fields
+/// explicitly marked `unset` in `inner` clear any inherited value from `base`).
 pub fn merge_editorconfig(base: moss.EditorConfigProps, inner: moss.EditorConfigProps) -> moss.EditorConfigProps {
+    let out_mask = base.unset_mask
+
+    let indent_style: Option<str> = if (inner.unset_mask & EC_UNSET_INDENT_STYLE) != 0u64 {
+        out_mask = out_mask | EC_UNSET_INDENT_STYLE
+        .None
+    } else if inner.indent_style is .Some(_) {
+        ec_clear_unset_bit(mut out_mask, EC_UNSET_INDENT_STYLE)
+        inner.indent_style.clone()
+    } else {
+        base.indent_style.clone()
+    }
+
+    let indent_size: Option<u64> = if (inner.unset_mask & EC_UNSET_INDENT_SIZE) != 0u64 {
+        out_mask = out_mask | EC_UNSET_INDENT_SIZE
+        .None
+    } else if inner.indent_size is .Some(_) {
+        ec_clear_unset_bit(mut out_mask, EC_UNSET_INDENT_SIZE)
+        inner.indent_size
+    } else {
+        base.indent_size
+    }
+
+    let tab_width: Option<u64> = if (inner.unset_mask & EC_UNSET_TAB_WIDTH) != 0u64 {
+        out_mask = out_mask | EC_UNSET_TAB_WIDTH
+        .None
+    } else if inner.tab_width is .Some(_) {
+        ec_clear_unset_bit(mut out_mask, EC_UNSET_TAB_WIDTH)
+        inner.tab_width
+    } else {
+        base.tab_width
+    }
+
+    let end_of_line: Option<str> = if (inner.unset_mask & EC_UNSET_END_OF_LINE) != 0u64 {
+        out_mask = out_mask | EC_UNSET_END_OF_LINE
+        .None
+    } else if inner.end_of_line is .Some(_) {
+        ec_clear_unset_bit(mut out_mask, EC_UNSET_END_OF_LINE)
+        inner.end_of_line.clone()
+    } else {
+        base.end_of_line.clone()
+    }
+
+    let insert_final_newline: Option<bool> = if (inner.unset_mask & EC_UNSET_FINAL_NL) != 0u64 {
+        out_mask = out_mask | EC_UNSET_FINAL_NL
+        .None
+    } else if inner.insert_final_newline is .Some(_) {
+        ec_clear_unset_bit(mut out_mask, EC_UNSET_FINAL_NL)
+        inner.insert_final_newline
+    } else {
+        base.insert_final_newline
+    }
+
+    let trim_trailing_whitespace: Option<bool> = if (inner.unset_mask & EC_UNSET_TRIM_WS) != 0u64 {
+        out_mask = out_mask | EC_UNSET_TRIM_WS
+        .None
+    } else if inner.trim_trailing_whitespace is .Some(_) {
+        ec_clear_unset_bit(mut out_mask, EC_UNSET_TRIM_WS)
+        inner.trim_trailing_whitespace
+    } else {
+        base.trim_trailing_whitespace
+    }
+
     moss.EditorConfigProps {
-        indent_style: if inner.indent_style is .Some(_) { inner.indent_style.clone() } else { base.indent_style.clone() }
-        indent_size: if inner.indent_size is .Some(_) { inner.indent_size } else { base.indent_size }
-        tab_width: if inner.tab_width is .Some(_) { inner.tab_width } else { base.tab_width }
-        end_of_line: if inner.end_of_line is .Some(_) { inner.end_of_line.clone() } else { base.end_of_line.clone() }
-        insert_final_newline: if inner.insert_final_newline is .Some(_) { inner.insert_final_newline } else { base.insert_final_newline }
-        trim_trailing_whitespace: if inner.trim_trailing_whitespace is .Some(_) { inner.trim_trailing_whitespace } else { base.trim_trailing_whitespace }
+        indent_style
+        indent_size
+        tab_width
+        end_of_line
+        insert_final_newline
+        trim_trailing_whitespace
+        unset_mask: out_mask
     }
 }
 
@@ -319,6 +538,7 @@ pub fn load_editorconfig(file_path: str) -> moss.EditorConfigProps needs { std.s
         i -= 1u64
         out = moss.merge_editorconfig(out, collected[i])
     }
+    out.unset_mask = 0u64
     move out
 }
 

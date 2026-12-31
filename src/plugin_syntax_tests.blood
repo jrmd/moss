@@ -223,3 +223,52 @@ test "plugin_syntax discover_plugin_themes confines paths safely" {
     // Empty plugin_dir returns empty
     assert moss.discover_plugin_themes("", rels.view_of()).is_empty()
 }
+
+test "plugin_syntax lex_plugin_line caps at 8192 bytes and overlay fast-path skips zero-overlay lines" {
+    let spec = ps_nix_spec()
+    let buf = std.bytes.Bytes.with_capacity(9200u64)
+    buf.push_str("let x = 42 ")
+    while buf.len() < 8190u64 {
+        buf.push_str("a ")
+    }
+    buf.push_str("🚀")
+    while buf.len() < 9000u64 {
+        buf.push_str("let y = 1 ")
+    }
+    let long_line = buf.to_str()?
+    let (toks, st) = moss.lex_plugin_line(spec, long_line, moss.LexState.initial())
+    assert st.kind == .None
+    ps_assert_non_overlapping(toks.view_of(), long_line.len())
+    assert ps_find_token(toks.view_of(), long_line, "let") == .Some(.Keyword)
+    assert ps_find_token(toks.view_of(), long_line, "42") == .Some(.Number)
+    let last = toks[toks.len() - 1u64]
+    assert last.kind == .Plain
+    assert last.start <= moss.LEX_MAX_LINE_BYTES
+    assert last.end == long_line.len()
+
+    // Fast-path: zero overlays for target line preserves clamped base tokens cleanly
+    let base: Vec<moss.SyntaxToken> = [
+        moss.SyntaxToken.new(0u64, 3u64, .Keyword),
+        moss.SyntaxToken.new(4u64, 15u64, .String),
+    ]
+    let other_line_ovs: Vec<moss.PluginSyntaxOverlay> = [
+        moss.PluginSyntaxOverlay { plugin_id: "p1", line: 7u64, start: 0u64, end: 5u64, kind: .Error },
+    ]
+    assert !moss.has_overlays_for_line(other_line_ovs.view_of(), 2u64)
+    assert moss.has_overlays_for_line(other_line_ovs.view_of(), 7u64)
+    let fast = moss.merge_syntax_overlays(base.view_of(), other_line_ovs.view_of(), 2u64, 10u64)
+    assert fast.len() == 2u64
+    assert fast[0u64] == moss.SyntaxToken.new(0u64, 3u64, .Keyword)
+    assert fast[1u64] == moss.SyntaxToken.new(4u64, 10u64, .String)
+
+    // merge_syntax_overlays_for_line fast-path and active overlay path
+    let empty_ovs: Vec<moss.PluginSyntaxOverlay> = []
+    assert moss.merge_syntax_overlays_for_line(base.view_of(), empty_ovs.view_of(), 10u64) == fast
+    let line_ovs: Vec<moss.PluginSyntaxOverlay> = [
+        moss.PluginSyntaxOverlay { plugin_id: "p1", line: 2u64, start: 5u64, end: 8u64, kind: .Macro },
+    ]
+    let merged_line = moss.merge_syntax_overlays_for_line(base.view_of(), line_ovs.view_of(), 10u64)
+    ps_assert_non_overlapping(merged_line.view_of(), 10u64)
+    assert merged_line.len() == 4u64
+    assert merged_line[2u64] == moss.SyntaxToken.new(5u64, 8u64, .Macro)
+}
