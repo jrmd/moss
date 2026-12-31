@@ -4228,3 +4228,173 @@ pub fn AcpProcess.stop(move p: moss.AcpProcess) needs { std.sys.Process } {
     child.close_stdin()
     child.abort()
 }
+
+// ============================================================================
+// Shared Native macOS Single-Line Text Input Editor (UTF-8 Safe)
+// ============================================================================
+
+priv fn moss_line_is_word_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+}
+
+priv fn moss_line_prev_char(s: str, cur: u64) -> u64 {
+    let c = if cur > s.len() { s.len() } else { cur }
+    if c == 0u64 { return 0u64 }
+    s.floor_char_boundary(c - 1u64)
+}
+
+priv fn moss_line_next_char(s: str, cur: u64) -> u64 {
+    let n = s.len()
+    let c = if cur > n { n } else { cur }
+    if c >= n { return n }
+    let p = c + 1u64
+    while p < n && !s.is_char_boundary(p) {
+        p += 1u64
+    }
+    p
+}
+
+/// Moves `cur` left by one native macOS word boundary (skipping trailing spaces/punctuation, then word chars).
+pub fn moss_line_word_left(s: str, cur: u64) -> u64 {
+    let p = if cur > s.len() { s.len() } else { cur }
+    while p > 0u64 {
+        let prev = moss_line_prev_char(s, p)
+        if !moss_line_is_word_byte(s.byte(prev)) {
+            p = prev
+        } else {
+            break
+        }
+    }
+    while p > 0u64 {
+        let prev = moss_line_prev_char(s, p)
+        if moss_line_is_word_byte(s.byte(prev)) {
+            p = prev
+        } else {
+            break
+        }
+    }
+    p
+}
+
+/// Moves `cur` right by one native macOS word boundary.
+pub fn moss_line_word_right(s: str, cur: u64) -> u64 {
+    let n = s.len()
+    let p = if cur > n { n } else { cur }
+    while p < n && !moss_line_is_word_byte(s.byte(p)) {
+        p = moss_line_next_char(s, p)
+    }
+    while p < n && moss_line_is_word_byte(s.byte(p)) {
+        p = moss_line_next_char(s, p)
+    }
+    p
+}
+
+/// Shared native macOS single-line text editing handler (`Left/Right`, `Alt+Left/Right`, `Cmd+Left/Right`,
+/// `Home/End`, `Ctrl+A/E/B/F/H/D/K/U/W`, `Backspace`, `Alt+Backspace`, `Cmd+Backspace`, `Delete`, `Alt+Delete`,
+/// and UTF-8 printable text insertion at `cursor`). Returns `true` if `kev` was handled.
+pub fn moss_edit_line_input(mut buf: str, mut cursor: u64, kev: moss.KeyEvent) -> bool {
+    let n = buf.len()
+    if cursor > n { cursor = n }
+    cursor = buf.floor_char_boundary(cursor)
+    let k = if kev.text.len() == 1u64 { std.text.ascii_lower_str(kev.text) } else { "" }
+
+    // Navigation: Home / End / Cmd+Left / Cmd+Right / Ctrl+A / Ctrl+E
+    if kev.code == moss.VIM_KEY_HOME
+        || (kev.mods.super && !kev.mods.ctrl && !kev.mods.alt && kev.code == moss.VIM_KEY_LEFT)
+        || (kev.mods.ctrl && !kev.mods.super && !kev.mods.alt && k == "a") {
+        cursor = 0u64
+        return true
+    }
+    if kev.code == moss.VIM_KEY_END
+        || (kev.mods.super && !kev.mods.ctrl && !kev.mods.alt && kev.code == moss.VIM_KEY_RIGHT)
+        || (kev.mods.ctrl && !kev.mods.super && !kev.mods.alt && k == "e") {
+        cursor = buf.len()
+        return true
+    }
+    // Navigation: Left / Right / Alt+Left / Alt+Right / Ctrl+B / Ctrl+F
+    if kev.code == moss.VIM_KEY_LEFT || (kev.mods.ctrl && !kev.mods.super && !kev.mods.alt && k == "b") {
+        if kev.mods.alt {
+            cursor = moss.moss_line_word_left(buf, cursor)
+        } else {
+            cursor = moss_line_prev_char(buf, cursor)
+        }
+        return true
+    }
+    if kev.code == moss.VIM_KEY_RIGHT || (kev.mods.ctrl && !kev.mods.super && !kev.mods.alt && k == "f") {
+        if kev.mods.alt {
+            cursor = moss.moss_line_word_right(buf, cursor)
+        } else {
+            cursor = moss_line_next_char(buf, cursor)
+        }
+        return true
+    }
+    // Kill to start of line: Cmd+Backspace / Ctrl+U
+    if (kev.mods.super && (kev.code == moss.VIM_KEY_BACKSPACE || kev.code == 8u32))
+        || (kev.mods.ctrl && !kev.mods.super && !kev.mods.alt && k == "u") {
+        if cursor > 0u64 {
+            buf = buf[cursor..buf.len()].clone()
+            cursor = 0u64
+        }
+        return true
+    }
+    // Delete previous word: Alt+Backspace / Ctrl+W
+    if (kev.mods.alt && (kev.code == moss.VIM_KEY_BACKSPACE || kev.code == 8u32))
+        || (kev.mods.ctrl && !kev.mods.super && !kev.mods.alt && k == "w") {
+        if cursor > 0u64 {
+            let cut = moss.moss_line_word_left(buf, cursor)
+            let out = buf[0..cut].clone()
+            out.push(buf[cursor..buf.len()])
+            buf = out
+            cursor = cut
+        }
+        return true
+    }
+    // Delete previous char: Backspace / Ctrl+H
+    if kev.code == moss.VIM_KEY_BACKSPACE || kev.code == 8u32
+        || (kev.mods.ctrl && !kev.mods.super && !kev.mods.alt && k == "h") {
+        if cursor > 0u64 {
+            let cut = moss_line_prev_char(buf, cursor)
+            let out = buf[0..cut].clone()
+            out.push(buf[cursor..buf.len()])
+            buf = out
+            cursor = cut
+        }
+        return true
+    }
+    // Kill to end of line: Ctrl+K
+    if kev.mods.ctrl && !kev.mods.super && !kev.mods.alt && k == "k" {
+        if cursor < buf.len() {
+            buf = buf[0..cursor].clone()
+        }
+        return true
+    }
+    // Delete forward word/char: Delete / Alt+Delete / Ctrl+D
+    if kev.code == moss.VIM_KEY_DELETE || (kev.mods.ctrl && !kev.mods.super && !kev.mods.alt && k == "d") {
+        if cursor < buf.len() {
+            let nxt = if kev.mods.alt { moss.moss_line_word_right(buf, cursor) } else { moss_line_next_char(buf, cursor) }
+            let out = buf[0..cursor].clone()
+            out.push(buf[nxt..buf.len()])
+            buf = out
+        }
+        return true
+    }
+    // Printable text insertion
+    if kev.text.len() > 0u64 && !kev.mods.ctrl && !kev.mods.super && !kev.mods.alt {
+        let b0 = kev.text.byte(0u64)
+        if b0 >= 32u8 && b0 != 127u8 {
+            let out = buf[0..cursor].clone()
+            out.push(kev.text)
+            out.push(buf[cursor..buf.len()])
+            buf = out
+            cursor += kev.text.len()
+            return true
+        }
+    }
+    false
+}
+
+/// Convenience native macOS line editor for end-anchored text buffers (updates `buf` in place).
+pub fn moss_edit_line_end(mut buf: str, kev: moss.KeyEvent) -> bool {
+    let cur = buf.len()
+    moss.moss_edit_line_input(mut buf, mut cur, kev)
+}
