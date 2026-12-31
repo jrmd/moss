@@ -2,6 +2,7 @@
 
 #import <AppKit/AppKit.h>
 #import <CoreGraphics/CoreGraphics.h>
+#import <ImageIO/ImageIO.h>
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
@@ -276,115 +277,140 @@ int moss_load_svg_atlas_rgba(
     }
 }
 
-int moss_load_backdrop_rgba(
+int moss_probe_backdrop_frames(const char *path) {
+    if (path == NULL || path[0] == '\0') return 0;
+    @autoreleasepool {
+        NSString *nsPath = [NSString stringWithUTF8String:path];
+        if (!nsPath || ![[NSFileManager defaultManager] fileExistsAtPath:nsPath]) return 0;
+        NSURL *url = [NSURL fileURLWithPath:nsPath];
+        CGImageSourceRef src = CGImageSourceCreateWithURL((__bridge CFURLRef)url, NULL);
+        if (!src) return 0;
+        size_t count = CGImageSourceGetCount(src);
+        CFRelease(src);
+        if (count == 0) return 0;
+        if (count > 32) count = 32;
+        return (int)count;
+    }
+}
+
+static int moss_extract_frame_delay_ms(CGImageSourceRef src, size_t idx) {
+    int delay_ms = 80;
+    CFDictionaryRef props = CGImageSourceCopyPropertiesAtIndex(src, idx, NULL);
+    if (!props) return delay_ms;
+    double secs = 0.0;
+    CFDictionaryRef webp = (CFDictionaryRef)CFDictionaryGetValue(props, kCGImagePropertyWebPDictionary);
+    if (webp) {
+        CFNumberRef n = (CFNumberRef)CFDictionaryGetValue(webp, kCGImagePropertyWebPUnclampedDelayTime);
+        if (!n) n = (CFNumberRef)CFDictionaryGetValue(webp, kCGImagePropertyWebPDelayTime);
+        if (n) CFNumberGetValue(n, kCFNumberDoubleType, &secs);
+    }
+    if (secs <= 0.0) {
+        CFDictionaryRef gif = (CFDictionaryRef)CFDictionaryGetValue(props, kCGImagePropertyGIFDictionary);
+        if (gif) {
+            CFNumberRef n = (CFNumberRef)CFDictionaryGetValue(gif, kCGImagePropertyGIFUnclampedDelayTime);
+            if (!n) n = (CFNumberRef)CFDictionaryGetValue(gif, kCGImagePropertyGIFDelayTime);
+            if (n) CFNumberGetValue(n, kCFNumberDoubleType, &secs);
+        }
+    }
+    if (secs <= 0.0) {
+        CFDictionaryRef png = (CFDictionaryRef)CFDictionaryGetValue(props, kCGImagePropertyPNGDictionary);
+        if (png) {
+            CFNumberRef n = (CFNumberRef)CFDictionaryGetValue(png, kCGImagePropertyAPNGUnclampedDelayTime);
+            if (!n) n = (CFNumberRef)CFDictionaryGetValue(png, kCGImagePropertyAPNGDelayTime);
+            if (n) CFNumberGetValue(n, kCFNumberDoubleType, &secs);
+        }
+    }
+    CFRelease(props);
+    if (secs > 0.001) {
+        int ms = (int)(secs * 1000.0 + 0.5);
+        if (ms < 33) ms = 33;
+        if (ms > 500) ms = 500;
+        delay_ms = ms;
+    }
+    return delay_ms;
+}
+
+int moss_load_backdrop_frame_rgba(
     const char *path,
+    int frame_idx,
     int dst_w,
     int dst_h,
     int dither,
     unsigned int accent_rgb,
     unsigned int bg_rgb,
-    unsigned char *out_rgba
+    unsigned char *out_rgba,
+    int *out_delay_ms
 ) {
+    if (out_delay_ms != NULL) *out_delay_ms = 80;
     if (dst_w <= 0 || dst_h <= 0 || dst_w > 2048 || dst_h > 2048 || out_rgba == NULL) {
+        return 0;
+    }
+    if (path == NULL || path[0] == '\0') {
         return 0;
     }
     @autoreleasepool {
         unsigned char bg_r = (unsigned char)((bg_rgb >> 16) & 0xFFu);
         unsigned char bg_g = (unsigned char)((bg_rgb >> 8) & 0xFFu);
         unsigned char bg_b = (unsigned char)(bg_rgb & 0xFFu);
-        unsigned char ac_r = (unsigned char)((accent_rgb >> 16) & 0xFFu);
-        unsigned char ac_g = (unsigned char)((accent_rgb >> 8) & 0xFFu);
-        unsigned char ac_b = (unsigned char)(accent_rgb & 0xFFu);
+        (void)accent_rgb;
 
+        NSString *nsPath = [NSString stringWithUTF8String:path];
+        if (!nsPath || ![[NSFileManager defaultManager] fileExistsAtPath:nsPath]) {
+            return 0;
+        }
+        NSURL *url = [NSURL fileURLWithPath:nsPath];
+        CGImageSourceRef src = CGImageSourceCreateWithURL((__bridge CFURLRef)url, NULL);
+        if (!src) return 0;
+        size_t count = CGImageSourceGetCount(src);
+        if (count == 0) {
+            CFRelease(src);
+            return 0;
+        }
+        size_t idx = (frame_idx < 0) ? 0u : (size_t)frame_idx;
+        if (idx >= count) idx = idx % count;
+        if (out_delay_ms != NULL) {
+            *out_delay_ms = moss_extract_frame_delay_ms(src, idx);
+        }
+        CGImageRef cg = CGImageSourceCreateImageAtIndex(src, idx, NULL);
+        CFRelease(src);
+        if (!cg) return 0;
+
+        size_t stride = (size_t)dst_w * 4u;
+        memset(out_rgba, 0, stride * (size_t)dst_h);
+        CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
         int loaded_img = 0;
-        if (path != NULL && path[0] != '\0') {
-            NSString *nsPath = [NSString stringWithUTF8String:path];
-            if (nsPath && [[NSFileManager defaultManager] fileExistsAtPath:nsPath]) {
-                NSImage *img = [[NSImage alloc] initWithContentsOfFile:nsPath];
-                CGImageRef cg = img ? [img CGImageForProposedRect:NULL context:nil hints:nil] : NULL;
-                if (cg) {
-                    size_t stride = (size_t)dst_w * 4u;
-                    memset(out_rgba, 0, stride * (size_t)dst_h);
-                    CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
-                    if (cs) {
-                        CGContextRef ctx = CGBitmapContextCreate(
-                            out_rgba,
-                            (size_t)dst_w,
-                            (size_t)dst_h,
-                            8,
-                            stride,
-                            cs,
-                            (CGBitmapInfo)kCGImageAlphaPremultipliedLast | (CGBitmapInfo)kCGBitmapByteOrder32Big
-                        );
-                        CGColorSpaceRelease(cs);
-                        if (ctx) {
-                            CGContextSetInterpolationQuality(ctx, kCGInterpolationHigh);
-                            CGFloat sw = (CGFloat)CGImageGetWidth(cg);
-                            CGFloat sh = (CGFloat)CGImageGetHeight(cg);
-                            CGFloat dw = (CGFloat)dst_w;
-                            CGFloat dh = (CGFloat)dst_h;
-                            CGFloat scale = (sw > 0 && sh > 0) ? fmax(dw / sw, dh / sh) : 1.0;
-                            CGFloat rw = sw * scale;
-                            CGFloat rh = sh * scale;
-                            CGFloat rx = (dw - rw) * 0.5;
-                            CGFloat ry = (dh - rh) * 0.5;
-                            CGContextDrawImage(ctx, CGRectMake(rx, ry, rw, rh), cg);
-                            CGContextRelease(ctx);
-                            loaded_img = 1;
-                        }
-                    }
-                }
+        if (cs) {
+            CGContextRef ctx = CGBitmapContextCreate(
+                out_rgba,
+                (size_t)dst_w,
+                (size_t)dst_h,
+                8,
+                stride,
+                cs,
+                (CGBitmapInfo)kCGImageAlphaPremultipliedLast | (CGBitmapInfo)kCGBitmapByteOrder32Big
+            );
+            CGColorSpaceRelease(cs);
+            if (ctx) {
+                CGContextSetInterpolationQuality(ctx, kCGInterpolationHigh);
+                CGFloat sw = (CGFloat)CGImageGetWidth(cg);
+                CGFloat sh = (CGFloat)CGImageGetHeight(cg);
+                CGFloat dw = (CGFloat)dst_w;
+                CGFloat dh = (CGFloat)dst_h;
+                CGFloat scale = (sw > 0 && sh > 0) ? fmax(dw / sw, dh / sh) : 1.0;
+                CGFloat rw = sw * scale;
+                CGFloat rh = sh * scale;
+                CGFloat rx = (dw - rw) * 0.5;
+                CGFloat ry = (dh - rh) * 0.5;
+                CGContextDrawImage(ctx, CGRectMake(rx, ry, rw, rh), cg);
+                CGContextRelease(ctx);
+                loaded_img = 1;
             }
         }
+        CGImageRelease(cg);
+        if (!loaded_img) return 0;
 
-        static const unsigned char kBayer4[4][4] = {
-            { 0,  8,  2, 10},
-            {12,  4, 14,  6},
-            { 3, 11,  1,  9},
-            {15,  7, 13,  5}
-        };
-
-        if (!loaded_img) {
-            if (dither != 1) return 0;
-            // Synthesize a subtle organic Bayer halftone canopy wave in the theme's accent.
-            for (int y = 0; y < dst_h; y++) {
-                float ny = (float)y / (float)dst_h;
-                int by = (y / 2) & 3;
-                float top_fade = ny < 0.22f ? (ny / 0.22f) : 1.0f;
-                float bot_fade = ny > 0.85f ? ((1.0f - ny) / 0.15f) : 1.0f;
-                for (int x = 0; x < dst_w; x++) {
-                    float nx = (float)x / (float)dst_w;
-                    float dx = (nx - 0.5f) * 1.6f;
-                    float dy = (ny - 0.44f) * 1.4f;
-                    float radial = expf(-(dx * dx + dy * dy) * 1.35f);
-                    float w1 = sinf(nx * 9.0f + ny * 4.5f) * 0.5f + 0.5f;
-                    float w2 = cosf(nx * 5.2f - ny * 8.1f + 1.1f) * 0.5f + 0.5f;
-                    float lum = radial * (0.45f + 0.35f * w1 + 0.20f * w2) * top_fade * bot_fade * 0.55f;
-                    float thr = ((float)kBayer4[by][(x / 2) & 3] + 0.5f) / 16.0f;
-                    unsigned char *px = out_rgba + ((size_t)y * (size_t)dst_w + (size_t)x) * 4u;
-                    if (lum > thr + 0.20f) {
-                        px[0] = (unsigned char)((bg_r * 3 + ac_r * 2) / 5);
-                        px[1] = (unsigned char)((bg_g * 3 + ac_g * 2) / 5);
-                        px[2] = (unsigned char)((bg_b * 3 + ac_b * 2) / 5);
-                    } else if (lum > thr) {
-                        px[0] = (unsigned char)((bg_r * 4 + ac_r) / 5);
-                        px[1] = (unsigned char)((bg_g * 4 + ac_g) / 5);
-                        px[2] = (unsigned char)((bg_b * 4 + ac_b) / 5);
-                    } else {
-                        px[0] = bg_r;
-                        px[1] = bg_g;
-                        px[2] = bg_b;
-                    }
-                    px[3] = 255u;
-                }
-            }
-            return 1;
-        }
-
-        // Post-process decoded wallpaper: unpremultiply + optional halftone or soft edge vignette.
         for (int y = 0; y < dst_h; y++) {
             float ny = ((float)y / (float)dst_h) - 0.5f;
-            int by = (y / 2) & 3;
             for (int x = 0; x < dst_w; x++) {
                 unsigned char *px = out_rgba + ((size_t)y * (size_t)dst_w + (size_t)x) * 4u;
                 unsigned int a = px[3];
@@ -396,27 +422,10 @@ int moss_load_backdrop_rgba(
                     px[1] = (unsigned char)(g > 255u ? 255u : g);
                     px[2] = (unsigned char)(b > 255u ? 255u : b);
                 }
-                if (dither == 1) {
-                    float lum = (0.299f * px[0] + 0.587f * px[1] + 0.114f * px[2]) / 255.0f;
-                    float thr = ((float)kBayer4[by][(x / 2) & 3] + 0.5f) / 16.0f;
-                    if (lum > thr + 0.28f) {
-                        px[0] = (unsigned char)((bg_r * 2 + ac_r * 3) / 5);
-                        px[1] = (unsigned char)((bg_g * 2 + ac_g * 3) / 5);
-                        px[2] = (unsigned char)((bg_b * 2 + ac_b * 3) / 5);
-                    } else if (lum > thr) {
-                        px[0] = (unsigned char)((bg_r * 3 + ac_r) / 4);
-                        px[1] = (unsigned char)((bg_g * 3 + ac_g) / 4);
-                        px[2] = (unsigned char)((bg_b * 3 + ac_b) / 4);
-                    } else {
-                        px[0] = bg_r;
-                        px[1] = bg_g;
-                        px[2] = bg_b;
-                    }
-                } else if (dither == 2) {
-                    // Subtle radial edge vignette toward theme bg_rgb.
+                if (dither == 2) {
                     float nx = ((float)x / (float)dst_w) - 0.5f;
-                    float dist = sqrtf(nx * nx * 2.2f + ny * ny * 2.0f);
-                    float v = dist < 0.45f ? 0.0f : fminf((dist - 0.45f) * 1.15f, 0.72f);
+                    float dist = sqrtf(nx * nx * 2.0f + ny * ny * 1.8f);
+                    float v = dist < 0.48f ? 0.0f : fminf((dist - 0.48f) * 1.05f, 0.65f);
                     float inv = 1.0f - v;
                     px[0] = (unsigned char)(px[0] * inv + bg_r * v);
                     px[1] = (unsigned char)(px[1] * inv + bg_g * v);
@@ -427,4 +436,16 @@ int moss_load_backdrop_rgba(
         }
         return 1;
     }
+}
+
+int moss_load_backdrop_rgba(
+    const char *path,
+    int dst_w,
+    int dst_h,
+    int dither,
+    unsigned int accent_rgb,
+    unsigned int bg_rgb,
+    unsigned char *out_rgba
+) {
+    return moss_load_backdrop_frame_rgba(path, 0, dst_w, dst_h, dither, accent_rgb, bg_rgb, out_rgba, NULL);
 }

@@ -15,6 +15,8 @@ pub extern service MossIconSys {
     fn set_dock_icon(path: std.ffi.CStr) = "moss_set_dock_icon"
     fn load_icon_rgba(path: Option<std.ffi.CStr>, size: i32, @ptr mut out_rgba: [u8]) -> i32 = "moss_load_icon_rgba"
     fn load_svg_atlas_rgba(icons_dir: Option<std.ffi.CStr>, cell_size: i32, cols: i32, rows: i32, @ptr mut out_rgba: [u8], @ptr mut out_mask: [u64]) -> i32 = "moss_load_svg_atlas_rgba"
+    fn probe_backdrop_frames(path: std.ffi.CStr) -> i32 = "moss_probe_backdrop_frames"
+    fn load_backdrop_frame_rgba(path: std.ffi.CStr, frame_idx: i32, dst_w: i32, dst_h: i32, dither: i32, accent_rgb: u32, bg_rgb: u32, @ptr mut out_rgba: [u8], @ptr mut out_delay_ms: [i32]) -> i32 = "moss_load_backdrop_frame_rgba"
     fn load_backdrop_rgba(path: Option<std.ffi.CStr>, dst_w: i32, dst_h: i32, dither: i32, accent_rgb: u32, bg_rgb: u32, @ptr mut out_rgba: [u8]) -> i32 = "moss_load_backdrop_rgba"
 }
 
@@ -504,6 +506,15 @@ pub struct App {
     wallpaper_home_id: u32 = 0u32
     wallpaper_chat_id: u32 = 0u32
     wallpaper_loaded_theme: str = ""
+    wallpaper_home_frames: Vec<u32> = []
+    wallpaper_home_delays_ms: Vec<u64> = []
+    wallpaper_chat_frames: Vec<u32> = []
+    wallpaper_chat_delays_ms: Vec<u64> = []
+    wallpaper_home_frame_idx: u64 = 0u64
+    wallpaper_chat_frame_idx: u64 = 0u64
+    wallpaper_home_last_ms: u64 = 0u64
+    wallpaper_chat_last_ms: u64 = 0u64
+    agy_theme_swatches: Vec<moss.AgyThemeSwatch> = []
     nerd_font_path: str = ""
     nerd_face_ready: bool = false
     code_nerd_fallback: Vec<u32> = []
@@ -6914,6 +6925,15 @@ pub fn App.handle_settings_click(mut app: moss.App, px: f32, py: f32) -> bool ne
             app.persist_config()
             return true
         }
+        if moss.hit_settings_agy_swatch(layout, app.agy_theme_swatches.len(), px, py) is .Some(ai) {
+            if ai < app.agy_theme_swatches.len() {
+                let tid = app.agy_theme_swatches[ai].id.clone()
+                app.cfg.theme_path = ""
+                app.apply_theme_name(tid)
+                app.persist_config()
+            }
+            return true
+        }
         if moss.hit_settings_row(layout, 0u64, px, py) is .Some((row, side)) {
             if row == 0u64 {
                 app.open_picker(.EditorFonts)
@@ -7619,15 +7639,40 @@ pub fn App.refresh_picker_items(mut app: moss.App) needs { std.sys.Fs, std.sys.E
             for i in 0..names.len() {
                 let n = names[i].clone()
                 let disp = theme_display_name(n)
+                let agy_match: Option<moss.AgyThemeSwatch> = .None
+                for ai in 0u64..app.agy_theme_swatches.len() {
+                    if app.agy_theme_swatches[ai].id == n {
+                        agy_match = .Some(app.agy_theme_swatches[ai].clone())
+                        break
+                    }
+                }
+                if agy_match is .Some(asw) {
+                    disp = asw.label.clone()
+                }
                 if q_low.len() > 0u64 && !std.text.lower(n).contains(q_low) && !std.text.lower(disp).contains(q_low) { continue }
                 let is_active = n == app.cfg.theme || n == app.theme.name
-                let detail = if is_active { "Active" } else { "Theme" }
+                let detail = if agy_match is .Some(asw) {
+                    if is_active {
+                        if asw.animated { "Active · Antigravity (Animated)" } else { "Active · Antigravity" }
+                    } else {
+                        if asw.animated { "Antigravity · Animated" } else { "Antigravity" }
+                    }
+                } else if is_active {
+                    "Active"
+                } else {
+                    "Theme"
+                }
+                let sws: Vec<u32> = if agy_match is .Some(asw) {
+                    [asw.bg, asw.accent, asw.kw, asw.border]
+                } else {
+                    theme_swatches(n)
+                }
                 app.picker_items.push(moss.PopupItemView {
                     label: disp
                     detail
                     selected: app.picker_items.len() == 0u64
                     active: is_active
-                    swatches: theme_swatches(n)
+                    swatches: sws
                 })
                 app.picker_paths.push(n)
                 app.picker_lines.push(0u64)
@@ -9704,6 +9749,7 @@ pub fn render_app_frame_into(mut app: moss.App, win_w: f32, win_h: f32, mut dl: 
             project_scope: app.settings_project_scope
             config_path: if app.settings_project_scope { ".moss/config.json" } else { "~/.config/moss/config.json" }
             cfg: app.cfg.clone()
+            agy_themes: app.agy_theme_swatches.clone()
             lsp_status: app.lsp_status.clone()
             lsp_servers: app.lsp_servers.clone()
             linters_summary: app.js_linters_summary.clone()
@@ -11552,7 +11598,6 @@ priv fn present_draw_list(sh: ui.Window, dl: moss.DrawList) needs { ui.WindowHos
     if h == 0u64 { return }
     let empty_tris: [ui.engine.TriInst] = []
     let empty_strokes: [ui.engine.StrokeInst] = []
-    let empty_clips: [ui.engine.ClipRect] = []
     let _ = ui.WindowHost.present_frame(
         h,
         dl.quads.view_of(),
@@ -11562,7 +11607,7 @@ priv fn present_draw_list(sh: ui.Window, dl: moss.DrawList) needs { ui.WindowHos
         dl.text.view_of(),
         empty_strokes,
         dl.images.view_of(),
-        empty_clips,
+        dl.clips.view_of(),
         0u64,
         0u64,
     )
@@ -11834,46 +11879,153 @@ priv fn try_load_icon_atlas(mut sh: ui.Window, mut app: moss.App) needs { std.sy
     }
 }
 
+priv fn refresh_agy_theme_swatches(mut app: moss.App) needs { std.sys.Fs, std.sys.Env } {
+    let found = moss.discover_antigravity_themes()
+    let out: Vec<moss.AgyThemeSwatch> = []
+    let empty_extra: [str] = []
+    for i in 0u64..found.len() {
+        let (tid, _, _) = found[i].clone()
+        let t = moss.load_theme(tid.clone(), empty_extra)
+        let wp_lo = std.text.ascii_lower_str(t.wallpaper_home)
+        let anim = wp_lo.ends_with(".webp") || wp_lo.ends_with(".gif") || wp_lo.ends_with(".apng")
+        let lbl = if tid == "corvanib-dark" {
+            "Corvanib"
+        } else if tid == "golden-yggdrasil-dark" {
+            "Golden Yggdrasil"
+        } else if tid == "golden-yggdrasil-light" {
+            "Yggdrasil Light"
+        } else {
+            tid.replace("-", " ")
+        }
+        out.push(moss.AgyThemeSwatch {
+            id: tid
+            label: lbl
+            bg: t.bg
+            border: t.border
+            accent: t.accent
+            kw: t.syn_keyword
+            animated: anim
+        })
+    }
+    app.agy_theme_swatches = move out
+}
+
+priv fn upload_backdrop_sequence(
+    mut sh: ui.Window,
+    path: str,
+    accent_rgb: u32,
+    bg_rgb: u32,
+) -> (Vec<u32>, Vec<u64>) needs { std.sys.Fs, moss.MossIconSys, ui.WindowHost, std.mem.Arena } {
+    let ids: Vec<u32> = []
+    let delays: Vec<u64> = []
+    if path.is_empty() || !(std.sys.Fs.exists(path) catch { _ => false }) {
+        return (move ids, move delays)
+    }
+    let cstr_opt: Option<std.ffi.CStr> = try { .Some(std.ffi.CStr.from_str(path)?) } catch { _ => .None }
+    let .Some(cstr) = cstr_opt else { return (move ids, move delays) }
+    let frame_count_i = moss.MossIconSys.probe_backdrop_frames(cstr)
+    if frame_count_i <= 0i32 { return (move ids, move delays) }
+    let frame_count = frame_count_i.to_u64()
+    // Static wallpapers load crisp 1280×720; animated WebP/GIF loads smooth 768×432 across all frames.
+    let w: u64 = if frame_count > 1u64 { 768u64 } else { 1280u64 }
+    let h: u64 = if frame_count > 1u64 { 432u64 } else { 720u64 }
+    let byte_len = w * h * 4u64
+    let rgba: Vec<u8> = Vec.filled<u8>(byte_len, 0u8)
+    let delay_buf: Vec<i32> = Vec.filled<i32>(1u64, 80i32)
+    for fi in 0u64..frame_count {
+        delay_buf[0u64] = 80i32
+        let ok = moss.MossIconSys.load_backdrop_frame_rgba(
+            cstr,
+            fi.to_i32(),
+            w.to_i32(),
+            h.to_i32(),
+            2i32,
+            accent_rgb,
+            bg_rgb,
+            mut rgba.items.slice_mut(0u64, byte_len),
+            mut delay_buf.items.slice_mut(0u64, 1u64),
+        )
+        if ok == 1i32 {
+            let img_id = sh.upload_image(rgba.view_of(), w, h)
+            if img_id.raw != 0u32 {
+                ids.push(img_id.raw)
+                let d_ms = if delay_buf[0u64] < 33i32 { 33u64 } else { delay_buf[0u64].to_u64() }
+                delays.push(d_ms)
+            }
+        }
+    }
+    (move ids, move delays)
+}
+
 priv fn try_sync_theme_wallpapers(mut sh: ui.Window, mut app: moss.App) needs { std.sys.Fs, moss.MossIconSys, ui.WindowHost, std.mem.Arena } {
     if app.wallpaper_loaded_theme == app.theme.name { return }
     app.wallpaper_loaded_theme = app.theme.name.clone()
+    for i in 0u64..app.wallpaper_home_frames.len() {
+        if app.wallpaper_home_frames[i] != 0u32 {
+            sh.release_image(ui.ImageId { raw: app.wallpaper_home_frames[i] })
+        }
+    }
+    for i in 0u64..app.wallpaper_chat_frames.len() {
+        if app.wallpaper_chat_frames[i] != 0u32 {
+            sh.release_image(ui.ImageId { raw: app.wallpaper_chat_frames[i] })
+        }
+    }
     app.wallpaper_home_id = 0u32
     app.wallpaper_chat_id = 0u32
+    app.wallpaper_home_frames = []
+    app.wallpaper_home_delays_ms = []
+    app.wallpaper_chat_frames = []
+    app.wallpaper_chat_delays_ms = []
+    app.wallpaper_home_frame_idx = 0u64
+    app.wallpaper_chat_frame_idx = 0u64
+    app.wallpaper_home_last_ms = 0u64
+    app.wallpaper_chat_last_ms = 0u64
 
-    let w: u64 = 960u64
-    let h: u64 = 540u64
-    let byte_len = w * h * 4u64
     let accent_rgb = (app.theme.accent >> 8u32) & 0xFFFFFFu32
     let bg_rgb = (app.theme.bg_dark >> 8u32) & 0xFFFFFFu32
 
-    // 1. Home backdrop: use theme's explicit home wallpaper (with soft vignette), or synthesize
-    //    a subtle Bayer halftone botanical texture for built-in dark themes.
-    let home_rgba: Vec<u8> = Vec.filled<u8>(byte_len, 0u8)
-    let home_path = app.theme.wallpaper_home
-    let home_exists = !home_path.is_empty() && (std.sys.Fs.exists(home_path) catch { _ => false })
-    let home_cstr: Option<std.ffi.CStr> = if home_exists {
-        try { .Some(std.ffi.CStr.from_str(home_path)?) } catch { _ => .None }
-    } else {
-        .None
+    // Only load real theme wallpapers (e.g. Corvanib animated WebP, Golden Yggdrasil JPG);
+    // built-in themes stay crisp & clean without synthetic stripes.
+    let (h_ids, h_delays) = upload_backdrop_sequence(mut sh, app.theme.wallpaper_home, accent_rgb, bg_rgb)
+    if h_ids.len() > 0u64 {
+        app.wallpaper_home_id = h_ids[0u64]
+        app.wallpaper_home_frames = move h_ids
+        app.wallpaper_home_delays_ms = move h_delays
     }
-    let home_mode: i32 = if home_exists { 2i32 } else if !app.theme.is_light { 1i32 } else { 0i32 }
-    if home_mode != 0i32 {
-        let ok_h = moss.MossIconSys.load_backdrop_rgba(home_cstr, w.to_i32(), h.to_i32(), home_mode, accent_rgb, bg_rgb, mut home_rgba.items.slice_mut(0u64, byte_len))
-        if ok_h == 1i32 {
-            let id_h = sh.upload_image(home_rgba.view_of(), w, h)
-            if id_h.raw != 0u32 { app.wallpaper_home_id = id_h.raw }
+    let (c_ids, c_delays) = upload_backdrop_sequence(mut sh, app.theme.wallpaper_chat, accent_rgb, bg_rgb)
+    if c_ids.len() > 0u64 {
+        app.wallpaper_chat_id = c_ids[0u64]
+        app.wallpaper_chat_frames = move c_ids
+        app.wallpaper_chat_delays_ms = move c_delays
+    }
+}
+
+priv fn step_animated_wallpapers(mut app: moss.App, now_ms: u64) {
+    if app.acp_mode == moss.AcpViewMode.Closed { return }
+    if app.wallpaper_home_frames.len() > 1u64 {
+        let idx = app.wallpaper_home_frame_idx % app.wallpaper_home_frames.len()
+        let d_ms = if idx < app.wallpaper_home_delays_ms.len() { app.wallpaper_home_delays_ms[idx] } else { 80u64 }
+        if app.wallpaper_home_last_ms == 0u64 {
+            app.wallpaper_home_last_ms = now_ms
+        } else if now_ms >= app.wallpaper_home_last_ms + d_ms {
+            let next_i = (idx + 1u64) % app.wallpaper_home_frames.len()
+            app.wallpaper_home_frame_idx = next_i
+            app.wallpaper_home_id = app.wallpaper_home_frames[next_i]
+            app.wallpaper_home_last_ms = now_ms
+            app.dirty_frame = true
         }
     }
-
-    // 2. Chat backdrop: use theme's explicit framed chat wallpaper if provided.
-    let chat_path = app.theme.wallpaper_chat
-    if !chat_path.is_empty() && (std.sys.Fs.exists(chat_path) catch { _ => false }) {
-        let chat_rgba: Vec<u8> = Vec.filled<u8>(byte_len, 0u8)
-        let chat_cstr: Option<std.ffi.CStr> = try { .Some(std.ffi.CStr.from_str(chat_path)?) } catch { _ => .None }
-        let ok_c = moss.MossIconSys.load_backdrop_rgba(chat_cstr, w.to_i32(), h.to_i32(), 2i32, accent_rgb, bg_rgb, mut chat_rgba.items.slice_mut(0u64, byte_len))
-        if ok_c == 1i32 {
-            let id_c = sh.upload_image(chat_rgba.view_of(), w, h)
-            if id_c.raw != 0u32 { app.wallpaper_chat_id = id_c.raw }
+    if app.wallpaper_chat_frames.len() > 1u64 {
+        let idx = app.wallpaper_chat_frame_idx % app.wallpaper_chat_frames.len()
+        let d_ms = if idx < app.wallpaper_chat_delays_ms.len() { app.wallpaper_chat_delays_ms[idx] } else { 80u64 }
+        if app.wallpaper_chat_last_ms == 0u64 {
+            app.wallpaper_chat_last_ms = now_ms
+        } else if now_ms >= app.wallpaper_chat_last_ms + d_ms {
+            let next_i = (idx + 1u64) % app.wallpaper_chat_frames.len()
+            app.wallpaper_chat_frame_idx = next_i
+            app.wallpaper_chat_id = app.wallpaper_chat_frames[next_i]
+            app.wallpaper_chat_last_ms = now_ms
+            app.dirty_frame = true
         }
     }
 }
@@ -12963,6 +13115,7 @@ pub fn run_gui(args: moss.CliArgs) -> u8 needs { std.sys.Host, std.os.Libc, ui.W
     try_set_dock_icon(app.project_root)
     try_load_logo_image(mut sh, mut app)
     try_load_icon_atlas(mut sh, mut app)
+    refresh_agy_theme_swatches(mut app)
     try_sync_theme_wallpapers(mut sh, mut app)
     register_editor_font(mut sh, mut app)
 
@@ -13062,6 +13215,7 @@ pub fn run_gui(args: moss.CliArgs) -> u8 needs { std.sys.Host, std.os.Libc, ui.W
             app.dirty_frame = true
         }
         app.service_plugins_tick_async(mut plugin_async_jobs, std.sys.Clock.now() / 1_000_000u64)
+        step_animated_wallpapers(mut app, std.sys.Clock.now() / 1_000_000u64)
         if app.picker_active && app.picker_kind == moss.PickerKind.Files && app.all_files_dirty {
             app.all_files_dirty = false
             if app.resolve_rg_bin() is .Some(rg_bin) {
@@ -13285,7 +13439,8 @@ pub fn run_gui(args: moss.CliArgs) -> u8 needs { std.sys.Host, std.os.Libc, ui.W
                 app.git_commit_caret_w = 0.0
             }
             if app.acp_mode != moss.AcpViewMode.Closed {
-                try_sync_theme_wallpapers(mut sh, mut app)
+                refresh_agy_theme_swatches(mut app)
+    try_sync_theme_wallpapers(mut sh, mut app)
                 let p_ws: Vec<f32> = []
                 for pi in 0u64..app.acp_composer_parts.len() {
                     let pt = app.acp_composer_parts[pi].clone()
@@ -13397,7 +13552,10 @@ pub fn run_gui(args: moss.CliArgs) -> u8 needs { std.sys.Host, std.os.Libc, ui.W
                 break
             }
         }
+        let has_anim_wallpaper = app.acp_mode != moss.AcpViewMode.Closed
+            && (app.wallpaper_home_frames.len() > 1u64 || app.wallpaper_chat_frames.len() > 1u64)
         let is_active_loop = app.dirty_frame
+            || has_anim_wallpaper
             || app.editor_dragging
             || app.scrollbar_dragging
             || app.term_drawer_dragging

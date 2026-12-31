@@ -433,6 +433,8 @@ pub struct DrawList {
     runs: Vec<ui.engine.TextRun> = []
     text: std.bytes.Bytes = std.bytes.Bytes.new()
     images: Vec<ui.engine.ImageInst> = []
+    clips: Vec<ui.engine.ClipRect> = []
+    draw_band: u32 = 0u32
     icon_atlas_id: u32 = 0u32
     icon_atlas_mask: u64 = 0u64
 }
@@ -444,6 +446,8 @@ pub fn DrawList.new() -> moss.DrawList {
         runs: []
         text: std.bytes.Bytes.new()
         images: []
+        clips: []
+        draw_band: 0u32
         icon_atlas_id: 0u32
         icon_atlas_mask: 0u64
     }
@@ -455,6 +459,23 @@ pub fn DrawList.clear(mut dl: moss.DrawList) {
     dl.runs.clear()
     dl.text.clear()
     dl.images.clear()
+    dl.clips.clear()
+    dl.draw_band = 0u32
+}
+
+/// Interns `clip` into `dl.clips` (deduplicating against the previous entry) for banded `TextRun`s.
+priv fn dl_intern_clip(mut dl: moss.DrawList, clip: moss.Rect) -> u32 {
+    let cr = ui.engine.clip_rect(to_ui_rect(clip))
+    let n = dl.clips.len()
+    if n > 0u64 {
+        let prev = std.simd.f32x4.to_array(dl.clips[n - 1u64].rect)
+        if prev[0u64] == clip.x && prev[1u64] == clip.y && prev[2u64] == clip.w && prev[3u64] == clip.h {
+            return (n - 1u64).to_u32()
+        }
+    }
+    if n >= 16380u64 { return ui.engine.NO_CLIP }
+    dl.clips.push(cr)
+    n.to_u32()
 }
 
 priv fn quad_emit(
@@ -471,11 +492,16 @@ priv fn quad_emit(
     flags: u32,
 ) {
     if r.w <= 0.0 || r.h <= 0.0 { return }
+    let eff_flags = if (flags & ui.engine.QUAD_OVERLAY) == 0u32 && dl.draw_band > 0u32 {
+        flags | ((dl.draw_band & ui.engine.MAX_DRAW_BAND) << ui.engine.QUAD_DRAW_BAND_SHIFT)
+    } else {
+        flags
+    }
     let q = ui.engine.quad(
         to_ui_rect(r),
         to_ui_rect(clip),
         ui.engine.QUAD_RECT,
-        flags,
+        eff_flags,
         radius,
         border_w,
         to_ui_color(fill_rgba),
@@ -644,7 +670,13 @@ priv fn emit_atlas_icon(
     let bl = srgb_u8_to_lin(moss.color_b(rgba)) * a
     let sz = min_f32(r.w, r.h)
     let dr = moss.Rect.new(r.x + (r.w - sz) * 0.5, r.y + (r.h - sz) * 0.5, sz, sz)
-    let flags = if overlay { ui.engine.QUAD_OVERLAY } else { 0u32 }
+    let flags = if overlay {
+        ui.engine.QUAD_OVERLAY
+    } else if dl.draw_band > 0u32 {
+        (dl.draw_band & ui.engine.MAX_DRAW_BAND) << ui.engine.IMAGE_DRAW_BAND_SHIFT
+    } else {
+        0u32
+    }
     let img = ui.engine.ImageInst {
         rect: std.simd.f32x4.from_array([dr.x, dr.y, dr.w, dr.h])
         clip: std.simd.f32x4.from_array([clip.x, clip.y, clip.w, clip.h])
@@ -692,6 +724,9 @@ pub fn DrawList.icon(
         moss.color_b(rgba),
         moss.color_a(rgba),
     )
+    if !overlay && dl.draw_band > 0u32 {
+        ir = ir.with_band(dl.draw_band)
+    }
     dl.icons.push(ir)
 }
 
@@ -704,11 +739,16 @@ pub fn DrawList.image(
     alpha: f32,
 ) {
     if image_id == 0u32 || r.w <= 0.0 || r.h <= 0.0 || !(alpha > 0.0) { return }
+    let flags = if dl.draw_band > 0u32 {
+        (dl.draw_band & ui.engine.MAX_DRAW_BAND) << ui.engine.IMAGE_DRAW_BAND_SHIFT
+    } else {
+        0u32
+    }
     let img = ui.engine.image_inst(
         to_ui_rect(r),
         to_ui_rect(clip),
         ui.ImageId { raw: image_id },
-        0u32,
+        flags,
         alpha,
     )
     dl.images.push(img)
@@ -771,6 +811,14 @@ priv fn text_run_aligned(
         moss.color_b(rgba),
         moss.color_a(rgba),
     )
+    if (align & moss.TEXT_ALIGN_OVERLAY) == 0u8 && dl.draw_band > 0u32 {
+        let cix = dl_intern_clip(mut dl, clip)
+        run = ui.engine.TextRun {
+            align: run.align | ui.engine.RUN_CLIP_INDEX | ui.engine.RUN_BANDED
+            clip: std.simd.f32x4.from_array([std.f32.from_bits(cix), std.f32.from_bits(dl.draw_band & ui.engine.MAX_DRAW_BAND), 0.0, 0.0])
+            ..run
+        }
+    }
     dl.runs.push(run)
 }
 
@@ -1253,7 +1301,7 @@ priv fn push_run_range(
     } else {
         r
     }
-    dl.runs.push(ui.engine.text_run(
+    let run = ui.engine.text_run(
         to_ui_rect(draw_r),
         to_ui_rect(clip),
         off,
@@ -1265,7 +1313,16 @@ priv fn push_run_range(
         moss.color_g(rgba),
         moss.color_b(rgba),
         moss.color_a(rgba),
-    ))
+    )
+    if dl.draw_band > 0u32 {
+        let cix = dl_intern_clip(mut dl, clip)
+        run = ui.engine.TextRun {
+            align: run.align | ui.engine.RUN_CLIP_INDEX | ui.engine.RUN_BANDED
+            clip: std.simd.f32x4.from_array([std.f32.from_bits(cix), std.f32.from_bits(dl.draw_band & ui.engine.MAX_DRAW_BAND), 0.0, 0.0])
+            ..run
+        }
+    }
+    dl.runs.push(run)
 }
 
 // ============================================================================
@@ -1334,11 +1391,24 @@ pub struct OverlayView {
     active_tab_idx: u64 = 0u64
 }
 
+/// Preview swatch card metadata for an auto-discovered Antigravity theme plugin.
+@derive(Eq, Show)
+pub struct AgyThemeSwatch {
+    id: str = ""
+    label: str = ""
+    bg: u32 = 0u32
+    border: u32 = 0u32
+    accent: u32 = 0u32
+    kw: u32 = 0u32
+    animated: bool = false
+}
+
 pub struct SettingsView {
     category: u64 = 0u64
     project_scope: bool = false
     config_path: str = ""
     cfg: moss.Config = moss.Config {}
+    agy_themes: Vec<moss.AgyThemeSwatch> = []
     lsp_status: str = ""
     lsp_servers: Vec<moss.LspServerInfo> = []
     status_note: str = ""
@@ -7096,6 +7166,28 @@ pub fn hit_settings_swatch(layout: moss.EditorLayout, x: f32, y: f32) -> Option<
     .None
 }
 
+priv fn settings_agy_swatch_rect(col: moss.Rect, idx: u64) -> moss.Rect {
+    let gap: f32 = 12.0
+    let sw = max_f32((col.w - gap * 2.0) / 3.0, 60.0)
+    let c = (idx % 3u64).to_f32()
+    let r = (idx / 3u64).to_f32()
+    let base_y = col.y + 340.0 + SETTINGS_ROW_H * 6.0 + 38.0
+    moss.Rect.new(col.x + c * (sw + gap), base_y + r * (SETTINGS_SWATCH_H + 34.0), sw, SETTINGS_SWATCH_H + 24.0)
+}
+
+/// Hit-tests auto-discovered Antigravity theme swatches rendered below Typography in Settings → Appearance.
+pub fn hit_settings_agy_swatch(layout: moss.EditorLayout, count: u64, x: f32, y: f32) -> Option<u64> {
+    if count == 0u64 { return .None }
+    let col = settings_col_rect(settings_area_rect(layout))
+    let cap = if count < 6u64 { count } else { 6u64 }
+    for i in 0u64..cap {
+        if settings_agy_swatch_rect(col, i).contains(x, y) {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
 priv fn settings_lang_subtab_rects(col: moss.Rect) -> (moss.Rect, moss.Rect) {
     let y = col.y + SETTINGS_SUBTAB_Y_OFF
     let h = SETTINGS_SUBTAB_H
@@ -7436,6 +7528,31 @@ priv fn draw_settings(
         let tp_lbl = if sv.cfg.theme_path.len() > 0u64 { sv.cfg.theme_path } else { "None (.json/.jsonc)" }
         draw_setting_row_val(mut dl, col, ty_y + SETTINGS_ROW_H * 4.0, "Custom VS Code theme", tp_lbl, true, theme, code_face, area)
         draw_setting_row_stepper_sub(mut dl, col, ty_y + SETTINGS_ROW_H * 5.0, "UI Scale", "⌘+ / ⌘− / ⌘0", format_scale_pct(sv.cfg.ui_scale), false, theme, code_face, area)
+
+        // Installed Antigravity Theme Plugins (auto-discovered from ~/.gemini/config/plugins/*/themes/)
+        if sv.agy_themes.len() > 0u64 {
+            let agy_hdr_y = ty_y + SETTINGS_ROW_H * 6.0 + 14.0
+            dl.text_run(moss.Rect.new(col.x, agy_hdr_y, col.w, 20.0), area, "Antigravity Themes", 12.0, moss.FACE_UI_SEMIBOLD, theme.fg_muted)
+            let cap = if sv.agy_themes.len() < 6u64 { sv.agy_themes.len() } else { 6u64 }
+            for i in 0u64..cap {
+                let sw = sv.agy_themes[i].clone()
+                let sr = settings_agy_swatch_rect(col, i)
+                let prev = moss.Rect.new(sr.x, sr.y, sr.w, SETTINGS_SWATCH_H)
+                let is_cur = sv.cfg.theme == sw.id || theme.name == sw.id
+                dl.quad(prev, sw.bg, if is_cur { theme.accent } else { sw.border }, if is_cur { 1.5 } else { 1.0 }, 6.0, area)
+                dl.text_run(moss.Rect.new(prev.x + 12.0, prev.y + 9.0, prev.w - 20.0, 16.0), prev, "pub fn moss()", 10.5, code_face, sw.kw)
+                dl.text_run(moss.Rect.new(prev.x + 12.0, prev.y + 26.0, prev.w - 20.0, 16.0), prev, "  \"${sw.id}\"", 10.0, code_face, sw.accent)
+                if sw.animated {
+                    let b_r = moss.Rect.new(prev.right() - 56.0, prev.y + 6.0, 50.0, 15.0)
+                    dl.quad(b_r, color_with_alpha(sw.accent, 36u8), color_with_alpha(sw.accent, 110u8), 1.0, 7.5, prev)
+                    dl.text_run_centered(b_r, prev, "Animated", 8.5, moss.FACE_UI_MEDIUM, sw.accent)
+                }
+                dl.text_run(moss.Rect.new(sr.x, prev.bottom() + 4.0, sr.w - 18.0, 18.0), area, sw.label, 12.0, if is_cur { moss.FACE_UI_MEDIUM } else { moss.FACE_UI_REGULAR }, if is_cur { theme.fg } else { theme.fg_muted })
+                if is_cur {
+                    dl.icon(moss.Rect.new(sr.right() - 14.0, prev.bottom() + 6.0, 11.0, 11.0), area, "checkmark", 9.5, 2u8, theme.accent, false)
+                }
+            }
+        }
     } else if sv.category == 1u64 {
         let y0 = col.y + 92.0
         draw_setting_row_bool(mut dl, col, y0, "Vim keybindings", "", sv.cfg.vim_mode, true, theme, px, code_face, area)
@@ -8542,10 +8659,11 @@ pub fn compute_acp_full_layout(layout: moss.LayoutMetrics, av: moss.AcpDrawerVie
     if is_empty_hero {
         let proj = acp_active_project_label(av.clone())
         let prefix = "What are we building in"
-        let prefix_w = est_ui_text_w(prefix, 21.0)
-        let pill_w = clamp_f32(est_ui_text_w(proj, 19.0) + 46.0, 88.0, 240.0)
-        let q_w = est_ui_text_w(" ?", 21.0)
-        let total_w = prefix_w + 10.0 + pill_w + q_w
+        // Tight proportional SF Pro Semibold advance so `[📁 proj ⌄]` hugs `"in"` cleanly.
+        let prefix_w = est_ui_text_w(prefix, 21.0) * 0.78
+        let pill_w = clamp_f32(est_ui_text_w(proj, 18.0) * 0.84 + 50.0, 86.0, 232.0)
+        let q_w = 18.0
+        let total_w = prefix_w + 10.0 + pill_w + 6.0 + q_w
         let start_x = col_x + max_f32((col_w - total_w) * 0.5, 8.0)
         let row_y = comp_y - 54.0
         hero_project_pill = moss.Rect.new(start_x + prefix_w + 10.0, row_y, pill_w, 34.0)
@@ -9105,9 +9223,11 @@ priv fn draw_acp_drawer(
         av.wallpaper_home_id
     }
     if wp_id > 0u32 {
-        let wp_alpha: f32 = if drawer_empty { 0.22 } else { 0.11 }
-        dl.image_cover(p, p, wp_id, 16.0 / 9.0, wp_alpha)
-        dl.rect(p, color_with_alpha(theme.bg_sidebar, if drawer_empty { 170u8 } else { 215u8 }), p)
+        let wp_alpha: f32 = if drawer_empty { 0.34 } else { 0.16 }
+        // Band 0: wallpaper backdrop behind ALL drawer foreground chrome (Band 1).
+        dl.image_cover(p, p, wp_id, wp_alpha, 16.0 / 9.0)
+        dl.draw_band = 1u32
+        dl.rect(p, color_with_alpha(theme.bg_sidebar, if drawer_empty { 145u8 } else { 205u8 }), p)
     }
     dl.rect(moss.Rect.new(p.x, p.y, 1.0, p.h), theme.border, p)
     let running_count = moss.acp_running_count(av.tabs.view_of())
@@ -9155,14 +9275,17 @@ priv fn draw_acp_drawer(
 
     if av.sub_view == moss.AcpSubView.Tasks {
         draw_acp_tasks_view(mut dl, moss.Rect.new(p.x, hdr.bottom(), p.w, p.bottom() - hdr.bottom()), theme, px, av, code_face)
+        dl.draw_band = 0u32
         return
     }
     if av.sub_view == moss.AcpSubView.Mcp {
         draw_acp_mcp_view(mut dl, moss.Rect.new(p.x, hdr.bottom(), p.w, p.bottom() - hdr.bottom()), theme, px, av, code_face)
+        dl.draw_band = 0u32
         return
     }
     if av.sub_view == moss.AcpSubView.History {
         draw_acp_history_view(mut dl, moss.Rect.new(p.x, hdr.bottom(), p.w, p.bottom() - hdr.bottom()), theme, px, av, code_face)
+        dl.draw_band = 0u32
         return
     }
 
@@ -9245,6 +9368,7 @@ priv fn draw_acp_drawer(
     }
 
     draw_acp_composer(mut dl, comp, theme, px, av, active_opt, code_face, true, p)
+    dl.draw_band = 0u32
     draw_acp_popover(mut dl, comp, m, theme, px, av, active_opt, code_face)
 }
 
@@ -11651,7 +11775,34 @@ pub fn hit_acp_composer_cursor(comp: moss.Rect, av: moss.AcpDrawerView, x: f32, 
     .Some((safe_i, av.composer_parts[safe_i].text.len()))
 }
 
-/// Brand accent color per ACP harness for the Screen 3 vibrant left rail & composer trigger.
+/// Per-model brand icon & vibrant accent color (e.g., Claude models inside Antigravity get Claude's coral starburst!).
+priv fn acp_model_brand_icon_color(provider_id: str, model_id: str, model_label: str, theme: moss.Theme) -> (str, u32) {
+    let hay = std.text.ascii_lower_str("${model_id} ${model_label}")
+    if hay.contains("claude") || hay.contains("sonnet") || hay.contains("opus") || hay.contains("haiku") {
+        return ("brand.claude", moss.rgb(0xE8u8, 0x83u8, 0x5Au8))
+    }
+    if hay.contains("gemini") || hay.contains("orchestrator") || hay.contains("neon") || hay.contains("carbon") || hay.contains("helium") || hay.contains("hydrogen") {
+        return ("brand.gemini", moss.rgb(0x68u8, 0xB5u8, 0xFAu8))
+    }
+    if hay.contains("mistral") || hay.contains("devstral") || hay.contains("vibe") {
+        return ("brand.mistral", moss.rgb(0xF5u8, 0x8Au8, 0x2Eu8))
+    }
+    if hay.contains("gpt") || hay.contains("codex") || hay.contains("openai") || hay.starts_with("o1") || hay.starts_with("o3") || hay.starts_with("o4") {
+        return ("brand.openai", moss.rgb(0xA7u8, 0x8Bu8, 0xFAu8))
+    }
+    if hay.contains("cursor") || hay.contains("composer") {
+        return ("brand.cursor", moss.rgb(0x4Du8, 0xD0u8, 0xE1u8))
+    }
+    if hay.contains("deepseek") || hay.contains("glm") || hay.contains("qwen") {
+        return ("brand.opencode", moss.rgb(0x56u8, 0xD3u8, 0x8Bu8))
+    }
+    (provider_brand_icon(provider_id), acp_provider_brand_color(provider_id, theme))
+}
+
+priv fn acp_model_is_new(model_id: str, model_label: str) -> bool {
+    let hay = std.text.ascii_lower_str("${model_id} ${model_label}")
+    hay.contains("preview") || hay.contains("neon") || hay.contains("helium") || hay.contains("5.5") || hay.contains("4.6")
+}
 priv fn acp_provider_brand_color(id: str, theme: moss.Theme) -> u32 {
     if id == "claude" { return moss.rgb(0xE8u8, 0x83u8, 0x5Au8) }
     if id == "vibe" { return moss.rgb(0xF5u8, 0x8Au8, 0x2Eu8) }
@@ -11697,9 +11848,9 @@ priv fn draw_acp_composer(
     outer_clip: moss.Rect,
 ) {
     if rounded {
-        let bcol = if av.composer_focused { color_with_alpha(theme.accent, 150u8) } else { px.border_strong }
-        let bg_col = color_with_alpha(theme.bg_status, 236u8)
-        dl.quad(comp, bg_col, bcol, 1.0, 12.0, outer_clip)
+        let bcol = if av.composer_focused { color_with_alpha(theme.accent, 165u8) } else { px.border_strong }
+        let bg_col = color_with_alpha(theme.bg_status, 240u8)
+        dl.quad_shadow(comp, bg_col, bcol, 1.0, 12.0, 22.0, 8.0, 0.42, outer_clip)
     } else {
         dl.rect(comp, theme.bg_status, comp)
         if av.composer_focused {
@@ -11794,8 +11945,8 @@ priv fn draw_acp_composer(
     let effort_lbl = if active_opt is .Some(th) { th.reasoning.clone() } else { "" }
     let model_lbl = if !effort_lbl.is_empty() { "${model_base} ${effort_lbl}" } else { model_base.clone() }
     let brand_id = if active_opt is .Some(th) { th.provider_id.clone() } else { "" }
-    let brand_ico = provider_brand_icon(brand_id)
-    let brand_col = acp_provider_brand_color(brand_id, theme)
+    let model_id = if active_opt is .Some(th) { th.model_id.clone() } else { "" }
+    let (brand_ico, brand_col) = acp_model_brand_icon_color(brand_id, model_id, model_base, theme)
 
     let (att_r, mode_r, mod_r, sr) = acp_composer_btn_rects(comp, mode_lbl, model_lbl)
     let by = sr.y
@@ -12138,15 +12289,20 @@ priv fn draw_acp_model_picker(
         let fav_r = moss.Rect.new(pr.x + 6.0, pr.y + 6.0, pl.rail_w - 13.0, 28.0)
         let fav_gold = moss.rgb(0xF5u8, 0xC4u8, 0x51u8)
         if av.picker_show_favorites {
-            dl.quad_overlay(fav_r, color_with_alpha(fav_gold, 28u8), color_with_alpha(fav_gold, 75u8), 1.0, 6.0, 0.0, 0.0, 0.0, pr)
+            dl.quad_overlay(fav_r, color_with_alpha(fav_gold, 28u8), color_with_alpha(fav_gold, 85u8), 1.0, 7.0, 0.0, 0.0, 0.0, pr)
         }
-        dl.icon(moss.Rect.new(fav_r.x + 8.0, fav_r.y + 8.0, 12.0, 12.0), fav_r, "star", 10.5, 1u8, if av.picker_show_favorites { fav_gold } else { theme.fg_muted }, true)
-        dl.text_run_overlay(moss.Rect.new(fav_r.x + 25.0, fav_r.y, max_f32(fav_r.w - 30.0, 0.0), fav_r.h), fav_r, "Favorites", 11.0, if av.picker_show_favorites { moss.FACE_UI_MEDIUM } else { moss.FACE_UI_REGULAR }, if av.picker_show_favorites { theme.fg } else { theme.fg_muted })
+        let fav_ico_bg = moss.Rect.new(fav_r.x + 6.0, fav_r.y + 4.0, 20.0, 20.0)
+        dl.quad_overlay(fav_ico_bg, color_with_alpha(fav_gold, if av.picker_show_favorites { 44u8 } else { 22u8 }), 0u32, 0.0, 5.0, 0.0, 0.0, 0.0, fav_r)
+        dl.icon(moss.Rect.new(fav_ico_bg.x + 4.5, fav_ico_bg.y + 4.5, 11.0, 11.0), fav_r, "star", 10.0, 1u8, fav_gold, true)
+        dl.text_run_overlay(moss.Rect.new(fav_r.x + 31.0, fav_r.y, max_f32(fav_r.w - 48.0, 0.0), fav_r.h), fav_r, "Favorites", 11.0, if av.picker_show_favorites { moss.FACE_UI_MEDIUM } else { moss.FACE_UI_REGULAR }, if av.picker_show_favorites { theme.fg } else { theme.fg_muted })
+        if av.favorite_models.len() > 0u64 {
+            dl.text_run_overlay(moss.Rect.new(fav_r.right() - 18.0, fav_r.y, 14.0, fav_r.h), fav_r, "${av.favorite_models.len()}", 9.5, moss.FACE_UI_REGULAR, theme.fg_gutter)
+        }
 
         // Hairline divider
         dl.quad_overlay(moss.Rect.new(pr.x + 12.0, pr.y + 38.0, pl.rail_w - 24.0, 1.0), theme.border, 0u32, 0.0, 0.0, 0.0, 0.0, 0.0, pr)
 
-        // Branded Harnesses
+        // Branded Harnesses with glowing 20×20 icon badges & model count
         let prov_top = pr.y + 43.0
         for i in 0u64..vis.len() {
             let p = vis[i].clone()
@@ -12155,16 +12311,22 @@ priv fn draw_acp_model_picker(
             let is_sel = !av.picker_show_favorites && i == pl.sel_pidx
             let bcol = acp_provider_brand_color(p.id, theme)
             if is_sel {
-                dl.quad_overlay(rr, color_with_alpha(bcol, 30u8), color_with_alpha(bcol, 85u8), 1.0, 6.0, 0.0, 0.0, 0.0, pr)
+                dl.quad_overlay(rr, color_with_alpha(bcol, 28u8), color_with_alpha(bcol, 95u8), 1.0, 7.0, 0.0, 0.0, 0.0, pr)
                 dl.quad_overlay(moss.Rect.new(rr.x + 1.0, rr.y + 6.0, 2.5, 16.0), bcol, 0u32, 0.0, 1.25, 0.0, 0.0, 0.0, rr)
             }
+            let ico_box = moss.Rect.new(rr.x + 6.0, rr.y + 4.0, 20.0, 20.0)
+            dl.quad_overlay(ico_box, color_with_alpha(bcol, if is_sel { 48u8 } else { 24u8 }), color_with_alpha(bcol, if is_sel { 95u8 } else { 0u8 }), if is_sel { 1.0 } else { 0.0 }, 5.0, 0.0, 0.0, 0.0, rr)
             let brand_ico = provider_brand_icon(p.id)
-            let ico_col = if is_sel { bcol } else { color_with_alpha(bcol, 210u8) }
+            let ico_col = if is_sel { bcol } else { color_with_alpha(bcol, 225u8) }
             let txt_col = if is_sel { theme.fg } else { theme.fg_muted }
-            dl.icon(moss.Rect.new(rr.x + 8.0, rr.y + 8.0, 12.0, 12.0), rr, brand_ico, 10.5, 1u8, ico_col, true)
-            dl.text_run_overlay(moss.Rect.new(rr.x + 25.0, rr.y, max_f32(rr.w - 38.0, 0.0), rr.h), rr, p.name, 11.0, if is_sel { moss.FACE_UI_MEDIUM } else { moss.FACE_UI_REGULAR }, txt_col)
-            let dcol = if !p.acp_error.is_empty() { theme.diag_error } else if p.acp_loaded { bcol } else { theme.fg_gutter }
-            dl.quad_overlay(moss.Rect.new(rr.right() - 10.0, rr.y + 11.5, 4.5, 4.5), dcol, 0u32, 0.0, 2.25, 0.0, 0.0, 0.0, rr)
+            dl.icon(moss.Rect.new(ico_box.x + 4.5, ico_box.y + 4.5, 11.0, 11.0), rr, brand_ico, 10.0, 1u8, ico_col, true)
+            dl.text_run_overlay(moss.Rect.new(rr.x + 31.0, rr.y, max_f32(rr.w - 48.0, 0.0), rr.h), rr, p.name, 11.0, if is_sel { moss.FACE_UI_MEDIUM } else { moss.FACE_UI_REGULAR }, txt_col)
+            if p.acp_loaded && p.models.len() > 0u64 {
+                dl.text_run_overlay(moss.Rect.new(rr.right() - 18.0, rr.y, 14.0, rr.h), rr, "${p.models.len()}", 9.0, moss.FACE_UI_REGULAR, if is_sel { bcol } else { theme.fg_gutter })
+            } else {
+                let dcol = if !p.acp_error.is_empty() { theme.diag_error } else { theme.fg_gutter }
+                dl.quad_overlay(moss.Rect.new(rr.right() - 10.0, rr.y + 11.5, 4.5, 4.5), dcol, 0u32, 0.0, 2.25, 0.0, 0.0, 0.0, rr)
+            }
         }
 
         // Bottom `+ Add agent` button
@@ -12191,10 +12353,9 @@ priv fn draw_acp_model_picker(
     let s_caret_x = min_f32(sr.x + 26.0 + (if av.model_search.len() > 0u64 { s_cw + 1.0 } else { 0.0 }), sr.right() - 10.0)
     rect_ov(mut dl, moss.Rect.new(s_caret_x, sr.y + 9.0, 1.5, 14.0), theme.accent, sr)
 
-    // Glowing Active Model Card with 4-step Effort Slider (Screen 3 centerpiece!)
+    // Glowing Active Model Card with Fiery Segmented Effort Slider (Screen 3 centerpiece!)
     if pl.show_active_card && vis.len() > 0u64 {
         let p = vis[pl.sel_pidx].clone()
-        let bcol = acp_provider_brand_color(p.id, theme)
         let p_mid = if active_opt is .Some(th) {
             if th.provider_id == p.id { th.model_id } else { p.current_model_id }
         } else {
@@ -12205,6 +12366,7 @@ priv fn draw_acp_model_picker(
             if p.models[mi].id == p_mid { m_lbl = p.models[mi].label.clone(); break }
         }
         if m_lbl.is_empty() && p.models.len() > 0u64 { m_lbl = p.models[0].label.clone() }
+        let (m_ico, bcol) = acp_model_brand_icon_color(p.id, p_mid, m_lbl, theme)
         let levels = moss.acp_effective_thought_levels(p.clone(), p_mid)
         let cur_eff = if active_opt is .Some(th) {
             if th.provider_id == p.id && !th.reasoning_id.is_empty() { th.reasoning_id } else { p.current_thought_id }
@@ -12221,31 +12383,78 @@ priv fn draw_acp_model_picker(
             }
         }
         let card = moss.Rect.new(pl.right_x + 8.0, sr.bottom() + 6.0, max_f32(pl.right_w - 16.0, 40.0), pl.active_card_h - 10.0)
-        dl.quad_overlay(card, color_with_alpha(bcol, 22u8), color_with_alpha(bcol, 95u8), 1.0, 8.0, 0.0, 0.0, 0.0, pr)
-        dl.icon(moss.Rect.new(card.x + 10.0, card.y + 8.0, 12.0, 12.0), card, provider_brand_icon(p.id), 10.5, 1u8, bcol, true)
-        dl.text_run_overlay(moss.Rect.new(card.x + 26.0, card.y + 5.0, max_f32(card.w - 92.0, 20.0), 18.0), card, m_lbl, 11.0, moss.FACE_UI_SEMIBOLD, theme.fg)
-        dl.text_run_overlay(moss.Rect.new(card.right() - 62.0, card.y + 5.0, 40.0, 18.0), card, cur_lbl, 10.0, moss.FACE_UI_MEDIUM, bcol)
-        dl.icon(moss.Rect.new(card.right() - 20.0, card.y + 8.5, 10.0, 10.0), card, "checkmark", 9.0, 2u8, bcol, true)
+        // Rich dark glass surface + subtle brand ambient wash + crisp luminous border
+        dl.quad_overlay(card, theme.bg_status, color_with_alpha(bcol, 120u8), 1.25, 9.0, 12.0, 2.0, 0.30, pr)
+        dl.quad_overlay(moss.Rect.new(card.x + 1.0, card.y + 1.0, max_f32(card.w - 2.0, 0.0), max_f32(card.h - 2.0, 0.0)), color_with_alpha(bcol, 18u8), 0u32, 0.0, 8.0, 0.0, 0.0, 0.0, card)
+        // Luminous top accent hairline glow
+        dl.quad_overlay(moss.Rect.new(card.x + 16.0, card.y + 1.0, max_f32(card.w - 32.0, 0.0), 1.0), color_with_alpha(bcol, 150u8), 0u32, 0.0, 0.5, 0.0, 0.0, 0.0, card)
 
-        // Effort Slider track + warm fill + glowing thumb + step labels
+        // Icon badge + Active Model Name + Effort Pill + Checkmark
+        let badge = moss.Rect.new(card.x + 10.0, card.y + 6.0, 20.0, 20.0)
+        dl.quad_overlay(badge, color_with_alpha(bcol, 42u8), color_with_alpha(bcol, 95u8), 1.0, 5.0, 0.0, 0.0, 0.0, card)
+        dl.icon(moss.Rect.new(badge.x + 4.5, badge.y + 4.5, 11.0, 11.0), card, m_ico, 10.0, 1u8, bcol, true)
+        dl.text_run_overlay(moss.Rect.new(card.x + 36.0, card.y + 7.0, max_f32(card.w - 118.0, 20.0), 18.0), card, m_lbl, 11.5, moss.FACE_UI_SEMIBOLD, theme.fg)
+        let ep_w = clamp_f32(est_ui_text_w(cur_lbl, 9.5) + 14.0, 34.0, 62.0)
+        let ep_r = moss.Rect.new(card.right() - 26.0 - ep_w, card.y + 7.0, ep_w, 17.0)
+        let warm_gold = moss.rgb(0xFAu8, 0xCCu8, 0x15u8)
+        let warm_orange = moss.rgb(0xF9u8, 0x73u8, 0x16u8)
+        let warm_coral = moss.rgb(0xEFu8, 0x44u8, 0x44u8)
+        let denom = if levels.len() > 1u64 { (levels.len() - 1u64).to_f32() } else { 1.0 }
+        let raw_frac = clamp_f32(cur_idx.to_f32() / denom, 0.0, 1.0)
+        let eff_col = if raw_frac >= 0.85 { warm_coral } else if raw_frac >= 0.45 { warm_orange } else { warm_gold }
+        dl.quad_overlay(ep_r, color_with_alpha(eff_col, 32u8), color_with_alpha(eff_col, 95u8), 1.0, 8.5, 0.0, 0.0, 0.0, card)
+        dl.text_run_overlay(moss.Rect.new(ep_r.x + 6.0, ep_r.y, max_f32(ep_r.w - 10.0, 8.0), ep_r.h), ep_r, cur_lbl, 9.5, moss.FACE_UI_SEMIBOLD, eff_col)
+        dl.icon(moss.Rect.new(card.right() - 20.0, card.y + 10.0, 10.0, 10.0), card, "checkmark", 9.0, 2u8, eff_col, true)
+
+        // Iconic Multi-Stop Fiery Effort Slider (fills 24%..100% so even Low glows richly!)
         let track_x = card.x + 12.0
         let track_w = max_f32(card.w - 24.0, 40.0)
-        let track_y = card.y + 32.0
-        let track = moss.Rect.new(track_x, track_y, track_w, 6.0)
-        dl.quad_overlay(track, theme.bg_cursor_line, 0u32, 0.0, 3.0, 0.0, 0.0, 0.0, card)
-        let denom = if levels.len() > 1u64 { (levels.len() - 1u64).to_f32() } else { 1.0 }
-        let frac = clamp_f32(cur_idx.to_f32() / denom, 0.0, 1.0)
-        let fill_w = max_f32(track_w * frac, 10.0)
-        let fill_col = if frac >= 0.75 { moss.rgb(0xF5u8, 0x9Eu8, 0x0Bu8) } else { bcol }
-        dl.quad_overlay(moss.Rect.new(track_x, track_y, fill_w, 6.0), fill_col, 0u32, 0.0, 3.0, 0.0, 0.0, 0.0, card)
-        let knob_x = clamp_f32(track_x + track_w * frac - 6.0, track_x, track_x + track_w - 12.0)
-        dl.quad_overlay(moss.Rect.new(knob_x, track_y - 3.0, 12.0, 12.0), theme.fg, fill_col, 1.5, 6.0, 0.0, 0.0, 0.0, card)
+        let track_y = card.y + 33.0
+        let track_h: f32 = 8.0
+        let track = moss.Rect.new(track_x, track_y, track_w, track_h)
+        dl.quad_overlay(track, color_with_alpha(theme.bg_cursor_line, 220u8), color_with_alpha(theme.border, 150u8), 1.0, 4.0, 0.0, 0.0, 0.0, card)
+        let vis_frac = 0.22 + raw_frac * 0.78
+        let fill_w = max_f32(track_w * vis_frac, 20.0)
+        let stops: [u32; 5] = [
+            moss.rgb(0xFBu8, 0xDFu8, 0x4Bu8),
+            moss.rgb(0xFAu8, 0xB0u8, 0x1Au8),
+            moss.rgb(0xF9u8, 0x73u8, 0x16u8),
+            moss.rgb(0xF4u8, 0x4Eu8, 0x2Eu8),
+            moss.rgb(0xE1u8, 0x1Du8, 0x48u8),
+        ]
+        // Paint glowing gradient fill segments clipped to the filled pill
+        let fill_clip = moss.Rect.new(track_x, track_y, fill_w, track_h)
+        let seg_w = track_w / 5.0
+        for si in 0u64..5u64 {
+            let sx = track_x + si.to_f32() * seg_w
+            if sx >= fill_clip.right() { break }
+            let sw = min_f32(seg_w + 1.0, fill_clip.right() - sx)
+            let rad: f32 = if si == 0u64 || sx + sw >= fill_clip.right() - 0.5 { 4.0 } else { 0.0 }
+            dl.quad_overlay(moss.Rect.new(sx, track_y, sw, track_h), stops[si], 0u32, 0.0, rad, 0.0, 0.0, 0.0, fill_clip)
+        }
+        // Subtle inner highlight glint along top of active flame bar
+        dl.quad_overlay(moss.Rect.new(track_x + 3.0, track_y + 1.0, max_f32(fill_w - 6.0, 0.0), 1.5), color_with_alpha(0xFFFFFFFFu32, 90u8), 0u32, 0.0, 0.75, 0.0, 0.0, 0.0, card)
+        // Glowing pill-shaped white thumb
+        let thumb_w: f32 = 18.0
+        let thumb_h: f32 = 12.0
+        let knob_x = clamp_f32(track_x + fill_w - thumb_w * 0.75, track_x, track_x + track_w - thumb_w)
+        dl.quad_overlay(moss.Rect.new(knob_x, track_y - 2.0, thumb_w, thumb_h), 0xFFFFFFFFu32, color_with_alpha(eff_col, 170u8), 1.25, 6.0, 8.0, 1.0, 0.45, card)
 
+        // Cleanly aligned step labels beneath the stops (first left, middle centered, last right)
         let steps = acp_effort_slider_step_rects(card, levels.len())
         for si in 0u64..levels.len() {
             let act = si == cur_idx
             let sr_step = steps[si]
-            dl.text_run_overlay(moss.Rect.new(sr_step.x + 2.0, track_y + 11.0, max_f32(sr_step.w - 4.0, 12.0), 15.0), card, levels[si].label, 9.5, if act { moss.FACE_UI_MEDIUM } else { moss.FACE_UI_REGULAR }, if act { theme.fg } else { theme.fg_gutter })
+            let lbl = levels[si].label
+            let lw = est_ui_text_w(lbl, 9.5) + 4.0
+            let lx = if si == 0u64 {
+                track_x
+            } else if si + 1u64 == levels.len() {
+                max_f32(track_x + track_w - lw, sr_step.x)
+            } else {
+                sr_step.x + max_f32((sr_step.w - lw) * 0.5, 0.0)
+            }
+            dl.text_run_overlay(moss.Rect.new(lx, track_y + 12.0, max_f32(lw + 4.0, 16.0), 15.0), card, lbl, 9.5, if act { moss.FACE_UI_SEMIBOLD } else { moss.FACE_UI_REGULAR }, if act { theme.fg } else { theme.fg_gutter })
         }
     }
 
@@ -12276,27 +12485,37 @@ priv fn draw_acp_model_picker(
             let mr = moss.Rect.new(pl.right_x + 6.0, list_top + row_i.to_f32() * pl.row_h, max_f32(pl.right_w - 13.0, 20.0), pl.row_h - 2.0)
             let is_cur = md.id == active_model_id && (if active_opt is .Some(th) { th.provider_id == ep.id } else { true })
             let is_kbd = mi == av.pop_selected_idx
-            let bcol = acp_provider_brand_color(ep.id, theme)
+            let (m_ico, bcol) = acp_model_brand_icon_color(ep.id, md.id, md.label, theme)
             if is_cur {
-                dl.quad_overlay(mr, px.accent_dim, 0u32, 0.0, 6.0, 0.0, 0.0, 0.0, pr)
+                dl.quad_overlay(mr, color_with_alpha(bcol, 24u8), color_with_alpha(bcol, 70u8), 1.0, 6.0, 0.0, 0.0, 0.0, pr)
+                dl.quad_overlay(moss.Rect.new(mr.x + 1.0, mr.y + 5.0, 2.5, max_f32(mr.h - 10.0, 8.0)), bcol, 0u32, 0.0, 1.25, 0.0, 0.0, 0.0, mr)
             } else if is_kbd {
                 dl.quad_overlay(mr, theme.bg_cursor_line, 0u32, 0.0, 6.0, 0.0, 0.0, 0.0, pr)
             }
             let lx = mr.x + 9.0
             if !pl.single {
-                dl.icon(moss.Rect.new(mr.x + 8.0, mr.y + (mr.h - 11.0) * 0.5, 11.0, 11.0), mr, provider_brand_icon(ep.id), 10.0, 1u8, bcol, true)
-                lx = mr.x + 24.0
+                dl.icon(moss.Rect.new(mr.x + 9.0, mr.y + (mr.h - 12.0) * 0.5, 12.0, 12.0), mr, m_ico, 10.5, 1u8, bcol, true)
+                lx = mr.x + 26.0
             }
-            let right_res: f32 = if !pl.single { 58.0 } else { 24.0 }
+            let is_new = !pl.single && acp_model_is_new(md.id, md.label)
+            let right_res: f32 = if !pl.single { 62.0 } else { 24.0 }
             let has_sub = pl.row_h >= 38.0 && !md.description.is_empty()
+            let max_lbl_w = max_f32(mr.right() - lx - right_res - (if is_new { 38.0 } else { 0.0 }), 16.0)
             if has_sub {
-                dl.text_run_overlay(moss.Rect.new(lx, mr.y + 4.0, max_f32(mr.right() - lx - right_res, 16.0), 16.0), mr, md.label, 11.0, if is_cur || is_kbd { moss.FACE_UI_MEDIUM } else { moss.FACE_UI_REGULAR }, if is_cur || is_kbd { theme.fg } else { theme.fg_muted })
+                dl.text_run_overlay(moss.Rect.new(lx, mr.y + 4.0, max_lbl_w, 16.0), mr, md.label, 11.0, if is_cur || is_kbd { moss.FACE_UI_MEDIUM } else { moss.FACE_UI_REGULAR }, if is_cur || is_kbd { theme.fg } else { theme.fg_muted })
                 dl.text_run_overlay(moss.Rect.new(lx, mr.y + 20.0, max_f32(mr.right() - lx - right_res, 16.0), 14.0), mr, md.description, 9.5, moss.FACE_UI_REGULAR, theme.fg_gutter)
             } else {
-                dl.text_run_overlay(moss.Rect.new(lx, mr.y, max_f32(mr.right() - lx - right_res, 16.0), mr.h), mr, md.label, 11.0, if is_cur || is_kbd { moss.FACE_UI_MEDIUM } else { moss.FACE_UI_REGULAR }, if is_cur || is_kbd { theme.fg } else { theme.fg_muted })
+                dl.text_run_overlay(moss.Rect.new(lx, mr.y, max_lbl_w, mr.h), mr, md.label, 11.0, if is_cur || is_kbd { moss.FACE_UI_MEDIUM } else { moss.FACE_UI_REGULAR }, if is_cur || is_kbd { theme.fg } else { theme.fg_muted })
+            }
+            if is_new {
+                let lw = min_f32(est_ui_text_w(md.label, 11.0) * 0.88 + 4.0, max_lbl_w)
+                let nr = moss.Rect.new(lx + lw + 6.0, mr.y + (if has_sub { 4.5 } else { (mr.h - 15.0) * 0.5 }), 30.0, 15.0)
+                if nr.right() < mr.right() - right_res + 4.0 {
+                    dl.quad_overlay(nr, color_with_alpha(bcol, 28u8), color_with_alpha(bcol, 85u8), 1.0, 7.5, 0.0, 0.0, 0.0, mr)
+                    dl.text_run_overlay(moss.Rect.new(nr.x + 5.0, nr.y, nr.w - 8.0, nr.h), nr, "New", 8.5, moss.FACE_UI_MEDIUM, bcol)
+                }
             }
             if !pl.single {
-                // `⌘1`..`⌘9` keycap badge + star favorite toggle
                 if row_i < 9u64 {
                     let kr = moss.Rect.new(mr.right() - 50.0, mr.y + (mr.h - 17.0) * 0.5, 24.0, 17.0)
                     dl.quad_overlay(kr, px.bg_pill, theme.border, 1.0, 4.0, 0.0, 0.0, 0.0, mr)
@@ -12306,7 +12525,7 @@ priv fn draw_acp_model_picker(
                 let is_fav = av.favorite_models.contains(fkey)
                 dl.icon(moss.Rect.new(mr.right() - 19.0, mr.y + (mr.h - 11.0) * 0.5, 11.0, 11.0), mr, "star", 9.5, 1u8, if is_fav { fav_gold } else { color_with_alpha(theme.fg_gutter, 130u8) }, true)
             } else if is_cur {
-                dl.icon(moss.Rect.new(mr.right() - 16.0, mr.y + (mr.h - 10.0) * 0.5, 10.0, 10.0), mr, "checkmark", 9.0, 2u8, theme.accent, true)
+                dl.icon(moss.Rect.new(mr.right() - 16.0, mr.y + (mr.h - 10.0) * 0.5, 10.0, 10.0), mr, "checkmark", 9.0, 2u8, bcol, true)
             }
         }
     }
@@ -13066,7 +13285,7 @@ priv fn draw_acp_full_screen(
         }
     }
 
-    // 2. Main stage background (+ optional theme wallpaper backdrop!) & header (40px).
+    // 2. Main stage background (+ optional theme wallpaper backdrop in Band 0!) & header (40px).
     dl.rect(fl.stage, theme.bg, fl.stage)
     let stage_wp_id = if fl.is_empty_hero && av.wallpaper_home_id > 0u32 {
         av.wallpaper_home_id
@@ -13077,17 +13296,19 @@ priv fn draw_acp_full_screen(
     }
     if stage_wp_id > 0u32 {
         let wp_op = if fl.is_empty_hero {
-            clamp_f32(av.wallpaper_home_opacity, 0.15, 0.92)
+            clamp_f32(av.wallpaper_home_opacity, 0.25, 0.94)
         } else {
-            clamp_f32(av.wallpaper_chat_opacity * 0.45, 0.10, 0.38)
+            clamp_f32(av.wallpaper_chat_opacity * 0.55, 0.14, 0.48)
         }
-        dl.image_cover(fl.stage, fl.stage, stage_wp_id, 16.0 / 9.0, wp_op)
-        let scrim_a: u8 = if fl.is_empty_hero { 92u8 } else { 196u8 }
+        // Band 0: wallpaper backdrop behind ALL stage foreground chrome (Band 1).
+        dl.image_cover(fl.stage, fl.stage, stage_wp_id, wp_op, 16.0 / 9.0)
+        dl.draw_band = 1u32
+        let scrim_a: u8 = if fl.is_empty_hero { 68u8 } else { 188u8 }
         dl.rect(fl.stage, color_with_alpha(theme.bg, scrim_a), fl.stage)
         if !fl.is_empty_hero {
             // Subtle quiet reading column scrim so prose & tables pop with razor-sharp contrast
             let col_bg = moss.Rect.new(fl.col_x - 16.0, fl.stage.y, fl.col_w + 32.0, fl.stage.h)
-            dl.rect(col_bg, color_with_alpha(theme.bg, 145u8), fl.stage)
+            dl.rect(col_bg, color_with_alpha(theme.bg, 140u8), fl.stage)
         }
     }
     let hdr = fl.header
@@ -13219,7 +13440,8 @@ priv fn draw_acp_full_screen(
         }
     }
 
-    // 6. Overlay popover anchored to the FullScreen composer.
+    // 6. Reset draw band and render overlay popover anchored to the FullScreen composer.
+    dl.draw_band = 0u32
     draw_acp_popover(mut dl, fl.composer, m, theme, px, av, active_opt, code_face)
 }
 
@@ -13236,20 +13458,20 @@ priv fn draw_acp_full_empty_state(
     let proj = acp_active_project_label(av.clone())
     let pill = fl.hero_project_pill
     if fl.is_empty_hero && pill.w > 0.0 {
-        // Inline natural-language hero: `What are we building in [◆ <proj> ⌄] ?` (NO "local session" filler!)
+        // Inline natural-language hero: `What are we building in [📁 <proj> ⌄] ?` (NO "local session" filler!)
         let prefix = "What are we building in"
-        let prefix_w = est_ui_text_w(prefix, 21.0)
+        let prefix_w = est_ui_text_w(prefix, 21.0) * 0.78
         let start_x = pill.x - 10.0 - prefix_w
         let row_y = pill.y
         let ico = if acp_active_thread(av.clone()) is .Some(th) { provider_brand_icon(th.provider_id) } else { "sparkles" }
         let ico_col = if acp_active_thread(av.clone()) is .Some(th) { acp_provider_brand_color(th.provider_id, theme) } else { theme.accent }
         dl.icon(moss.Rect.new(fl.col_x + (fl.col_w - 26.0) * 0.5, row_y - 42.0, 26.0, 26.0), body, ico, 20.0, 1u8, ico_col, false)
-        dl.text_run(moss.Rect.new(start_x, row_y + 1.0, prefix_w + 6.0, 32.0), body, prefix, 21.0, moss.FACE_UI_SEMIBOLD, theme.fg)
+        dl.text_run(moss.Rect.new(start_x, row_y + 1.0, prefix_w + 18.0, 32.0), body, prefix, 21.0, moss.FACE_UI_SEMIBOLD, theme.fg)
         let pill_open = av.popover == moss.AcpPopover.ProjectPicker
-        let pbg = if pill_open { color_with_alpha(theme.accent, 32u8) } else { color_with_alpha(px.bg_surface, 224u8) }
+        let pbg = if pill_open { color_with_alpha(theme.accent, 38u8) } else { color_with_alpha(px.bg_surface, 232u8) }
         let pbd = if pill_open { theme.accent } else { px.border_strong }
         let pclip = intersect_rect(pill, body)
-        dl.quad(pill, pbg, pbd, 1.0, 10.0, body)
+        dl.quad_shadow(pill, pbg, pbd, 1.0, 10.0, 12.0, 3.0, 0.30, body)
         dl.icon(moss.Rect.new(pill.x + 10.0, pill.y + 10.0, 14.0, 14.0), pclip, "folder", 12.0, 1u8, theme.accent, false)
         dl.text_run(moss.Rect.new(pill.x + 28.0, pill.y, max_f32(pill.w - 46.0, 16.0), pill.h), pclip, proj, 18.0, moss.FACE_UI_SEMIBOLD, theme.fg)
         dl.icon(moss.Rect.new(pill.right() - 18.0, pill.y + 12.5, 10.0, 10.0), pclip, "chevron.down", 8.5, 1u8, theme.fg_muted, false)

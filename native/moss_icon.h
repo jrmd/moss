@@ -39,14 +39,31 @@ int moss_load_svg_atlas_rgba(
 );
 
 /*
- * Decodes an ADE backdrop wallpaper (`path` = PNG/JPG/WEBP) into straight-alpha
- * sRGB RGBA8 pixels at `dst_w x dst_h` (center-cover aspect fill) inside `out_rgba`.
- * When `dither != 0`:
- *   - `dither == 1`: applies a crisp 4x4 Bayer halftone pass tinted to `accent_rgb`
- *     over `bg_rgb` (or synthesizes an organic botanical halftone wave if `path` is NULL/empty).
- *   - `dither == 2`: bakes a subtle radial edge vignette toward `bg_rgb` for clean UI legibility.
+ * Probes the frame count of a static or animated backdrop (PNG/JPG/WEBP/GIF/APNG) at `path`.
+ * Returns `0` if missing/unreadable, `1` for static images, or `2..=32` for animated backdrops.
+ */
+int moss_probe_backdrop_frames(const char *path);
+
+/*
+ * Decodes frame `frame_idx` of a static or animated backdrop (`path` = PNG/JPG/WEBP/GIF/APNG)
+ * into straight-alpha sRGB RGBA8 pixels at `dst_w x dst_h` (center-cover aspect fill).
+ * Writes the frame's native delay in milliseconds into `*out_delay_ms` (when non-NULL).
+ * When `dither == 2`, bakes a subtle radial edge vignette toward `bg_rgb`.
  * Returns 1 on success, 0 on failure.
  */
+int moss_load_backdrop_frame_rgba(
+    const char *path,
+    int frame_idx,
+    int dst_w,
+    int dst_h,
+    int dither,
+    unsigned int accent_rgb,
+    unsigned int bg_rgb,
+    unsigned char *out_rgba,
+    int *out_delay_ms
+);
+
+/* Convenience wrapper decoding frame 0 via `moss_load_backdrop_frame_rgba`. */
 int moss_load_backdrop_rgba(
     const char *path,
     int dst_w,
