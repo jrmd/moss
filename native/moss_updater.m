@@ -186,6 +186,23 @@ static void update_did_not_find_snapshot(void) {
     return [NSSet set];
 }
 
+static BOOL moss_updater_feed_url_allowed(const char *url) {
+    if (url == NULL || url[0] == '\0') return YES;
+    for (const unsigned char *p = (const unsigned char *)url; *p != '\0'; p++) {
+        if (*p <= 0x20 || *p == 0x7f) return NO;
+    }
+    NSString *str = [NSString stringWithUTF8String:url];
+    if (str == nil) return NO;
+    NSURL *parsed = [NSURL URLWithString:str];
+    if (parsed == nil || parsed.scheme == nil || parsed.host == nil || parsed.host.length == 0) {
+        return NO;
+    }
+    if (parsed.user != nil || parsed.password != nil) {
+        return NO;
+    }
+    return [parsed.scheme.lowercaseString isEqualToString:@"https"];
+}
+
 - (nullable NSString *)feedURLStringForUpdater:(id)updater {
     (void)updater;
     char buf[1024];
@@ -193,7 +210,7 @@ static void update_did_not_find_snapshot(void) {
     memcpy(buf, g_feed_url_override, sizeof(buf));
     pthread_mutex_unlock(&g_state_lock);
 
-    if (buf[0] == '\0') return nil;
+    if (buf[0] == '\0' || !moss_updater_feed_url_allowed(buf)) return nil;
     return [NSString stringWithUTF8String:buf];
 }
 
@@ -305,7 +322,9 @@ static void schedule_cycle_reset_on_main(void) {
 int moss_updater_init(const char *channel, int auto_check, const char *feed_url_override) {
     @autoreleasepool {
         const char *norm = normalize_channel(channel);
-        const char *feed = (feed_url_override != NULL) ? feed_url_override : "";
+        const char *feed = (feed_url_override != NULL && moss_updater_feed_url_allowed(feed_url_override))
+            ? feed_url_override
+            : "";
 
         pthread_mutex_lock(&g_state_lock);
         copy_utf8_trunc_locked(g_channel, sizeof(g_channel), norm);
@@ -574,18 +593,20 @@ void moss_updater_set_auto_check(int enabled) {
 }
 
 void moss_updater_set_feed_url(const char *feed_url_override) {
-    const char *feed = (feed_url_override != NULL) ? feed_url_override : "";
-    BOOL changed = NO;
-    pthread_mutex_lock(&g_state_lock);
-    if (strcmp(g_feed_url_override, feed) != 0) {
-        copy_utf8_trunc_locked(g_feed_url_override, sizeof(g_feed_url_override), feed);
-        changed = YES;
-    }
-    int avail = g_available;
-    pthread_mutex_unlock(&g_state_lock);
+    @autoreleasepool {
+        const char *feed = (feed_url_override != NULL && moss_updater_feed_url_allowed(feed_url_override))
+            ? feed_url_override
+            : "";
+        BOOL changed = NO;
+        pthread_mutex_lock(&g_state_lock);
+        if (strcmp(g_feed_url_override, feed) != 0) {
+            copy_utf8_trunc_locked(g_feed_url_override, sizeof(g_feed_url_override), feed);
+            changed = YES;
+        }
+        int avail = g_available;
+        pthread_mutex_unlock(&g_state_lock);
 
-    if (changed && avail) {
-        @autoreleasepool {
+        if (changed && avail) {
             run_on_main_async(^{
                 schedule_cycle_reset_on_main();
             });

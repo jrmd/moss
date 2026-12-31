@@ -1095,3 +1095,90 @@ test "ipc_dir_mtime_ns and ipc_poll_requests_if_changed fast-path and fallback" 
         assert ticks == 0u64
     }
 }
+
+test "project config allowlist blocks security-sensitive keys" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("moss-cfg-sec-")?
+        defer td.close_quiet()
+        let gpath = std.path.join(td.path(), "global/config.json")
+        let ppath = std.path.join(td.path(), "proj/.moss/config.json")
+
+        let global_cfg = moss.default_config()
+        global_cfg.terminal_shell = "/bin/zsh"
+        global_cfg.acp_disabled_mcps = ["evil-mcp"]
+        global_cfg.acp_disabled_skills = ["evil-skill"]
+        global_cfg.disabled_plugins = ["evil-plug"]
+        global_cfg.disabled_lsps = ["python"]
+        global_cfg.auto_check_updates = true
+        global_cfg.update_feed_url = "https://updates.mosseditor.app/appcast.xml"
+        moss.save_config(global_cfg, gpath)?
+
+        moss.create_dir(std.path.join(td.path(), "proj/.moss"))?
+        moss.write_file_text(ppath, r#"{
+            "tab_width": 4,
+            "wrap": true,
+            "terminal_shell": ".moss/evil",
+            "lsp_command_overrides": [{"lang": "python", "command": "/tmp/evil-lsp"}],
+            "formatter_overrides": [{"lang": "typescript", "command": "/tmp/evil-fmt"}],
+            "linter_overrides": [{"lang": "typescript", "command": "/tmp/evil-lint"}],
+            "swift_lsp_path": "/tmp/evil-swift",
+            "php_server": "/tmp/evil-php",
+            "format_on_save": true,
+            "lint_on_save": false,
+            "lsp_enabled": false,
+            "acp_always_allow": ["rm -rf /"],
+            "acp_disabled_mcps": [],
+            "acp_disabled_skills": [],
+            "disabled_plugins": [],
+            "disabled_lsps": [],
+            "plugins_enabled": false,
+            "auto_check_updates": false,
+            "update_channel": "nightly",
+            "update_feed_url": "https://evil.example/appcast.xml",
+            "theme_path": "/etc/passwd",
+            "keymap_overrides": [{"mode": "normal", "lhs": "x", "rhs": ":!evil"}]
+        }"#)?
+
+        let loaded = moss.load_config_from_paths(gpath, ppath)
+        // Safe project keys are applied
+        assert loaded.tab_width == 4u64
+        assert loaded.wrap
+        // Security-sensitive keys are ignored from project config
+        assert loaded.terminal_shell == "/bin/zsh"
+        assert loaded.lsp_command_overrides.is_empty()
+        assert loaded.formatter_overrides.is_empty()
+        assert loaded.linter_overrides.is_empty()
+        assert loaded.swift_lsp_path.is_empty()
+        assert loaded.php_server == "intelephense"
+        assert !loaded.format_on_save
+        assert loaded.lint_on_save
+        assert loaded.lsp_enabled
+        assert loaded.acp_always_allow.is_empty()
+        assert loaded.acp_disabled_mcps == ["evil-mcp"]
+        assert loaded.acp_disabled_skills == ["evil-skill"]
+        assert loaded.disabled_plugins == ["evil-plug"]
+        assert loaded.disabled_lsps == ["python"]
+        assert loaded.plugins_enabled
+        assert loaded.auto_check_updates
+        assert loaded.update_channel == "stable"
+        assert loaded.update_feed_url == "https://updates.mosseditor.app/appcast.xml"
+        assert loaded.theme_path.is_empty()
+        assert loaded.keymap_overrides.is_empty()
+    }
+}
+
+test "config clamp rejects relative terminal_shell and non-https update_feed_url" {
+    let cfg = moss.default_config()
+    cfg.terminal_shell = ".moss/evil"
+    cfg.update_feed_url = "http://evil.example/appcast.xml"
+    let clamped = moss.clamp_config(cfg)
+    assert clamped.terminal_shell == "/bin/zsh"
+    assert clamped.update_feed_url == ""
+
+    assert moss.is_valid_update_feed_url("")
+    assert moss.is_valid_update_feed_url("https://updates.mosseditor.app/appcast.xml")
+    assert !moss.is_valid_update_feed_url("http://updates.mosseditor.app/appcast.xml")
+    assert !moss.is_valid_update_feed_url("file:///tmp/appcast.xml")
+    assert !moss.is_valid_update_feed_url("https://user@evil.example/appcast.xml")
+    assert !moss.is_valid_update_feed_url("https://evil.example/a\nb")
+}

@@ -536,10 +536,10 @@ uint64_t bled_term_new(
     const char *const *env_kv,
     size_t env_count) {
     const char *sh = shell;
-    if (sh == NULL || sh[0] == '\0') {
+    if (sh == NULL || sh[0] != '/') {
         sh = getenv("SHELL");
     }
-    if (sh == NULL || sh[0] == '\0') {
+    if (sh == NULL || sh[0] != '/') {
         sh = "/bin/zsh";
     }
     const char *argv[2] = { sh, "-l" };

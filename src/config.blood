@@ -108,7 +108,8 @@ pub fn clamp_config(cfg: moss.Config) -> moss.Config {
     if out.theme.trim().is_empty() {
         out.theme = "night-canopy"
     }
-    if out.terminal_shell.trim().is_empty() {
+    out.terminal_shell = out.terminal_shell.trim()
+    if out.terminal_shell.is_empty() || !out.terminal_shell.starts_with("/") || out.terminal_shell.contains("\n") || out.terminal_shell.contains("\r") {
         out.terminal_shell = "/bin/zsh"
     }
     if out.leader.is_empty() {
@@ -129,7 +130,35 @@ pub fn clamp_config(cfg: moss.Config) -> moss.Config {
     }
     out.update_channel = moss.normalize_update_channel(out.update_channel)
     out.update_feed_url = out.update_feed_url.trim()
+    if !moss.is_valid_update_feed_url(out.update_feed_url) {
+        out.update_feed_url = ""
+    }
     out
+}
+
+/// Returns `true` if `url` is empty (use default feed) or a well-formed `https://` feed URL.
+pub fn is_valid_update_feed_url(url: str) -> bool {
+    let trimmed = url.trim()
+    if trimmed.is_empty() { return true }
+    for i in 0u64..trimmed.len() {
+        let b = trimmed.byte(i)
+        if b <= 32u8 || b == 127u8 { return false }
+    }
+    let lo = std.text.ascii_lower_str(trimmed)
+    if !lo.starts_with("https://") { return false }
+    let rest = trimmed[8u64..trimmed.len()].clone()
+    if rest.is_empty() { return false }
+    // Host must be non-empty before `/`, `?`, `#`, or `:`, and must not contain `@` (userinfo).
+    let host_end = rest.len()
+    for i in 0u64..rest.len() {
+        let b = rest.byte(i)
+        if b == '/' || b == '?' || b == '#' || b == ':' {
+            host_end = i
+            break
+        }
+        if b == '@' { return false }
+    }
+    host_end > 0u64
 }
 
 /// Resolves the Moss configuration directory (`$XDG_CONFIG_HOME/moss` or `~/.config/moss`).
@@ -381,8 +410,41 @@ priv fn merge_config_field(mut cfg: moss.Config, key: str, val: std.json.Cursor)
     }
 }
 
-/// Partially merges a JSON object string onto `base`, ignoring missing/unknown keys and invalid JSON.
-pub fn merge_config_json(base: moss.Config, json_text: str) -> moss.Config {
+/// Returns `true` when `key` is safe to merge from an untrusted project-local `.moss/config.json`.
+/// Command execution paths, LSP/formatter/linter overrides, permission allow-lists, global deny-list
+/// overrides, keymap overrides, and updater settings are strictly global-only.
+pub fn is_project_safe_config_key(key: str) -> bool {
+    key == "font_family"
+        || key == "font_size"
+        || key == "ui_scale"
+        || key == "line_height"
+        || key == "ligatures"
+        || key == "theme"
+        || key == "tab_width"
+        || key == "blood_tab_width"
+        || key == "expand_tab"
+        || key == "relative_numbers"
+        || key == "line_numbers"
+        || key == "wrap"
+        || key == "scrolloff"
+        || key == "cursor_line"
+        || key == "indent_guides"
+        || key == "column_ruler"
+        || key == "auto_save"
+        || key == "formatter_prefer_lsp"
+        || key == "inlay_hints"
+        || key == "php_wordpress_stubs"
+        || key == "terminal_font_family"
+        || key == "terminal_font_size"
+        || key == "terminal_scrollback"
+        || key == "vim_mode"
+        || key == "leader"
+        || key == "acp_drawer_w"
+        || key == "acp_auto_open_on_error"
+        || key == "acp_font_size"
+}
+
+priv fn merge_config_json_scoped(base: moss.Config, json_text: str, project_scope: bool) -> moss.Config {
     let trimmed = json_text.trim()
     if trimmed.is_empty() { return moss.clamp_config(base) }
     let raw = std.bytes.of_str(trimmed)
@@ -411,10 +473,23 @@ pub fn merge_config_json(base: moss.Config, json_text: str) -> moss.Config {
             std.Malformed { .. } => .None
         }
         if key_opt is .Some(key) {
-            merge_config_field(mut out, key, field.value)
+            if !project_scope || moss.is_project_safe_config_key(key) {
+                merge_config_field(mut out, key, field.value)
+            }
         }
     }
     moss.clamp_config(out)
+}
+
+/// Partially merges a JSON object string onto `base`, ignoring missing/unknown keys and invalid JSON.
+pub fn merge_config_json(base: moss.Config, json_text: str) -> moss.Config {
+    merge_config_json_scoped(base, json_text, false)
+}
+
+/// Partially merges an untrusted project-local `.moss/config.json` onto `base`,
+/// applying only keys allowed by `is_project_safe_config_key`.
+pub fn merge_project_config_json(base: moss.Config, json_text: str) -> moss.Config {
+    merge_config_json_scoped(base, json_text, true)
 }
 
 priv fn try_read_config_file(path: str) -> Option<str> needs { std.sys.Fs } {
@@ -429,14 +504,15 @@ priv fn try_read_config_file(path: str) -> Option<str> needs { std.sys.Fs } {
     }
 }
 
-/// Loads global config from `global_path` and merges optional project config from `project_path`.
+/// Loads global config from `global_path` and merges optional project config from `project_path`
+/// using the project-safe key allowlist (`merge_project_config_json`).
 pub fn load_config_from_paths(global_path: str, project_path: str) -> moss.Config needs { std.sys.Fs } {
     let cfg = moss.default_config()
     if try_read_config_file(global_path) is .Some(gtext) {
         cfg = moss.merge_config_json(cfg, gtext)
     }
     if try_read_config_file(project_path) is .Some(ptext) {
-        cfg = moss.merge_config_json(cfg, ptext)
+        cfg = moss.merge_project_config_json(cfg, ptext)
     }
     moss.clamp_config(cfg)
 }
