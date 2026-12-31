@@ -38,6 +38,25 @@ int moss_load_svg_atlas_rgba(
     unsigned long long *out_mask
 );
 
+/*
+ * Decodes an ADE backdrop wallpaper (`path` = PNG/JPG/WEBP) into straight-alpha
+ * sRGB RGBA8 pixels at `dst_w x dst_h` (center-cover aspect fill) inside `out_rgba`.
+ * When `dither != 0`:
+ *   - `dither == 1`: applies a crisp 4x4 Bayer halftone pass tinted to `accent_rgb`
+ *     over `bg_rgb` (or synthesizes an organic botanical halftone wave if `path` is NULL/empty).
+ *   - `dither == 2`: bakes a subtle radial edge vignette toward `bg_rgb` for clean UI legibility.
+ * Returns 1 on success, 0 on failure.
+ */
+int moss_load_backdrop_rgba(
+    const char *path,
+    int dst_w,
+    int dst_h,
+    int dither,
+    unsigned int accent_rgb,
+    unsigned int bg_rgb,
+    unsigned char *out_rgba
+);
+
 #ifdef __cplusplus
 }
 #endif

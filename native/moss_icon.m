@@ -2,6 +2,7 @@
 
 #import <AppKit/AppKit.h>
 #import <CoreGraphics/CoreGraphics.h>
+#include <math.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -134,6 +135,12 @@ static const char *const kMossAtlasIcons[] = {
     /* 35 */ "brand-openai",
     /* 36 */ "brand-gemini",
     /* 37 */ "brand-mistral",
+    /* 38 */ "brand-cursor",
+    /* 39 */ "brand-opencode",
+    /* 40 */ "inbox",
+    /* 41 */ "star",
+    /* 42 */ "bolt",
+    /* 43 */ "split",
 };
 
 static NSString *moss_resolve_icons_dir(const char *hint) {
@@ -266,5 +273,158 @@ int moss_load_svg_atlas_rgba(
         free(cell);
         if (out_mask != NULL) *out_mask = mask;
         return loaded;
+    }
+}
+
+int moss_load_backdrop_rgba(
+    const char *path,
+    int dst_w,
+    int dst_h,
+    int dither,
+    unsigned int accent_rgb,
+    unsigned int bg_rgb,
+    unsigned char *out_rgba
+) {
+    if (dst_w <= 0 || dst_h <= 0 || dst_w > 2048 || dst_h > 2048 || out_rgba == NULL) {
+        return 0;
+    }
+    @autoreleasepool {
+        unsigned char bg_r = (unsigned char)((bg_rgb >> 16) & 0xFFu);
+        unsigned char bg_g = (unsigned char)((bg_rgb >> 8) & 0xFFu);
+        unsigned char bg_b = (unsigned char)(bg_rgb & 0xFFu);
+        unsigned char ac_r = (unsigned char)((accent_rgb >> 16) & 0xFFu);
+        unsigned char ac_g = (unsigned char)((accent_rgb >> 8) & 0xFFu);
+        unsigned char ac_b = (unsigned char)(accent_rgb & 0xFFu);
+
+        int loaded_img = 0;
+        if (path != NULL && path[0] != '\0') {
+            NSString *nsPath = [NSString stringWithUTF8String:path];
+            if (nsPath && [[NSFileManager defaultManager] fileExistsAtPath:nsPath]) {
+                NSImage *img = [[NSImage alloc] initWithContentsOfFile:nsPath];
+                CGImageRef cg = img ? [img CGImageForProposedRect:NULL context:nil hints:nil] : NULL;
+                if (cg) {
+                    size_t stride = (size_t)dst_w * 4u;
+                    memset(out_rgba, 0, stride * (size_t)dst_h);
+                    CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+                    if (cs) {
+                        CGContextRef ctx = CGBitmapContextCreate(
+                            out_rgba,
+                            (size_t)dst_w,
+                            (size_t)dst_h,
+                            8,
+                            stride,
+                            cs,
+                            (CGBitmapInfo)kCGImageAlphaPremultipliedLast | (CGBitmapInfo)kCGBitmapByteOrder32Big
+                        );
+                        CGColorSpaceRelease(cs);
+                        if (ctx) {
+                            CGContextSetInterpolationQuality(ctx, kCGInterpolationHigh);
+                            CGFloat sw = (CGFloat)CGImageGetWidth(cg);
+                            CGFloat sh = (CGFloat)CGImageGetHeight(cg);
+                            CGFloat dw = (CGFloat)dst_w;
+                            CGFloat dh = (CGFloat)dst_h;
+                            CGFloat scale = (sw > 0 && sh > 0) ? fmax(dw / sw, dh / sh) : 1.0;
+                            CGFloat rw = sw * scale;
+                            CGFloat rh = sh * scale;
+                            CGFloat rx = (dw - rw) * 0.5;
+                            CGFloat ry = (dh - rh) * 0.5;
+                            CGContextDrawImage(ctx, CGRectMake(rx, ry, rw, rh), cg);
+                            CGContextRelease(ctx);
+                            loaded_img = 1;
+                        }
+                    }
+                }
+            }
+        }
+
+        static const unsigned char kBayer4[4][4] = {
+            { 0,  8,  2, 10},
+            {12,  4, 14,  6},
+            { 3, 11,  1,  9},
+            {15,  7, 13,  5}
+        };
+
+        if (!loaded_img) {
+            if (dither != 1) return 0;
+            // Synthesize a subtle organic Bayer halftone canopy wave in the theme's accent.
+            for (int y = 0; y < dst_h; y++) {
+                float ny = (float)y / (float)dst_h;
+                int by = (y / 2) & 3;
+                float top_fade = ny < 0.22f ? (ny / 0.22f) : 1.0f;
+                float bot_fade = ny > 0.85f ? ((1.0f - ny) / 0.15f) : 1.0f;
+                for (int x = 0; x < dst_w; x++) {
+                    float nx = (float)x / (float)dst_w;
+                    float dx = (nx - 0.5f) * 1.6f;
+                    float dy = (ny - 0.44f) * 1.4f;
+                    float radial = expf(-(dx * dx + dy * dy) * 1.35f);
+                    float w1 = sinf(nx * 9.0f + ny * 4.5f) * 0.5f + 0.5f;
+                    float w2 = cosf(nx * 5.2f - ny * 8.1f + 1.1f) * 0.5f + 0.5f;
+                    float lum = radial * (0.45f + 0.35f * w1 + 0.20f * w2) * top_fade * bot_fade * 0.55f;
+                    float thr = ((float)kBayer4[by][(x / 2) & 3] + 0.5f) / 16.0f;
+                    unsigned char *px = out_rgba + ((size_t)y * (size_t)dst_w + (size_t)x) * 4u;
+                    if (lum > thr + 0.20f) {
+                        px[0] = (unsigned char)((bg_r * 3 + ac_r * 2) / 5);
+                        px[1] = (unsigned char)((bg_g * 3 + ac_g * 2) / 5);
+                        px[2] = (unsigned char)((bg_b * 3 + ac_b * 2) / 5);
+                    } else if (lum > thr) {
+                        px[0] = (unsigned char)((bg_r * 4 + ac_r) / 5);
+                        px[1] = (unsigned char)((bg_g * 4 + ac_g) / 5);
+                        px[2] = (unsigned char)((bg_b * 4 + ac_b) / 5);
+                    } else {
+                        px[0] = bg_r;
+                        px[1] = bg_g;
+                        px[2] = bg_b;
+                    }
+                    px[3] = 255u;
+                }
+            }
+            return 1;
+        }
+
+        // Post-process decoded wallpaper: unpremultiply + optional halftone or soft edge vignette.
+        for (int y = 0; y < dst_h; y++) {
+            float ny = ((float)y / (float)dst_h) - 0.5f;
+            int by = (y / 2) & 3;
+            for (int x = 0; x < dst_w; x++) {
+                unsigned char *px = out_rgba + ((size_t)y * (size_t)dst_w + (size_t)x) * 4u;
+                unsigned int a = px[3];
+                if (a > 0 && a < 255) {
+                    unsigned int r = ((unsigned int)px[0] * 255u + (a / 2u)) / a;
+                    unsigned int g = ((unsigned int)px[1] * 255u + (a / 2u)) / a;
+                    unsigned int b = ((unsigned int)px[2] * 255u + (a / 2u)) / a;
+                    px[0] = (unsigned char)(r > 255u ? 255u : r);
+                    px[1] = (unsigned char)(g > 255u ? 255u : g);
+                    px[2] = (unsigned char)(b > 255u ? 255u : b);
+                }
+                if (dither == 1) {
+                    float lum = (0.299f * px[0] + 0.587f * px[1] + 0.114f * px[2]) / 255.0f;
+                    float thr = ((float)kBayer4[by][(x / 2) & 3] + 0.5f) / 16.0f;
+                    if (lum > thr + 0.28f) {
+                        px[0] = (unsigned char)((bg_r * 2 + ac_r * 3) / 5);
+                        px[1] = (unsigned char)((bg_g * 2 + ac_g * 3) / 5);
+                        px[2] = (unsigned char)((bg_b * 2 + ac_b * 3) / 5);
+                    } else if (lum > thr) {
+                        px[0] = (unsigned char)((bg_r * 3 + ac_r) / 4);
+                        px[1] = (unsigned char)((bg_g * 3 + ac_g) / 4);
+                        px[2] = (unsigned char)((bg_b * 3 + ac_b) / 4);
+                    } else {
+                        px[0] = bg_r;
+                        px[1] = bg_g;
+                        px[2] = bg_b;
+                    }
+                } else if (dither == 2) {
+                    // Subtle radial edge vignette toward theme bg_rgb.
+                    float nx = ((float)x / (float)dst_w) - 0.5f;
+                    float dist = sqrtf(nx * nx * 2.2f + ny * ny * 2.0f);
+                    float v = dist < 0.45f ? 0.0f : fminf((dist - 0.45f) * 1.15f, 0.72f);
+                    float inv = 1.0f - v;
+                    px[0] = (unsigned char)(px[0] * inv + bg_r * v);
+                    px[1] = (unsigned char)(px[1] * inv + bg_g * v);
+                    px[2] = (unsigned char)(px[2] * inv + bg_b * v);
+                }
+                px[3] = 255u;
+            }
+        }
+        return 1;
     }
 }

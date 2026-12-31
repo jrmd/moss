@@ -15,6 +15,7 @@ pub extern service MossIconSys {
     fn set_dock_icon(path: std.ffi.CStr) = "moss_set_dock_icon"
     fn load_icon_rgba(path: Option<std.ffi.CStr>, size: i32, @ptr mut out_rgba: [u8]) -> i32 = "moss_load_icon_rgba"
     fn load_svg_atlas_rgba(icons_dir: Option<std.ffi.CStr>, cell_size: i32, cols: i32, rows: i32, @ptr mut out_rgba: [u8], @ptr mut out_mask: [u64]) -> i32 = "moss_load_svg_atlas_rgba"
+    fn load_backdrop_rgba(path: Option<std.ffi.CStr>, dst_w: i32, dst_h: i32, dither: i32, accent_rgb: u32, bg_rgb: u32, @ptr mut out_rgba: [u8]) -> i32 = "moss_load_backdrop_rgba"
 }
 
 /// Native macOS font & bundle helper (`native/moss_font.m`) for Nerd Font symbols fallback.
@@ -500,6 +501,9 @@ pub struct App {
     logo_image_id: u32 = 0u32
     icon_atlas_id: u32 = 0u32
     icon_atlas_mask: u64 = 0u64
+    wallpaper_home_id: u32 = 0u32
+    wallpaper_chat_id: u32 = 0u32
+    wallpaper_loaded_theme: str = ""
     nerd_font_path: str = ""
     nerd_face_ready: bool = false
     code_nerd_fallback: Vec<u32> = []
@@ -10151,6 +10155,10 @@ pub fn render_app_frame_into(mut app: moss.App, win_w: f32, win_h: f32, mut dl: 
         logo_image_id: app.logo_image_id
         icon_atlas_id: app.icon_atlas_id
         icon_atlas_mask: app.icon_atlas_mask
+        wallpaper_home_id: app.wallpaper_home_id
+        wallpaper_chat_id: app.wallpaper_chat_id
+        wallpaper_home_opacity: app.theme.wallpaper_home_opacity
+        wallpaper_chat_opacity: app.theme.wallpaper_chat_opacity
         status_items: app.build_plugin_status_views()
         plugin_gutter_signs: app.build_plugin_gutter_signs()
         plugin_highlights: app.build_plugin_highlights()
@@ -11822,6 +11830,50 @@ priv fn try_load_icon_atlas(mut sh: ui.Window, mut app: moss.App) needs { std.sy
     }
 }
 
+priv fn try_sync_theme_wallpapers(mut sh: ui.Window, mut app: moss.App) needs { std.sys.Fs, moss.MossIconSys, ui.WindowHost, std.mem.Arena } {
+    if app.wallpaper_loaded_theme == app.theme.name { return }
+    app.wallpaper_loaded_theme = app.theme.name.clone()
+    app.wallpaper_home_id = 0u32
+    app.wallpaper_chat_id = 0u32
+
+    let w: u64 = 960u64
+    let h: u64 = 540u64
+    let byte_len = w * h * 4u64
+    let accent_rgb = (app.theme.accent >> 8u32) & 0xFFFFFFu32
+    let bg_rgb = (app.theme.bg_dark >> 8u32) & 0xFFFFFFu32
+
+    // 1. Home backdrop: use theme's explicit home wallpaper (with soft vignette), or synthesize
+    //    a subtle Bayer halftone botanical texture for built-in dark themes.
+    let home_rgba: Vec<u8> = Vec.filled<u8>(byte_len, 0u8)
+    let home_path = app.theme.wallpaper_home
+    let home_exists = !home_path.is_empty() && (std.sys.Fs.exists(home_path) catch { _ => false })
+    let home_cstr: Option<std.ffi.CStr> = if home_exists {
+        try { .Some(std.ffi.CStr.from_str(home_path)?) } catch { _ => .None }
+    } else {
+        .None
+    }
+    let home_mode: i32 = if home_exists { 2i32 } else if !app.theme.is_light { 1i32 } else { 0i32 }
+    if home_mode != 0i32 {
+        let ok_h = moss.MossIconSys.load_backdrop_rgba(home_cstr, w.to_i32(), h.to_i32(), home_mode, accent_rgb, bg_rgb, mut home_rgba.items.slice_mut(0u64, byte_len))
+        if ok_h == 1i32 {
+            let id_h = sh.upload_image(home_rgba.view_of(), w, h)
+            if id_h.raw != 0u32 { app.wallpaper_home_id = id_h.raw }
+        }
+    }
+
+    // 2. Chat backdrop: use theme's explicit framed chat wallpaper if provided.
+    let chat_path = app.theme.wallpaper_chat
+    if !chat_path.is_empty() && (std.sys.Fs.exists(chat_path) catch { _ => false }) {
+        let chat_rgba: Vec<u8> = Vec.filled<u8>(byte_len, 0u8)
+        let chat_cstr: Option<std.ffi.CStr> = try { .Some(std.ffi.CStr.from_str(chat_path)?) } catch { _ => .None }
+        let ok_c = moss.MossIconSys.load_backdrop_rgba(chat_cstr, w.to_i32(), h.to_i32(), 2i32, accent_rgb, bg_rgb, mut chat_rgba.items.slice_mut(0u64, byte_len))
+        if ok_c == 1i32 {
+            let id_c = sh.upload_image(chat_rgba.view_of(), w, h)
+            if id_c.raw != 0u32 { app.wallpaper_chat_id = id_c.raw }
+        }
+    }
+}
+
 priv fn native_pick_folder(prompt: str, default_dir: str) -> Option<str> needs { moss.MossWindowSys, std.mem.Arena } {
     let buf: Vec<u8> = Vec.filled<u8>(4096u64, 0u8)
     let n = try {
@@ -12907,6 +12959,7 @@ pub fn run_gui(args: moss.CliArgs) -> u8 needs { std.sys.Host, std.os.Libc, ui.W
     try_set_dock_icon(app.project_root)
     try_load_logo_image(mut sh, mut app)
     try_load_icon_atlas(mut sh, mut app)
+    try_sync_theme_wallpapers(mut sh, mut app)
     register_editor_font(mut sh, mut app)
 
     // Initialize Sparkle AFTER `ui.Window.open` so `NSApp` is already created.
@@ -13228,6 +13281,7 @@ pub fn run_gui(args: moss.CliArgs) -> u8 needs { std.sys.Host, std.os.Libc, ui.W
                 app.git_commit_caret_w = 0.0
             }
             if app.acp_mode != moss.AcpViewMode.Closed {
+                try_sync_theme_wallpapers(mut sh, mut app)
                 let p_ws: Vec<f32> = []
                 for pi in 0u64..app.acp_composer_parts.len() {
                     let pt = app.acp_composer_parts[pi].clone()
