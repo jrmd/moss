@@ -2088,14 +2088,18 @@ test "acp 3-option approval shortcuts match option kind, not position" {
         assert app.acp_pending_perm_jsons.len() == 1u64
         assert app.acp_tabs[0u64].status == moss.AcpThreadStatus.Streaming
 
-        // Clear always-allow so pressing 'n' tests manual reject_once (index 2) and cancel.
+        // Clear always-allow so pressing 'n' tests manual reject_once (index 2) without firing session/cancel.
         app.cfg.acp_always_allow = []
         app.acp_pending_perm_jsons = []
+        app.acp_pending_cancel_sids = []
+        app.acp_want_cancel = false
         app.apply_acp_parsed_event(pid, "s-ap", 99u64, moss.AcpEvent.PermissionReq(99u64, req3.clone()))
         assert app.handle_acp_key(moss.KeyEvent { code: 110u32, text: "n" })
         assert app.acp_pending_perm_jsons.len() == 1u64
         assert app.acp_pending_perm_jsons[0u64].contains("opt-deny")
-        assert app.acp_tabs[0u64].status == moss.AcpThreadStatus.Idle
+        assert app.acp_pending_cancel_sids.len() == 0u64
+        assert !app.acp_want_cancel
+        assert app.acp_tabs[0u64].status == moss.AcpThreadStatus.Streaming
 
         // Pressing 's' on a 3-option card with no session kind does NOT trigger reject_once.
         app.acp_pending_perm_jsons = []
@@ -2605,17 +2609,27 @@ test "acp queues concurrent permission requests and cancels all queued rpcs on d
             assert false
         }
 
-        // Denying #11 sends "deny" for #11 and cancels queued #12 so neither RPC hangs on the agent.
+        // Denying #11 with reject_once sends "deny" without firing session/cancel, and promotes queued #12.
         app.acp_pending_perm_jsons = []
+        app.acp_pending_cancel_sids = []
+        app.acp_want_cancel = false
         app.resolve_acp_approval(0u64, 1u64)
-        assert app.acp_pending_perm_jsons.len() == 2u64
+        assert app.acp_pending_perm_jsons.len() == 1u64
         assert app.acp_pending_perm_jsons[0u64].contains("\"id\":\"11\"")
         assert app.acp_pending_perm_jsons[0u64].contains("\"optionId\":\"deny\"")
-        assert app.acp_pending_perm_jsons[1u64].contains("\"id\":\"12\"")
-        assert app.acp_pending_perm_jsons[1u64].contains("cancelled")
-        assert app.acp_tabs[0u64].turns[0u64].approval.is_none()
+        assert app.acp_pending_cancel_sids.len() == 0u64
+        assert !app.acp_want_cancel
         assert app.acp_tabs[0u64].turns[0u64].approval_queue.len() == 0u64
-        assert app.acp_tabs[0u64].status == moss.AcpThreadStatus.Idle
+        assert app.acp_tabs[0u64].status == moss.AcpThreadStatus.WaitingApproval
+        if app.acp_tabs[0u64].turns[0u64].approval is .Some(third) {
+            assert third.rpc_id_str == "12"
+        } else {
+            assert false
+        }
+        // Explicitly approving #12 returns to Streaming before testing Stop cancellation.
+        app.resolve_acp_approval(0u64, 0u64)
+        assert app.acp_tabs[0u64].turns[0u64].approval.is_none()
+        assert app.acp_tabs[0u64].status == moss.AcpThreadStatus.Streaming
 
         // Stopping a thread with active + queued approvals cancels all of them.
         app.acp_pending_perm_jsons = []
@@ -3025,5 +3039,169 @@ test "wave4b: full lsp capability negotiation, guarded replies, undo-safe code a
         assert app.lsp_saved_paths.contains(app.buffers[0u64].path)
         let _ = app.apply_action(.RestartLsp)
         assert app.status_msg == "Restarting language servers..."
+    }
+}
+
+test "wave4c: acp safe code insert, cold-start fix-with-agent, reject_once non-cancel, builtin slash cmds, and scrolling" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("moss-w4c-acp-")?
+        defer td.close()?
+        let root = td.path()
+        let fpath = std.path.join(root, "demo.blood")
+        std.sys.write_text(fpath, "fn alpha() {}\n")?
+
+        // 1. Cold-start Fix-With-Agent initializes ACP cleanly from Closed state.
+        let app = moss.App.new(moss.default_config(), moss.theme_moss_dark(), root)
+        assert app.acp_mode == moss.AcpViewMode.Closed
+        assert app.acp_tabs.len() == 0u64
+        app.open_file_at(fpath, 0u64, 0u64)
+        app.buffers[app.active_buf].diagnostics = [moss.Diagnostic {
+            range: moss.Range.new(moss.Pos.new(0u64, 0u64), moss.Pos.new(0u64, 2u64)),
+            severity: moss.DiagSeverity.Error,
+            message: "unused fn alpha",
+        }]
+        app.open_fix_with_agent_for_cursor()
+        assert app.acp_mode == moss.AcpViewMode.Drawer
+        assert app.acp_focused
+        assert app.acp_tabs.len() >= 1u64
+        assert app.acp_providers.len() >= 1u64
+        assert app.acp_composer_parts.len() == 1u64
+        assert app.acp_composer_parts[0u64].text.contains("unused fn alpha")
+
+        // 2. Built-in slash commands are populated at init and preserved across live CommandsUpdate.
+        let has_new = false
+        let has_mcp = false
+        for i in 0u64..app.acp_slash_cmds.len() {
+            if app.acp_slash_cmds[i].name == "/new" { has_new = true }
+            if app.acp_slash_cmds[i].name == "/mcp" { has_mcp = true }
+        }
+        assert has_new && has_mcp
+
+        let pid = app.acp_tabs[0u64].provider_id.clone()
+        app.acp_tabs[0u64].session_id = "s-w4c-1"
+        app.apply_acp_parsed_event(pid, "s-w4c-1", 0u64, moss.AcpEvent.CommandsUpdate([
+            moss.AcpSkillInfo { name: "/review", description: "Review diff", source: "live", path: "", enabled: true, is_command: true },
+        ]))
+        let has_review = false
+        let still_has_new = false
+        for i in 0u64..app.acp_slash_cmds.len() {
+            if app.acp_slash_cmds[i].name == "/review" { has_review = true }
+            if app.acp_slash_cmds[i].name == "/new" { still_has_new = true }
+        }
+        assert has_review && still_has_new
+
+        // 3. Undo-safe code block insertion (balanced undo group, single undo restores original).
+        let bi = app.active_buf
+        app.buffers[bi].cursor = moss.Pos.new(0u64, app.buffers[bi].line(0u64).len())
+        assert moss.acp_insert_code_block_safe(mut app, "\nfn beta() {}")
+        assert app.buffers[bi].undo_group_depth == 0u64
+        assert app.buffers[bi].to_text().contains("fn beta() {}")
+        assert app.buffers[bi].undo().is_some()
+        assert !app.buffers[bi].to_text().contains("fn beta() {}")
+
+        // 4. reject_once sends selected optionId WITHOUT firing session/cancel, leaving thread Streaming.
+        app.acp_tabs[0u64].status = moss.AcpThreadStatus.Streaming
+        app.acp_tabs[0u64].turns.push(moss.AcpTurn {
+            id: 1u64
+            parts: [moss.AcpPromptPart { kind: moss.AcpPromptPartKind.Text, text: "check code", path: "", mime: "" }]
+            response: "existing"
+        })
+        let perm = moss.AcpApprovalReq {
+            id: "701"
+            rpc_id: 701u64
+            session_id: "s-w4c-1"
+            title: "Run check"
+            pattern: "blood check"
+            options: [
+                moss.AcpPermissionOption { option_id: "opt-allow", name: "Allow", kind: "allow_once" },
+                moss.AcpPermissionOption { option_id: "opt-deny", name: "Deny", kind: "reject_once" },
+            ]
+        }
+        app.apply_acp_parsed_event(pid, "s-w4c-1", 701u64, moss.AcpEvent.PermissionReq(701u64, move perm))
+        assert app.acp_tabs[0u64].status == moss.AcpThreadStatus.WaitingApproval
+        app.acp_pending_perm_jsons = []
+        app.acp_pending_cancel_sids = []
+        app.acp_want_cancel = false
+        app.resolve_acp_approval(0u64, 1u64)
+        assert app.acp_pending_perm_jsons.len() == 1u64
+        assert app.acp_pending_perm_jsons[0u64].contains("opt-deny")
+        assert app.acp_pending_cancel_sids.len() == 0u64
+        assert !app.acp_want_cancel
+        assert app.acp_tabs[0u64].status == moss.AcpThreadStatus.Streaming
+
+        // 5. Replay suppression during active session/load + CurrentMode scoped to session_id + queued turn checkpoints.
+        let tab2 = moss.AcpThread {
+            id: "t-w4c-2"
+            title: "Second"
+            provider_id: pid.clone()
+            session_id: "s-w4c-2"
+            mode_id: "code"
+            mode: "Code"
+            status: moss.AcpThreadStatus.Idle
+        }
+        app.acp_tabs.push(move tab2)
+        app.acp_tabs[0u64].mode_id = "code"
+        app.acp_tabs[0u64].mode = "Code"
+        app.apply_acp_parsed_event(pid, "s-w4c-1", 0u64, moss.AcpEvent.CurrentMode("plan"))
+        assert app.acp_tabs[0u64].mode_id == "plan"
+        assert app.acp_tabs[1u64].mode_id == "code"
+
+        app.acp_loading_sessions.push("s-w4c-1")
+        app.apply_acp_parsed_event(pid, "s-w4c-1", 0u64, moss.AcpEvent.AgentText(" DUPLICATE"))
+        assert app.acp_tabs[0u64].turns[0u64].response == "existing"
+        moss.acp_finish_session_load(mut app, "s-w4c-1", true)
+        app.apply_acp_parsed_event(pid, "s-w4c-1", 0u64, moss.AcpEvent.AgentText(" LIVE"))
+        assert app.acp_tabs[0u64].turns[0u64].response == "existing LIVE"
+
+        app.acp_tabs[0u64].queued.push("follow up")
+        app.acp_tabs[0u64].queued_parts.push([moss.AcpPromptPart { kind: moss.AcpPromptPartKind.Text, text: "follow up", path: "", mime: "" }])
+        app.apply_acp_parsed_event(pid, "s-w4c-1", 0u64, moss.AcpEvent.TurnDone)
+        assert app.acp_tabs[0u64].turns.len() == 2u64
+        assert app.acp_tabs[0u64].turns[1u64].checkpoints.len() >= 1u64
+
+        // 6. Panel scrolling clamps and updates Tasks, MCP, History, and FullScreen sidebar scroll offsets.
+        app.win_w = 1280.0
+        app.win_h = 480.0
+        app.acp_popover = moss.AcpPopover.None
+        app.acp_mcps = []
+        app.acp_history = []
+        for i in 0u64..20u64 {
+            app.acp_mcps.push(moss.AcpMcpServer { name: "mcp-${i}", command: "npx", enabled: true })
+            app.acp_history.push(moss.AcpThread {
+                id: "hist-${i}"
+                title: "Past thread ${i}"
+                provider_id: pid.clone()
+                turns: [moss.AcpTurn { id: 1u64, parts: [moss.AcpPromptPart { kind: moss.AcpPromptPartKind.Text, text: "hi", path: "", mime: "" }] }]
+            })
+            app.acp_tabs[0u64].turns[0u64].tools.push(moss.AcpToolCall {
+                id: "tc-${i}"
+                title: "tool ${i}"
+                status: moss.AcpTaskStatus.Done
+            })
+        }
+        let el = moss.compute_layout(app.metrics(), false, 0u64)
+        app.pointer_x = el.acp_pane.x + 20.0
+        app.pointer_y = el.acp_pane.y + 80.0
+
+        app.acp_mode = moss.AcpViewMode.Drawer
+        app.acp_sub_view = moss.AcpSubView.Mcp
+        let _ = app.handle_scroll(0i32, -1600i32, 0u32)
+        assert app.acp_mcp_scroll > 0.0
+
+        app.acp_sub_view = moss.AcpSubView.History
+        let _ = app.handle_scroll(0i32, -1600i32, 0u32)
+        assert app.acp_history_scroll > 0.0
+
+        app.acp_sub_view = moss.AcpSubView.Tasks
+        let _ = app.handle_scroll(0i32, -1600i32, 0u32)
+        assert app.acp_tasks_scroll > 0.0
+
+        app.acp_mode = moss.AcpViewMode.FullScreen
+        app.acp_show_full_sidebar = true
+        let fl = moss.compute_acp_full_layout(app.metrics(), app.build_acp_view())
+        app.pointer_x = fl.sidebar_list.x + 20.0
+        app.pointer_y = fl.sidebar_list.y + 20.0
+        let _ = app.handle_scroll(0i32, -1600i32, 0u32)
+        assert app.acp_sidebar_scroll > 0.0
     }
 }
