@@ -1007,6 +1007,7 @@ pub enum AcpEvent {
     SessionCreated(str)
     SessionConfig(moss.AcpSessionConfig)
     CurrentMode(str)
+    SessionTitle(str)
     UserText(str)
     AgentText(str)
     AgentThought(str)
@@ -1525,6 +1526,9 @@ pub fn normalize_tool_kind(raw_kind: str, title: str) -> str {
     if k == "mcp" || k.starts_with("mcp") { return "MCP" }
     let tlo = std.text.ascii_lower_str(title)
     if tlo.starts_with("subagent") || tlo.starts_with("agent ") || tlo.contains("subagent") || tlo.contains("sub-agent") || tlo.contains("invoke_subagent") || tlo.starts_with("agent:") { return "Subagent" }
+    if (k == "think" || k == "other" || k.is_empty()) && tlo.starts_with("starting ") && !tlo.contains("server") && !tlo.contains("build") {
+        return "Subagent"
+    }
     if tlo.starts_with("read ") || tlo.starts_with("view ") { return "Read" }
     if tlo.starts_with("edit ") || tlo.starts_with("write ") || tlo.starts_with("patch ") { return "Edit" }
     if tlo.starts_with("search ") || tlo.starts_with("grep ") || tlo.starts_with("find ") { return "Search" }
@@ -1733,14 +1737,149 @@ priv fn acp_json_str(v: view std.json.Value, key: str) -> Option<str> {
 priv fn acp_parse_usage_fields(obj: view std.json.Value) -> Option<(u64, u64, u64, u64, u64)> {
     let inp = acp_json_u64(obj, "inputTokens") ?? (acp_json_u64(obj, "input_tokens") ?? (acp_json_u64(obj, "promptTokens") ?? (acp_json_u64(obj, "prompt_tokens") ?? 0u64)))
     let out = acp_json_u64(obj, "outputTokens") ?? (acp_json_u64(obj, "output_tokens") ?? (acp_json_u64(obj, "completionTokens") ?? (acp_json_u64(obj, "completion_tokens") ?? 0u64)))
-    let cache = acp_json_u64(obj, "cachedInputTokens") ?? (acp_json_u64(obj, "cacheReadInputTokens") ?? (acp_json_u64(obj, "cache_read_input_tokens") ?? (acp_json_u64(obj, "cachedTokens") ?? (acp_json_u64(obj, "cache_tokens") ?? 0u64))))
+    let cache = acp_json_u64(obj, "cachedReadTokens") ?? (acp_json_u64(obj, "cachedInputTokens") ?? (acp_json_u64(obj, "cacheReadInputTokens") ?? (acp_json_u64(obj, "cache_read_input_tokens") ?? (acp_json_u64(obj, "cachedTokens") ?? (acp_json_u64(obj, "cache_tokens") ?? 0u64)))))
     let ctx = acp_json_u64(obj, "contextTokens") ?? (acp_json_u64(obj, "context_tokens") ?? (acp_json_u64(obj, "totalTokens") ?? (acp_json_u64(obj, "total_tokens") ?? (acp_json_u64(obj, "used") ?? 0u64))))
     let ctx_max = acp_json_u64(obj, "contextWindow") ?? (acp_json_u64(obj, "context_window") ?? (acp_json_u64(obj, "maxContextTokens") ?? (acp_json_u64(obj, "size") ?? 0u64)))
+    if obj.get_view("_meta") is .Some(meta) {
+        if inp == 0u64 {
+            inp = acp_json_u64(meta, "promptTokens") ?? (acp_json_u64(meta, "inputTokens") ?? 0u64)
+        }
+        if out == 0u64 {
+            out = acp_json_u64(meta, "completionTokens") ?? (acp_json_u64(meta, "outputTokens") ?? 0u64)
+        }
+        if cache == 0u64 {
+            cache = acp_json_u64(meta, "cachedTokens") ?? (acp_json_u64(meta, "cachedReadTokens") ?? 0u64)
+        }
+    }
     if inp == 0u64 && out == 0u64 && cache == 0u64 && ctx == 0u64 && ctx_max == 0u64 {
         return .None
     }
     let eff_ctx = if ctx > 0u64 { ctx } else { inp + out + cache }
     .Some((eff_ctx, ctx_max, inp, out, cache))
+}
+
+/// Cleans an LLM-generated or raw thread title into a concise single-line title (`<= 42` bytes).
+pub fn acp_clean_generated_title(raw: str) -> str {
+    let first = ""
+    let lines = raw.lines()
+    for i in 0u64..lines.len() {
+        let t = lines[i].trim()
+        if !t.is_empty() {
+            first = t
+            break
+        }
+    }
+    let s = first.trim()
+    // Strip wrapping quotes, markdown asterisks, or "Title:" prefix
+    let lo = std.text.ascii_lower_str(s)
+    if lo.starts_with("title:") && s.len() > 6u64 {
+        s = "${s[6u64..s.len()]}".trim()
+    }
+    while s.len() >= 2u64 {
+        let b0 = s.byte(0u64)
+        let b1 = s.byte(s.len() - 1u64)
+        if (b0 == '"' && b1 == '"') || (b0 == '\'' && b1 == '\'') || (b0 == '`' && b1 == '`') || (b0 == '*' && b1 == '*') {
+            s = "${s[1u64..s.len() - 1u64]}".trim()
+        } else {
+            break
+        }
+    }
+    while s.len() > 0u64 {
+        let last = s.byte(s.len() - 1u64)
+        if last == '.' || last == '!' || last == '?' || last == ':' || last == ';' {
+            s = "${s[0u64..s.len() - 1u64]}".trim()
+        } else {
+            break
+        }
+    }
+    if s.is_empty() { return "" }
+    if s.len() > 42u64 {
+        let cut = s.floor_char_boundary(40u64)
+        return "${s[0u64..cut]}…"
+    }
+    s
+}
+
+/// Derives a crisp, readable 3-6 word thread title from the user's first prompt immediately (0ms).
+pub fn acp_smart_thread_title(raw_prompt: str) -> str {
+    let line = ""
+    let lines = raw_prompt.lines()
+    for i in 0u64..lines.len() {
+        let t = lines[i].trim()
+        if !t.is_empty() { line = t; break }
+    }
+    let s = line.trim()
+    if s.is_empty() { return "New thread" }
+    // Strip common conversational filler prefixes so titles focus on the real topic
+    let prefixes: [str; 18] = [
+        "can you please ",
+        "could you please ",
+        "would you please ",
+        "can you tell me ",
+        "could you tell me ",
+        "can you help me ",
+        "please help me ",
+        "i want you to ",
+        "i need you to ",
+        "can you ",
+        "could you ",
+        "would you ",
+        "please ",
+        "help me ",
+        "hey, ",
+        "hey ",
+        "hi, ",
+        "hi ",
+    ]
+    let changed = true
+    while changed {
+        changed = false
+        let lo = std.text.ascii_lower_str(s)
+        for pi in 0u64..18u64 {
+            let pf = prefixes[pi]
+            if lo.starts_with(pf) && s.len() > pf.len() + 3u64 {
+                s = "${s[pf.len()..s.len()]}".trim()
+                changed = true
+                break
+            }
+        }
+    }
+    let words = s.split(" ")
+    let kept: Vec<str> = []
+    let chars: u64 = 0u64
+    for wi in 0u64..words.len() {
+        let w = words[wi].trim()
+        if w.is_empty() { continue }
+        if kept.len() >= 6u64 || (kept.len() >= 2u64 && chars + w.len() + 1u64 > 34u64) {
+            break
+        }
+        kept.push(w.clone())
+        chars += w.len() + 1u64
+    }
+    if kept.len() == 0u64 { return "New thread" }
+    let joined = moss.acp_clean_generated_title(std.text.join(kept, " "))
+    if joined.is_empty() { return "New thread" }
+    // Capitalize first ASCII letter cleanly
+    let b0 = joined.byte(0u64)
+    if b0 >= 'a' && b0 <= 'z' {
+        let up = std.bytes.Bytes.with_capacity(joined.len())
+        up.push_byte(b0 - 32u8)
+        for i in 1u64..joined.len() { up.push_byte(joined.byte(i)) }
+        return try { up.to_str()? } catch { _ => joined }
+    }
+    joined
+}
+
+/// Builds the concise 1-turn ACP prompt used to generate a short thread title via `cfg.acp_title_model`.
+pub fn acp_title_prompt_parts(first_msg: str) -> Vec<moss.AcpPromptPart> {
+    let clipped = if first_msg.len() > 400u64 {
+        let cut = first_msg.floor_char_boundary(400u64)
+        "${first_msg[0u64..cut]}"
+    } else {
+        first_msg.clone()
+    }
+    let prompt = "Generate a concise 3 to 5 word title for a coding chat that starts with the message below. Reply with ONLY the title text, no quotes, no markdown, no trailing punctuation.\n\nMessage:\n${clipped}"
+    [moss.AcpPromptPart { kind: moss.AcpPromptPartKind.Text, text: prompt, path: "", mime: "" }]
 }
 
 /// Appends a streamed ACP prose chunk onto `dst`, repairing missing spaces at sentence boundaries
@@ -2181,6 +2320,9 @@ pub fn parse_acp_event(json_text: str, provider_id: str) -> moss.AcpParsedEvent 
         } else if tag == "current_mode_update" {
             let mid = acp_json_str(upd, "currentModeId") ?? ""
             if !mid.is_empty() { return moss.AcpParsedEvent { session_id, req_id, event: moss.AcpEvent.CurrentMode(mid) } }
+        } else if tag == "session_info_update" {
+            let t = (acp_json_str(upd, "title") ?? "").trim()
+            if !t.is_empty() { return moss.AcpParsedEvent { session_id, req_id, event: moss.AcpEvent.SessionTitle(t) } }
         } else if tag == "available_commands_update" {
             let cmds: Vec<moss.AcpSkillInfo> = []
             if upd.get_view("availableCommands") is .Some(arr) {

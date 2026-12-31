@@ -1,4 +1,5 @@
 #include "moss_icon.h"
+#include "moss_loading_sprite.h"
 
 #import <AppKit/AppKit.h>
 #import <CoreGraphics/CoreGraphics.h>
@@ -460,4 +461,111 @@ int moss_load_backdrop_rgba(
     unsigned char *out_rgba
 ) {
     return moss_load_backdrop_frame_rgba(path, 0, dst_w, dst_h, dither, accent_rgb, bg_rgb, out_rgba, NULL);
+}
+
+static CGImageSourceRef moss_get_loading_sprite_source(void) {
+    static CGImageSourceRef s_src = NULL;
+    if (s_src == NULL) {
+        CFDataRef data = CFDataCreateWithBytesNoCopy(
+            kCFAllocatorDefault,
+            assets_moss_loading_png,
+            (CFIndex)assets_moss_loading_png_len,
+            kCFAllocatorNull
+        );
+        if (data != NULL) {
+            s_src = CGImageSourceCreateWithData(data, NULL);
+            CFRelease(data);
+        }
+    }
+    return s_src;
+}
+
+int moss_probe_loading_sprite_frames(void) {
+    @autoreleasepool {
+        CGImageSourceRef src = moss_get_loading_sprite_source();
+        if (!src) return 0;
+        size_t count = CGImageSourceGetCount(src);
+        if (count > 16u) count = 16u;
+        return (int)count;
+    }
+}
+
+int moss_load_loading_sprite_frame_rgba(
+    int frame_idx,
+    int dst_size,
+    unsigned char *out_rgba,
+    int *out_delay_ms
+) {
+    if (out_delay_ms != NULL) *out_delay_ms = 260;
+    if (dst_size <= 0 || dst_size > 256 || out_rgba == NULL) return 0;
+    @autoreleasepool {
+        CGImageSourceRef src = moss_get_loading_sprite_source();
+        if (!src) return 0;
+        size_t count = CGImageSourceGetCount(src);
+        if (count == 0u) return 0;
+        size_t idx = (frame_idx < 0) ? 0u : ((size_t)frame_idx % count);
+
+        if (out_delay_ms != NULL) {
+            CFDictionaryRef props = CGImageSourceCopyPropertiesAtIndex(src, idx, NULL);
+            if (props != NULL) {
+                CFDictionaryRef pngDict = (CFDictionaryRef)CFDictionaryGetValue(props, kCGImagePropertyPNGDictionary);
+                double secs = 0.26;
+                if (pngDict != NULL) {
+                    CFNumberRef unclamped = (CFNumberRef)CFDictionaryGetValue(pngDict, kCGImagePropertyAPNGUnclampedDelayTime);
+                    CFNumberRef clamped = (CFNumberRef)CFDictionaryGetValue(pngDict, kCGImagePropertyAPNGDelayTime);
+                    if (unclamped != NULL) CFNumberGetValue(unclamped, kCFNumberDoubleType, &secs);
+                    else if (clamped != NULL) CFNumberGetValue(clamped, kCFNumberDoubleType, &secs);
+                }
+                CFRelease(props);
+                int ms = (int)(secs * 1000.0 + 0.5);
+                if (ms < 60) ms = 260;
+                if (ms > 2000) ms = 2000;
+                *out_delay_ms = ms;
+            }
+        }
+
+        CGImageRef cg = CGImageSourceCreateImageAtIndex(src, idx, NULL);
+        if (!cg) return 0;
+
+        size_t stride = (size_t)dst_size * 4u;
+        memset(out_rgba, 0, stride * (size_t)dst_size);
+        CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+        if (!cs) {
+            CGImageRelease(cg);
+            return 0;
+        }
+        CGContextRef ctx = CGBitmapContextCreate(
+            out_rgba,
+            (size_t)dst_size,
+            (size_t)dst_size,
+            8,
+            stride,
+            cs,
+            (CGBitmapInfo)kCGImageAlphaPremultipliedLast | (CGBitmapInfo)kCGBitmapByteOrder32Big
+        );
+        CGColorSpaceRelease(cs);
+        if (!ctx) {
+            CGImageRelease(cg);
+            return 0;
+        }
+        CGContextSetInterpolationQuality(ctx, kCGInterpolationHigh);
+        CGContextDrawImage(ctx, CGRectMake(0.0, 0.0, (CGFloat)dst_size, (CGFloat)dst_size), cg);
+        CGContextRelease(ctx);
+        CGImageRelease(cg);
+
+        // Unpremultiply to straight alpha for ui.WindowHost.upload_image
+        for (int i = 0; i < dst_size * dst_size; i++) {
+            unsigned char *px = out_rgba + (size_t)i * 4u;
+            unsigned int a = px[3];
+            if (a > 0u && a < 255u) {
+                unsigned int r = ((unsigned int)px[0] * 255u + (a / 2u)) / a;
+                unsigned int g = ((unsigned int)px[1] * 255u + (a / 2u)) / a;
+                unsigned int b = ((unsigned int)px[2] * 255u + (a / 2u)) / a;
+                px[0] = (unsigned char)(r > 255u ? 255u : r);
+                px[1] = (unsigned char)(g > 255u ? 255u : g);
+                px[2] = (unsigned char)(b > 255u ? 255u : b);
+            }
+        }
+        return 1;
+    }
 }

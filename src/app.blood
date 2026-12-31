@@ -18,6 +18,8 @@ pub extern service MossIconSys {
     fn probe_backdrop_frames(path: std.ffi.CStr) -> i32 = "moss_probe_backdrop_frames"
     fn load_backdrop_frame_rgba(path: std.ffi.CStr, frame_idx: i32, dst_w: i32, dst_h: i32, dither: i32, accent_rgb: u32, bg_rgb: u32, @ptr mut out_rgba: [u8], @ptr mut out_delay_ms: [i32]) -> i32 = "moss_load_backdrop_frame_rgba"
     fn load_backdrop_rgba(path: Option<std.ffi.CStr>, dst_w: i32, dst_h: i32, dither: i32, accent_rgb: u32, bg_rgb: u32, @ptr mut out_rgba: [u8]) -> i32 = "moss_load_backdrop_rgba"
+    fn probe_loading_sprite_frames() -> i32 = "moss_probe_loading_sprite_frames"
+    fn load_loading_sprite_frame_rgba(frame_idx: i32, dst_size: i32, @ptr mut out_rgba: [u8], @ptr mut out_delay_ms: [i32]) -> i32 = "moss_load_loading_sprite_frame_rgba"
 }
 
 /// Native macOS font & bundle helper (`native/moss_font.m`) for Nerd Font symbols fallback.
@@ -457,6 +459,22 @@ pub struct App {
     acp_session_new_req_pids: Vec<str> = []
     acp_session_new_req_ids: Vec<u64> = []
     acp_session_new_req_tids: Vec<str> = []
+    acp_renaming_tab_idx: Option<u64> = .None
+    acp_rename_buf: str = ""
+    acp_rename_caret_w: f32 = 0.0
+    acp_title_job_tids: Vec<str> = []
+    acp_title_job_pids: Vec<str> = []
+    acp_title_job_mids: Vec<str> = []
+    acp_title_job_prompts: Vec<str> = []
+    acp_title_job_sids: Vec<str> = []
+    acp_title_job_sn_ids: Vec<u64> = []
+    acp_title_job_pr_ids: Vec<u64> = []
+    acp_title_job_texts: Vec<str> = []
+    loading_sprite_frames: Vec<u32> = []
+    loading_sprite_delays_ms: Vec<u64> = []
+    loading_sprite_id: u32 = 0u32
+    loading_sprite_frame_idx: u64 = 0u64
+    loading_sprite_last_ms: u64 = 0u64
     sig_help: Option<moss.SignatureHelpView> = .None
     lsp_want_restart: bool = false
     lsp_want_format: bool = false
@@ -7253,6 +7271,11 @@ pub fn App.handle_settings_click(mut app: moss.App, px: f32, py: f32) -> bool ne
                 app.persist_config()
                 app.dirty_frame = true
             }
+            .TitleModelCycle => {
+                app.cycle_acp_title_model()
+                app.persist_config()
+                app.dirty_frame = true
+            }
             .McpToggle(mi) => {
                 app.toggle_acp_mcp(mi)
             }
@@ -12034,8 +12057,64 @@ priv fn try_sync_theme_wallpapers(mut sh: ui.Window, mut app: moss.App) needs { 
     }
 }
 
+priv fn try_load_loading_sprite(mut sh: ui.Window, mut app: moss.App) needs { moss.MossIconSys, ui.WindowHost } {
+    let n_i32 = moss.MossIconSys.probe_loading_sprite_frames()
+    if n_i32 <= 0i32 { return }
+    let count = n_i32.to_u64()
+    let sz: u32 = 64u32
+    let bytes = (sz * sz * 4u32).to_u64()
+    let ids: Vec<u32> = []
+    let delays: Vec<u64> = []
+    for fi in 0u64..count {
+        let rgba: Vec<u8> = Vec.filled<u8>(bytes, 0u8)
+        let d_arr: Vec<i32> = Vec.filled<i32>(1u64, 260i32)
+        let ok = moss.MossIconSys.load_loading_sprite_frame_rgba(
+            fi.to_i32(),
+            sz.to_i32(),
+            mut rgba.items.slice_mut(0u64, bytes),
+            mut d_arr.items.slice_mut(0u64, 1u64),
+        )
+        if ok != 0i32 {
+            let img_id = sh.upload_image(rgba.view_of(), sz.to_u64(), sz.to_u64())
+            if img_id.raw > 0u32 {
+                ids.push(img_id.raw)
+                let d_ms = if d_arr[0u64] >= 60i32 { d_arr[0u64].to_u64() } else { 260u64 }
+                delays.push(d_ms)
+            }
+        }
+    }
+    if ids.len() > 0u64 {
+        app.loading_sprite_id = ids[0u64]
+        app.loading_sprite_frames = move ids
+        app.loading_sprite_delays_ms = move delays
+        app.loading_sprite_frame_idx = 0u64
+        app.loading_sprite_last_ms = 0u64
+    }
+}
+
 priv fn step_animated_wallpapers(mut sh: ui.Window, mut app: moss.App, now_ms: u64) needs { moss.MossIconSys, ui.WindowHost, std.mem.Arena } {
     if app.acp_mode == moss.AcpViewMode.Closed { return }
+    // Advance animated growing-moss loading sprite while any ACP thread is actively streaming.
+    let any_streaming = false
+    for ati in 0u64..app.acp_tabs.len() {
+        if app.acp_tabs[ati].status == moss.AcpThreadStatus.Streaming {
+            any_streaming = true
+            break
+        }
+    }
+    if any_streaming && app.loading_sprite_frames.len() > 1u64 {
+        let lidx = app.loading_sprite_frame_idx % app.loading_sprite_frames.len()
+        let ld_ms = if lidx < app.loading_sprite_delays_ms.len() { app.loading_sprite_delays_ms[lidx] } else { 260u64 }
+        if app.loading_sprite_last_ms == 0u64 {
+            app.loading_sprite_last_ms = now_ms
+        } else if now_ms >= app.loading_sprite_last_ms + ld_ms {
+            let next_li = app.loading_sprite_frame_idx + 1u64
+            app.loading_sprite_frame_idx = next_li
+            app.loading_sprite_id = app.loading_sprite_frames[next_li % app.loading_sprite_frames.len()]
+            app.loading_sprite_last_ms = now_ms
+            app.dirty_frame = true
+        }
+    }
     let accent_rgb = (app.theme.accent >> 8u32) & 0xFFFFFFu32
     let bg_rgb = (app.theme.bg_dark >> 8u32) & 0xFFFFFFu32
     // Lazily decode 1 pending frame per tick so Corvanib starts instantly and ramps smoothly to full 30fps.
@@ -13171,6 +13250,7 @@ pub fn run_gui(args: moss.CliArgs) -> u8 needs { std.sys.Host, std.os.Libc, ui.W
     try_set_dock_icon(app.project_root)
     try_load_logo_image(mut sh, mut app)
     try_load_icon_atlas(mut sh, mut app)
+    try_load_loading_sprite(mut sh, mut app)
     refresh_agy_theme_swatches(mut app)
     try_sync_theme_wallpapers(mut sh, mut app)
     register_editor_font(mut sh, mut app)
@@ -15545,6 +15625,25 @@ pub fn run_gui(args: moss.CliArgs) -> u8 needs { std.sys.Host, std.os.Libc, ui.W
                         }
                         match move start_res {
                             .Some(proc) => {
+                                // Clear any stale initialized/session state for this provider before handshake.
+                                let keep_ip: Vec<str> = []
+                                for ipi in 0u64..app.acp_initialized_providers.len() {
+                                    if app.acp_initialized_providers[ipi] != prov.id {
+                                        keep_ip.push(app.acp_initialized_providers[ipi].clone())
+                                    }
+                                }
+                                app.acp_initialized_providers = keep_ip
+                                let keep_sids: Vec<(str, str)> = []
+                                for ssi in 0u64..app.acp_session_ids.len() {
+                                    let (sp_id, ss_id) = app.acp_session_ids[ssi].clone()
+                                    if sp_id != prov.id { keep_sids.push((sp_id, ss_id)) }
+                                }
+                                app.acp_session_ids = keep_sids
+                                for ti in 0u64..app.acp_tabs.len() {
+                                    if app.acp_tabs[ti].provider_id == prov.id {
+                                        app.acp_tabs[ti].session_id = ""
+                                    }
+                                }
                                 let init_id = proc.alloc_id()
                                 let _ = try {
                                     proc.send_json(moss.build_acp_initialize_req(init_id))?
@@ -15608,9 +15707,16 @@ pub fn run_gui(args: moss.CliArgs) -> u8 needs { std.sys.Host, std.os.Libc, ui.W
                         for qi in 0u64..app.acp_pending_load_pids.len() {
                             if app.acp_pending_load_pids[qi] == pid {
                                 let load_sid = app.acp_pending_load_sids[qi].clone()
+                                let load_cwd = app.project_root.clone()
+                                for lti in 0u64..app.acp_tabs.len() {
+                                    if app.acp_tabs[lti].session_id == load_sid && !app.acp_tabs[lti].project_root.is_empty() {
+                                        load_cwd = app.acp_tabs[lti].project_root.clone()
+                                        break
+                                    }
+                                }
                                 let lid_req = proc.alloc_id()
                                 let load_ok = try {
-                                    proc.send_json(moss.build_acp_session_load_req_with_mcps(lid_req, load_sid, app.project_root, app.acp_mcps.view_of(), pid))?
+                                    proc.send_json(moss.build_acp_session_load_req_with_mcps(lid_req, load_sid, load_cwd, app.acp_mcps.view_of(), pid))?
                                     true
                                 } catch { _ => false }
                                 if load_ok {
@@ -15698,7 +15804,7 @@ pub fn run_gui(args: moss.CliArgs) -> u8 needs { std.sys.Host, std.os.Libc, ui.W
                                     rem_send.push(want_tid)
                                 } else {
                                     let sid = app.acp_tabs[t_idx].session_id.clone()
-                                    if sid.is_empty() {
+                                    if sid.is_empty() && app.acp_tab_matches_workspace_root(t_idx) {
                                         let probe_sid = app.acp_session_id_for(pid)
                                         if !probe_sid.is_empty() && !app.acp_session_owned_by_other(pid, probe_sid, want_tid) {
                                             app.acp_tabs[t_idx].session_id = probe_sid.clone()
@@ -15751,6 +15857,43 @@ pub fn run_gui(args: moss.CliArgs) -> u8 needs { std.sys.Host, std.os.Libc, ui.W
                             }
                         }
                         app.acp_pending_send_tabs = rem_send
+                    }
+                    // 6b. Dispatch lightweight background LLM thread-title generation jobs on this provider.
+                    if pid_initialized && app.acp_title_job_tids.len() > 0u64 {
+                        for ji in 0u64..app.acp_title_job_tids.len() {
+                            if app.acp_title_job_pids[ji] != pid { continue }
+                            if app.acp_title_job_sids[ji].is_empty() {
+                                if app.acp_title_job_sn_ids[ji] == 0u64 {
+                                    let sn_id = proc.alloc_id()
+                                    app.acp_title_job_sn_ids[ji] = sn_id
+                                    let _ = try {
+                                        proc.send_json(moss.build_acp_session_new_req_with_mcps(sn_id, app.project_root, [], pid))?
+                                    } catch { _ => () }
+                                }
+                            } else if app.acp_title_job_pr_ids[ji] == 0u64 {
+                                let t_sid = app.acp_title_job_sids[ji].clone()
+                                let t_mid = app.acp_title_job_mids[ji].clone()
+                                if !t_mid.is_empty() {
+                                    let m_cfg = "model"
+                                    if moss.acp_find_provider(app.acp_providers.view_of(), pid) is .Some(prov) {
+                                        if !prov.model_config_id.is_empty() { m_cfg = prov.model_config_id.clone() }
+                                    }
+                                    let cfg_req = proc.alloc_id()
+                                    let _ = try {
+                                        proc.send_json(moss.build_acp_set_config_option_req(cfg_req, t_sid.clone(), m_cfg, t_mid))?
+                                    } catch { _ => () }
+                                }
+                                let pr_id = proc.alloc_id()
+                                let t_parts = moss.acp_title_prompt_parts(app.acp_title_job_prompts[ji])
+                                let ok_t = try {
+                                    proc.send_json(moss.build_acp_prompt_req(pr_id, t_sid, t_parts.view_of()))?
+                                    true
+                                } catch { _ => false }
+                                if ok_t {
+                                    app.acp_title_job_pr_ids[ji] = pr_id
+                                }
+                            }
+                        }
                     }
                     app.acp_want_send = app.acp_pending_send_tabs.len() > 0u64
                     // 7. Read incoming lines: dispatch client-side fs/*/terminal/* requests FIRST, then `parse_acp_event`.
@@ -16240,6 +16383,120 @@ pub fn App.acp_thread_root(app: moss.App, tab_idx: u64) -> str {
     app.project_root.clone()
 }
 
+priv fn App.acp_tab_matches_workspace_root(app: moss.App, tab_idx: u64) -> bool {
+    let th_r = app.acp_thread_root(tab_idx).trim()
+    let ws_r = app.project_root.trim()
+    if th_r.is_empty() || ws_r.is_empty() { return true }
+    std.path.normalize(th_r) == std.path.normalize(ws_r)
+}
+
+pub fn App.cycle_acp_title_model(mut app: moss.App) {
+    let choices: Vec<str> = [""]
+    let vis = moss.acp_visible_providers(app.acp_providers.view_of(), true)
+    for pi in 0u64..vis.len() {
+        let p = vis[pi].clone()
+        for mi in 0u64..p.models.len() {
+            let key = "${p.id}:${p.models[mi].id}"
+            if !choices.contains(key) { choices.push(key) }
+        }
+    }
+    if choices.len() == 1u64 {
+        let fallback: [str; 3] = ["vibe:mistral-5-0-nano", "agy:gemini-carbon", "claude:claude-haiku-4-5"]
+        for i in 0u64..3u64 { choices.push(fallback[i].clone()) }
+    }
+    let cur = app.cfg.acp_title_model.trim()
+    let next_i: u64 = 0u64
+    for i in 0u64..choices.len() {
+        if choices[i] == cur {
+            next_i = (i + 1u64) % choices.len()
+            break
+        }
+    }
+    app.cfg.acp_title_model = choices[next_i].clone()
+}
+
+pub fn App.start_acp_rename(mut app: moss.App, tab_idx: u64) {
+    if tab_idx >= app.acp_tabs.len() { return }
+    app.acp_renaming_tab_idx = .Some(tab_idx)
+    app.acp_rename_buf = app.acp_tabs[tab_idx].title.clone()
+    app.acp_rename_caret_w = 0.0
+    app.acp_full_search_focused = false
+    app.acp_popover = moss.AcpPopover.None
+    app.acp_focused = true
+    app.dirty_frame = true
+}
+
+pub fn App.commit_acp_rename(mut app: moss.App) {
+    let .Some(ti) = app.acp_renaming_tab_idx else { return }
+    let clean = moss.acp_clean_generated_title(app.acp_rename_buf)
+    if ti < app.acp_tabs.len() && !clean.is_empty() {
+        app.acp_tabs[ti].title = clean
+        app.acp_tabs[ti].title_custom = true
+        app.upsert_acp_history(app.acp_tabs[ti].clone())
+    }
+    app.acp_renaming_tab_idx = .None
+    app.acp_rename_buf = ""
+    app.acp_rename_caret_w = 0.0
+    app.dirty_frame = true
+}
+
+priv fn App.queue_acp_title_job(mut app: moss.App, thread_id: str, first_msg: str) {
+    let raw_spec = app.cfg.acp_title_model.trim()
+    if raw_spec.is_empty() || first_msg.trim().is_empty() { return }
+    let colon_opt: Option<u64> = try { .Some(raw_spec.find(":")?) } catch { _ => .None }
+    let .Some(ci) = colon_opt else { return }
+    if ci == 0u64 || ci + 1u64 >= raw_spec.len() { return }
+    let pid = "${raw_spec[0u64..ci]}".trim()
+    let mid = "${raw_spec[ci + 1u64..raw_spec.len()]}".trim()
+    if pid.is_empty() || mid.is_empty() { return }
+    let prov_ok = false
+    if moss.acp_find_provider(app.acp_providers.view_of(), pid) is .Some(p) {
+        prov_ok = p.installed && p.enabled
+    }
+    if !prov_ok { return }
+    if !app.acp_probe_queue.contains(pid) {
+        app.acp_probe_queue.push(pid.clone())
+    }
+    app.acp_title_job_tids.push(thread_id.clone())
+    app.acp_title_job_pids.push(pid)
+    app.acp_title_job_mids.push(mid)
+    app.acp_title_job_prompts.push(first_msg.clone())
+    app.acp_title_job_sids.push("")
+    app.acp_title_job_sn_ids.push(0u64)
+    app.acp_title_job_pr_ids.push(0u64)
+    app.acp_title_job_texts.push("")
+}
+
+priv fn App.remove_acp_title_job(mut app: moss.App, j: u64) {
+    let ntids: Vec<str> = []
+    let npids: Vec<str> = []
+    let nmids: Vec<str> = []
+    let nprompts: Vec<str> = []
+    let nsids: Vec<str> = []
+    let nsn: Vec<u64> = []
+    let npr: Vec<u64> = []
+    let ntxts: Vec<str> = []
+    for i in 0u64..app.acp_title_job_tids.len() {
+        if i == j { continue }
+        ntids.push(app.acp_title_job_tids[i].clone())
+        npids.push(app.acp_title_job_pids[i].clone())
+        nmids.push(app.acp_title_job_mids[i].clone())
+        nprompts.push(app.acp_title_job_prompts[i].clone())
+        nsids.push(app.acp_title_job_sids[i].clone())
+        nsn.push(app.acp_title_job_sn_ids[i])
+        npr.push(app.acp_title_job_pr_ids[i])
+        ntxts.push(app.acp_title_job_texts[i].clone())
+    }
+    app.acp_title_job_tids = ntids
+    app.acp_title_job_pids = npids
+    app.acp_title_job_mids = nmids
+    app.acp_title_job_prompts = nprompts
+    app.acp_title_job_sids = nsids
+    app.acp_title_job_sn_ids = nsn
+    app.acp_title_job_pr_ids = npr
+    app.acp_title_job_texts = ntxts
+}
+
 priv fn App.stamp_acp_thread_project(app: moss.App, mut th: moss.AcpThread) {
     th.project_root = app.project_root.clone()
     th.project_name = if !app.active_project_name.trim().is_empty() {
@@ -16726,6 +16983,11 @@ pub fn App.build_acp_view(app: moss.App) -> moss.AcpDrawerView {
         wallpaper_chat_id: app.wallpaper_chat_id
         wallpaper_home_opacity: app.theme.wallpaper_home_opacity
         wallpaper_chat_opacity: app.theme.wallpaper_chat_opacity
+        loading_sprite_id: app.loading_sprite_id
+        loading_frame_idx: app.loading_sprite_frame_idx
+        renaming_tab_idx: app.acp_renaming_tab_idx
+        rename_buf: app.acp_rename_buf.clone()
+        rename_caret_w: app.acp_rename_caret_w
         sub_view: app.acp_sub_view
         popover: app.acp_popover
         tabs: app.acp_tabs.clone()
@@ -17342,6 +17604,26 @@ pub fn App.submit_acp_prompt(mut app: moss.App) needs { std.sys.Env, std.sys.Fs 
         app.dirty_frame = true
         return
     }
+    if trimmed_plain == "/rename" || trimmed_plain.starts_with("/rename ") {
+        let rest = if trimmed_plain.len() > 8u64 { "${trimmed_plain[8u64..trimmed_plain.len()]}".trim() } else { "" }
+        app.acp_composer_parts = [moss.AcpPromptPart { kind: moss.AcpPromptPartKind.Text, text: "", path: "", mime: "" }]
+        app.acp_composer_text = ""
+        app.acp_composer_cursor_seg = 0u64
+        app.acp_composer_cursor = 0u64
+        app.acp_popover = moss.AcpPopover.None
+        if !rest.is_empty() && app.acp_active_tab < app.acp_tabs.len() {
+            let clean = moss.acp_clean_generated_title(rest)
+            if !clean.is_empty() {
+                app.acp_tabs[app.acp_active_tab].title = clean
+                app.acp_tabs[app.acp_active_tab].title_custom = true
+                app.upsert_acp_history(app.acp_tabs[app.acp_active_tab].clone())
+            }
+        } else {
+            app.start_acp_rename(app.acp_active_tab)
+        }
+        app.dirty_frame = true
+        return
+    }
 
     if !trimmed_plain.is_empty() {
         app.acp_prompt_history.push(trimmed_plain.clone())
@@ -17394,8 +17676,9 @@ pub fn App.submit_acp_prompt(mut app: moss.App) needs { std.sys.Env, std.sys.Fs 
         app.dirty_frame = true
         return
     }
-    if app.acp_tabs[idx].turns.len() == 0u64 && !trimmed_plain.is_empty() {
-        app.acp_tabs[idx].title = moss.acp_auto_title(plain)
+    if app.acp_tabs[idx].turns.len() == 0u64 && !trimmed_plain.is_empty() && !app.acp_tabs[idx].title_custom {
+        app.acp_tabs[idx].title = moss.acp_smart_thread_title(plain)
+        app.queue_acp_title_job(app.acp_tabs[idx].id.clone(), trimmed_plain.clone())
     }
     let turn_id = app.acp_tabs[idx].turns.len() + 1u64
     let snaps = app.capture_acp_open_checkpoints()
@@ -18098,6 +18381,34 @@ priv fn App.handle_acp_full_click(mut app: moss.App, px: f32, py: f32) -> bool n
         if act == "sidebar_toggle" {
             app.acp_show_full_sidebar = !app.acp_show_full_sidebar
             app.acp_full_search_focused = false
+        } else if act == "header_rename" {
+            app.start_acp_rename(app.acp_active_tab)
+        } else if act.starts_with("proj_toggle:") {
+            let pname = "${act[12u64..act.len()]}"
+            if app.acp_sidebar_collapsed_projects.contains(pname) {
+                let next_c: Vec<str> = []
+                for ci in 0u64..app.acp_sidebar_collapsed_projects.len() {
+                    if app.acp_sidebar_collapsed_projects[ci] != pname {
+                        next_c.push(app.acp_sidebar_collapsed_projects[ci].clone())
+                    }
+                }
+                app.acp_sidebar_collapsed_projects = next_c
+            } else {
+                app.acp_sidebar_collapsed_projects.push(pname)
+            }
+        } else if act.starts_with("proj_new:") {
+            if acp_parse_suffix_u64(act, 9u64) is .Some(gi) {
+                let groups = moss.acp_sidebar_project_groups(av.clone())
+                if gi < groups.len() {
+                    let (pn, pr, _) = groups[gi].clone()
+                    app.new_acp_thread()
+                    if !pr.is_empty() {
+                        app.set_acp_thread_project(app.acp_active_tab, pr, pn)
+                    } else if app.acp_active_tab < app.acp_tabs.len() && !pn.is_empty() {
+                        app.acp_tabs[app.acp_active_tab].project_name = pn
+                    }
+                }
+            }
         } else if act == "new" {
             app.new_acp_thread()
         } else if act == "search" {
@@ -18769,6 +19080,58 @@ pub fn App.apply_acp_parsed_event(mut app: moss.App, provider_id: str, session_i
         }
         moss.acp_flush_deferred_loads_for_provider(mut app, provider_id)
     }
+    // Intercept events belonging to a lightweight background LLM thread-title generation job.
+    if app.acp_title_job_tids.len() > 0u64 {
+        let tj_opt: Option<u64> = .None
+        for ji in 0u64..app.acp_title_job_tids.len() {
+            if app.acp_title_job_pids[ji] != provider_id { continue }
+            if (req_id > 0u64 && (app.acp_title_job_sn_ids[ji] == req_id || app.acp_title_job_pr_ids[ji] == req_id))
+                || (!session_id.is_empty() && !app.acp_title_job_sids[ji].is_empty() && app.acp_title_job_sids[ji] == session_id)
+            {
+                tj_opt = .Some(ji)
+                break
+            }
+        }
+        if tj_opt is .Some(ji) {
+            match ev {
+                .SessionCreated(sid) => {
+                    app.acp_title_job_sids[ji] = sid
+                    return
+                }
+                .SessionConfig(cfg) => {
+                    if !cfg.session_id.is_empty() && app.acp_title_job_sids[ji].is_empty() {
+                        app.acp_title_job_sids[ji] = cfg.session_id
+                    }
+                    return
+                }
+                .AgentText(chunk) => {
+                    app.acp_title_job_texts[ji].push(chunk)
+                    return
+                }
+                .TurnDone => {
+                    let target_tid = app.acp_title_job_tids[ji].clone()
+                    let gen = moss.acp_clean_generated_title(app.acp_title_job_texts[ji])
+                    app.remove_acp_title_job(ji)
+                    if !gen.is_empty() {
+                        for ti in 0u64..app.acp_tabs.len() {
+                            if app.acp_tabs[ti].id == target_tid && !app.acp_tabs[ti].title_custom {
+                                app.acp_tabs[ti].title = gen.clone()
+                                app.upsert_acp_history(app.acp_tabs[ti].clone())
+                                app.dirty_frame = true
+                                break
+                            }
+                        }
+                    }
+                    return
+                }
+                .Error(_, _) => {
+                    app.remove_acp_title_job(ji)
+                    return
+                }
+                _ => { return }
+            }
+        }
+    }
     // Check if this JSON-RPC response completes an in-flight `session/load` request.
     if req_id > 0u64 && app.acp_load_req_ids.len() > 0u64 {
         let matched_load_sid = ""
@@ -18880,7 +19243,11 @@ pub fn App.apply_acp_parsed_event(mut app: moss.App, provider_id: str, session_i
             if !matched_thread {
                 app.set_acp_session_id(provider_id, sid.clone())
                 for ti in 0u64..app.acp_tabs.len() {
-                    if app.acp_tabs[ti].provider_id == provider_id && app.acp_tabs[ti].session_id.is_empty() && !app.acp_session_owned_by_other(provider_id, sid, app.acp_tabs[ti].id) {
+                    if app.acp_tabs[ti].provider_id == provider_id
+                        && app.acp_tabs[ti].session_id.is_empty()
+                        && app.acp_tab_matches_workspace_root(ti)
+                        && !app.acp_session_owned_by_other(provider_id, sid, app.acp_tabs[ti].id)
+                    {
                         app.acp_tabs[ti].session_id = sid.clone()
                         matched_tab_idx = .Some(ti)
                         break
@@ -18958,7 +19325,12 @@ pub fn App.apply_acp_parsed_event(mut app: moss.App, provider_id: str, session_i
                     if app.acp_tabs[ti].provider_id != provider_id { continue }
                     let is_new_tab_session = if matched_tab_idx is .Some(mti) { mti == ti } else { false }
                     let is_target_tab = ti == idx || (!cfg.session_id.is_empty() && app.acp_tabs[ti].session_id == cfg.session_id)
-                    if !cfg.session_id.is_empty() && !matched_thread && app.acp_tabs[ti].session_id.is_empty() && !app.acp_session_owned_by_other(provider_id, cfg.session_id, app.acp_tabs[ti].id) {
+                    if !cfg.session_id.is_empty()
+                        && !matched_thread
+                        && app.acp_tabs[ti].session_id.is_empty()
+                        && app.acp_tab_matches_workspace_root(ti)
+                        && !app.acp_session_owned_by_other(provider_id, cfg.session_id, app.acp_tabs[ti].id)
+                    {
                         app.acp_tabs[ti].session_id = cfg.session_id.clone()
                         is_target_tab = true
                         is_new_tab_session = true
@@ -19065,6 +19437,15 @@ pub fn App.apply_acp_parsed_event(mut app: moss.App, provider_id: str, session_i
             } else if idx < app.acp_tabs.len() && app.acp_tabs[idx].provider_id == provider_id {
                 app.acp_tabs[idx].mode_id = mode_id.clone()
                 app.acp_tabs[idx].mode = mlbl.clone()
+            }
+        }
+        .SessionTitle(raw_title) => {
+            if !app.acp_tabs[idx].title_custom && app.cfg.acp_title_model.trim().is_empty() {
+                let clean = moss.acp_clean_generated_title(raw_title)
+                if !clean.is_empty() && (app.acp_tabs[idx].title == "New thread" || app.acp_tabs[idx].title == "New session") {
+                    app.acp_tabs[idx].title = clean
+                    app.upsert_acp_history(app.acp_tabs[idx].clone())
+                }
             }
         }
         .UserText(chunk) => {
@@ -19677,6 +20058,34 @@ pub fn App.handle_acp_key(mut app: moss.App, kev: moss.KeyEvent) -> bool needs {
         return true
     }
     moss.acp_comp_ensure_valid(mut app.acp_composer_parts, mut app.acp_composer_cursor_seg, mut app.acp_composer_cursor)
+
+    if app.acp_renaming_tab_idx.is_some() {
+        if kev.code == moss.VIM_KEY_ESCAPE {
+            app.acp_renaming_tab_idx = .None
+            app.acp_rename_buf = ""
+            app.acp_rename_caret_w = 0.0
+            app.dirty_frame = true
+            return true
+        }
+        if kev.code == moss.VIM_KEY_ENTER {
+            app.commit_acp_rename()
+            return true
+        }
+        if kev.code == moss.VIM_KEY_BACKSPACE {
+            if app.acp_rename_buf.len() > 0u64 {
+                let cut = app.acp_rename_buf.floor_char_boundary(app.acp_rename_buf.len() - 1u64)
+                app.acp_rename_buf = app.acp_rename_buf[0..cut].clone()
+                app.dirty_frame = true
+            }
+            return true
+        }
+        if kev.text.len() > 0u64 && !kev.mods.ctrl && !kev.mods.alt {
+            app.acp_rename_buf.push(kev.text)
+            app.dirty_frame = true
+            return true
+        }
+        return true
+    }
 
     if is_full && app.acp_full_search_focused {
         if kev.code == moss.VIM_KEY_ESCAPE {

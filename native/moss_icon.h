@@ -74,6 +74,20 @@ int moss_load_backdrop_rgba(
     unsigned char *out_rgba
 );
 
+/* Probes the embedded animated growing-moss loading sprite frame count (`1..=16`). */
+int moss_probe_loading_sprite_frames(void);
+
+/*
+ * Decodes frame `frame_idx` of the embedded animated growing-moss loading sprite into
+ * straight-alpha sRGB RGBA8 pixels at `dst_size x dst_size`. Writes native delay in ms.
+ */
+int moss_load_loading_sprite_frame_rgba(
+    int frame_idx,
+    int dst_size,
+    unsigned char *out_rgba,
+    int *out_delay_ms
+);
+
 #ifdef __cplusplus
 }
 #endif
