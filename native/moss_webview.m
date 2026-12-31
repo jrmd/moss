@@ -320,6 +320,7 @@ static NSString *moss_wv_inspector_enable_script(void) {
              "ev.stopPropagation();"
              "ev.stopImmediatePropagation();"
              "cleanup();"
+             "try{var h=window.webkit&&window.webkit.messageHandlers&&window.webkit.messageHandlers.mossInspect;if(h)h.postMessage(JSON.stringify({cancelled:true}));}catch(e){}"
            "}"
          "}"
          "window.addEventListener('mousemove',onMove,true);"
@@ -379,12 +380,34 @@ static NSString *moss_wv_inspector_enable_script(void) {
     self.lastFrame = NSZeroRect;
 }
 
+static BOOL moss_wv_is_local_origin(NSURL *url) {
+    if (url == nil) return YES;
+    NSString *scheme = url.scheme.lowercaseString;
+    if ([scheme isEqualToString:@"about"] || [scheme isEqualToString:@"file"]) {
+        return YES;
+    }
+    if ([scheme isEqualToString:@"http"] || [scheme isEqualToString:@"https"]) {
+        NSString *host = url.host.lowercaseString;
+        if ([host isEqualToString:@"localhost"]
+            || [host isEqualToString:@"127.0.0.1"]
+            || [host isEqualToString:@"::1"]
+            || [host isEqualToString:@"[::1]"]) {
+            return YES;
+        }
+    }
+    return NO;
+}
+
 - (void)handleScriptMessage:(WKScriptMessage *)message {
     if (message == nil || message.name == nil) return;
     NSString *payload = moss_wv_stringify_body(message.body);
     if ([message.name isEqualToString:kMossHandlerConsole]) {
         moss_wv_push_capped(self.consoleBuffer, payload, kMossConsoleBufferCap);
     } else if ([message.name isEqualToString:kMossHandlerBridge]) {
+        // Restrict two-way `window.moss` bridge to trusted local main-frame origins only.
+        if (message.frameInfo != nil && (!message.frameInfo.isMainFrame || !moss_wv_is_local_origin(message.frameInfo.request.URL))) {
+            return;
+        }
         moss_wv_push_capped(self.bridgeBuffer, payload, kMossBridgeBufferCap);
     } else if ([message.name isEqualToString:kMossHandlerInspect]) {
         moss_wv_push_capped(self.inspectBuffer, payload, kMossInspectBufferCap);
@@ -636,9 +659,10 @@ int moss_webview_load_html(const char *html, const char *base_dir, const char *t
                 effectiveCss];
 
             NSString *doc = rawHtml;
-            NSString *lo = rawHtml.lowercaseString;
-            if ([lo containsString:@"<html"] || [lo containsString:@"<!doctype"]) {
-                NSRange headRange = [lo rangeOfString:@"<head>"];
+            NSRange htmlTag = [rawHtml rangeOfString:@"<html" options:NSCaseInsensitiveSearch];
+            NSRange doctypeTag = [rawHtml rangeOfString:@"<!doctype" options:NSCaseInsensitiveSearch];
+            if (htmlTag.location != NSNotFound || doctypeTag.location != NSNotFound) {
+                NSRange headRange = [rawHtml rangeOfString:@"<head>" options:NSCaseInsensitiveSearch];
                 if (headRange.location != NSNotFound) {
                     NSUInteger ins = headRange.location + headRange.length;
                     doc = [NSString stringWithFormat:@"%@%@%@",

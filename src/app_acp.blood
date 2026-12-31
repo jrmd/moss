@@ -69,10 +69,10 @@ priv fn acp_resolve_confined_fs_path(
     if full == norm_root {
         return .Err("refusing to access workspace root directory")
     }
-    let real_root = std.sys.Fs.resolve(norm_root) catch { std.sys.IoError { .. } => norm_root.clone() }
+    let real_root = std.sys.Fs.resolve(norm_root) catch { std.sys.IoError { .. } => return .Err("failed to resolve workspace root") }
     let exists = std.sys.Fs.exists(full) catch { std.sys.IoError { .. } => false }
     if exists {
-        let real_full = std.sys.Fs.resolve(full) catch { std.sys.IoError { .. } => full.clone() }
+        let real_full = std.sys.Fs.resolve(full) catch { std.sys.IoError { .. } => return .Err("failed to resolve path") }
         if !moss.acp_path_inside_root(real_root, real_full) {
             return .Err("resolved path escapes workspace root")
         }
@@ -86,7 +86,7 @@ priv fn acp_resolve_confined_fs_path(
             if parent.is_empty() || parent == cur { break }
             let p_exists = std.sys.Fs.exists(parent) catch { std.sys.IoError { .. } => false }
             if p_exists {
-                let real_p = std.sys.Fs.resolve(parent) catch { std.sys.IoError { .. } => parent.clone() }
+                let real_p = std.sys.Fs.resolve(parent) catch { std.sys.IoError { .. } => return .Err("failed to resolve parent path") }
                 if !moss.acp_path_inside_root(real_root, real_p) {
                     return .Err("resolved parent escapes workspace root")
                 }
@@ -428,6 +428,14 @@ pub fn AcpTermTable.create_in_roots(
     if raw_cmd.is_empty() || acp_str_has_nul(raw_cmd) {
         return .Err("terminal command is empty or invalid")
     }
+    for ai in 0u64..req.args.len() {
+        if acp_str_has_nul(req.args[ai]) {
+            return .Err("terminal argument contains NUL byte")
+        }
+    }
+    if tbl.items.len() >= 32u64 {
+        return .Err("too many active managed terminals")
+    }
     if project_roots.len() == 0u64 {
         return .Err("workspace root is empty")
     }
@@ -443,8 +451,8 @@ pub fn AcpTermTable.create_in_roots(
             let nr = acp_norm_no_trailing_slash(project_roots[ri])
             if nr.is_empty() { continue }
             if moss.acp_resolve_workspace_path(nr, req.cwd) is .Some(resolved) {
-                let real_r = std.sys.Fs.resolve(nr) catch { std.sys.IoError { .. } => nr.clone() }
-                let real_c = std.sys.Fs.resolve(resolved) catch { std.sys.IoError { .. } => resolved.clone() }
+                let real_r = std.sys.Fs.resolve(nr) catch { std.sys.IoError { .. } => continue }
+                let real_c = std.sys.Fs.resolve(resolved) catch { std.sys.IoError { .. } => continue }
                 if moss.acp_path_inside_root(real_r, real_c) {
                     cwd = resolved
                     break
@@ -477,6 +485,7 @@ pub fn AcpTermTable.create_in_roots(
         for ei in 0u64..env_pairs.len() {
             args.push(env_pairs[ei].clone())
         }
+        args.push("--")
         args.push(raw_cmd.clone())
         for ai in 0u64..req.args.len() {
             args.push(req.args[ai].clone())
@@ -696,7 +705,10 @@ pub fn acp_dispatch_client_request(
                     let content_opt: Option<str> = if acp_find_open_buffer_idx(app, full) is .Some(bi) {
                         .Some(app.buffers[bi].to_text())
                     } else {
-                        try { .Some(std.sys.Fs.read_text(full)?) } catch {
+                        try {
+                            let raw_bytes = std.sys.Fs.read_regular_bounded(full, 4194304u64)?
+                            .Some(std.text.from_utf8_slice(raw_bytes.view_of())?)
+                        } catch {
                             std.sys.IoError { .. } => .None
                             std.Malformed { .. } => .None
                         }
@@ -1734,6 +1746,15 @@ pub fn acp_open_prose_ref(mut app: moss.App, r: moss.AcpFileLineRef) -> bool nee
         return false
     }
     if moss.is_dir(full) {
+        let low_full = std.text.ascii_lower_str(full)
+        if low_full.ends_with(".app") || low_full.ends_with(".workflow") || low_full.ends_with(".prefpane")
+            || low_full.ends_with(".pkg") || low_full.ends_with(".mpkg") || low_full.ends_with(".action")
+            || low_full.ends_with(".plugin") || low_full.ends_with(".bundle") {
+            app.status_msg = "Refused to launch macOS bundle from chat link: ${moss.buf_basename(full)}"
+            app.status_is_err = true
+            app.dirty_frame = true
+            return false
+        }
         app.pending_open_url = full.clone()
         app.status_msg = "Opened folder: ${moss.buf_basename(full)}"
         app.status_is_err = false
