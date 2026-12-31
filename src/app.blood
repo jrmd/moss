@@ -48,6 +48,20 @@ pub extern service MossWindowSys {
     fn pasteboard_image_to_file(out_path: std.ffi.CStr) -> i32 = "moss_pasteboard_image_to_file"
 }
 
+/// Native macOS WebKit (`WKWebView`) preview pane bridge (`native/moss_webview.m`).
+pub extern service MossWebViewSys {
+    fn sync(visible: i32, x: f64, y: f64, w: f64, h: f64) = "moss_webview_sync"
+    fn load_url(url: std.ffi.CStr) -> i32 = "moss_webview_load_url"
+    fn load_html(html: std.ffi.CStr, base_dir: Option<std.ffi.CStr>, theme_css: std.ffi.CStr) -> i32 = "moss_webview_load_html"
+    fn set_theme_css(theme_css: std.ffi.CStr, is_light: i32) = "moss_webview_set_theme_css"
+    fn reload() = "moss_webview_reload"
+    fn go_back() = "moss_webview_go_back"
+    fn go_forward() = "moss_webview_go_forward"
+    fn current_url(@ptr mut out_buf: [u8], out_cap: i32) -> i32 = "moss_webview_current_url"
+    fn nav_state() -> i32 = "moss_webview_nav_state"
+    fn resign_focus() = "moss_webview_resign_focus"
+}
+
 // ============================================================================
 // Pure View/Editor State (non-linear so tests & render helpers stay headless)
 // ============================================================================
@@ -487,6 +501,19 @@ pub struct App {
     acp_draft_parts: Vec<moss.AcpPromptPart> = []
     acp_draft_cursor_seg: u64 = 0u64
     acp_draft_cursor: u64 = 0u64
+    acp_preview_url: str = ""
+    acp_preview_url_cursor: u64 = 0u64
+    acp_preview_url_focused: bool = false
+    acp_preview_title: str = ""
+    acp_preview_has_content: bool = false
+    acp_preview_mobile: bool = false
+    acp_preview_can_back: bool = false
+    acp_preview_can_forward: bool = false
+    acp_preview_loading: bool = false
+    acp_preview_pending_url: str = ""
+    acp_preview_pending_html: str = ""
+    acp_preview_pending_nav: str = ""
+    acp_preview_theme_synced: str = ""
     settings_title_picker_open: bool = false
     settings_title_picker_pidx: u64 = 0u64
     settings_title_picker_search: str = ""
@@ -13224,8 +13251,105 @@ priv fn drain_fs_watcher(mut app: moss.App, mut watches: Vec<watch.Watch>) needs
     }
 }
 
+priv fn sync_native_webview(mut app: moss.App) needs { moss.MossWebViewSys, std.mem.Arena } {
+    if app.acp_preview_theme_synced != app.theme.name {
+        app.acp_preview_theme_synced = app.theme.name.clone()
+        let (css, is_light) = moss.acp_theme_css_vars(app.theme)
+        let _ = try {
+            let c_css = std.ffi.CStr.from_str(css)?
+            moss.MossWebViewSys.set_theme_css(c_css, if is_light { 1i32 } else { 0i32 })
+        } catch { _ => () }
+    }
+    if !app.acp_preview_pending_html.is_empty() {
+        let html = std.mem.replace(mut app.acp_preview_pending_html, "")
+        let (css, _) = moss.acp_theme_css_vars(app.theme)
+        let base_dir = if app.acp_active_tab < app.acp_tabs.len() { app.acp_thread_root(app.acp_active_tab) } else { app.project_root.clone() }
+        let ok = try {
+            let c_html = std.ffi.CStr.from_str(html)?
+            let c_css = std.ffi.CStr.from_str(css)?
+            let c_base: Option<std.ffi.CStr> = if !base_dir.is_empty() { .Some(std.ffi.CStr.from_str(base_dir)?) } else { .None }
+            moss.MossWebViewSys.load_html(c_html, c_base, c_css)
+        } catch { _ => 0i32 }
+        if ok != 0i32 {
+            app.acp_preview_has_content = true
+            app.dirty_frame = true
+        }
+    }
+    if !app.acp_preview_pending_url.is_empty() {
+        let url = std.mem.replace(mut app.acp_preview_pending_url, "")
+        let ok = try {
+            let c_url = std.ffi.CStr.from_str(url)?
+            moss.MossWebViewSys.load_url(c_url)
+        } catch { _ => 0i32 }
+        if ok != 0i32 {
+            app.acp_preview_has_content = true
+            app.dirty_frame = true
+        }
+    }
+    if !app.acp_preview_pending_nav.is_empty() {
+        let nav = std.mem.replace(mut app.acp_preview_pending_nav, "")
+        if nav == "back" {
+            moss.MossWebViewSys.go_back()
+        } else if nav == "forward" {
+            moss.MossWebViewSys.go_forward()
+        } else if nav == "reload" {
+            moss.MossWebViewSys.reload()
+        } else if nav == "resign" {
+            moss.MossWebViewSys.resign_focus()
+        }
+    }
+    let want_vis = app.acp_mode == moss.AcpViewMode.FullScreen
+        && app.acp_sub_view == moss.AcpSubView.Preview
+        && app.acp_preview_has_content
+        && !app.settings_active
+        && !app.picker_active
+        && app.acp_popover == moss.AcpPopover.None
+        && app.confirm_action.is_none()
+        && app.install_sheet.is_none()
+        && !app.ws_dropdown_open
+        && !app.git_branch_dropdown_open
+        && !app.term_menu_open
+        && !app.ctx_menu_active
+        && !app.projects_modal_open
+        && app.file_prompt_mode.is_empty()
+    if want_vis {
+        let m = app.metrics()
+        let av = app.build_acp_view()
+        let fl = moss.compute_acp_full_layout(m, av)
+        let vp = fl.preview_viewport
+        if vp.w >= 20.0 && vp.h >= 20.0 {
+            moss.MossWebViewSys.sync(1i32, vp.x.to_f64(), vp.y.to_f64(), vp.w.to_f64(), vp.h.to_f64())
+        } else {
+            moss.MossWebViewSys.sync(0i32, 0.0, 0.0, 0.0, 0.0)
+        }
+        let mask = moss.MossWebViewSys.nav_state()
+        let nb = (mask & 1i32) != 0i32
+        let nf = (mask & 2i32) != 0i32
+        let nl = (mask & 4i32) != 0i32
+        if nb != app.acp_preview_can_back || nf != app.acp_preview_can_forward || nl != app.acp_preview_loading {
+            app.acp_preview_can_back = nb
+            app.acp_preview_can_forward = nf
+            app.acp_preview_loading = nl
+            app.dirty_frame = true
+        }
+        if !app.acp_preview_url_focused && app.acp_preview_title.is_empty() {
+            let ubuf: Vec<u8> = Vec.filled<u8>(2048u64, 0u8)
+            let un = moss.MossWebViewSys.current_url(mut ubuf.items.slice_mut(0u64, 2048u64), 2048i32)
+            if un > 0i32 && un.to_u64() < 2048u64 {
+                let live_u = std.text.from_utf8_slice(ubuf.items.slice(0u64, un.to_u64())) catch { _ => "" }
+                if !live_u.is_empty() && live_u != app.acp_preview_url {
+                    app.acp_preview_url = live_u
+                    app.dirty_frame = true
+                }
+            }
+        }
+    } else {
+        moss.MossWebViewSys.sync(0i32, 0.0, 0.0, 0.0, 0.0)
+    }
+}
+
 /// Runs the native macOS **moss** editor GUI event loop until quit.
-pub fn run_gui(args: moss.CliArgs) -> u8 needs { std.sys.Host, std.os.Libc, ui.WindowHost, moss.GhosttyTermSys, moss.MossIconSys, moss.MossFontSys, moss.MossCliSys, moss.MossWindowSys, moss.MossUpdaterSys, std.mem.Arena } {
+pub fn run_gui(args: moss.CliArgs) -> u8 needs { std.sys.Host, std.os.Libc, ui.WindowHost, moss.GhosttyTermSys, moss.MossIconSys, moss.MossFontSys, moss.MossCliSys, moss.MossWindowSys, moss.MossWebViewSys, moss.MossUpdaterSys, std.mem.Arena } {
     let cwd = if args.cwd.len() > 0u64 {
         args.cwd.clone()
     } else {
@@ -13782,6 +13906,7 @@ pub fn run_gui(args: moss.CliArgs) -> u8 needs { std.sys.Host, std.os.Libc, ui.W
             sync_nerd_fallbacks(mut app)
             moss.render_app_frame_into(mut app, app.win_w, app.win_h, mut frame_dl)
             present_draw_list(sh, frame_dl)
+            sync_native_webview(mut app)
             app.dirty_frame = false
             // Refresh workspace TODOs after presenting so startup shows the first frame immediately.
             if app.ws_todos_dirty && app.project_roots.len() > 0u64 {
@@ -13797,6 +13922,9 @@ pub fn run_gui(args: moss.CliArgs) -> u8 needs { std.sys.Host, std.os.Libc, ui.W
                 any_acp_streaming = true
                 break
             }
+        }
+        if app.acp_mode == moss.AcpViewMode.FullScreen && app.acp_sub_view == moss.AcpSubView.Preview {
+            sync_native_webview(mut app)
         }
         let has_anim_wallpaper = app.acp_mode != moss.AcpViewMode.Closed
             && (app.wallpaper_home_total_frames > 1u64 || app.wallpaper_chat_total_frames > 1u64)
@@ -15065,7 +15193,20 @@ pub fn run_gui(args: moss.CliArgs) -> u8 needs { std.sys.Host, std.os.Libc, ui.W
                                 let _ = app.apply_action(.ToggleTerminal)
                                 consumed_global = true
                             } else if aid == "paste" {
-                                if app.acp_mode != moss.AcpViewMode.Closed && (app.acp_focused || app.acp_full_search_focused) {
+                                if app.acp_mode == moss.AcpViewMode.FullScreen && app.acp_sub_view == moss.AcpSubView.Preview && app.acp_preview_url_focused {
+                                    let clip = (sh.clipboard_read() ?? "").replace("\r", "").replace("\n", "").trim()
+                                    if !clip.is_empty() {
+                                        let cur = if app.acp_preview_url_cursor > app.acp_preview_url.len() { app.acp_preview_url.len() } else { app.acp_preview_url.floor_char_boundary(app.acp_preview_url_cursor) }
+                                        let next = app.acp_preview_url[0..cur].clone()
+                                        next.push(clip.clone())
+                                        let new_cur = next.len()
+                                        next.push(app.acp_preview_url[cur..app.acp_preview_url.len()])
+                                        app.acp_preview_url = next
+                                        app.acp_preview_url_cursor = new_cur
+                                        app.dirty_frame = true
+                                    }
+                                    consumed_global = true
+                                } else if app.acp_mode != moss.AcpViewMode.Closed && (app.acp_focused || app.acp_full_search_focused) {
                                     let clip = sh.clipboard_read() ?? ""
                                     app.paste_acp_clipboard(clip)
                                     consumed_global = true
@@ -17101,6 +17242,49 @@ pub fn App.toggle_acp(mut app: moss.App) needs { std.sys.Env, std.sys.Fs } {
     app.dirty_frame = true
 }
 
+/// Opens a URL or local `.html` file inside Moss's native `WKWebView` Preview Pane.
+pub fn App.open_acp_preview_url(mut app: moss.App, raw_url: str) {
+    let trimmed = raw_url.trim()
+    if trimmed.is_empty() { return }
+    let eff = if trimmed.starts_with("http://") || trimmed.starts_with("https://") || trimmed.starts_with("file://") || trimmed.starts_with("/") {
+        trimmed.clone()
+    } else {
+        "http://${trimmed}"
+    }
+    app.acp_mode = moss.AcpViewMode.FullScreen
+    app.acp_sub_view = moss.AcpSubView.Preview
+    app.acp_popover = moss.AcpPopover.None
+    app.acp_preview_url = eff.clone()
+    app.acp_preview_url_cursor = eff.len()
+    app.acp_preview_url_focused = false
+    app.acp_preview_title = ""
+    app.acp_preview_pending_html = ""
+    app.acp_preview_pending_url = eff.clone()
+    app.acp_preview_has_content = true
+    app.status_msg = "Previewing ${eff}"
+    app.status_is_err = false
+    app.dirty_frame = true
+}
+
+/// Renders an inline HTML/SVG prototype directly in Moss's native `WKWebView` Preview Pane
+/// with Moss's active theme CSS variables injected.
+pub fn App.open_acp_preview_html(mut app: moss.App, html: str, title: str) {
+    if html.trim().is_empty() { return }
+    app.acp_mode = moss.AcpViewMode.FullScreen
+    app.acp_sub_view = moss.AcpSubView.Preview
+    app.acp_popover = moss.AcpPopover.None
+    app.acp_preview_url = ""
+    app.acp_preview_url_cursor = 0u64
+    app.acp_preview_url_focused = false
+    app.acp_preview_title = if !title.trim().is_empty() { title.trim() } else { "HTML Prototype" }
+    app.acp_preview_pending_url = ""
+    app.acp_preview_pending_html = html.clone()
+    app.acp_preview_has_content = true
+    app.status_msg = "Opened live HTML preview"
+    app.status_is_err = false
+    app.dirty_frame = true
+}
+
 /// One-click toggle directly into FullScreen ADE (or back to the code editor).
 pub fn App.toggle_acp_fullscreen(mut app: moss.App) needs { std.sys.Env, std.sys.Fs } {
     if app.acp_mode == moss.AcpViewMode.FullScreen {
@@ -17590,6 +17774,15 @@ pub fn App.build_acp_view(app: moss.App) -> moss.AcpDrawerView {
         sel_ay: app.acp_sel_ay
         sel_hx: app.acp_sel_hx
         sel_hy: app.acp_sel_hy
+        preview_url: app.acp_preview_url.clone()
+        preview_url_cursor: app.acp_preview_url_cursor
+        preview_url_focused: app.acp_preview_url_focused
+        preview_title: app.acp_preview_title.clone()
+        preview_has_content: app.acp_preview_has_content
+        preview_mobile: app.acp_preview_mobile
+        preview_can_back: app.acp_preview_can_back
+        preview_can_forward: app.acp_preview_can_forward
+        preview_loading: app.acp_preview_loading
     }
 }
 
@@ -18860,6 +19053,15 @@ priv fn App.handle_acp_transcript_hit(mut app: moss.App, thit: moss.AcpTranscrip
             }
             true
         }
+        .PreviewCode(ti, bi) => {
+            if ti < app.acp_tabs[idx].turns.len() {
+                let code_txt = acp_extract_code_block(app.acp_tabs[idx].turns[ti].response, bi)
+                if !code_txt.is_empty() {
+                    app.open_acp_preview_html(code_txt, "HTML Prototype")
+                }
+            }
+            true
+        }
         .CopyTurn(ti) => {
             if ti < app.acp_tabs[idx].turns.len() && !app.acp_tabs[idx].turns[ti].response.is_empty() {
                 app.acp_pending_copy = app.acp_tabs[idx].turns[ti].response.clone()
@@ -19062,6 +19264,12 @@ priv fn App.handle_acp_full_click(mut app: moss.App, px: f32, py: f32) -> bool n
             app.acp_full_search_caret_w = -1.0
             app.acp_focused = false
             app.acp_popover = moss.AcpPopover.None
+        } else if act == "preview" {
+            app.acp_sub_view = if app.acp_sub_view == moss.AcpSubView.Preview { moss.AcpSubView.Chat } else { moss.AcpSubView.Preview }
+            app.acp_popover = moss.AcpPopover.None
+            app.acp_full_search_focused = false
+            app.acp_preview_url_focused = false
+            app.acp_preview_pending_nav = "resign"
         } else if act == "dock" {
             app.toggle_acp_popout()
         } else if act == "close" {
@@ -19220,11 +19428,49 @@ priv fn App.handle_acp_full_click(mut app: moss.App, px: f32, py: f32) -> bool n
     if fl.utility_drawer.w > 0.0 && fl.utility_drawer.contains(px, py) {
         app.acp_full_search_focused = false
         if app.acp_sub_view == moss.AcpSubView.Tasks {
+            app.acp_preview_url_focused = false
             app.handle_acp_tasks_click(fl.utility_drawer, px, py)
         } else if app.acp_sub_view == moss.AcpSubView.Mcp {
+            app.acp_preview_url_focused = false
             app.handle_acp_mcp_click(fl.utility_drawer, px, py)
+        } else if app.acp_sub_view == moss.AcpSubView.Preview {
+            let pact = moss.hit_acp_preview_pane(fl.utility_drawer, av, px, py)
+            if pact == "url" {
+                app.acp_preview_url_focused = true
+                app.acp_preview_url_cursor = app.acp_preview_url.len()
+                app.acp_focused = false
+                app.acp_preview_pending_nav = "resign"
+            } else {
+                app.acp_preview_url_focused = false
+                if pact == "back" {
+                    app.acp_preview_pending_nav = "back"
+                } else if pact == "forward" {
+                    app.acp_preview_pending_nav = "forward"
+                } else if pact == "reload" {
+                    app.acp_preview_pending_nav = "reload"
+                } else if pact == "viewport" {
+                    app.acp_preview_mobile = !app.acp_preview_mobile
+                } else if pact == "open_ext" {
+                    if !app.acp_preview_url.is_empty() {
+                        app.pending_open_url = app.acp_preview_url.clone()
+                    }
+                } else if pact == "close" {
+                    app.acp_sub_view = moss.AcpSubView.Chat
+                    app.acp_preview_pending_nav = "resign"
+                } else if pact.starts_with("quick:") {
+                    let qurl = moss.str_slice(pact, 6u64, pact.len())
+                    app.open_acp_preview_url(qurl)
+                }
+            }
+            app.dirty_frame = true
         }
         return true
+    }
+    if app.acp_preview_url_focused {
+        app.acp_preview_url_focused = false
+    }
+    if app.acp_sub_view == moss.AcpSubView.Preview {
+        app.acp_preview_pending_nav = "resign"
     }
     if fl.composer.contains(px, py) {
         app.acp_sel_active = false
@@ -20842,6 +21088,28 @@ pub fn App.handle_acp_key(mut app: moss.App, kev: moss.KeyEvent) -> bool needs {
         }
         if moss.moss_edit_line_input(mut app.acp_full_search, mut app.acp_full_search_cursor, kev) {
             app.acp_full_search_caret_w = -1.0
+            app.dirty_frame = true
+        }
+        return true
+    }
+
+    if is_full && app.acp_sub_view == moss.AcpSubView.Preview && app.acp_preview_url_focused {
+        if kev.code == moss.VIM_KEY_ESCAPE {
+            app.acp_preview_url_focused = false
+            app.acp_focused = true
+            app.dirty_frame = true
+            return true
+        }
+        if kev.code == moss.VIM_KEY_ENTER {
+            app.acp_preview_url_focused = false
+            let target = app.acp_preview_url.trim()
+            if !target.is_empty() {
+                app.open_acp_preview_url(target)
+            }
+            app.dirty_frame = true
+            return true
+        }
+        if moss.moss_edit_line_input(mut app.acp_preview_url, mut app.acp_preview_url_cursor, kev) {
             app.dirty_frame = true
         }
         return true
