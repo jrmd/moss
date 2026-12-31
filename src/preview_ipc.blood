@@ -26,9 +26,53 @@ pub struct PreviewRpcResp {
     error: str = ""
 }
 
+/// Maximum screenshot PNG size accepted from the Preview RPC queue (16 MiB).
+pub const PREVIEW_RPC_MAX_SHOT_BYTES: u64 = 16777216u64
+
 /// Returns the Preview RPC queue subdirectory inside Moss's IPC directory.
 pub fn preview_rpc_dir(ipc_dir: str) -> str {
     std.path.join(ipc_dir, "preview_rpc")
+}
+
+/// Returns the sole permitted screenshot path `shot-<id>.png` inside `preview_rpc_dir(ipc_dir)`.
+pub fn preview_rpc_shot_path(ipc_dir: str, id: str) -> str {
+    std.path.join(moss.preview_rpc_dir(ipc_dir), "shot-$id.png")
+}
+
+priv fn preview_rpc_ensure_private_dir(ipc_dir: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dir = moss.preview_rpc_dir(ipc_dir)
+    if !(std.sys.Fs.exists(ipc_dir) catch { std.sys.IoError { .. } => false }) {
+        std.sys.Fs.make_dir_all(ipc_dir)?
+    }
+    if !(std.sys.Fs.exists(dir) catch { std.sys.IoError { .. } => false }) {
+        let _ = try { std.sys.Fs.create_dir_mode(dir, 448u32)?; true } catch {
+            std.sys.IoError { .. } => {
+                std.sys.Fs.make_dir_all(dir)?
+                true
+            }
+        }
+    }
+    dir
+}
+
+/// Verifies that `candidate` is strictly the expected non-symlink regular file
+/// `<ipc_dir>/preview_rpc/shot-<req_id>.png` within `PREVIEW_RPC_MAX_SHOT_BYTES`.
+pub fn preview_rpc_is_safe_shot_path(ipc_dir: str, req_id: str, candidate: str) -> bool needs { std.sys.Fs } {
+    if !moss.preview_rpc_id_valid(req_id) { return false }
+    let cand_trimmed = candidate.trim()
+    if cand_trimmed.is_empty() { return false }
+    let expected = std.path.normalize(moss.preview_rpc_shot_path(ipc_dir, req_id))
+    let cand_norm = std.path.normalize(cand_trimmed)
+    if cand_norm != expected { return false }
+    let st_opt: Option<std.sys.Stat> = try { .Some(std.sys.Fs.lstat(cand_norm)?) } catch { std.sys.IoError { .. } => .None }
+    let .Some(st) = st_opt else { return false }
+    if st.kind != .File || st.len > moss.PREVIEW_RPC_MAX_SHOT_BYTES { return false }
+    let dir_real_opt: Option<str> = try { .Some(std.sys.Fs.resolve(moss.preview_rpc_dir(ipc_dir))?) } catch { std.sys.IoError { .. } => .None }
+    let cand_real_opt: Option<str> = try { .Some(std.sys.Fs.resolve(cand_norm)?) } catch { std.sys.IoError { .. } => .None }
+    let .Some(dir_real) = dir_real_opt else { return false }
+    let .Some(cand_real) = cand_real_opt else { return false }
+    let prefix = if dir_real.ends_with("/") { dir_real.clone() } else { "${dir_real}/" }
+    cand_real.starts_with(prefix) && cand_real == std.path.join(dir_real, "shot-$req_id.png")
 }
 
 /// Validates a Preview RPC request/response ID: non-empty, length <= 64, ASCII `[A-Za-z0-9_-]` only.
@@ -65,8 +109,7 @@ pub fn preview_rpc_write_req(ipc_dir: str, req: moss.PreviewRpcReq) needs { std.
     if !moss.preview_rpc_id_valid(req.id) {
         fail std.sys.IoError { kind: .Denied, path: req.id.clone() }
     }
-    let dir = moss.preview_rpc_dir(ipc_dir)
-    std.sys.Fs.make_dir_all(dir)?
+    let _ = preview_rpc_ensure_private_dir(ipc_dir)?
     let path = moss.preview_rpc_req_path(ipc_dir, req.id)
     let payload = std.json.encode(req)
     payload.push("\n")
@@ -127,25 +170,27 @@ pub fn preview_rpc_write_resp(ipc_dir: str, resp: moss.PreviewRpcResp) needs { s
     if !moss.preview_rpc_id_valid(resp.id) {
         fail std.sys.IoError { kind: .Denied, path: resp.id.clone() }
     }
-    let dir = moss.preview_rpc_dir(ipc_dir)
-    std.sys.Fs.make_dir_all(dir)?
+    let _ = preview_rpc_ensure_private_dir(ipc_dir)?
     let path = moss.preview_rpc_resp_path(ipc_dir, resp.id)
     let payload = std.json.encode(resp)
     payload.push("\n")
     moss.write_file_text_atomic(path, payload)?
 }
 
-/// Consumes `resp-<id>.json` if present (reads, removes, and decodes it).
+/// Consumes `resp-<id>.json` if present (reads, removes, decodes, and verifies `resp.id == id`).
 pub fn preview_rpc_take_resp(ipc_dir: str, id: str) -> Option<moss.PreviewRpcResp> needs { std.sys.Fs } {
     if !moss.preview_rpc_id_valid(id) {
         return .None
     }
     let path = moss.preview_rpc_resp_path(ipc_dir, id)
-    if !(std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false }) {
+    let st_opt: Option<std.sys.Stat> = try { .Some(std.sys.Fs.lstat(path)?) } catch { std.sys.IoError { .. } => .None }
+    let .Some(st) = st_opt else { return .None }
+    if st.kind != .File || st.len > 1048576u64 {
         return .None
     }
     let raw_opt: Option<str> = try {
-        .Some(std.sys.Fs.read_text(path)?)
+        let bytes = std.sys.Fs.read_regular_bounded(path, 1048576u64)?
+        .Some(std.text.from_utf8_slice(bytes.view_of())?)
     } catch {
         std.sys.IoError { .. } => .None
         std.Malformed { .. } => .None
@@ -157,11 +202,16 @@ pub fn preview_rpc_take_resp(ipc_dir: str, id: str) -> Option<moss.PreviewRpcRes
         std.sys.IoError { .. } => false
     }
     let .Some(raw) = raw_opt else { return .None }
-    try {
+    let parsed_opt: Option<moss.PreviewRpcResp> = try {
         .Some(std.json.decode<moss.PreviewRpcResp>(raw.trim())?)
     } catch {
         std.json.Bad { .. } => .None
     }
+    let .Some(resp) = parsed_opt else { return .None }
+    if resp.id != id {
+        return .None
+    }
+    .Some(resp)
 }
 
 /// Checks whether a preview URL uses an allowed scheme (`http://`, `https://`, or `file://`).

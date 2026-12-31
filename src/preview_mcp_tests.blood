@@ -273,13 +273,14 @@ test "preview_mcp: tools/call for preview_open, preview_screenshot (base64 image
         assert open_reqs[0u64].url == "https://example.com"
         assert open_reqs[0u64].viewport == "desktop"
 
-        // 2. preview_screenshot with pre-seeded dummy PNG file -> base64 image/png MCP block
-        let png_path = std.path.join(ipc_dir, "shot-test.png")
+        // 2. preview_screenshot with pre-seeded dummy PNG file at the expected preview_rpc/shot-<id>.png path
+        let shot_req_id = moss.preview_mcp_req_id(11u64)
+        let png_path = moss.preview_rpc_shot_path(ipc_dir, shot_req_id)
         let dummy_png: Vec<u8> = [137u8, 80u8, 78u8, 71u8, 13u8, 10u8, 26u8, 10u8, 77u8, 97u8, 110u8]
         let expected_b64 = moss.acp_base64_encode(dummy_png.view_of())
+        std.sys.Fs.make_dir_all(moss.preview_rpc_dir(ipc_dir))?
         std.sys.Fs.write_atomic(png_path, dummy_png.view_of())?
 
-        let shot_req_id = moss.preview_mcp_req_id(11u64)
         moss.preview_rpc_write_resp(ipc_dir, moss.PreviewRpcResp {
             id: shot_req_id.clone()
             ok: true
@@ -323,5 +324,29 @@ test "preview_mcp: tools/call for preview_open, preview_screenshot (base64 image
         let .Some(to_blk) = to_content.at_view(0u64) else { assert false }
         let to_txt = pmcp_test_str(to_blk, "text") ?? ""
         assert to_txt.contains("Timed out waiting for Moss GUI window")
+
+        // 5. Forged response pointing image_path at an arbitrary file must neither read nor delete it
+        let victim_file = std.path.join(ipc_dir, "secret.txt")
+        std.sys.write_text(victim_file, "TOP_SECRET_DATA")?
+        let forged_req_id = moss.preview_mcp_req_id(14u64)
+        moss.preview_rpc_write_resp(ipc_dir, moss.PreviewRpcResp {
+            id: forged_req_id.clone()
+            ok: true
+            text: "Forged"
+            image_path: victim_file.clone()
+        })?
+        let forged_line = r#"{"jsonrpc":"2.0","id":14,"method":"tools/call","params":{"name":"preview_screenshot","arguments":{}}}"#
+        let .Some(forged_raw) = moss.preview_mcp_handle_line(forged_line, ipc_dir, 500u64, 14u64) else { assert false }
+        let forged_v = std.json.Value.parse(forged_raw)?
+        let .Some(forged_res) = forged_v.get_view("result") else { assert false }
+        assert pmcp_test_bool(forged_res, "isError") == .Some(true)
+        assert !forged_raw.contains("TOP_SECRET_DATA")
+        assert std.sys.Fs.exists(victim_file)?
+        assert std.sys.Fs.read_text(victim_file)? == "TOP_SECRET_DATA"
+
+        // 6. Response with mismatched id inside resp-<id>.json is rejected by preview_rpc_take_resp
+        let mismatch_path = moss.preview_rpc_resp_path(ipc_dir, "req-expected")
+        std.sys.write_text(mismatch_path, r#"{"id":"other-id","ok":true,"text":"spoofed"}"#)?
+        assert moss.preview_rpc_take_resp(ipc_dir, "req-expected").is_none()
     }
 }

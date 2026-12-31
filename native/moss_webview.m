@@ -34,6 +34,8 @@ static NSString * const kMossHandlerInspect = @"mossInspect";
 @property (nonatomic, assign) BOOL isLight;
 @property (nonatomic, assign) BOOL lastVisible;
 @property (nonatomic, assign) NSRect lastFrame;
+@property (nonatomic, assign) BOOL inspectActive;
+@property (nonatomic, copy) NSString *inspectToken;
 @property (nonatomic, strong) NSMutableArray<NSString *> *consoleBuffer;
 @property (nonatomic, strong) NSMutableArray<NSString *> *bridgeBuffer;
 @property (nonatomic, strong) NSMutableArray<NSString *> *inspectBuffer;
@@ -189,8 +191,8 @@ static NSString *moss_wv_bootstrap_script_source(void) {
          "})();";
 }
 
-static NSString *moss_wv_inspector_enable_script(void) {
-    return
+static NSString *moss_wv_inspector_enable_script(NSString *token) {
+    NSString *tmpl =
         @"(function(){"
          "if(window.__mossInspector&&typeof window.__mossInspector.disable==='function'){window.__mossInspector.disable();}"
          "var root=document.documentElement||document.body;"
@@ -311,7 +313,7 @@ static NSString *moss_wv_inspector_enable_script(void) {
                "html:rawHtml"
              "};"
              "var h=window.webkit&&window.webkit.messageHandlers&&window.webkit.messageHandlers.mossInspect;"
-             "if(h)h.postMessage(JSON.stringify(payload));"
+             "if(h)h.postMessage(JSON.stringify({__mossInspectToken:'__MOSS_INSPECT_TOKEN__',payload:payload}));"
            "}catch(e){}"
          "}"
          "function onKeyDown(ev){"
@@ -320,7 +322,7 @@ static NSString *moss_wv_inspector_enable_script(void) {
              "ev.stopPropagation();"
              "ev.stopImmediatePropagation();"
              "cleanup();"
-             "try{var h=window.webkit&&window.webkit.messageHandlers&&window.webkit.messageHandlers.mossInspect;if(h)h.postMessage(JSON.stringify({cancelled:true}));}catch(e){}"
+             "try{var h=window.webkit&&window.webkit.messageHandlers&&window.webkit.messageHandlers.mossInspect;if(h)h.postMessage(JSON.stringify({__mossInspectToken:'__MOSS_INSPECT_TOKEN__',payload:{cancelled:true}}));}catch(e){}"
            "}"
          "}"
          "window.addEventListener('mousemove',onMove,true);"
@@ -328,6 +330,7 @@ static NSString *moss_wv_inspector_enable_script(void) {
          "window.addEventListener('keydown',onKeyDown,true);"
          "window.__mossInspector={disable:cleanup};"
          "})();";
+    return [tmpl stringByReplacingOccurrencesOfString:@"__MOSS_INSPECT_TOKEN__" withString:(token ?: @"")];
 }
 
 @implementation MossWebViewHost
@@ -376,14 +379,16 @@ static NSString *moss_wv_inspector_enable_script(void) {
     [self.consoleBuffer removeAllObjects];
     [self.bridgeBuffer removeAllObjects];
     [self.inspectBuffer removeAllObjects];
+    self.inspectActive = NO;
+    self.inspectToken = nil;
     self.lastVisible = NO;
     self.lastFrame = NSZeroRect;
 }
 
 static BOOL moss_wv_is_local_origin(NSURL *url) {
-    if (url == nil) return YES;
+    if (url == nil) return NO;
     NSString *scheme = url.scheme.lowercaseString;
-    if ([scheme isEqualToString:@"about"] || [scheme isEqualToString:@"file"]) {
+    if ([scheme isEqualToString:@"about"]) {
         return YES;
     }
     if ([scheme isEqualToString:@"http"] || [scheme isEqualToString:@"https"]) {
@@ -398,19 +403,54 @@ static BOOL moss_wv_is_local_origin(NSURL *url) {
     return NO;
 }
 
+static BOOL moss_wv_is_inspect_origin(NSURL *url) {
+    if (url == nil) return NO;
+    if (moss_wv_is_local_origin(url)) return YES;
+    NSString *scheme = url.scheme.lowercaseString;
+    return [scheme isEqualToString:@"file"];
+}
+
 - (void)handleScriptMessage:(WKScriptMessage *)message {
     if (message == nil || message.name == nil) return;
     NSString *payload = moss_wv_stringify_body(message.body);
     if ([message.name isEqualToString:kMossHandlerConsole]) {
         moss_wv_push_capped(self.consoleBuffer, payload, kMossConsoleBufferCap);
     } else if ([message.name isEqualToString:kMossHandlerBridge]) {
-        // Restrict two-way `window.moss` bridge to trusted local main-frame origins only.
-        if (message.frameInfo != nil && (!message.frameInfo.isMainFrame || !moss_wv_is_local_origin(message.frameInfo.request.URL))) {
+        // Restrict two-way `window.moss` bridge to trusted local loopback/about main-frame origins only.
+        // Untrusted `file://` pages in opened repositories are excluded.
+        if (message.frameInfo == nil || !message.frameInfo.isMainFrame || !moss_wv_is_local_origin(message.frameInfo.request.URL)) {
             return;
         }
         moss_wv_push_capped(self.bridgeBuffer, payload, kMossBridgeBufferCap);
     } else if ([message.name isEqualToString:kMossHandlerInspect]) {
-        moss_wv_push_capped(self.inspectBuffer, payload, kMossInspectBufferCap);
+        // Require active inspector mode, main-frame local/file origin, and valid per-activation nonce.
+        if (!self.inspectActive || self.inspectToken == nil || self.inspectToken.length == 0) {
+            return;
+        }
+        if (message.frameInfo == nil || !message.frameInfo.isMainFrame || !moss_wv_is_inspect_origin(message.frameInfo.request.URL)) {
+            return;
+        }
+        NSData *rawData = [payload dataUsingEncoding:NSUTF8StringEncoding];
+        if (rawData == nil) return;
+        id parsed = [NSJSONSerialization JSONObjectWithData:rawData options:0 error:nil];
+        if (![parsed isKindOfClass:[NSDictionary class]]) return;
+        NSDictionary *dict = (NSDictionary *)parsed;
+        id tok = dict[@"__mossInspectToken"];
+        id inner = dict[@"payload"];
+        if (![tok isKindOfClass:[NSString class]] || ![(NSString *)tok isEqualToString:self.inspectToken]) {
+            return;
+        }
+        if (inner == nil || ![NSJSONSerialization isValidJSONObject:inner]) {
+            return;
+        }
+        NSData *innerData = [NSJSONSerialization dataWithJSONObject:inner options:0 error:nil];
+        if (innerData == nil) return;
+        NSString *innerJson = [[NSString alloc] initWithData:innerData encoding:NSUTF8StringEncoding];
+        if (innerJson == nil) return;
+        // Consume single-shot inspect activation so pages cannot push further forged captures.
+        self.inspectActive = NO;
+        self.inspectToken = nil;
+        moss_wv_push_capped(self.inspectBuffer, innerJson, kMossInspectBufferCap);
     }
 }
 
@@ -442,9 +482,21 @@ static BOOL moss_wv_is_local_origin(NSURL *url) {
     [self.webView evaluateJavaScript:js completionHandler:nil];
 }
 
+- (void)webView:(WKWebView *)webView didStartProvisionalNavigation:(WKNavigation *)navigation {
+    (void)webView;
+    (void)navigation;
+    self.inspectActive = NO;
+    self.inspectToken = nil;
+    [self.inspectBuffer removeAllObjects];
+    [self.bridgeBuffer removeAllObjects];
+}
+
 - (void)webView:(WKWebView *)webView didFinishNavigation:(WKNavigation *)navigation {
     (void)webView;
     (void)navigation;
+    self.inspectActive = NO;
+    self.inspectToken = nil;
+    [self.inspectBuffer removeAllObjects];
     [self applyThemeCssNow];
 }
 
@@ -961,10 +1013,19 @@ void moss_webview_set_inspector(int enabled) {
         moss_wv_run_main(^{
             MossWebViewHost *host = moss_wv_ensure_host(NO);
             if (host == nil || host.webView == nil) return;
-            NSString *js = (enabled != 0)
-                ? moss_wv_inspector_enable_script()
-                : @"(function(){if(window.__mossInspector&&typeof window.__mossInspector.disable==='function'){window.__mossInspector.disable();}})();";
-            [host.webView evaluateJavaScript:js completionHandler:nil];
+            [host.inspectBuffer removeAllObjects];
+            if (enabled != 0) {
+                NSString *tok = [[NSUUID UUID] UUIDString];
+                host.inspectToken = tok;
+                host.inspectActive = YES;
+                NSString *js = moss_wv_inspector_enable_script(tok);
+                [host.webView evaluateJavaScript:js completionHandler:nil];
+            } else {
+                host.inspectActive = NO;
+                host.inspectToken = nil;
+                NSString *js = @"(function(){if(window.__mossInspector&&typeof window.__mossInspector.disable==='function'){window.__mossInspector.disable();}})();";
+                [host.webView evaluateJavaScript:js completionHandler:nil];
+            }
         });
     }
 }
