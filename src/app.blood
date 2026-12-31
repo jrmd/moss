@@ -474,6 +474,17 @@ pub struct App {
     acp_title_job_sn_ids: Vec<u64> = []
     acp_title_job_pr_ids: Vec<u64> = []
     acp_title_job_texts: Vec<str> = []
+    acp_sel_active: bool = false
+    acp_sel_dragging: bool = false
+    acp_sel_ax: f32 = 0.0
+    acp_sel_ay: f32 = 0.0
+    acp_sel_hx: f32 = 0.0
+    acp_sel_hy: f32 = 0.0
+    settings_title_picker_open: bool = false
+    settings_title_picker_pidx: u64 = 0u64
+    settings_title_picker_search: str = ""
+    settings_title_picker_cursor: u64 = 0u64
+    settings_title_picker_scroll: u64 = 0u64
     loading_sprite_frames: Vec<u32> = []
     loading_sprite_delays_ms: Vec<u64> = []
     loading_sprite_id: u32 = 0u32
@@ -6262,6 +6273,39 @@ pub fn App.handle_scroll(mut app: moss.App, raw_dx: i32, raw_dy: i32, mods: u32)
         }
         return 0i32
     } else if app.settings_active {
+        if app.settings_cat == 5u64 && app.settings_title_picker_open {
+            let sv_tp = moss.SettingsView {
+                category: 5u64, cfg: app.cfg.clone(), scroll_y: app.settings_scroll_y,
+                acp_providers: app.acp_providers.clone(), acp_mcps: app.acp_mcps.clone(), acp_skills_count: app.acp_skills.len(),
+                title_picker_open: app.settings_title_picker_open,
+                title_picker_pidx: app.settings_title_picker_pidx,
+                title_picker_search: app.settings_title_picker_search.clone(),
+                title_picker_cursor: app.settings_title_picker_cursor,
+                title_picker_scroll: app.settings_title_picker_scroll,
+            }
+            let over_tp = match moss.hit_settings_title_model_picker(layout, sv_tp, app.pointer_x, app.pointer_y) {
+                .Outside => false
+                _ => true
+            }
+            if over_tp {
+                let vis = moss.acp_visible_providers(app.acp_providers.view_of(), true)
+                let sel_pi = if vis.len() > 0u64 && app.settings_title_picker_pidx < vis.len() { app.settings_title_picker_pidx } else { 0u64 }
+                let total_m: u64 = if sel_pi < vis.len() { moss.acp_filter_models(vis[sel_pi].models.view_of(), app.settings_title_picker_search).len() } else { 0u64 }
+                let max_row: u64 = if total_m > 6u64 { total_m - 6u64 } else { 0u64 }
+                let step: i64 = if dy > 0.0 { 1i64 } else if dy < 0.0 { -1i64 } else { 0i64 }
+                if step != 0i64 {
+                    let next_r = app.settings_title_picker_scroll.to_i64() + step
+                    let cl = if next_r < 0i64 { 0i64 } else if next_r > max_row.to_i64() { max_row.to_i64() } else { next_r }
+                    app.settings_title_picker_scroll = cl.to_u64()
+                    app.dirty_frame = true
+                }
+                if is_end {
+                    app.scroll_accum_y = 0.0
+                    app.scroll_accum_x = 0.0
+                }
+                return 0i32
+            }
+        }
         if (app.settings_cat == 2u64 || app.settings_cat == 4u64 || app.settings_cat == 5u64) && app.pointer_y >= layout.tab_bar.bottom() && app.pointer_y < layout.status_bar.y {
             let max_s = if app.settings_cat == 2u64 {
                 moss.settings_max_scroll_y_for_view(layout, app.build_plugins_settings_view())
@@ -6910,6 +6954,7 @@ pub fn App.handle_settings_click(mut app: moss.App, px: f32, py: f32) -> bool ne
     if moss.hit_settings_open_config(layout, px, py) {
         let p = try { moss.ensure_default_config()? } catch { _ => app.active_settings_path() }
         app.settings_active = false
+        app.settings_title_picker_open = false
         app.keybind_capture_id = ""
         app.keybind_note = ""
         app.open_file_at(p, 0u64, 0u64)
@@ -6918,10 +6963,12 @@ pub fn App.handle_settings_click(mut app: moss.App, px: f32, py: f32) -> bool ne
     if moss.hit_settings_cat(layout, px, py) is .Some(cat) {
         app.settings_cat = cat
         app.settings_scroll_y = 0.0
+        app.settings_title_picker_open = false
         app.keybind_capture_id = ""
         app.keybind_note = ""
         if cat == 5u64 {
             app.ensure_acp_initialized()
+            app.queue_acp_probe_all()
         }
         app.dirty_frame = true
         return true
@@ -7229,6 +7276,50 @@ pub fn App.handle_settings_click(mut app: moss.App, px: f32, py: f32) -> bool ne
         let sv_hit = moss.SettingsView {
             category: 5u64, cfg: app.cfg.clone(), scroll_y: app.settings_scroll_y,
             acp_providers: app.acp_providers.clone(), acp_mcps: app.acp_mcps.clone(), acp_skills_count: app.acp_skills.len(),
+            title_picker_open: app.settings_title_picker_open,
+            title_picker_pidx: app.settings_title_picker_pidx,
+            title_picker_search: app.settings_title_picker_search.clone(),
+            title_picker_cursor: app.settings_title_picker_cursor,
+            title_picker_scroll: app.settings_title_picker_scroll,
+        }
+        if app.settings_title_picker_open {
+            match moss.hit_settings_title_model_picker(layout, sv_hit.clone(), px, py) {
+                .Auto => {
+                    app.cfg.acp_title_model = ""
+                    app.settings_title_picker_open = false
+                    app.persist_config()
+                    app.dirty_frame = true
+                    return true
+                }
+                .Provider(pi) => {
+                    app.settings_title_picker_pidx = pi
+                    app.settings_title_picker_scroll = 0u64
+                    let vis = moss.acp_visible_providers(app.acp_providers.view_of(), true)
+                    if pi < vis.len() && !vis[pi].acp_loaded && !app.acp_probe_queue.contains(vis[pi].id) {
+                        app.acp_probe_queue.push(vis[pi].id.clone())
+                    }
+                    app.dirty_frame = true
+                    return true
+                }
+                .Model(pid, mid) => {
+                    app.cfg.acp_title_model = "${pid}:${mid}"
+                    app.settings_title_picker_open = false
+                    app.persist_config()
+                    app.dirty_frame = true
+                    return true
+                }
+                .Inside => {
+                    return true
+                }
+                .Outside => {
+                    app.settings_title_picker_open = false
+                    app.dirty_frame = true
+                    // If clicking the trigger pill itself, just close instead of immediately reopening.
+                    if moss.hit_settings_agents_item(layout, sv_hit.clone(), px, py) is .TitleModelCycle {
+                        return true
+                    }
+                }
+            }
         }
         match moss.hit_settings_agents_item(layout, sv_hit, px, py) {
             .None => ()
@@ -7266,8 +7357,24 @@ pub fn App.handle_settings_click(mut app: moss.App, px: f32, py: f32) -> bool ne
                 app.dirty_frame = true
             }
             .TitleModelCycle => {
-                app.cycle_acp_title_model()
-                app.persist_config()
+                app.settings_title_picker_open = true
+                app.settings_title_picker_search = ""
+                app.settings_title_picker_cursor = 0u64
+                app.settings_title_picker_scroll = 0u64
+                app.settings_title_picker_pidx = 0u64
+                let raw_tm = app.cfg.acp_title_model.trim()
+                let colon_opt: Option<u64> = try { .Some(raw_tm.find(":")?) } catch { _ => .None }
+                if colon_opt is .Some(ci) {
+                    let cur_pid = "${raw_tm[0u64..ci]}".trim()
+                    let vis = moss.acp_visible_providers(app.acp_providers.view_of(), true)
+                    for vi in 0u64..vis.len() {
+                        if vis[vi].id == cur_pid {
+                            app.settings_title_picker_pidx = vi
+                            break
+                        }
+                    }
+                }
+                app.queue_acp_probe_all()
                 app.dirty_frame = true
             }
             .McpToggle(mi) => {
@@ -9768,6 +9875,11 @@ pub fn render_app_frame_into(mut app: moss.App, win_w: f32, win_h: f32, mut dl: 
             acp_providers: app.acp_providers.clone()
             acp_mcps: app.acp_mcps.clone()
             acp_skills_count: app.acp_skills.len()
+            title_picker_open: app.settings_title_picker_open
+            title_picker_pidx: app.settings_title_picker_pidx
+            title_picker_search: app.settings_title_picker_search.clone()
+            title_picker_cursor: app.settings_title_picker_cursor
+            title_picker_scroll: app.settings_title_picker_scroll
             updater_available: app.updater_available
             updater_status: app.updater_status
             updater_version: moss.VERSION
@@ -12187,6 +12299,7 @@ pub fn should_window_be_movable(app: moss.App, px: f32, py: f32) -> bool {
         || app.term_sel_dragging
         || app.editor_dragging
         || app.acp_effort_dragging
+        || app.acp_sel_dragging
         || app.acp_resizing
         || app.acp_popover != moss.AcpPopover.None
         || app.term_div_drag_node.is_some()
@@ -13673,6 +13786,7 @@ pub fn run_gui(args: moss.CliArgs) -> u8 needs { std.sys.Host, std.os.Libc, ui.W
             || app.term_sel_dragging
             || app.acp_resizing
             || app.acp_effort_dragging
+            || app.acp_sel_dragging
             || app.tab_drag_active
             || app.drag_active
             || app.term_div_drag_node.is_some()
@@ -13684,6 +13798,7 @@ pub fn run_gui(args: moss.CliArgs) -> u8 needs { std.sys.Host, std.os.Libc, ui.W
             || !app.plugin_http_queue.is_empty()
             || !app.acp_pending_send_tabs.is_empty()
             || !app.acp_probe_queue.is_empty()
+            || !app.acp_title_job_tids.is_empty()
         let poll_wait_ms: u64 = if is_active_loop { 16u64 } else { 64u64 }
         let n = sh.poll(poll_wait_ms, mut evs)
         for i in 0..n {
@@ -13732,6 +13847,18 @@ pub fn run_gui(args: moss.CliArgs) -> u8 needs { std.sys.Host, std.os.Libc, ui.W
                     if moss.hit_acp_model_picker_effort_drag(comp_d, m_d.win_w, m_d.win_h, av_d, act_d, app.pointer_x) is .Some(ti) {
                         app.apply_acp_effort_step(ti)
                     }
+                } else if app.acp_sel_dragging && app.acp_mode != moss.AcpViewMode.Closed {
+                    let m_s = app.metrics()
+                    let av_s = app.build_acp_view()
+                    let body_s = moss.active_acp_transcript_rect(m_s, av_s)
+                    app.acp_sel_hx = app.pointer_x - body_s.x
+                    app.acp_sel_hy = app.pointer_y - body_s.y + app.acp_scroll_y
+                    let dx_s = app.acp_sel_hx - app.acp_sel_ax
+                    let dy_s = app.acp_sel_hy - app.acp_sel_ay
+                    if dx_s * dx_s + dy_s * dy_s > 9.0 {
+                        app.acp_sel_active = true
+                    }
+                    app.dirty_frame = true
                 } else if app.ws_dropdown_open {
                     let dv = moss.DropdownView { anchor_x: 76.0, anchor_y: 35.0, width: 268.0, items: app.ws_dropdown_items.clone() }
                     let nh = moss.hit_dropdown_row(app.metrics(), dv, app.pointer_x, app.pointer_y)
@@ -13893,12 +14020,14 @@ pub fn run_gui(args: moss.CliArgs) -> u8 needs { std.sys.Host, std.os.Libc, ui.W
                     || app.term_sel_dragging
                     || app.acp_resizing
                     || app.acp_effort_dragging
+                    || app.acp_sel_dragging
                     || app.term_div_drag_node.is_some()
                     || app.editor_div_drag_node.is_some()
                 app.term_drawer_dragging = false
                 app.term_sel_dragging = false
                 app.acp_resizing = false
                 app.acp_effort_dragging = false
+                app.acp_sel_dragging = false
                 app.term_div_drag_node = .None
                 app.editor_div_drag_node = .None
                 app.editor_dragging = false
@@ -14799,8 +14928,17 @@ pub fn run_gui(args: moss.CliArgs) -> u8 needs { std.sys.Host, std.os.Libc, ui.W
                         app.close_projects_modal()
                     } else if app.picker_active && kev.code == moss.VIM_KEY_ESCAPE {
                         app.close_picker()
+                    } else if app.settings_active && app.settings_cat == 5u64 && app.settings_title_picker_open {
+                        if kev.code == moss.VIM_KEY_ESCAPE {
+                            app.settings_title_picker_open = false
+                            app.dirty_frame = true
+                        } else if moss.moss_edit_line_input(mut app.settings_title_picker_search, mut app.settings_title_picker_cursor, kev) {
+                            app.settings_title_picker_scroll = 0u64
+                            app.dirty_frame = true
+                        }
                     } else if app.settings_active && kev.code == moss.VIM_KEY_ESCAPE {
                         app.settings_active = false
+                        app.settings_title_picker_open = false
                         app.keybind_capture_id = ""
                         app.keybind_note = ""
                         app.dirty_frame = true
@@ -14917,7 +15055,33 @@ pub fn run_gui(args: moss.CliArgs) -> u8 needs { std.sys.Host, std.os.Libc, ui.W
                                     consumed_global = true
                                 }
                             } else if aid == "copy" {
-                                if app.acp_mode != moss.AcpViewMode.Closed && app.acp_focused {
+                                if app.acp_mode != moss.AcpViewMode.Closed && app.acp_sel_active && app.acp_active_tab < app.acp_tabs.len() {
+                                    let m_cp = app.metrics()
+                                    let av_cp = app.build_acp_view()
+                                    let body_cp = moss.active_acp_transcript_rect(m_cp, av_cp)
+                                    let th_cp = app.acp_tabs[app.acp_active_tab].clone()
+                                    let sel_txt = moss.acp_extract_selected_text(
+                                        body_cp, m_cp, th_cp,
+                                        app.acp_expanded_thinking.view_of(),
+                                        app.acp_approval_diff_expanded,
+                                        app.acp_sel_ax, app.acp_sel_ay, app.acp_sel_hx, app.acp_sel_hy,
+                                    )
+                                    if !sel_txt.is_empty() {
+                                        let _ = sh.clipboard_write(sel_txt)
+                                        app.status_msg = "Copied selection"
+                                        app.status_is_err = false
+                                        app.dirty_frame = true
+                                    } else if app.acp_focused {
+                                        if moss.acp_composer_edit_clipboard(mut app, "copy") is .Some(txt) {
+                                            let _ = sh.clipboard_write(txt)
+                                            app.acp_pending_copy = ""
+                                            app.status_msg = "Copied prompt"
+                                            app.status_is_err = false
+                                            app.dirty_frame = true
+                                        }
+                                    }
+                                    consumed_global = true
+                                } else if app.acp_mode != moss.AcpViewMode.Closed && app.acp_focused {
                                     if moss.acp_composer_edit_clipboard(mut app, "copy") is .Some(txt) {
                                         let _ = sh.clipboard_write(txt)
                                         app.acp_pending_copy = ""
@@ -15958,6 +16122,17 @@ pub fn run_gui(args: moss.CliArgs) -> u8 needs { std.sys.Host, std.os.Libc, ui.W
                                     }
                                 }
                             }
+                            if !matched_turn_done && pe.event is .None && app.acp_title_job_pr_ids.len() > 0u64 {
+                                for tji in 0u64..app.acp_title_job_pr_ids.len() {
+                                    if app.acp_title_job_pids[tji] == pid && app.acp_title_job_pr_ids[tji] > 0u64 && moss.acp_event_has_turn_done_id(line, app.acp_title_job_pr_ids[tji]) {
+                                        let tj_sid = app.acp_title_job_sids[tji].clone()
+                                        let tj_pr = app.acp_title_job_pr_ids[tji]
+                                        app.apply_acp_parsed_event(pid, tj_sid, tj_pr, moss.AcpEvent.TurnDone)
+                                        matched_turn_done = true
+                                        break
+                                    }
+                                }
+                            }
                             if !matched_turn_done {
                                 if pe.diffs.len() > 0u64 {
                                     app.apply_acp_parsed_diffs(pid, pe.session_id.clone(), move pe.diffs)
@@ -16586,15 +16761,56 @@ pub fn App.commit_acp_rename(mut app: moss.App) {
     app.dirty_frame = true
 }
 
-priv fn App.queue_acp_title_job(mut app: moss.App, thread_id: str, first_msg: str) {
+priv fn acp_pick_fast_title_model(prov: moss.AcpProviderDef) -> str {
+    let hints: [str; 7] = ["nano", "flash", "haiku", "mini", "carbon", "low", "fast"]
+    for hi in 0u64..7u64 {
+        let h = hints[hi]
+        for mi in 0u64..prov.models.len() {
+            let id_lo = std.text.ascii_lower_str(prov.models[mi].id)
+            let lb_lo = std.text.ascii_lower_str(prov.models[mi].label)
+            if id_lo.contains(h) || lb_lo.contains(h) {
+                return prov.models[mi].id.clone()
+            }
+        }
+    }
+    if !prov.current_model_id.is_empty() { return prov.current_model_id.clone() }
+    if prov.models.len() > 0u64 { return prov.models[0u64].id.clone() }
+    ""
+}
+
+pub fn App.queue_acp_title_job(mut app: moss.App, thread_id: str, first_msg: str) {
+    if first_msg.trim().is_empty() { return }
     let raw_spec = app.cfg.acp_title_model.trim()
-    if raw_spec.is_empty() || first_msg.trim().is_empty() { return }
-    let colon_opt: Option<u64> = try { .Some(raw_spec.find(":")?) } catch { _ => .None }
-    let .Some(ci) = colon_opt else { return }
-    if ci == 0u64 || ci + 1u64 >= raw_spec.len() { return }
-    let pid = "${raw_spec[0u64..ci]}".trim()
-    let mid = "${raw_spec[ci + 1u64..raw_spec.len()]}".trim()
-    if pid.is_empty() || mid.is_empty() { return }
+    let pid = ""
+    let mid = ""
+    if !raw_spec.is_empty() {
+        let colon_opt: Option<u64> = try { .Some(raw_spec.find(":")?) } catch { _ => .None }
+        if colon_opt is .Some(ci) && ci > 0u64 && ci + 1u64 < raw_spec.len() {
+            pid = "${raw_spec[0u64..ci]}".trim()
+            mid = "${raw_spec[ci + 1u64..raw_spec.len()]}".trim()
+        }
+    }
+    if pid.is_empty() {
+        // Auto (smart): generate the thread title via ACP on the active thread's provider
+        // (preferring its fastest lightweight model, or its default model).
+        let active_pid = if app.acp_active_tab < app.acp_tabs.len() { app.acp_tabs[app.acp_active_tab].provider_id.clone() } else { "" }
+        if !active_pid.is_empty() {
+            if moss.acp_find_provider(app.acp_providers.view_of(), active_pid) is .Some(p) {
+                if p.installed && p.enabled {
+                    pid = p.id.clone()
+                    mid = acp_pick_fast_title_model(p)
+                }
+            }
+        }
+        if pid.is_empty() {
+            let vis = moss.acp_visible_providers(app.acp_providers.view_of(), true)
+            if vis.len() > 0u64 {
+                pid = vis[0u64].id.clone()
+                mid = acp_pick_fast_title_model(vis[0u64].clone())
+            }
+        }
+    }
+    if pid.is_empty() { return }
     let prov_ok = false
     if moss.acp_find_provider(app.acp_providers.view_of(), pid) is .Some(p) {
         prov_ok = p.installed && p.enabled
@@ -16603,6 +16819,7 @@ priv fn App.queue_acp_title_job(mut app: moss.App, thread_id: str, first_msg: st
     if !app.acp_probe_queue.contains(pid) {
         app.acp_probe_queue.push(pid.clone())
     }
+    app.acp_want_spawn = true
     app.acp_title_job_tids.push(thread_id.clone())
     app.acp_title_job_pids.push(pid)
     app.acp_title_job_mids.push(mid)
@@ -16864,6 +17081,8 @@ pub fn App.new_acp_thread(mut app: moss.App) needs { std.sys.Env, std.sys.Fs } {
     app.acp_focused = true
     app.acp_scroll_y = 0.0
     app.acp_follow_bottom = true
+    app.acp_sel_active = false
+    app.acp_sel_dragging = false
     app.dirty_frame = true
 }
 
@@ -17211,6 +17430,11 @@ pub fn App.build_acp_view(app: moss.App) -> moss.AcpDrawerView {
         needs_auth_cmd: auth_cmd
         missing_provider_name: missing_name
         missing_install_cmd: missing_cmd
+        sel_active: app.acp_sel_active
+        sel_ax: app.acp_sel_ax
+        sel_ay: app.acp_sel_ay
+        sel_hx: app.acp_sel_hx
+        sel_hy: app.acp_sel_hy
     }
 }
 
@@ -18600,6 +18824,8 @@ priv fn App.handle_acp_full_click(mut app: moss.App, px: f32, py: f32) -> bool n
         app.commit_acp_rename()
     }
     if !act.is_empty() {
+        app.acp_sel_active = false
+        app.acp_sel_dragging = false
         if act == "sidebar_toggle" {
             app.acp_show_full_sidebar = !app.acp_show_full_sidebar
             app.acp_full_search_focused = false
@@ -18777,6 +19003,8 @@ priv fn App.handle_acp_full_click(mut app: moss.App, px: f32, py: f32) -> bool n
         return true
     }
     if fl.composer.contains(px, py) {
+        app.acp_sel_active = false
+        app.acp_sel_dragging = false
         app.acp_full_search_focused = false
         if app.handle_acp_composer_click(fl.composer, av, px, py) {
             return true
@@ -18788,25 +19016,36 @@ priv fn App.handle_acp_full_click(mut app: moss.App, px: f32, py: f32) -> bool n
     if fl.body.contains(px, py) {
         app.acp_full_search_focused = false
         if app.handle_acp_card_click(fl.body, av.clone(), px, py) {
+            app.acp_sel_active = false
             return true
         }
         if app.acp_active_tab < app.acp_tabs.len() {
             let th_cur = app.acp_tabs[app.acp_active_tab].clone()
             let thit = moss.hit_acp_transcript_ex(fl.body, th_cur.clone(), app.acp_scroll_y, app.acp_expanded_thinking.view_of(), app.acp_approval_diff_expanded, px, py)
             if app.handle_acp_transcript_hit(thit) {
+                app.acp_sel_active = false
                 return true
             }
             if moss.hit_acp_prose_file_ref_for_metrics(fl.body, m, th_cur, app.acp_scroll_y, app.acp_expanded_thinking.view_of(), app.acp_approval_diff_expanded, px, py) is .Some(rf) {
                 if moss.acp_open_prose_ref(mut app, rf) {
+                    app.acp_sel_active = false
                     return true
                 }
             }
         }
+        app.acp_sel_active = false
+        app.acp_sel_dragging = true
+        app.acp_sel_ax = px - fl.body.x
+        app.acp_sel_ay = py - fl.body.y + app.acp_scroll_y
+        app.acp_sel_hx = app.acp_sel_ax
+        app.acp_sel_hy = app.acp_sel_ay
         app.acp_focused = true
         app.dirty_frame = true
         return true
     }
     if fl.sidebar.contains(px, py) || fl.stage.contains(px, py) {
+        app.acp_sel_active = false
+        app.acp_sel_dragging = false
         app.acp_full_search_focused = false
         app.acp_focused = true
         app.dirty_frame = true
@@ -19168,12 +19407,16 @@ pub fn App.handle_acp_click(mut app: moss.App, layout: moss.EditorLayout, px: f3
         app.acp_popover = moss.AcpPopover.None
         app.acp_scroll_y = 0.0
         app.acp_follow_bottom = true
+        app.acp_sel_active = false
+        app.acp_sel_dragging = false
         app.refresh_acp_skills()
         app.dirty_frame = true
         return true
     }
     let comp_d = moss.acp_composer_rect_for(layout.acp_pane, av_d.clone())
     if app.handle_acp_composer_click(comp_d, av_d.clone(), px, py) {
+        app.acp_sel_active = false
+        app.acp_sel_dragging = false
         return true
     }
     // Check queued prompt bar & pending diff bar above composer (`Next`, `Review` / `Accept all` / `Reject`).
@@ -19225,16 +19468,30 @@ pub fn App.handle_acp_click(mut app: moss.App, layout: moss.EditorLayout, px: f3
         // Check missing/auth cards & interactive transcript items.
         let body = moss.acp_transcript_body_rect_for(layout.acp_pane, av_d.clone(), .Some(th_cur.clone()))
         if app.handle_acp_card_click(body, av_d, px, py) {
+            app.acp_sel_active = false
             return true
         }
         let thit = moss.hit_acp_transcript_ex(body, th_cur.clone(), app.acp_scroll_y, app.acp_expanded_thinking.view_of(), app.acp_approval_diff_expanded, px, py)
         if app.handle_acp_transcript_hit(thit) {
+            app.acp_sel_active = false
             return true
         }
         if moss.hit_acp_prose_file_ref_for_metrics(body, m, th_cur, app.acp_scroll_y, app.acp_expanded_thinking.view_of(), app.acp_approval_diff_expanded, px, py) is .Some(rf) {
             if moss.acp_open_prose_ref(mut app, rf) {
+                app.acp_sel_active = false
                 return true
             }
+        }
+        if body.contains(px, py) {
+            app.acp_sel_active = false
+            app.acp_sel_dragging = true
+            app.acp_sel_ax = px - body.x
+            app.acp_sel_ay = py - body.y + app.acp_scroll_y
+            app.acp_sel_hx = app.acp_sel_ax
+            app.acp_sel_hy = app.acp_sel_ay
+        } else {
+            app.acp_sel_active = false
+            app.acp_sel_dragging = false
         }
     }
     app.acp_focused = true
@@ -19316,11 +19573,13 @@ pub fn App.apply_acp_parsed_event(mut app: moss.App, provider_id: str, session_i
             match ev {
                 .SessionCreated(sid) => {
                     app.acp_title_job_sids[ji] = sid
+                    app.dirty_frame = true
                     return
                 }
                 .SessionConfig(cfg) => {
                     if !cfg.session_id.is_empty() && app.acp_title_job_sids[ji].is_empty() {
                         app.acp_title_job_sids[ji] = cfg.session_id
+                        app.dirty_frame = true
                     }
                     return
                 }
@@ -20368,6 +20627,9 @@ pub fn App.handle_acp_key(mut app: moss.App, kev: moss.KeyEvent) -> bool needs {
         if app.acp_popover != moss.AcpPopover.None {
             app.acp_popover = moss.AcpPopover.None
             app.acp_pop_selected = 0u64
+        } else if app.acp_sel_active {
+            app.acp_sel_active = false
+            app.acp_sel_dragging = false
         } else if app.acp_sub_view != moss.AcpSubView.Chat {
             app.acp_sub_view = moss.AcpSubView.Chat
         } else if is_full {
