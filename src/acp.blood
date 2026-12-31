@@ -2546,11 +2546,14 @@ pub fn parse_acp_event(json_text: str, provider_id: str) -> moss.AcpParsedEvent 
             let kind = moss.normalize_tool_kind(raw_kind, title)
             let parent_id = acp_json_str(upd, "parentToolCallId") ?? (acp_json_str(upd, "parentId") ?? "")
             // Intercept `update_steps` / `TodoWrite` and render them as Moss's native Steps checklist instead of raw JSON tool rows!
-            let step_entries = acp_extract_steps_from_update(upd)
-            if step_entries.len() > 0u64 {
-                return moss.AcpParsedEvent { session_id, req_id, event: moss.AcpEvent.PlanUpdate(move step_entries) }
+            if acp_is_steps_tool_title(title) {
+                let step_entries = acp_extract_steps_from_update(upd)
+                if step_entries.len() > 0u64 {
+                    return moss.AcpParsedEvent { session_id, req_id, event: moss.AcpEvent.PlanUpdate(move step_entries) }
+                }
+                return moss.AcpParsedEvent { session_id, req_id, event: moss.AcpEvent.None }
             }
-            if acp_is_steps_tool_title(title) || acp_is_focus_tool_title(title) {
+            if acp_is_focus_tool_title(title) {
                 return moss.AcpParsedEvent { session_id, req_id, event: moss.AcpEvent.None }
             }
             let st_raw = (acp_json_str(upd, "status") ?? "").trim()
@@ -2600,9 +2603,11 @@ pub fn parse_acp_event(json_text: str, provider_id: str) -> moss.AcpParsedEvent 
             let tid = acp_json_str(upd, "toolCallId") ?? ""
             let raw_kind = acp_json_str(upd, "kind") ?? ""
             let upd_title = acp_json_str(upd, "title") ?? ""
-            let upd_steps = acp_extract_steps_from_update(upd)
-            if upd_steps.len() > 0u64 {
-                return moss.AcpParsedEvent { session_id, req_id, event: moss.AcpEvent.PlanUpdate(move upd_steps) }
+            if acp_is_steps_tool_title(upd_title) || upd_title.trim().is_empty() {
+                let upd_steps = acp_extract_steps_from_update(upd)
+                if upd_steps.len() > 0u64 {
+                    return moss.AcpParsedEvent { session_id, req_id, event: moss.AcpEvent.PlanUpdate(move upd_steps) }
+                }
             }
             if acp_is_steps_tool_title(upd_title) || acp_is_focus_tool_title(upd_title) {
                 return moss.AcpParsedEvent { session_id, req_id, event: moss.AcpEvent.None }
@@ -3027,8 +3032,11 @@ pub fn acp_html_to_markdown(html: str) -> Option<str> {
     while i < n {
         let b = html.byte(i)
         if b == '<' {
-            // Comment `<!-- ... -->`
-            if i + 4u64 <= n && html[i..(i + 4u64)] == "<!--" {
+            // Comment `<!-- ... -->` (check bytes directly to avoid mid-UTF-8 slice panic after short tags)
+            if i + 4u64 <= n
+                && html.byte(i + 1u64) == '!'
+                && html.byte(i + 2u64) == '-'
+                && html.byte(i + 3u64) == '-' {
                 let end_c: Option<u64> = try { .Some(html.find_from("-->", i + 4u64)?) } catch { _ => .None }
                 i = match end_c { .Some(ec) => ec + 3u64, .None => n }
                 continue
@@ -4855,7 +4863,7 @@ pub fn save_acp_history(threads: [moss.AcpThread], path: str) needs { std.sys.Fs
         }
     }
     let encoded = moss.acp_serialize_history_json(threads)
-    let _ = try { std.sys.write_text(path, encoded)? } catch { _ => () }
+    let _ = try { moss.write_file_text_atomic(path, encoded)? } catch { _ => () }
 }
 
 // ============================================================================
@@ -4873,6 +4881,9 @@ priv fn acp_append_ring_tail(mut buf: std.bytes.Bytes, data: [u8], max_bytes: u6
     if data.len() == 0u64 { return }
     if data.len() >= keep_bytes && buf.len() + data.len() > max_bytes {
         let start = data.len() - keep_bytes
+        while start < data.len() && (data[start] & 0xC0u8) == 0x80u8 {
+            start += 1u64
+        }
         buf.clear()
         buf.push_bytes(data[start..data.len()])
         return
@@ -4881,6 +4892,9 @@ priv fn acp_append_ring_tail(mut buf: std.bytes.Bytes, data: [u8], max_bytes: u6
     if buf.len() > max_bytes && buf.len() > keep_bytes {
         let raw = buf.view_of()
         let start = raw.len() - keep_bytes
+        while start < raw.len() && (raw[start] & 0xC0u8) == 0x80u8 {
+            start += 1u64
+        }
         let tail: Vec<u8> = []
         for i in start..raw.len() { tail.push(raw[i]) }
         buf.clear()
@@ -5069,6 +5083,9 @@ pub fn AcpProcess.stderr_tail(p: moss.AcpProcess) -> str {
     let raw = p.stderr_buf.view_of()
     if raw.len() == 0u64 { return "" }
     let start = if raw.len() > 400u64 { raw.len() - 400u64 } else { 0u64 }
+    while start < raw.len() && (raw[start] & 0xC0u8) == 0x80u8 {
+        start += 1u64
+    }
     let txt = try { std.text.from_utf8_slice(raw[start..raw.len()])? } catch { _ => "" }
     let lines = txt.lines()
     let non_empty: Vec<str> = []

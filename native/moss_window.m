@@ -447,7 +447,13 @@ int moss_pasteboard_read_html(char *out_buf, int out_cap) {
         if (utf8 == nil || utf8.length == 0) return 0;
         NSUInteger maxCopy = (NSUInteger)(out_cap - 1);
         NSUInteger len = utf8.length < maxCopy ? utf8.length : maxCopy;
-        memcpy(out_buf, utf8.bytes, len);
+        const unsigned char *bytes = (const unsigned char *)utf8.bytes;
+        if (utf8.length > maxCopy) {
+            while (len > 0 && (bytes[len] & 0xC0u) == 0x80u) {
+                len--;
+            }
+        }
+        memcpy(out_buf, bytes, len);
         out_buf[len] = '\0';
         return (int)len;
     }
