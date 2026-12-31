@@ -8408,6 +8408,7 @@ pub enum AcpTranscriptHit {
     CopyCode(u64, u64)
     InsertCode(u64, u64)
     PreviewCode(u64, u64)
+    PreviewCard(u64, u64)
     CopyTurn(u64)
     Subagent(u64, u64)
     SubagentStop(u64, u64)
@@ -10612,6 +10613,7 @@ priv enum AcpMdKind {
     Rule
     Code
     Table
+    PreviewCard
 }
 
 priv struct AcpMdBlock {
@@ -10631,6 +10633,9 @@ priv struct AcpMdBlock {
     table_headers_rich: Vec<Vec<moss.AcpMdSpan>> = []
     table_rows_rich: Vec<Vec<Vec<moss.AcpMdSpan>>> = []
     table_align_right: Vec<bool> = []
+    preview_title: str = ""
+    preview_src: str = ""
+    preview_desc: str = ""
 }
 
 priv fn acp_md_is_word_byte(b: u8) -> bool {
@@ -11409,6 +11414,17 @@ priv fn acp_parse_md_blocks_with_cell(text: str, max_w: f32, code_char_w: f32) -
             i += 1u64
             continue
         }
+        // Interactive Prototype / Live Preview Card (`<moss-preview ... />` or `<agent-embed ...>`)
+        if moss.acp_parse_preview_tag(tr) is .Some(pc) {
+            blocks.push(moss.AcpMdBlock {
+                kind: moss.AcpMdKind.PreviewCard
+                preview_title: pc.title
+                preview_src: pc.src
+                preview_desc: pc.description
+            })
+            i += 1u64
+            continue
+        }
         // Markdown pipe table: header row + `|---|---|` separator + data rows.
         if tr.contains("|") && i + 1u64 < raw.len() {
             if acp_is_md_table_sep(raw[i + 1u64].trim()) is .Some(aligns) {
@@ -11570,6 +11586,7 @@ priv fn acp_md_block_height(b: moss.AcpMdBlock) -> f32 {
             24.0 + lc * 14.5 + 10.0 + 8.0
         }
         .Table => acp_table_block_h(b.table_headers.view_of(), b.table_rows.view_of()) + 8.0
+        .PreviewCard => 62.0
     }
 }
 
@@ -12074,6 +12091,32 @@ priv fn draw_acp_md_response(
             .Table => {
                 y = draw_acp_md_table(mut dl, clip, x, w, y, theme, px, b.table_headers.view_of(), b.table_rows.view_of(), b.table_headers_rich.view_of(), b.table_rows_rich.view_of(), b.table_align_right.view_of(), code_face, char_w)
             }
+            .PreviewCard => {
+                let cw = max_f32(w, 80.0)
+                let cr = moss.Rect.new(x, y, cw, 54.0)
+                let cclip = intersect_rect(cr, clip)
+                let cbg = color_with_alpha(mix_rgba(px.bg_surface, theme.accent, 0.05), 232u8)
+                let cbd = color_with_alpha(theme.accent, 95u8)
+                dl.quad(cr, cbg, cbd, 1.0, 8.0, clip)
+
+                let slo = std.text.ascii_lower_str(b.preview_src)
+                let is_web = slo.starts_with("http://") || slo.starts_with("https://")
+                let ico_r = moss.Rect.new(cr.x + 11.0, cr.y + 11.0, 32.0, 32.0)
+                dl.quad(ico_r, px.accent_dim, color_with_alpha(theme.accent, 75u8), 1.0, 7.0, cclip)
+                dl.icon(moss.Rect.new(ico_r.x + 9.0, ico_r.y + 9.0, 14.0, 14.0), cclip, if is_web { "globe" } else { "sparkles" }, 12.0, 1u8, theme.accent, false)
+
+                let btn_w: f32 = 104.0
+                let btn_r = moss.Rect.new(cr.right() - btn_w - 12.0, cr.y + 14.0, btn_w, 26.0)
+                dl.quad(btn_r, px.accent_dim, color_with_alpha(theme.accent, 130u8), 1.0, 6.0, cclip)
+                dl.text_run(moss.Rect.new(btn_r.x + 10.0, btn_r.y, btn_r.w - 28.0, btn_r.h), cclip, "Open Preview", 10.5, moss.FACE_UI_MEDIUM, theme.accent)
+                dl.icon(moss.Rect.new(btn_r.right() - 18.0, btn_r.y + 7.5, 10.0, 10.0), cclip, "arrow.up.right", 8.5, 1u8, theme.accent, false)
+
+                let tx = ico_r.right() + 11.0
+                let tw = max_f32(btn_r.x - tx - 10.0, 20.0)
+                dl.text_run(moss.Rect.new(tx, cr.y + 9.0, tw, 18.0), cclip, b.preview_title, 12.0, moss.FACE_UI_SEMIBOLD, theme.fg)
+                dl.text_run(moss.Rect.new(tx, cr.y + 29.0, tw, 16.0), cclip, b.preview_desc, 10.5, moss.FACE_UI_REGULAR, theme.fg_muted)
+                y = cr.bottom() + 8.0
+            }
             .Code => {
                 let seg_count = if b.code_segs.len() > 0u64 { b.code_segs.len() } else { b.lines.len() }
                 let lc = if seg_count > 0u64 { seg_count.to_f32() } else { 1.0 }
@@ -12462,6 +12505,7 @@ pub fn hit_acp_transcript_ex(
             let blocks = acp_parse_md_blocks(turn.response, card_w)
             let my = cur_y + 2.0
             let code_idx: u64 = 0u64
+            let preview_idx: u64 = 0u64
             let rx = body.x + 14.0
             for bi in 0u64..blocks.len() {
                 let b = blocks[bi].clone()
@@ -12486,6 +12530,14 @@ pub fn hit_acp_transcript_ex(
                         }
                         code_idx += 1u64
                         my += bh + 8.0
+                    }
+                    .PreviewCard => {
+                        let pcr = moss.Rect.new(rx, my, max_f32(card_w, 80.0), 54.0)
+                        if pcr.contains(x, y) {
+                            return moss.AcpTranscriptHit.PreviewCard(ti, preview_idx)
+                        }
+                        preview_idx += 1u64
+                        my += 62.0
                     }
                     _ => {
                         my += acp_md_block_height(b)
@@ -12674,6 +12726,9 @@ pub fn hit_acp_prose_file_ref_with_cell(
                             return .Some(rf)
                         }
                         my += acp_md_block_height(b)
+                    }
+                    .PreviewCard => {
+                        my += 62.0
                     }
                 }
             }
@@ -12915,6 +12970,12 @@ pub fn acp_extract_selected_text(
                             }
                         }
                         my += th_b + 8.0
+                    }
+                    .PreviewCard => {
+                        if acp_sel_line_range(sel, rx, my, max_f32(card_w, 80.0), 54.0).is_some() && !b.preview_title.is_empty() {
+                            picked.push(b.preview_title.clone())
+                        }
+                        my += 62.0
                     }
                 }
             }

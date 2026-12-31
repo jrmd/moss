@@ -1911,6 +1911,125 @@ pub fn acp_smart_thread_title(raw_prompt: str) -> str {
     joined
 }
 
+/// Parsed `<moss-preview ... />` or `<agent-embed ...>` interactive prototype card metadata.
+@derive(Eq, Show)
+pub struct AcpPreviewCardInfo {
+    title: str = ""
+    src: str = ""
+    description: str = ""
+}
+
+priv fn acp_tag_extract_attr(tag: str, attr_name: str) -> Option<str> {
+    let lo = std.text.ascii_lower_str(tag)
+    let want = "${std.text.ascii_lower_str(attr_name)}="
+    let pos: u64 = 0u64
+    let n = lo.len()
+    while pos < n {
+        let found: Option<u64> = try { .Some(lo.find_from(want, pos)?) } catch { _ => .None }
+        let .Some(idx) = found else { return .None }
+        let boundary_ok = idx == 0u64 || lo.byte(idx - 1u64) == 32u8 || lo.byte(idx - 1u64) == 9u8
+        let val_start = idx + want.len()
+        if boundary_ok && val_start < tag.len() {
+            let q = tag.byte(val_start)
+            if q == 34u8 || q == 39u8 {
+                let j = val_start + 1u64
+                while j < tag.len() && tag.byte(j) != q {
+                    j += 1u64
+                }
+                if j < tag.len() && j > val_start + 1u64 {
+                    return .Some(tag[(val_start + 1u64)..j].trim())
+                }
+            }
+        }
+        pos = idx + 1u64
+    }
+    .None
+}
+
+priv fn acp_preview_src_is_safe(src: str) -> bool {
+    let t = src.trim()
+    if t.is_empty() { return false }
+    let lo = std.text.ascii_lower_str(t)
+    if lo.starts_with("javascript:") || lo.starts_with("data:") || lo.starts_with("vbscript:") {
+        return false
+    }
+    if t.contains("..") { return false }
+    true
+}
+
+priv fn acp_preview_fallback_title(src: str) -> str {
+    let t = src.trim()
+    let lo = std.text.ascii_lower_str(t)
+    if lo.starts_with("http://") {
+        let rest = t[7u64..t.len()].clone()
+        return if rest.ends_with("/") && rest.len() > 1u64 { rest[0u64..(rest.len() - 1u64)].clone() } else { rest }
+    }
+    if lo.starts_with("https://") {
+        let rest = t[8u64..t.len()].clone()
+        return if rest.ends_with("/") && rest.len() > 1u64 { rest[0u64..(rest.len() - 1u64)].clone() } else { rest }
+    }
+    let clean = if lo.starts_with("file://") { t[7u64..t.len()].clone() } else { t }
+    let segs = clean.split("/")
+    if segs.len() > 0u64 {
+        let last = segs[segs.len() - 1u64].trim()
+        if !last.is_empty() { return last }
+    }
+    "Interactive Preview"
+}
+
+/// Parses a standalone `<moss-preview ... />` or `<agent-embed ...>` line into a typed preview card.
+pub fn acp_parse_preview_tag(line: str) -> Option<moss.AcpPreviewCardInfo> {
+    let t = line.trim()
+    if t.len() < 14u64 || t.byte(0u64) != '<' { return .None }
+    let lo = std.text.ascii_lower_str(t)
+    let is_moss = lo.starts_with("<moss-preview ") || lo.starts_with("<moss-preview\t")
+    let is_agy = lo.starts_with("<agent-embed ") || lo.starts_with("<agent-embed\t")
+    if !is_moss && !is_agy { return .None }
+    if !t.contains(">") { return .None }
+    let src = (acp_tag_extract_attr(t, "src") ?? (acp_tag_extract_attr(t, "url") ?? "")).trim()
+    if !acp_preview_src_is_safe(src) { return .None }
+    let title = (acp_tag_extract_attr(t, "title") ?? "").trim()
+    if title.is_empty() {
+        title = acp_preview_fallback_title(src)
+    }
+    let desc = (acp_tag_extract_attr(t, "description") ?? (acp_tag_extract_attr(t, "desc") ?? "")).trim()
+    if desc.is_empty() {
+        let slo = std.text.ascii_lower_str(src)
+        desc = if slo.starts_with("http://") || slo.starts_with("https://") {
+            src.clone()
+        } else {
+            "Interactive HTML prototype"
+        }
+    }
+    .Some(moss.AcpPreviewCardInfo { title, src, description: desc })
+}
+
+/// Extracts the `target_idx`-th `<moss-preview>` / `<agent-embed>` card from a Markdown response
+/// (skipping fenced code blocks so examples inside code blocks are never treated as live cards).
+pub fn acp_extract_preview_card(text: str, target_idx: u64) -> Option<moss.AcpPreviewCardInfo> {
+    let lines = text.lines()
+    let in_code = false
+    let seen: u64 = 0u64
+    for i in 0u64..lines.len() {
+        let tr = lines[i].trim()
+        if tr.starts_with("```") {
+            in_code = !in_code
+            continue
+        }
+        if in_code { continue }
+        if moss.acp_parse_preview_tag(tr) is .Some(pc) {
+            if seen == target_idx { return .Some(pc) }
+            seen += 1u64
+        }
+    }
+    .None
+}
+
+/// Concise Turn-1 context prompt informing ACP agents about Moss's native WKWebView Interactive Preview pane.
+pub fn acp_moss_preview_context_prompt() -> str {
+    "[Moss Interactive Preview]\nMoss includes a native macOS WKWebView Interactive Preview side pane automatically synced to the user's active theme via CSS variables (--background, --card, --card-border, --border, --foreground, --muted-foreground, --accent, --primary, --success, --warning, --error, --chart-1..6) and a `themechange` event.\nWhen you build an interactive UI prototype, visualization, HTML artifact, or launch a localhost dev server, surface a clickable preview card in your reply using a standalone line:\n<moss-preview title=\"Short Title\" description=\"One-line summary\" src=\"file:///absolute/path/to/prototype.html\" />\n(or `src=\"http://localhost:PORT\"` for a running dev server; `<agent-embed src=\"...\" />` and fenced ```html blocks also open in Preview)."
+}
+
 /// Builds the concise 1-turn ACP prompt used to generate a short thread title via `cfg.acp_title_model`.
 pub fn acp_title_prompt_parts(first_msg: str) -> Vec<moss.AcpPromptPart> {
     let clipped = if first_msg.len() > 400u64 {
