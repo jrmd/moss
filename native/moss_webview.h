@@ -34,4 +34,32 @@ int moss_webview_nav_state(void);
 /// Returns focus back to Moss's main Metal view (useful when clicking outside the WebView).
 void moss_webview_resign_focus(void);
 
+/// Captures a PNG screenshot of the active `WKWebView` and writes it atomically to `out_png_path`.
+/// Returns byte count written (> 0) on success, or 0 on error/timeout/uninitialized webview.
+int moss_webview_take_snapshot(const char *out_png_path);
+
+/// Evaluates `js` in the active `WKWebView` and writes the formatted result into `out_buf`
+/// (UTF-8, NUL-terminated, clamped to `out_cap - 1`).
+/// Returns byte length (>= 0) on success, or negative byte length of `"ERROR: ..."` (or -1) on error.
+int moss_webview_eval_js(const char *js, char *out_buf, int out_cap);
+
+/// Joins buffered `console.log`/`warn`/`error` and uncaught error messages with `\n`,
+/// clears the buffer, and writes into `out_buf` (UTF-8, NUL-terminated).
+/// Returns byte length written (0 if empty).
+int moss_webview_drain_console(char *out_buf, int out_cap);
+
+/// Enables (`enabled != 0`) or disables (`enabled == 0`) the point-and-click DOM inspector overlay.
+void moss_webview_set_inspector(int enabled);
+
+/// Pops the oldest inspected-element JSON payload into `out_buf` (UTF-8, NUL-terminated).
+/// Returns byte length written (0 if queue is empty).
+int moss_webview_poll_inspect(char *out_buf, int out_cap);
+
+/// Pops the oldest `window.moss` bridge JSON message into `out_buf` (UTF-8, NUL-terminated).
+/// Returns byte length written (0 if queue is empty).
+int moss_webview_poll_message(char *out_buf, int out_cap);
+
+/// Destroys the active `WKWebView`, removes all `WKScriptMessageHandler`s, and clears buffers.
+void moss_webview_destroy(void);
+
 #endif
