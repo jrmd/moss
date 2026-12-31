@@ -1,0 +1,550 @@
+/// Unit tests for Wave 3B modular ACP handlers in `src/app_acp.blood`.
+namespace moss
+
+test "acp client dispatch fs/read_text_file prioritizes dirty buffer, slices lines, and rejects traversal" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("moss-acp-fsr-")?
+        defer td.close()?
+        let fpath = std.path.join(td.path(), "notes.txt")
+        moss.write_file_text(fpath, "disk-1\ndisk-2\ndisk-3\n")?
+        let disk_only = std.path.join(td.path(), "disk_only.txt")
+        moss.write_file_text(disk_only, "alpha\nbeta\ngamma\ndelta\n")?
+
+        let cfg = moss.default_config()
+        let theme = moss.theme_moss_dark()
+        let app = moss.App.new(cfg, theme, td.path())
+        app.open_file_at(fpath, 0u64, 0u64)
+        // Mutate open buffer without saving so in-memory content differs from disk.
+        let _ = app.buffers[0u64].replace_text_preserving_cursor_undoable("live-1\nlive-2\nlive-3\nlive-4\n")
+        assert app.buffers[0u64].dirty
+
+        let terms = moss.AcpTermTable.new()
+
+        // Non-client notification returns false and queues nothing.
+        let not_client = moss.acp_dispatch_client_request(
+            mut app,
+            mut terms,
+            "claude",
+            r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1"}}"#,
+        )
+        assert !not_client
+        assert app.acp_pending_client_resps.len() == 0u64
+
+        // Dirty open buffer read with 1-based line=2, limit=2.
+        let ok_dirty = moss.acp_dispatch_client_request(
+            mut app,
+            mut terms,
+            "claude",
+            r#"{"jsonrpc":"2.0","id":10,"method":"fs/read_text_file","params":{"sessionId":"s1","path":"notes.txt","line":2,"limit":2}}"#,
+        )
+        assert ok_dirty
+        assert app.acp_pending_client_resps.len() == 1u64
+        let (p0, r0) = app.acp_pending_client_resps[0u64].clone()
+        assert p0 == "claude"
+        assert r0.contains("\"id\":10")
+        assert r0.contains("live-2\\nlive-3")
+        assert !r0.contains("disk-2")
+
+        // Unopened file falls back to disk.
+        let ok_disk = moss.acp_dispatch_client_request(
+            mut app,
+            mut terms,
+            "claude",
+            r#"{"jsonrpc":"2.0","id":11,"method":"fs/read_text_file","params":{"sessionId":"s1","path":"disk_only.txt","line":3,"limit":1}}"#,
+        )
+        assert ok_disk
+        let (_, r1) = app.acp_pending_client_resps[1u64].clone()
+        assert r1.contains("gamma")
+
+        // Traversal outside workspace root is rejected with a JSON-RPC error.
+        let ok_esc = moss.acp_dispatch_client_request(
+            mut app,
+            mut terms,
+            "claude",
+            r#"{"jsonrpc":"2.0","id":12,"method":"fs/read_text_file","params":{"sessionId":"s1","path":"../../etc/passwd"}}"#,
+        )
+        assert ok_esc
+        let (_, r2) = app.acp_pending_client_resps[2u64].clone()
+        assert r2.contains("\"error\"")
+        assert !r2.contains("\"result\"")
+
+        terms.stop_all()
+    }
+}
+
+test "acp client dispatch fs/write_text_file edits open buffer undoably, saves atomically, and rejects traversal" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("moss-acp-fsw-")?
+        defer td.close()?
+        let fpath = std.path.join(td.path(), "edit.txt")
+        moss.write_file_text(fpath, "original line\n")?
+
+        let cfg = moss.default_config()
+        let theme = moss.theme_moss_dark()
+        let app = moss.App.new(cfg, theme, td.path())
+        app.open_file_at(fpath, 0u64, 0u64)
+
+        let terms = moss.AcpTermTable.new()
+
+        // Write to open file: updates buffer undoably, marks saved, updates disk_mtime_ns, and writes disk.
+        let ok_w = moss.acp_dispatch_client_request(
+            mut app,
+            mut terms,
+            "codex",
+            r#"{"jsonrpc":"2.0","id":"w-1","method":"fs/write_text_file","params":{"sessionId":"s1","path":"edit.txt","content":"updated by agent\n"}}"#,
+        )
+        assert ok_w
+        assert app.acp_pending_client_resps.len() == 1u64
+        let (pw, rw) = app.acp_pending_client_resps[0u64].clone()
+        assert pw == "codex"
+        assert rw.contains("\"id\":\"w-1\"")
+        assert rw.contains("\"result\":{}")
+
+        assert app.buffers[0u64].to_text() == "updated by agent\n"
+        assert !app.buffers[0u64].dirty
+        assert app.buffers[0u64].disk_mtime_ns > 0u64
+        assert app.buffers[0u64].undo_group_depth == 0u64
+
+        // Undo restores the original text cleanly!
+        assert app.buffers[0u64].undo().is_some()
+        assert app.buffers[0u64].to_text() == "original line\n"
+
+        // Write to a new unopened nested file creates parent directories atomically.
+        let ok_new = moss.acp_dispatch_client_request(
+            mut app,
+            mut terms,
+            "codex",
+            r#"{"jsonrpc":"2.0","id":"w-2","method":"fs/write_text_file","params":{"sessionId":"s1","path":"sub/created.txt","content":"hello sub\n"}}"#,
+        )
+        assert ok_new
+        let (_, r_new) = app.acp_pending_client_resps[1u64].clone()
+        assert r_new.contains("\"result\":{}")
+
+        // Traversal path is rejected with JSON-RPC error.
+        let ok_bad = moss.acp_dispatch_client_request(
+            mut app,
+            mut terms,
+            "codex",
+            r#"{"jsonrpc":"2.0","id":"w-3","method":"fs/write_text_file","params":{"sessionId":"s1","path":"../outside.txt","content":"bad"}}"#,
+        )
+        assert ok_bad
+        let (_, r_bad) = app.acp_pending_client_resps[2u64].clone()
+        assert r_bad.contains("\"error\"")
+
+        terms.stop_all()
+
+        // Verify disk contents after stopping linear term table.
+        assert std.sys.Fs.read_text(fpath)? == "updated by agent\n"
+        assert std.sys.Fs.read_text(std.path.join(td.path(), "sub/created.txt"))? == "hello sub\n"
+    }
+}
+
+test "acp term table lifecycle create, output, truncation, wait, kill, release, and cwd confinement" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("moss-acp-term-")?
+        defer td.close()?
+
+        let cfg = moss.default_config()
+        let theme = moss.theme_moss_dark()
+        let app = moss.App.new(cfg, theme, td.path())
+        let terms = moss.AcpTermTable.new()
+
+        // 1. Escape cwd is rejected.
+        let bad_req = moss.AcpTermCreateReq {
+            req_id_raw: "1"
+            session_id: "s1"
+            command: "/bin/echo"
+            args: ["nope"]
+            cwd: "../../"
+        }
+        assert terms.create(bad_req, td.path()).is_err()
+
+        // 2. Normal command runs, captures output with outputByteLimit truncation, and exits 0.
+        let req = moss.AcpTermCreateReq {
+            req_id_raw: "2"
+            session_id: "s1"
+            command: "/bin/sh"
+            args: ["-c", "printf '0123456789abcdef'"]
+            cwd: ""
+            output_byte_limit: .Some(8u64)
+        }
+        let created_tid = match terms.create(req, td.path()) {
+            .Ok(id) => id
+            .Err(_) => ""
+        }
+        assert !created_tid.is_empty()
+        let wait_code = terms.wait_for_exit(created_tid)
+        assert wait_code == .Some(0i64)
+        terms.poll_all()
+        let out_opt = terms.read_output(created_tid)
+        assert out_opt.is_some()
+        if out_opt is .Some((txt, truncated, exited, code)) {
+            assert truncated
+            assert exited
+            assert code == 0i64
+            assert txt == "89abcdef"
+        }
+        assert terms.release(created_tid)
+        assert terms.read_output(created_tid).is_none()
+
+        // 3. Long-running process dispatched via JSON-RPC: create -> output -> kill -> release.
+        let ok_c = moss.acp_dispatch_client_request(
+            mut app,
+            mut terms,
+            "claude",
+            r#"{"jsonrpc":"2.0","id":20,"method":"terminal/create","params":{"sessionId":"s1","command":"/bin/sleep","args":["30"]}}"#,
+        )
+        assert ok_c
+        let (_, rc) = app.acp_pending_client_resps[0u64].clone()
+        assert rc.contains("\"terminalId\":\"term-2\"")
+
+        let ok_o = moss.acp_dispatch_client_request(
+            mut app,
+            mut terms,
+            "claude",
+            r#"{"jsonrpc":"2.0","id":21,"method":"terminal/output","params":{"sessionId":"s1","terminalId":"term-2"}}"#,
+        )
+        assert ok_o
+        let (_, ro) = app.acp_pending_client_resps[1u64].clone()
+        assert ro.contains("\"output\":\"\"")
+
+        let ok_k = moss.acp_dispatch_client_request(
+            mut app,
+            mut terms,
+            "claude",
+            r#"{"jsonrpc":"2.0","id":22,"method":"terminal/kill","params":{"sessionId":"s1","terminalId":"term-2"}}"#,
+        )
+        assert ok_k
+        let (_, rk) = app.acp_pending_client_resps[2u64].clone()
+        assert rk.contains("\"result\":{}")
+
+        // After kill (before release), terminal output still exists and reports exited.
+        let after_kill = terms.read_output("term-2")
+        assert after_kill.is_some()
+        if after_kill is .Some((_, _, exited, _)) {
+            assert exited
+        }
+
+        let ok_r = moss.acp_dispatch_client_request(
+            mut app,
+            mut terms,
+            "claude",
+            r#"{"jsonrpc":"2.0","id":23,"method":"terminal/release","params":{"sessionId":"s1","terminalId":"term-2"}}"#,
+        )
+        assert ok_r
+        let (_, rr) = app.acp_pending_client_resps[3u64].clone()
+        assert rr.contains("\"result\":{}")
+        assert terms.read_output("term-2").is_none()
+
+        // Releasing unknown terminal returns JSON-RPC error.
+        let ok_r2 = moss.acp_dispatch_client_request(
+            mut app,
+            mut terms,
+            "claude",
+            r#"{"jsonrpc":"2.0","id":24,"method":"terminal/release","params":{"sessionId":"s1","terminalId":"term-999"}}"#,
+        )
+        assert ok_r2
+        let (_, rr2) = app.acp_pending_client_resps[4u64].clone()
+        assert rr2.contains("\"error\"")
+
+        terms.stop_all()
+    }
+}
+
+test "acp insert code block safe guards welcome state, replaces selection, and keeps undo group balanced" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("moss-acp-ins-")?
+        defer td.close()?
+        let fpath = std.path.join(td.path(), "code.blood")
+        moss.write_file_text(fpath, "fn demo() {\n    let x = OLD\n}\n")?
+
+        let cfg = moss.default_config()
+        let theme = moss.theme_moss_dark()
+        let app = moss.App.new(cfg, theme, td.path())
+
+        // Welcome state refuses insertion.
+        assert app.is_welcome_state()
+        assert !moss.acp_insert_code_block_safe(mut app, "let y = 1")
+        assert app.status_is_err
+
+        // Open real file and select "OLD" on line 1 (cols 12..15).
+        app.open_file_at(fpath, 1u64, 15u64)
+        app.buffers[0u64].selection_anchor = .Some(moss.Pos.new(1u64, 12u64))
+        let ver_before = app.buffers[0u64].edit_version
+
+        assert moss.acp_insert_code_block_safe(mut app, "42u64")
+        assert !app.status_is_err
+        assert app.buffers[0u64].line(1u64) == "    let x = 42u64"
+        assert app.buffers[0u64].dirty
+        assert app.buffers[0u64].edit_version > ver_before
+        assert app.buffers[0u64].undo_group_depth == 0u64
+        assert app.buffers[0u64].selection_anchor.is_none()
+
+        // Single undo reverts the entire replacement cleanly!
+        assert app.buffers[0u64].undo().is_some()
+        assert app.buffers[0u64].line(1u64) == "    let x = OLD"
+    }
+}
+
+test "acp revert diff safe uses snapshot fallback on hunk mismatch and avoids destructive overwrite" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("moss-acp-rev-")?
+        defer td.close()?
+        let f_hunk = std.path.join(td.path(), "hunk.txt")
+        let f_snap = std.path.join(td.path(), "snap.txt")
+        let f_nosnap = std.path.join(td.path(), "nosnap.txt")
+        moss.write_file_text(f_hunk, "line-a\nagent-edit\nline-c\n")?
+        moss.write_file_text(f_snap, "header\nmodified-by-user-later\nfooter\n")?
+        moss.write_file_text(f_nosnap, "keep-me-intact\nsecond-line\n")?
+
+        let cfg = moss.default_config()
+        let theme = moss.theme_moss_dark()
+        let app = moss.App.new(cfg, theme, td.path())
+        app.open_file_at(f_snap, 0u64, 0u64)
+
+        let turn = moss.AcpTurn {
+            id: 1u64
+            diffs: [
+                moss.AcpDiffItem {
+                    path: "snap.txt"
+                    added: 1u64
+                    removed: 1u64
+                    old_lines: ["original-mid"]
+                    new_lines: ["agent-mid-no-longer-present"]
+                },
+                moss.AcpDiffItem {
+                    path: "nosnap.txt"
+                    added: 1u64
+                    removed: 1u64
+                    old_lines: ["old-snippet"]
+                    new_lines: ["missing-snippet"]
+                },
+                moss.AcpDiffItem {
+                    path: "hunk.txt"
+                    added: 1u64
+                    removed: 1u64
+                    old_lines: ["orig-b"]
+                    new_lines: ["agent-edit"]
+                },
+            ]
+            checkpoints: [
+                moss.AcpFileSnapshot {
+                    path: "snap.txt"
+                    existed: true
+                    content: "header\noriginal-mid\nfooter\n"
+                },
+            ]
+        }
+        app.acp_tabs.push(moss.AcpThread {
+            id: "t-1"
+            provider_id: "claude"
+            turns: [move turn]
+        })
+        app.acp_active_tab = 0u64
+
+        // Diff 0 mismatches hunk, falls back to turn snapshot, writes disk, and reloads open buffer undoably.
+        assert moss.acp_revert_diff_safe(mut app, 0u64, 0u64)
+        assert app.acp_tabs[0u64].turns[0u64].diffs[0u64].rejected
+        assert !app.status_is_err
+        assert std.sys.Fs.read_text(f_snap)? == "header\noriginal-mid\nfooter\n"
+        assert app.buffers[0u64].to_text() == "header\noriginal-mid\nfooter\n"
+        assert !app.buffers[0u64].dirty
+        assert app.buffers[0u64].undo().is_some()
+        assert app.buffers[0u64].to_text() == "header\nmodified-by-user-later\nfooter\n"
+
+        // Diff 1 has no snapshot and mismatches hunk: returns false, sets status error, and leaves file untouched!
+        assert !moss.acp_revert_diff_safe(mut app, 0u64, 1u64)
+        assert !app.acp_tabs[0u64].turns[0u64].diffs[1u64].rejected
+        assert app.status_is_err
+        assert std.sys.Fs.read_text(f_nosnap)? == "keep-me-intact\nsecond-line\n"
+
+        // Diff 2 matches uniquely and reverts cleanly in place.
+        assert moss.acp_revert_diff_safe(mut app, 0u64, 2u64)
+        assert app.acp_tabs[0u64].turns[0u64].diffs[2u64].rejected
+        assert !app.status_is_err
+        assert std.sys.Fs.read_text(f_hunk)? == "line-a\norig-b\nline-c\n"
+    }
+}
+
+test "acp session load cold-start deferral, replay suppression, and failure cleanup" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("moss-acp-load-")?
+        defer td.close()?
+        let cfg = moss.default_config()
+        let theme = moss.theme_moss_dark()
+        let app = moss.App.new(cfg, theme, td.path())
+        app.acp_providers = moss.builtin_acp_providers(app.cfg.clone())
+        app.acp_providers[0u64].supports_load_session = true
+
+        app.acp_tabs.push(moss.AcpThread {
+            id: "t-hist"
+            provider_id: "claude"
+            session_id: "sess-hist-1"
+            turns: [moss.AcpTurn { id: 1u64, response: "prior answer" }]
+        })
+
+        // Cold start: provider not initialized yet -> deferred, sid NOT wiped!
+        moss.acp_request_session_load_safe(mut app, "claude", "sess-hist-1")
+        assert app.acp_tabs[0u64].session_id == "sess-hist-1"
+        assert app.acp_pending_deferred_loads.len() == 1u64
+        assert app.acp_pending_load_sids.len() == 0u64
+        assert app.acp_probe_queue.contains("claude")
+
+        // After initialize completes, flush moves it into active loading + pending load queue.
+        app.acp_initialized_providers.push("claude")
+        moss.acp_flush_deferred_loads_for_provider(mut app, "claude")
+        assert app.acp_pending_deferred_loads.len() == 0u64
+        assert app.acp_loading_sessions.contains("sess-hist-1")
+        assert app.acp_pending_load_pids.len() == 1u64
+        assert app.acp_pending_load_sids[0u64] == "sess-hist-1"
+
+        // Replay suppression is active only while loading AND existing_turns > 0.
+        assert moss.acp_should_suppress_replay(app, "sess-hist-1", 1u64)
+        assert !moss.acp_should_suppress_replay(app, "sess-hist-1", 0u64)
+        assert !moss.acp_should_suppress_replay(app, "other-sess", 2u64)
+
+        // Failed load removes loading mark and clears stale session_id on the tab.
+        moss.acp_finish_session_load(mut app, "sess-hist-1", false)
+        assert !app.acp_loading_sessions.contains("sess-hist-1")
+        assert !moss.acp_should_suppress_replay(app, "sess-hist-1", 1u64)
+        assert app.acp_tabs[0u64].session_id.is_empty()
+
+        // When initialized provider does NOT support load_session, sid is cleared cleanly.
+        app.acp_providers[1u64].supports_load_session = false
+        app.acp_initialized_providers.push("codex")
+        app.acp_tabs.push(moss.AcpThread {
+            id: "t-codex"
+            provider_id: "codex"
+            session_id: "sess-codex-old"
+        })
+        moss.acp_request_session_load_safe(mut app, "codex", "sess-codex-old")
+        assert app.acp_tabs[1u64].session_id.is_empty()
+        assert !app.acp_loading_sessions.contains("sess-codex-old")
+    }
+}
+
+test "acp provider reset, restart queueing, and safe provider switching isolate sessions" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("moss-acp-prov-")?
+        defer td.close()?
+        let cfg = moss.default_config()
+        let theme = moss.theme_moss_dark()
+        let app = moss.App.new(cfg, theme, td.path())
+        app.acp_providers = moss.builtin_acp_providers(app.cfg.clone())
+        app.acp_providers[0u64].acp_loaded = true
+        app.acp_providers[0u64].models = [moss.AcpModelDef { id: "sonnet", label: "Sonnet" }]
+        app.acp_providers[1u64].acp_loaded = true
+        app.acp_providers[1u64].models = [moss.AcpModelDef { id: "o3", label: "o3" }]
+
+        app.acp_initialized_providers = ["claude", "codex"]
+        app.acp_session_ids = [("claude", "c-probe"), ("codex", "x-probe")]
+        app.acp_loading_sessions = ["c-probe", "x-probe"]
+        app.acp_pending_client_resps = [("claude", "{}"), ("codex", "{}")]
+        app.acp_tabs = [
+            moss.AcpThread { id: "t-1", provider_id: "claude", session_id: "c-probe" },
+            moss.AcpThread { id: "t-2", provider_id: "codex", session_id: "x-probe" },
+            moss.AcpThread { id: "t-3", provider_id: "claude", session_id: "c-2" },
+        ]
+
+        // Switch tab 2 from claude to codex: clears old session_id, does NOT steal x-probe owned by t-2!
+        moss.acp_switch_tab_provider_safe(mut app, 2u64, "codex", "o3")
+        assert app.acp_tabs[2u64].provider_id == "codex"
+        assert app.acp_tabs[2u64].model_id == "o3"
+        assert app.acp_tabs[2u64].session_id.is_empty()
+
+        // If codex probe session is unowned, switching tab 0 to codex can safely reuse it.
+        app.acp_tabs[1u64].session_id = "x-other"
+        moss.acp_switch_tab_provider_safe(mut app, 0u64, "codex", "o3")
+        assert app.acp_tabs[0u64].session_id == "x-probe"
+
+        // Restarting claude resets only claude state and leaves codex completely intact!
+        app.acp_tabs[2u64].provider_id = "claude"
+        app.acp_tabs[2u64].session_id = "c-live"
+        moss.acp_queue_provider_restart(mut app, "claude")
+        moss.acp_queue_provider_restart(mut app, "claude")
+        assert app.acp_want_restart_pids.len() == 1u64
+        assert app.acp_want_restart_pids[0u64] == "claude"
+        assert !app.acp_initialized_providers.contains("claude")
+        assert app.acp_initialized_providers.contains("codex")
+        assert app.acp_tabs[2u64].session_id.is_empty()
+        assert app.acp_tabs[0u64].session_id == "x-probe"
+        assert app.acp_loading_sessions.len() == 1u64 && app.acp_loading_sessions[0u64] == "x-probe"
+        assert app.acp_pending_client_resps.len() == 1u64
+    }
+}
+
+test "acp slash merge, fuzzy @File, dirty context read, @Symbol, clipboard, temp image, and prose ref" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("moss-acp-ux-")?
+        defer td.close()?
+        let fpath = std.path.join(td.path(), "sample.blood")
+        moss.write_file_text(fpath, "namespace demo\npub fn compute_score(x: u64) -> u64 {\n    x + 1u64\n}\n")?
+
+        let cfg = moss.default_config()
+        let theme = moss.theme_moss_dark()
+        let app = moss.App.new(cfg, theme, td.path())
+        app.all_files = ["src/app_acp.blood", "src/render.blood", "sample.blood"]
+
+        // 1. Built-in slash command merge preserves live commands without duplicating built-ins.
+        app.acp_slash_cmds = [
+            moss.AcpSkillInfo { name: "/model", description: "dup", source: "claude", is_command: true },
+            moss.AcpSkillInfo { name: "/compact", description: "Compact thread", source: "claude", is_command: true },
+        ]
+        moss.acp_merge_builtin_slash_cmds(mut app)
+        assert app.acp_slash_cmds.len() == 9u64
+
+        // 2. Fuzzy @File filter over workspace files.
+        let matched = moss.acp_fuzzy_at_files(app, "aacp", 5u64)
+        assert matched.len() >= 1u64
+        assert matched[0u64] == "src/app_acp.blood"
+
+        // 3. @File context prefers unsaved buffer text over disk and rejects traversal.
+        app.open_file_at(fpath, 0u64, 0u64)
+        let _ = app.buffers[0u64].replace_text_preserving_cursor_undoable("namespace demo\npub fn unsaved_fn() -> u64 { 9u64 }\n")
+        let ctx_opt = moss.acp_read_context_file_content(app, "sample.blood")
+        assert ctx_opt.is_some()
+        if ctx_opt is .Some((rel, live)) {
+            assert rel == "sample.blood"
+            assert live.contains("unsaved_fn")
+        }
+        assert moss.acp_read_context_file_content(app, "../../etc/passwd").is_none()
+
+        // 4. @Symbol workspace lookup formats file:line + signature.
+        app.ws_index.index_file(fpath, "namespace demo\npub fn compute_score(x: u64) -> u64 {\n    x + 1u64\n}\n")
+        let sym_ctx = moss.acp_lookup_workspace_symbol_ctx(app, "compute_score")
+        assert sym_ctx.contains("sample.blood:2")
+        assert sym_ctx.contains("compute_score")
+
+        // 5. Composer clipboard copy / select_all / cut.
+        app.acp_composer_parts = [moss.AcpPromptPart { kind: moss.AcpPromptPartKind.Text, text: "Explain this diff", path: "", mime: "" }]
+        app.acp_composer_cursor_seg = 0u64
+        app.acp_composer_cursor = 0u64
+        assert moss.acp_composer_edit_clipboard(mut app, "copy") == .Some("Explain this diff")
+        assert app.acp_pending_copy == "Explain this diff"
+        assert moss.acp_composer_edit_clipboard(mut app, "select_all") == .Some("Explain this diff")
+        assert app.acp_composer_cursor == 17u64
+        assert moss.acp_composer_edit_clipboard(mut app, "cut") == .Some("Explain this diff")
+        assert moss.acp_comp_is_empty(app.acp_composer_parts.view_of())
+
+        // 6. Safe temp image cleanup deletes /tmp/moss-acp-image-* and refuses non-matching paths.
+        let tmp_img = "/tmp/moss-acp-image-unit-test-3b.png"
+        let png_bytes: Vec<u8> = [0x89u8, 0x50u8, 0x4Eu8, 0x47u8]
+        std.sys.Fs.write(tmp_img, png_bytes)?
+        let read_img = moss.acp_read_and_cleanup_temp_image(tmp_img)
+        assert read_img.is_ok()
+        let img_still_there = std.sys.Fs.exists(tmp_img) catch { std.sys.IoError { .. } => true }
+        assert !img_still_there
+        // Refuses to delete arbitrary files outside /tmp/moss-acp-image-*.
+        moss.acp_cleanup_temp_image(fpath)
+        let fpath_still_there = std.sys.Fs.exists(fpath) catch { std.sys.IoError { .. } => false }
+        assert fpath_still_there
+
+        // 7. Prose ref navigation jumps to (line, col) and rejects traversal.
+        app.acp_mode = moss.AcpViewMode.FullScreen
+        assert moss.acp_open_prose_ref(mut app, moss.AcpFileLineRef { path: "sample.blood", line: 1u64, col: 4u64, has_col: true })
+        assert app.acp_mode == moss.AcpViewMode.Drawer
+        assert app.buffers[app.active_buf].cursor.line == 1u64
+        assert app.buffers[app.active_buf].cursor.col == 4u64
+        assert !moss.acp_open_prose_ref(mut app, moss.AcpFileLineRef { path: "../../etc/passwd", line: 0u64, col: 0u64 })
+    }
+}

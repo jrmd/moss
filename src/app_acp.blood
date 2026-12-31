@@ -1,0 +1,1537 @@
+/// Wave 3B modular ACP (Agent Client Protocol) runtime handlers for `moss`.
+///
+/// Covers:
+/// - Managed client-side ACP terminal table (`terminal/create`, `output`, `wait_for_exit`, `kill`, `release`)
+/// - Client-side ACP JSON-RPC request dispatcher (`fs/read_text_file`, `fs/write_text_file`, `terminal/*`)
+/// - Per-provider state reset, restart queueing, safe provider switching, cold-start `session/load`
+///   deferral & replay suppression, balanced undoable code-block insertion, and snapshot-backed diff revert
+/// - Richer `@File`/`@Symbol` context, built-in slash command merge, composer clipboard helpers,
+///   safe temp image cleanup (<= 8 MiB cap), and workspace-confined prose `file:line:col` navigation
+namespace moss
+
+// ============================================================================
+// Constants & Shared Path / Buffer Helpers
+// ============================================================================
+
+/// Default retained byte cap for managed ACP terminal output (1 MiB).
+pub const ACP_TERM_DEFAULT_OUTPUT_LIMIT: u64 = 1048576u64
+
+/// Hard upper bound for managed ACP terminal output buffers (8 MiB).
+pub const ACP_TERM_MAX_OUTPUT_LIMIT: u64 = 8388608u64
+
+/// Maximum allowed byte size for pasted temporary ACP images (8 MiB).
+pub const ACP_TEMP_IMAGE_MAX_BYTES: u64 = 8388608u64
+
+priv const ACP_TERM_DRAIN_ITERS: u64 = 128u64
+priv const ACP_TERM_WAIT_POLLS: u64 = 250u64
+priv const ACP_TERM_WAIT_STEP_NS: u64 = 20000000u64
+
+priv fn acp_norm_no_trailing_slash(p: str) -> str {
+    let trimmed = p.trim()
+    if trimmed.is_empty() { return "" }
+    let norm = std.path.normalize(trimmed)
+    let end = norm.len()
+    while end > 1u64 && norm.byte(end - 1u64) == '/' {
+        end -= 1u64
+    }
+    norm[0u64..end].clone()
+}
+
+priv fn acp_str_has_nul(s: str) -> bool {
+    for i in 0u64..s.len() {
+        if s.byte(i) == 0u8 { return true }
+    }
+    false
+}
+
+priv fn acp_relative_to_root(root: str, full: str) -> str {
+    let nr = acp_norm_no_trailing_slash(root)
+    let nf = acp_norm_no_trailing_slash(full)
+    if nr.is_empty() || nf.is_empty() { return nf }
+    if nf == nr { return "." }
+    let pfx = nr.clone()
+    if pfx != "/" { pfx.push("/") }
+    if nf.starts_with(pfx) {
+        return nf[pfx.len()..nf.len()].clone()
+    }
+    nf
+}
+
+priv fn acp_resolve_confined_fs_path(
+    project_root: str,
+    raw_path: str,
+    allow_missing_leaf: bool,
+) -> Result<str, str> needs { std.sys.Fs } {
+    let .Some(full) = moss.acp_resolve_workspace_path(project_root, raw_path) else {
+        return .Err("path escapes workspace root")
+    }
+    let norm_root = acp_norm_no_trailing_slash(project_root)
+    if full == norm_root {
+        return .Err("refusing to access workspace root directory")
+    }
+    let real_root = std.sys.Fs.resolve(norm_root) catch { std.sys.IoError { .. } => norm_root.clone() }
+    let exists = std.sys.Fs.exists(full) catch { std.sys.IoError { .. } => false }
+    if exists {
+        let real_full = std.sys.Fs.resolve(full) catch { std.sys.IoError { .. } => full.clone() }
+        if !moss.acp_path_inside_root(real_root, real_full) {
+            return .Err("resolved path escapes workspace root")
+        }
+        return .Ok(full)
+    }
+    if allow_missing_leaf {
+        let cur = full.clone()
+        loop {
+            let p_opt: Option<str> = try { .Some(std.path.parent(cur)?) } catch { std.NotFound { .. } => .None }
+            let .Some(parent) = p_opt else { break }
+            if parent.is_empty() || parent == cur { break }
+            let p_exists = std.sys.Fs.exists(parent) catch { std.sys.IoError { .. } => false }
+            if p_exists {
+                let real_p = std.sys.Fs.resolve(parent) catch { std.sys.IoError { .. } => parent.clone() }
+                if !moss.acp_path_inside_root(real_root, real_p) {
+                    return .Err("resolved parent escapes workspace root")
+                }
+                break
+            }
+            cur = parent
+        }
+    }
+    .Ok(full)
+}
+
+priv fn acp_find_open_buffer_idx(app: moss.App, full_path: str) -> Option<u64> {
+    let target = acp_norm_no_trailing_slash(full_path)
+    if target.is_empty() { return .None }
+    for i in 0u64..app.buffers.len() {
+        let bp = app.buffers[i].path.trim()
+        if bp.is_empty() { continue }
+        let resolved = if bp.starts_with("/") {
+            acp_norm_no_trailing_slash(bp)
+        } else if !app.project_root.is_empty() {
+            acp_norm_no_trailing_slash(std.path.join(app.project_root, bp))
+        } else {
+            acp_norm_no_trailing_slash(bp)
+        }
+        if resolved == target {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn acp_stamp_buffer_stat(mut app: moss.App, bi: u64, full_path: str) needs { std.sys.Fs } {
+    if bi >= app.buffers.len() || full_path.is_empty() { return }
+    let stat_res: Option<(u64, u64)> = try {
+        let st = std.sys.Fs.stat(full_path)?
+        let mt = if st.modified.ns < 0i64 { 0u64 } else { st.modified.ns.to_u64() }
+        .Some((mt, st.len))
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+    if stat_res is .Some((mt, ln)) {
+        app.buffers[bi].disk_mtime_ns = mt
+        app.buffers[bi].disk_len = ln
+        app.buffers[bi].disk_conflict = false
+        app.buffers[bi].disk_deleted = false
+        app.buffers[bi].disk_dismissed_mtime_ns = 0u64
+        app.buffers[bi].disk_dismissed_len = 0u64
+    }
+}
+
+priv fn acp_reload_open_buffer_undoable(mut app: moss.App, full_path: str) needs { std.sys.Fs } {
+    let .Some(bi) = acp_find_open_buffer_idx(app, full_path) else { return }
+    let exists = std.sys.Fs.exists(full_path) catch { std.sys.IoError { .. } => false }
+    if !exists {
+        app.buffers[bi].disk_deleted = true
+        app.dirty_frame = true
+        return
+    }
+    let text_opt: Option<str> = try { .Some(std.sys.Fs.read_text(full_path)?) } catch {
+        std.sys.IoError { .. } => .None
+        std.Malformed { .. } => .None
+    }
+    let .Some(text) = text_opt else { return }
+    let _ = app.buffers[bi].replace_text_preserving_cursor_undoable(text)
+    app.buffers[bi].mark_saved()
+    acp_stamp_buffer_stat(mut app, bi, full_path)
+    app.ensure_cache(bi)
+    app.dirty_frame = true
+}
+
+// ============================================================================
+// 1. Managed Client-Side ACP Terminal Table (`terminal/*`)
+// ============================================================================
+
+/// One managed client-side ACP terminal process wrapping `std.sys.IoChild`.
+pub linear struct AcpManagedTerm {
+    pub id: str
+    pub session_id: str
+    pub child: Option<std.sys.IoChild>
+    pub output: std.bytes.Bytes
+    pub output_byte_limit: u64
+    pub truncated: bool
+    pub exited: bool
+    pub exit_code: i64
+}
+
+/// Linear table of active/retained client-side ACP terminals.
+pub linear struct AcpTermTable {
+    pub items: Vec<moss.AcpManagedTerm>
+    pub next_id: u64
+}
+
+priv fn acp_drop_child_opt(move ch: Option<std.sys.IoChild>) needs { std.sys.Process } {
+    match move ch {
+        .Some(c) => {
+            c.close_stdin()
+            c.abort()
+        }
+        .None => {}
+    }
+}
+
+priv fn acp_exit_to_code(ex: std.sys.Exit) -> i64 {
+    match ex {
+        std.sys.Exit.Code { code } => code.to_i64()
+        _ => -1i64
+    }
+}
+
+priv fn acp_term_append_output(mut out: std.bytes.Bytes, data: [u8], limit: u64, mut truncated: bool) {
+    if data.len() == 0u64 { return }
+    if limit == 0u64 {
+        truncated = true
+        return
+    }
+    if data.len() > limit {
+        truncated = true
+        let drop = data.len() - limit
+        let adj: u64 = 0u64
+        while adj < 3u64 && drop + adj < data.len() && (data[drop + adj] & 0xC0u8) == 0x80u8 {
+            adj += 1u64
+        }
+        out.clear()
+        if drop + adj < data.len() {
+            out.push_bytes(data[(drop + adj)..data.len()])
+        }
+        return
+    }
+    out.push_bytes(data)
+    if out.len() > limit {
+        truncated = true
+        let drop = out.len() - limit
+        let adj: u64 = 0u64
+        while adj < 3u64 && drop + adj < out.len() && (out.byte(drop + adj) & 0xC0u8) == 0x80u8 {
+            adj += 1u64
+        }
+        out.consume(drop + adj)
+    }
+}
+
+priv fn acp_bytes_to_str_lossy(raw: [u8]) -> str {
+    let tmp = std.bytes.Bytes.with_capacity(raw.len())
+    if raw.len() > 0u64 {
+        tmp.push_bytes(raw)
+    }
+    tmp.into_str_lossy()
+}
+
+priv fn acp_term_drain_child_pipes(
+    mut child: std.sys.IoChild,
+    mut output: std.bytes.Bytes,
+    limit: u64,
+    mut truncated: bool,
+    first_stdout_wait_ns: u64,
+) -> (bool, bool) {
+    let stdout_eof = false
+    let stderr_eof = false
+    let chunk = std.bytes.Bytes.with_capacity(4096u64)
+    for iter in 0u64..ACP_TERM_DRAIN_ITERS {
+        chunk.clear()
+        let wait_ns = if iter == 0u64 { first_stdout_wait_ns } else { 0u64 }
+        let res = try { child.read_stdout_within(mut chunk, wait_ns)? }
+        match res {
+            .Ok(0u64) => {
+                stdout_eof = true
+                break
+            }
+            .Ok(_) => {
+                acp_term_append_output(mut output, chunk.view_of(), limit, mut truncated)
+            }
+            .Err(std.sys.IoError { kind: .TimedOut, .. }) => { break }
+            .Err(std.sys.IoError { kind: .WouldBlock, .. }) => { break }
+            .Err(_) => {
+                stdout_eof = true
+                break
+            }
+        }
+    }
+    let err_chunk = std.bytes.Bytes.with_capacity(4096u64)
+    for iter in 0u64..ACP_TERM_DRAIN_ITERS {
+        err_chunk.clear()
+        let wait_ns = if iter == 0u64 && stdout_eof { first_stdout_wait_ns } else { 0u64 }
+        let eres = try { child.read_stderr_within(mut err_chunk, wait_ns)? }
+        match eres {
+            .Ok(0u64) => {
+                stderr_eof = true
+                break
+            }
+            .Ok(_) => {
+                acp_term_append_output(mut output, err_chunk.view_of(), limit, mut truncated)
+            }
+            .Err(std.sys.IoError { kind: .TimedOut, .. }) => { break }
+            .Err(std.sys.IoError { kind: .WouldBlock, .. }) => { break }
+            .Err(_) => {
+                stderr_eof = true
+                break
+            }
+        }
+    }
+    (stdout_eof, stderr_eof)
+}
+
+priv fn AcpManagedTerm.dispose(move t: moss.AcpManagedTerm) needs { std.sys.Process } {
+    let moss.AcpManagedTerm {
+        id: _,
+        session_id: _,
+        child,
+        output: _,
+        output_byte_limit: _,
+        truncated: _,
+        exited: _,
+        exit_code: _,
+    } = move t
+    acp_drop_child_opt(move child)
+}
+
+priv fn AcpManagedTerm.poll_one(mut t: moss.AcpManagedTerm) needs { std.sys.Process } {
+    let ch_opt = std.mem.replace(mut t.child, .None)
+    match move ch_opt {
+        .None => {}
+        .Some(child) => {
+            let _ = acp_term_drain_child_pipes(mut child, mut t.output, t.output_byte_limit, mut t.truncated, 0u64)
+            let exit_opt: Option<std.sys.Exit> = try {
+                child.try_wait()?
+            } catch {
+                std.sys.IoError { .. } => .None
+            }
+            if exit_opt is .Some(ex) {
+                let _ = acp_term_drain_child_pipes(mut child, mut t.output, t.output_byte_limit, mut t.truncated, 0u64)
+                t.exited = true
+                t.exit_code = acp_exit_to_code(ex)
+                child.close_stdin()
+                child.abort()
+            } else {
+                let prev = std.mem.replace(mut t.child, .Some(move child))
+                acp_drop_child_opt(move prev)
+            }
+        }
+    }
+}
+
+priv fn AcpManagedTerm.wait_until_exit(mut t: moss.AcpManagedTerm) needs { std.sys.Process } {
+    t.poll_one()
+    if t.exited { return }
+    let ch_opt = std.mem.replace(mut t.child, .None)
+    match move ch_opt {
+        .None => {}
+        .Some(child) => {
+            let done = false
+            let both_eof = false
+            for _ in 0u64..ACP_TERM_WAIT_POLLS {
+                let (so_eof, se_eof) = acp_term_drain_child_pipes(mut child, mut t.output, t.output_byte_limit, mut t.truncated, ACP_TERM_WAIT_STEP_NS)
+                let exit_opt: Option<std.sys.Exit> = try {
+                    child.try_wait()?
+                } catch {
+                    std.sys.IoError { .. } => .None
+                }
+                if exit_opt is .Some(ex) {
+                    let _ = acp_term_drain_child_pipes(mut child, mut t.output, t.output_byte_limit, mut t.truncated, 0u64)
+                    t.exited = true
+                    t.exit_code = acp_exit_to_code(ex)
+                    done = true
+                    break
+                }
+                if so_eof && se_eof {
+                    both_eof = true
+                    break
+                }
+            }
+            if done {
+                child.close_stdin()
+                child.abort()
+            } else if both_eof {
+                let out_opt: Option<std.sys.Output> = try { .Some(child.close()?) } catch { std.sys.IoError { .. } => .None }
+                if out_opt is .Some(out) {
+                    if !out.stdout.is_empty() {
+                        acp_term_append_output(mut t.output, std.bytes.of_str(out.stdout).view_of(), t.output_byte_limit, mut t.truncated)
+                    }
+                    if !out.stderr.is_empty() {
+                        acp_term_append_output(mut t.output, std.bytes.of_str(out.stderr).view_of(), t.output_byte_limit, mut t.truncated)
+                    }
+                    t.exited = true
+                    t.exit_code = acp_exit_to_code(out.status)
+                } else {
+                    t.exited = true
+                    t.exit_code = -1i64
+                }
+            } else {
+                let prev = std.mem.replace(mut t.child, .Some(move child))
+                acp_drop_child_opt(move prev)
+            }
+        }
+    }
+}
+
+/// Creates an empty managed ACP terminal table.
+pub fn AcpTermTable.new() -> moss.AcpTermTable {
+    moss.AcpTermTable {
+        items: Vec.new_linear<moss.AcpManagedTerm>()
+        next_id: 1u64
+    }
+}
+
+/// Spawns a managed ACP terminal confined to `project_root` (`own_group: true`) and returns its terminal ID.
+pub fn AcpTermTable.create(
+    mut tbl: moss.AcpTermTable,
+    req: moss.AcpTermCreateReq,
+    project_root: str,
+) -> Result<str, str> needs { std.sys.Fs, std.sys.Process } {
+    let raw_cmd = req.command.trim()
+    if raw_cmd.is_empty() || acp_str_has_nul(raw_cmd) {
+        return .Err("empty or invalid terminal command")
+    }
+    let norm_root = acp_norm_no_trailing_slash(project_root)
+    if norm_root.is_empty() {
+        return .Err("workspace root is empty")
+    }
+    let cwd = if req.cwd.trim().is_empty() {
+        norm_root.clone()
+    } else {
+        let .Some(resolved) = moss.acp_resolve_workspace_path(norm_root, req.cwd) else {
+            return .Err("terminal cwd escapes workspace root")
+        }
+        resolved
+    }
+    let cwd_exists = std.sys.Fs.exists(cwd) catch { std.sys.IoError { .. } => false }
+    if !cwd_exists {
+        return .Err("terminal cwd does not exist")
+    }
+    let real_root = std.sys.Fs.resolve(norm_root) catch { std.sys.IoError { .. } => norm_root.clone() }
+    let real_cwd = std.sys.Fs.resolve(cwd) catch { std.sys.IoError { .. } => cwd.clone() }
+    if !moss.acp_path_inside_root(real_root, real_cwd) {
+        return .Err("terminal cwd escapes workspace root")
+    }
+
+    let env_pairs: Vec<str> = []
+    for ei in 0u64..req.env.len() {
+        let k = req.env[ei].name.trim()
+        let v = req.env[ei].value.clone()
+        if k.is_empty() || k.contains("=") || k.starts_with("-") || acp_str_has_nul(k) || acp_str_has_nul(v) {
+            continue
+        }
+        env_pairs.push("${k}=${v}")
+    }
+
+    let prog = raw_cmd.clone()
+    let args: Vec<str> = []
+    if env_pairs.len() > 0u64 {
+        prog = "/usr/bin/env"
+        for ei in 0u64..env_pairs.len() {
+            args.push(env_pairs[ei].clone())
+        }
+        args.push(raw_cmd.clone())
+        for ai in 0u64..req.args.len() {
+            args.push(req.args[ai].clone())
+        }
+    } else {
+        for ai in 0u64..req.args.len() {
+            args.push(req.args[ai].clone())
+        }
+    }
+
+    let cmd = std.sys.command(prog)
+    cmd.args = move args
+    cmd.cwd = cwd
+    cmd.stdout = std.sys.Stream.Capture
+    cmd.stderr = std.sys.Stream.Capture
+    let opts = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Null
+        stdout: std.sys.Stream.Capture
+        stderr: std.sys.Stream.Capture
+        own_group: true
+        reset_sigpipe: false
+        detached: false
+    }
+    let child = std.sys.spawn_io(cmd, opts) catch {
+        std.sys.IoError { kind, path } => {
+            return .Err("failed to spawn terminal command '$path' ($kind)")
+        }
+    }
+
+    let limit = match req.output_byte_limit {
+        .Some(lim) => {
+            if lim == 0u64 { moss.ACP_TERM_DEFAULT_OUTPUT_LIMIT }
+            else if lim > moss.ACP_TERM_MAX_OUTPUT_LIMIT { moss.ACP_TERM_MAX_OUTPUT_LIMIT }
+            else { lim }
+        }
+        .None => moss.ACP_TERM_DEFAULT_OUTPUT_LIMIT
+    }
+    let tid = "term-${tbl.next_id}"
+    tbl.next_id += 1u64
+    let term = moss.AcpManagedTerm {
+        id: tid.clone()
+        session_id: req.session_id.clone()
+        child: .Some(move child)
+        output: std.bytes.Bytes.new()
+        output_byte_limit: limit
+        truncated: false
+        exited: false
+        exit_code: 0i64
+    }
+    tbl.items.push_linear(move term)
+    .Ok(tid)
+}
+
+/// Non-blockingly drains stdout/stderr and updates exit state for every managed terminal.
+pub fn AcpTermTable.poll_all(mut tbl: moss.AcpTermTable) needs { std.sys.Process } {
+    let next_items: Vec<moss.AcpManagedTerm> = Vec.new_linear<moss.AcpManagedTerm>()
+    while tbl.items.len_linear() > 0u64 {
+        try {
+            let t = tbl.items.pop_linear()?
+            t.poll_one()
+            next_items.push_linear(move t)
+        } catch {
+            std.NotFound { .. } => break
+        }
+    }
+    let old = std.mem.replace(mut tbl.items, move next_items)
+    old.drain_with { move t => t.dispose() }
+}
+
+/// Polls terminal `tid` and returns `Option<(output, truncated, exited, exit_code)>`.
+pub fn AcpTermTable.read_output(mut tbl: moss.AcpTermTable, tid: str) -> Option<(str, bool, bool, i64)> needs { std.sys.Process } {
+    let found: Option<(str, bool, bool, i64)> = .None
+    let next_items: Vec<moss.AcpManagedTerm> = Vec.new_linear<moss.AcpManagedTerm>()
+    while tbl.items.len_linear() > 0u64 {
+        try {
+            let t = tbl.items.pop_linear()?
+            if t.id == tid {
+                t.poll_one()
+                let txt = acp_bytes_to_str_lossy(t.output.view_of())
+                found = .Some((txt, t.truncated, t.exited, t.exit_code))
+            }
+            next_items.push_linear(move t)
+        } catch {
+            std.NotFound { .. } => break
+        }
+    }
+    let old = std.mem.replace(mut tbl.items, move next_items)
+    old.drain_with { move t => t.dispose() }
+    move found
+}
+
+/// Waits briefly (draining pipes) for terminal `tid` to exit and returns its exit code if exited.
+pub fn AcpTermTable.wait_for_exit(mut tbl: moss.AcpTermTable, tid: str) -> Option<i64> needs { std.sys.Process } {
+    let found: Option<i64> = .None
+    let next_items: Vec<moss.AcpManagedTerm> = Vec.new_linear<moss.AcpManagedTerm>()
+    while tbl.items.len_linear() > 0u64 {
+        try {
+            let t = tbl.items.pop_linear()?
+            if t.id == tid {
+                t.wait_until_exit()
+                if t.exited {
+                    found = .Some(t.exit_code)
+                }
+            }
+            next_items.push_linear(move t)
+        } catch {
+            std.NotFound { .. } => break
+        }
+    }
+    let old = std.mem.replace(mut tbl.items, move next_items)
+    old.drain_with { move t => t.dispose() }
+    found
+}
+
+/// Terminates the running process in terminal `tid` while keeping its retained output until `release`.
+pub fn AcpTermTable.kill(mut tbl: moss.AcpTermTable, tid: str) -> bool needs { std.sys.Process } {
+    let killed = false
+    let next_items: Vec<moss.AcpManagedTerm> = Vec.new_linear<moss.AcpManagedTerm>()
+    while tbl.items.len_linear() > 0u64 {
+        try {
+            let t = tbl.items.pop_linear()?
+            if t.id == tid {
+                killed = true
+                t.poll_one()
+                let ch_opt = std.mem.replace(mut t.child, .None)
+                acp_drop_child_opt(move ch_opt)
+                if !t.exited {
+                    t.exited = true
+                    t.exit_code = -1i64
+                }
+            }
+            next_items.push_linear(move t)
+        } catch {
+            std.NotFound { .. } => break
+        }
+    }
+    let old = std.mem.replace(mut tbl.items, move next_items)
+    old.drain_with { move t => t.dispose() }
+    killed
+}
+
+/// Kills (if running) and removes terminal `tid` from the table.
+pub fn AcpTermTable.release(mut tbl: moss.AcpTermTable, tid: str) -> bool needs { std.sys.Process } {
+    let released = false
+    let next_items: Vec<moss.AcpManagedTerm> = Vec.new_linear<moss.AcpManagedTerm>()
+    while tbl.items.len_linear() > 0u64 {
+        try {
+            let t = tbl.items.pop_linear()?
+            if t.id == tid {
+                released = true
+                t.dispose()
+            } else {
+                next_items.push_linear(move t)
+            }
+        } catch {
+            std.NotFound { .. } => break
+        }
+    }
+    let old = std.mem.replace(mut tbl.items, move next_items)
+    old.drain_with { move t => t.dispose() }
+    released
+}
+
+/// Terminates and frees every managed terminal in `tbl`.
+pub fn AcpTermTable.stop_all(move tbl: moss.AcpTermTable) needs { std.sys.Process } {
+    let moss.AcpTermTable { items, next_id: _ } = move tbl
+    items.drain_with { move t => t.dispose() }
+}
+
+// ============================================================================
+// 2. Client-Side ACP Request Dispatcher (`fs/*` & `terminal/*`)
+// ============================================================================
+
+/// Dispatches an incoming agent-to-client ACP JSON-RPC request (`fs/*` or `terminal/*`),
+/// queuing the JSON-RPC reply on `app.acp_pending_client_resps`.
+/// Returns `false` if `raw_line` is not a client request.
+pub fn acp_dispatch_client_request(
+    mut app: moss.App,
+    mut terms: moss.AcpTermTable,
+    provider_id: str,
+    raw_line: str,
+) -> bool needs { std.sys.Fs, std.sys.Process } {
+    let .Some(req) = moss.parse_acp_client_request(raw_line) else {
+        return false
+    }
+    match req {
+        .FsReadTextFile(r) => {
+            match acp_resolve_confined_fs_path(app.project_root, r.path, false) {
+                .Err(msg) => {
+                    app.acp_pending_client_resps.push((
+                        provider_id.clone(),
+                        moss.build_acp_error_resp(r.req_id_raw, -32602i64, msg),
+                    ))
+                }
+                .Ok(full) => {
+                    let content_opt: Option<str> = if acp_find_open_buffer_idx(app, full) is .Some(bi) {
+                        .Some(app.buffers[bi].to_text())
+                    } else {
+                        try { .Some(std.sys.Fs.read_text(full)?) } catch {
+                            std.sys.IoError { .. } => .None
+                            std.Malformed { .. } => .None
+                        }
+                    }
+                    match content_opt {
+                        .Some(content) => {
+                            let sliced = moss.acp_slice_file_lines(content, r.line, r.limit)
+                            app.acp_pending_client_resps.push((
+                                provider_id.clone(),
+                                moss.build_acp_fs_read_resp(r.req_id_raw, sliced),
+                            ))
+                        }
+                        .None => {
+                            app.acp_pending_client_resps.push((
+                                provider_id.clone(),
+                                moss.build_acp_error_resp(r.req_id_raw, -32000i64, "failed to read file: ${r.path}"),
+                            ))
+                        }
+                    }
+                }
+            }
+            true
+        }
+        .FsWriteTextFile(r) => {
+            match acp_resolve_confined_fs_path(app.project_root, r.path, true) {
+                .Err(msg) => {
+                    app.acp_pending_client_resps.push((
+                        provider_id.clone(),
+                        moss.build_acp_error_resp(r.req_id_raw, -32602i64, msg),
+                    ))
+                }
+                .Ok(full) => {
+                    let write_ok = try {
+                        moss.write_file_text_atomic(full, r.content)?
+                        true
+                    } catch {
+                        std.sys.IoError { .. } => false
+                    }
+                    if !write_ok {
+                        app.acp_pending_client_resps.push((
+                            provider_id.clone(),
+                            moss.build_acp_error_resp(r.req_id_raw, -32000i64, "failed to write file: ${r.path}"),
+                        ))
+                    } else {
+                        if acp_find_open_buffer_idx(app, full) is .Some(bi) {
+                            let _ = app.buffers[bi].replace_text_preserving_cursor_undoable(r.content)
+                            app.buffers[bi].mark_saved()
+                            acp_stamp_buffer_stat(mut app, bi, full)
+                            app.ensure_cache(bi)
+                            app.dirty_frame = true
+                        }
+                        app.acp_pending_client_resps.push((
+                            provider_id.clone(),
+                            moss.build_acp_fs_write_resp(r.req_id_raw),
+                        ))
+                    }
+                }
+            }
+            true
+        }
+        .TerminalCreate(r) => {
+            match terms.create(r.clone(), app.project_root) {
+                .Ok(tid) => {
+                    app.acp_pending_client_resps.push((
+                        provider_id.clone(),
+                        moss.build_acp_terminal_create_resp(r.req_id_raw, tid),
+                    ))
+                }
+                .Err(msg) => {
+                    app.acp_pending_client_resps.push((
+                        provider_id.clone(),
+                        moss.build_acp_error_resp(r.req_id_raw, -32602i64, msg),
+                    ))
+                }
+            }
+            true
+        }
+        .TerminalOutput(r) => {
+            match terms.read_output(r.terminal_id) {
+                .Some((out, truncated, exited, exit_code)) => {
+                    app.acp_pending_client_resps.push((
+                        provider_id.clone(),
+                        moss.build_acp_terminal_output_resp(r.req_id_raw, out, truncated, exited, exit_code),
+                    ))
+                }
+                .None => {
+                    app.acp_pending_client_resps.push((
+                        provider_id.clone(),
+                        moss.build_acp_error_resp(r.req_id_raw, -32602i64, "unknown terminalId: ${r.terminal_id}"),
+                    ))
+                }
+            }
+            true
+        }
+        .TerminalWaitForExit(r) => {
+            match terms.wait_for_exit(r.terminal_id) {
+                .Some(exit_code) => {
+                    app.acp_pending_client_resps.push((
+                        provider_id.clone(),
+                        moss.build_acp_terminal_wait_resp(r.req_id_raw, exit_code),
+                    ))
+                }
+                .None => {
+                    app.acp_pending_client_resps.push((
+                        provider_id.clone(),
+                        moss.build_acp_error_resp(r.req_id_raw, -32000i64, "terminal not found or did not exit: ${r.terminal_id}"),
+                    ))
+                }
+            }
+            true
+        }
+        .TerminalKill(r) => {
+            if terms.kill(r.terminal_id) {
+                app.acp_pending_client_resps.push((
+                    provider_id.clone(),
+                    moss.build_acp_empty_ok_resp(r.req_id_raw),
+                ))
+            } else {
+                app.acp_pending_client_resps.push((
+                    provider_id.clone(),
+                    moss.build_acp_error_resp(r.req_id_raw, -32602i64, "unknown terminalId: ${r.terminal_id}"),
+                ))
+            }
+            true
+        }
+        .TerminalRelease(r) => {
+            if terms.release(r.terminal_id) {
+                app.acp_pending_client_resps.push((
+                    provider_id.clone(),
+                    moss.build_acp_empty_ok_resp(r.req_id_raw),
+                ))
+            } else {
+                app.acp_pending_client_resps.push((
+                    provider_id.clone(),
+                    moss.build_acp_error_resp(r.req_id_raw, -32602i64, "unknown terminalId: ${r.terminal_id}"),
+                ))
+            }
+            true
+        }
+    }
+}
+
+// ============================================================================
+// 3. ACP State Machine & Data-Safety Handlers
+// ============================================================================
+
+priv fn acp_remove_str_all(mut list: Vec<str>, needle: str) {
+    let keep: Vec<str> = []
+    for i in 0u64..list.len() {
+        if list[i] != needle {
+            keep.push(list[i].clone())
+        }
+    }
+    list = move keep
+}
+
+/// Resets runtime session/init/queue state exclusively for `provider_id` without disturbing other providers.
+pub fn acp_reset_provider_state(mut app: moss.App, provider_id: str) {
+    if provider_id.trim().is_empty() { return }
+    let drop_sids: Vec<str> = []
+
+    let keep_sids: Vec<(str, str)> = []
+    for i in 0u64..app.acp_session_ids.len() {
+        let (p, s) = app.acp_session_ids[i].clone()
+        if p == provider_id {
+            if !s.is_empty() && !drop_sids.contains(s) { drop_sids.push(s) }
+        } else {
+            keep_sids.push((p, s))
+        }
+    }
+    app.acp_session_ids = move keep_sids
+
+    let drop_tids: Vec<str> = []
+    for ti in 0u64..app.acp_tabs.len() {
+        if app.acp_tabs[ti].provider_id == provider_id {
+            let old_sid = app.acp_tabs[ti].session_id.clone()
+            if !old_sid.is_empty() && !drop_sids.contains(old_sid) {
+                drop_sids.push(old_sid)
+            }
+            app.acp_tabs[ti].session_id = ""
+            drop_tids.push(app.acp_tabs[ti].id.clone())
+        }
+    }
+
+    acp_remove_str_all(mut app.acp_init_pending, provider_id)
+    acp_remove_str_all(mut app.acp_initialized_providers, provider_id)
+
+    let keep_def: Vec<(str, str)> = []
+    for i in 0u64..app.acp_pending_deferred_loads.len() {
+        let (p, s) = app.acp_pending_deferred_loads[i].clone()
+        if p == provider_id {
+            if !s.is_empty() && !drop_sids.contains(s) { drop_sids.push(s) }
+        } else {
+            keep_def.push((p, s))
+        }
+    }
+    app.acp_pending_deferred_loads = move keep_def
+
+    let keep_lp: Vec<str> = []
+    let keep_ls: Vec<str> = []
+    for i in 0u64..app.acp_pending_load_pids.len() {
+        let p = app.acp_pending_load_pids[i].clone()
+        let s = if i < app.acp_pending_load_sids.len() { app.acp_pending_load_sids[i].clone() } else { "" }
+        if p == provider_id {
+            if !s.is_empty() && !drop_sids.contains(s) { drop_sids.push(s) }
+        } else {
+            keep_lp.push(p)
+            keep_ls.push(s)
+        }
+    }
+    app.acp_pending_load_pids = move keep_lp
+    app.acp_pending_load_sids = move keep_ls
+
+    let keep_loading: Vec<str> = []
+    for i in 0u64..app.acp_loading_sessions.len() {
+        let s = app.acp_loading_sessions[i].clone()
+        if !drop_sids.contains(s) {
+            keep_loading.push(s)
+        }
+    }
+    app.acp_loading_sessions = move keep_loading
+
+    let keep_cp: Vec<str> = []
+    let keep_cs: Vec<str> = []
+    let keep_ci: Vec<str> = []
+    let keep_cv: Vec<str> = []
+    for i in 0u64..app.acp_cfg_req_pids.len() {
+        if app.acp_cfg_req_pids[i] != provider_id {
+            keep_cp.push(app.acp_cfg_req_pids[i].clone())
+            if i < app.acp_cfg_req_sids.len() { keep_cs.push(app.acp_cfg_req_sids[i].clone()) }
+            if i < app.acp_cfg_req_ids.len() { keep_ci.push(app.acp_cfg_req_ids[i].clone()) }
+            if i < app.acp_cfg_req_vals.len() { keep_cv.push(app.acp_cfg_req_vals[i].clone()) }
+        }
+    }
+    app.acp_cfg_req_pids = move keep_cp
+    app.acp_cfg_req_sids = move keep_cs
+    app.acp_cfg_req_ids = move keep_ci
+    app.acp_cfg_req_vals = move keep_cv
+
+    let keep_pp: Vec<str> = []
+    let keep_pj: Vec<str> = []
+    for i in 0u64..app.acp_pending_perm_pids.len() {
+        if app.acp_pending_perm_pids[i] != provider_id {
+            keep_pp.push(app.acp_pending_perm_pids[i].clone())
+            if i < app.acp_pending_perm_jsons.len() { keep_pj.push(app.acp_pending_perm_jsons[i].clone()) }
+        }
+    }
+    app.acp_pending_perm_pids = move keep_pp
+    app.acp_pending_perm_jsons = move keep_pj
+
+    let keep_cnp: Vec<str> = []
+    let keep_cns: Vec<str> = []
+    for i in 0u64..app.acp_pending_cancel_pids.len() {
+        if app.acp_pending_cancel_pids[i] != provider_id {
+            keep_cnp.push(app.acp_pending_cancel_pids[i].clone())
+            if i < app.acp_pending_cancel_sids.len() { keep_cns.push(app.acp_pending_cancel_sids[i].clone()) }
+        }
+    }
+    app.acp_pending_cancel_pids = move keep_cnp
+    app.acp_pending_cancel_sids = move keep_cns
+
+    let keep_prp: Vec<str> = []
+    let keep_pri: Vec<u64> = []
+    let keep_prt: Vec<str> = []
+    for i in 0u64..app.acp_prompt_req_pids.len() {
+        if app.acp_prompt_req_pids[i] != provider_id {
+            keep_prp.push(app.acp_prompt_req_pids[i].clone())
+            if i < app.acp_prompt_req_ids.len() { keep_pri.push(app.acp_prompt_req_ids[i]) }
+            if i < app.acp_prompt_req_tids.len() { keep_prt.push(app.acp_prompt_req_tids[i].clone()) }
+        }
+    }
+    app.acp_prompt_req_pids = move keep_prp
+    app.acp_prompt_req_ids = move keep_pri
+    app.acp_prompt_req_tids = move keep_prt
+
+    let keep_snp: Vec<str> = []
+    let keep_sni: Vec<u64> = []
+    let keep_snt: Vec<str> = []
+    for i in 0u64..app.acp_session_new_req_pids.len() {
+        if app.acp_session_new_req_pids[i] != provider_id {
+            keep_snp.push(app.acp_session_new_req_pids[i].clone())
+            if i < app.acp_session_new_req_ids.len() { keep_sni.push(app.acp_session_new_req_ids[i]) }
+            if i < app.acp_session_new_req_tids.len() { keep_snt.push(app.acp_session_new_req_tids[i].clone()) }
+        }
+    }
+    app.acp_session_new_req_pids = move keep_snp
+    app.acp_session_new_req_ids = move keep_sni
+    app.acp_session_new_req_tids = move keep_snt
+
+    let keep_cr: Vec<(str, str)> = []
+    for i in 0u64..app.acp_pending_client_resps.len() {
+        let (p, j) = app.acp_pending_client_resps[i].clone()
+        if p != provider_id {
+            keep_cr.push((p, j))
+        }
+    }
+    app.acp_pending_client_resps = move keep_cr
+
+    let keep_send: Vec<str> = []
+    for i in 0u64..app.acp_pending_send_tabs.len() {
+        let tid = app.acp_pending_send_tabs[i].clone()
+        if !drop_tids.contains(tid) {
+            keep_send.push(tid)
+        }
+    }
+    app.acp_pending_send_tabs = move keep_send
+    app.acp_want_send = app.acp_pending_send_tabs.len() > 0u64
+
+    for pi in 0u64..app.acp_providers.len() {
+        if app.acp_providers[pi].id == provider_id {
+            app.acp_providers[pi].acp_loaded = false
+            app.acp_providers[pi].acp_error = ""
+            app.acp_providers[pi].needs_auth = false
+            break
+        }
+    }
+    app.dirty_frame = true
+}
+
+/// Queues a targeted restart for `provider_id` (deduplicated) and resets only that provider's state.
+pub fn acp_queue_provider_restart(mut app: moss.App, provider_id: str) {
+    if provider_id.trim().is_empty() { return }
+    if !app.acp_want_restart_pids.contains(provider_id) {
+        app.acp_want_restart_pids.push(provider_id.clone())
+    }
+    moss.acp_reset_provider_state(mut app, provider_id)
+    if !app.acp_probe_queue.contains(provider_id) {
+        app.acp_probe_queue.push(provider_id.clone())
+    }
+}
+
+/// Safely switches a thread tab's provider and/or model.
+/// Always clears `session_id` on provider change and only reuses an unowned probe session.
+pub fn acp_switch_tab_provider_safe(
+    mut app: moss.App,
+    tab_idx: u64,
+    new_provider: str,
+    new_model: str,
+) {
+    if tab_idx >= app.acp_tabs.len() || new_provider.trim().is_empty() { return }
+    let old_provider = app.acp_tabs[tab_idx].provider_id.clone()
+    let tab_id = app.acp_tabs[tab_idx].id.clone()
+    let provider_changed = old_provider != new_provider
+
+    if provider_changed {
+        app.acp_tabs[tab_idx].session_id = ""
+        app.acp_tabs[tab_idx].provider_id = new_provider.clone()
+        let probe_sid = app.acp_session_id_for(new_provider)
+        if !probe_sid.is_empty() && !app.acp_session_owned_by_other(new_provider, probe_sid, tab_id) {
+            app.acp_tabs[tab_idx].session_id = probe_sid
+        }
+    }
+
+    let prov_opt = moss.acp_find_provider(app.acp_providers.view_of(), new_provider)
+    match prov_opt {
+        .Some(prov) => {
+            let target_mid = if !new_model.is_empty() {
+                new_model.clone()
+            } else if provider_changed {
+                if !prov.current_model_id.is_empty() {
+                    prov.current_model_id.clone()
+                } else if prov.models.len() > 0u64 {
+                    prov.models[0u64].id.clone()
+                } else {
+                    ""
+                }
+            } else {
+                app.acp_tabs[tab_idx].model_id.clone()
+            }
+            app.acp_tabs[tab_idx].model_id = target_mid.clone()
+            let m_lbl = ""
+            for mi in 0u64..prov.models.len() {
+                if prov.models[mi].id == target_mid {
+                    m_lbl = prov.models[mi].label.clone()
+                    break
+                }
+            }
+            app.acp_tabs[tab_idx].model_label = if !m_lbl.is_empty() {
+                m_lbl
+            } else if !target_mid.is_empty() {
+                target_mid.clone()
+            } else {
+                "Default"
+            }
+
+            if provider_changed {
+                if !prov.current_mode_id.is_empty() {
+                    app.acp_tabs[tab_idx].mode_id = prov.current_mode_id.clone()
+                    app.acp_tabs[tab_idx].mode = moss.acp_choice_label(prov.modes.view_of(), prov.current_mode_id)
+                } else if prov.modes.len() > 0u64 {
+                    app.acp_tabs[tab_idx].mode_id = prov.modes[0u64].value.clone()
+                    app.acp_tabs[tab_idx].mode = prov.modes[0u64].label.clone()
+                } else {
+                    app.acp_tabs[tab_idx].mode_id = ""
+                    app.acp_tabs[tab_idx].mode = "Default"
+                }
+            }
+
+            let tlevels = moss.acp_effective_thought_levels(prov.clone(), app.acp_tabs[tab_idx].model_id)
+            if tlevels.len() > 0u64 {
+                let valid = false
+                let cur_r = app.acp_tabs[tab_idx].reasoning_id.clone()
+                for ti in 0u64..tlevels.len() {
+                    if tlevels[ti].value == cur_r {
+                        valid = true
+                        app.acp_tabs[tab_idx].reasoning = tlevels[ti].label.clone()
+                        break
+                    }
+                }
+                if !valid {
+                    app.acp_tabs[tab_idx].reasoning_id = tlevels[0u64].value.clone()
+                    app.acp_tabs[tab_idx].reasoning = tlevels[0u64].label.clone()
+                }
+            } else {
+                app.acp_tabs[tab_idx].reasoning_id = ""
+                app.acp_tabs[tab_idx].reasoning = ""
+            }
+
+            if !prov.acp_loaded && !app.acp_probe_queue.contains(new_provider) {
+                app.acp_probe_queue.push(new_provider.clone())
+            }
+            if !app.acp_tabs[tab_idx].model_id.is_empty() {
+                let cfg_id = if !prov.model_config_id.is_empty() { prov.model_config_id.clone() } else { "model" }
+                app.queue_acp_config_update_for_session(
+                    new_provider,
+                    app.acp_tabs[tab_idx].session_id.clone(),
+                    cfg_id,
+                    app.acp_tabs[tab_idx].model_id.clone(),
+                )
+            }
+        }
+        .None => {
+            if !new_model.is_empty() || provider_changed {
+                app.acp_tabs[tab_idx].model_id = new_model.clone()
+                app.acp_tabs[tab_idx].model_label = if !new_model.is_empty() { new_model.clone() } else { "Default" }
+            }
+        }
+    }
+    app.dirty_frame = true
+}
+
+/// Safely requests `session/load` for `(provider_id, sid)`:
+/// defers on cold start until `provider_id` completes `initialize` (never wiping `sid` prematurely),
+/// then checks `supports_load_session` to either queue the load + suppress replay, or clear `sid` cleanly.
+pub fn acp_request_session_load_safe(mut app: moss.App, provider_id: str, sid: str) {
+    if provider_id.trim().is_empty() || sid.trim().is_empty() { return }
+    if !app.acp_initialized_providers.contains(provider_id) {
+        let already = false
+        for i in 0u64..app.acp_pending_deferred_loads.len() {
+            let (p, s) = app.acp_pending_deferred_loads[i].clone()
+            if p == provider_id && s == sid {
+                already = true
+                break
+            }
+        }
+        if !already {
+            app.acp_pending_deferred_loads.push((provider_id.clone(), sid.clone()))
+        }
+        if !app.acp_probe_queue.contains(provider_id) {
+            app.acp_probe_queue.push(provider_id.clone())
+        }
+        return
+    }
+
+    let supports_load = if moss.acp_find_provider(app.acp_providers.view_of(), provider_id) is .Some(prov) {
+        prov.supports_load_session
+    } else {
+        false
+    }
+
+    if supports_load {
+        if !app.acp_loading_sessions.contains(sid) {
+            app.acp_loading_sessions.push(sid.clone())
+        }
+        let queued = false
+        for i in 0u64..app.acp_pending_load_pids.len() {
+            if app.acp_pending_load_pids[i] == provider_id && i < app.acp_pending_load_sids.len() && app.acp_pending_load_sids[i] == sid {
+                queued = true
+                break
+            }
+        }
+        if !queued {
+            app.acp_pending_load_pids.push(provider_id.clone())
+            app.acp_pending_load_sids.push(sid.clone())
+        }
+    } else {
+        acp_remove_str_all(mut app.acp_loading_sessions, sid)
+        for ti in 0u64..app.acp_tabs.len() {
+            if app.acp_tabs[ti].provider_id == provider_id && app.acp_tabs[ti].session_id == sid {
+                app.acp_tabs[ti].session_id = ""
+            }
+        }
+    }
+    app.dirty_frame = true
+}
+
+/// Flushes deferred `session/load` requests once `provider_id` has completed `initialize`.
+pub fn acp_flush_deferred_loads_for_provider(mut app: moss.App, provider_id: str) {
+    if !app.acp_initialized_providers.contains(provider_id) { return }
+    let to_run: Vec<str> = []
+    let keep: Vec<(str, str)> = []
+    for i in 0u64..app.acp_pending_deferred_loads.len() {
+        let (p, s) = app.acp_pending_deferred_loads[i].clone()
+        if p == provider_id {
+            to_run.push(s)
+        } else {
+            keep.push((p, s))
+        }
+    }
+    app.acp_pending_deferred_loads = move keep
+    for i in 0u64..to_run.len() {
+        moss.acp_request_session_load_safe(mut app, provider_id, to_run[i])
+    }
+}
+
+/// Returns `true` when incoming `session/update` chunks for `sid` are history replays
+/// from an active `session/load` on a thread that already has local turns (preventing duplication).
+pub fn acp_should_suppress_replay(app: moss.App, sid: str, existing_turns: u64) -> bool {
+    !sid.is_empty() && existing_turns > 0u64 && app.acp_loading_sessions.contains(sid)
+}
+
+/// Completes a `session/load` attempt for `sid`; clears stale `sid` on tabs when load failed.
+pub fn acp_finish_session_load(mut app: moss.App, sid: str, succeeded: bool) {
+    if sid.is_empty() { return }
+    acp_remove_str_all(mut app.acp_loading_sessions, sid)
+    if !succeeded {
+        for ti in 0u64..app.acp_tabs.len() {
+            if app.acp_tabs[ti].session_id == sid {
+                app.acp_tabs[ti].session_id = ""
+            }
+        }
+        let keep_sids: Vec<(str, str)> = []
+        for i in 0u64..app.acp_session_ids.len() {
+            let (p, s) = app.acp_session_ids[i].clone()
+            if s != sid {
+                keep_sids.push((p, s))
+            }
+        }
+        app.acp_session_ids = move keep_sids
+    }
+    app.dirty_frame = true
+}
+
+/// Inserts an ACP assistant code block into the active buffer inside a balanced undo group,
+/// guarding against welcome/empty buffer state and replacing any active selection.
+pub fn acp_insert_code_block_safe(mut app: moss.App, code: str) -> bool {
+    if code.is_empty() { return false }
+    if app.buffers.len() == 0u64 || app.active_buf >= app.buffers.len() { return false }
+    if app.is_welcome_state() {
+        app.status_msg = "Open a file before inserting code"
+        app.status_is_err = true
+        app.dirty_frame = true
+        return false
+    }
+    let bi = app.active_buf
+    let before_ver = app.buffers[bi].edit_version
+    app.buffers[bi].begin_undo_group()
+    let sel_range: Option<moss.Range> = if app.buffers[bi].selection_anchor is .Some(anc) {
+        let cur = app.buffers[bi].cursor
+        if anc != cur {
+            .Some(moss.normalize_range(moss.Range.new(anc, cur)))
+        } else {
+            .None
+        }
+    } else {
+        .None
+    }
+    match sel_range {
+        .Some(rng) => {
+            let next_cur = app.buffers[bi].replace_range(rng, code)
+            app.buffers[bi].cursor = next_cur
+            app.buffers[bi].selection_anchor = .None
+        }
+        .None => {
+            let cur = app.buffers[bi].cursor
+            let next_cur = app.buffers[bi].insert_text(cur, code)
+            app.buffers[bi].cursor = next_cur
+        }
+    }
+    app.buffers[bi].preferred_col = app.buffers[bi].cursor.col
+    app.buffers[bi].end_undo_group()
+    if app.buffers[bi].edit_version == before_ver {
+        app.buffers[bi].edit_version += 1u64
+    }
+    app.buffers[bi].dirty = true
+    app.ensure_cache(bi)
+    app.status_msg = "Inserted code at cursor"
+    app.status_is_err = false
+    app.dirty_frame = true
+    true
+}
+
+/// Safely reverts a single diff item using targeted hunk verification first, falling back to
+/// the turn's workspace-confined `AcpFileSnapshot` checkpoint on mismatch, and never destructively
+/// overwriting a file with a partial hunk. Reloads any matching open buffer undoably.
+pub fn acp_revert_diff_safe(mut app: moss.App, turn_idx: u64, diff_idx: u64) -> bool needs { std.sys.Fs } {
+    if app.acp_active_tab >= app.acp_tabs.len() { return false }
+    let tab_idx = app.acp_active_tab
+    if turn_idx >= app.acp_tabs[tab_idx].turns.len() { return false }
+    if diff_idx >= app.acp_tabs[tab_idx].turns[turn_idx].diffs.len() { return false }
+
+    let d = app.acp_tabs[tab_idx].turns[turn_idx].diffs[diff_idx].clone()
+    let .Some(full) = moss.acp_resolve_workspace_path(app.project_root, d.path) else {
+        app.status_msg = "Refused to revert path outside workspace: ${d.path}"
+        app.status_is_err = true
+        app.dirty_frame = true
+        return false
+    }
+
+    match moss.acp_revert_diff_item_checked(app.project_root, d.clone()) {
+        .Ok(()) => {
+            app.acp_tabs[tab_idx].turns[turn_idx].diffs[diff_idx].rejected = true
+            acp_reload_open_buffer_undoable(mut app, full)
+            app.disk_check_want = true
+            app.status_msg = "Reverted ${d.path}"
+            app.status_is_err = false
+            app.dirty_frame = true
+            true
+        }
+        .Err(msg) => {
+            // Check turn snapshots for a full pre-turn checkpoint of this file.
+            let snaps = app.acp_tabs[tab_idx].turns[turn_idx].checkpoints.clone()
+            let target_norm = acp_norm_no_trailing_slash(full)
+            let snap_match: Option<moss.AcpFileSnapshot> = .None
+            for si in 0u64..snaps.len() {
+                if moss.acp_resolve_workspace_path(app.project_root, snaps[si].path) is .Some(sp_full) {
+                    if acp_norm_no_trailing_slash(sp_full) == target_norm {
+                        snap_match = .Some(snaps[si].clone())
+                        break
+                    }
+                }
+            }
+            match snap_match {
+                .Some(snap) => {
+                    match acp_resolve_confined_fs_path(app.project_root, snap.path, true) {
+                        .Err(err_msg) => {
+                            app.status_msg = err_msg
+                            app.status_is_err = true
+                            app.dirty_frame = true
+                            false
+                        }
+                        .Ok(snap_full) => {
+                            let ok = if snap.existed {
+                                try {
+                                    moss.write_file_text_atomic(snap_full, snap.content)?
+                                    true
+                                } catch {
+                                    std.sys.IoError { .. } => false
+                                }
+                            } else {
+                                let exists = std.sys.Fs.exists(snap_full) catch { std.sys.IoError { .. } => false }
+                                if exists {
+                                    try {
+                                        std.sys.Fs.remove(snap_full)?
+                                        true
+                                    } catch {
+                                        std.sys.IoError { .. } => false
+                                    }
+                                } else {
+                                    true
+                                }
+                            }
+                            if !ok {
+                                app.status_msg = "Failed to restore snapshot for ${d.path}"
+                                app.status_is_err = true
+                                app.dirty_frame = true
+                                return false
+                            }
+                            app.acp_tabs[tab_idx].turns[turn_idx].diffs[diff_idx].rejected = true
+                            acp_reload_open_buffer_undoable(mut app, snap_full)
+                            app.disk_check_want = true
+                            app.status_msg = "Reverted ${d.path} from snapshot"
+                            app.status_is_err = false
+                            app.dirty_frame = true
+                            true
+                        }
+                    }
+                }
+                .None => {
+                    app.status_msg = msg
+                    app.status_is_err = true
+                    app.dirty_frame = true
+                    false
+                }
+            }
+        }
+    }
+}
+
+// ============================================================================
+// 4. Richer Context, Composer & UX Helpers
+// ============================================================================
+
+/// Merges built-in Moss slash commands into `app.acp_slash_cmds` alongside any live ACP commands.
+pub fn acp_merge_builtin_slash_cmds(mut app: moss.App) {
+    let combined: Vec<moss.AcpSkillInfo> = []
+    for i in 0u64..app.acp_slash_cmds.len() {
+        combined.push(app.acp_slash_cmds[i].clone())
+    }
+    for i in 0u64..app.acp_live_skills.len() {
+        if app.acp_live_skills[i].is_command {
+            combined.push(app.acp_live_skills[i].clone())
+        }
+    }
+    app.acp_slash_cmds = moss.acp_merge_slash_commands(combined.view_of())
+}
+
+/// Fuzzy-filters workspace files (`app.all_files`, falling back to open buffers) for `@File` mentions.
+pub fn acp_fuzzy_at_files(app: moss.App, query: str, limit: u64) -> Vec<str> {
+    if limit == 0u64 { return [] }
+    if app.all_files.len() > 0u64 {
+        return moss.fuzzy_find_files(app.all_files.view_of(), query, limit)
+    }
+    let open_paths: Vec<str> = []
+    for i in 0u64..app.buffers.len() {
+        let p = app.buffers[i].path.trim()
+        if p.is_empty() { continue }
+        let rel = if !app.project_root.is_empty() {
+            acp_relative_to_root(app.project_root, p)
+        } else {
+            p.clone()
+        }
+        if !open_paths.contains(rel) {
+            open_paths.push(rel)
+        }
+    }
+    moss.fuzzy_find_files(open_paths.view_of(), query, limit)
+}
+
+/// Reads `(rel_path, live_content)` for a workspace-confined file, preferring unsaved `app.buffers`
+/// edits over disk contents.
+pub fn acp_read_context_file_content(
+    app: moss.App,
+    rel_or_abs: str,
+) -> Option<(str, str)> needs { std.sys.Fs } {
+    let .Ok(full) = acp_resolve_confined_fs_path(app.project_root, rel_or_abs, false) else {
+        return .None
+    }
+    let rel = acp_relative_to_root(app.project_root, full)
+    if acp_find_open_buffer_idx(app, full) is .Some(bi) {
+        return .Some((rel, app.buffers[bi].to_text()))
+    }
+    let txt_opt: Option<str> = try { .Some(std.sys.Fs.read_text(full)?) } catch {
+        std.sys.IoError { .. } => .None
+        std.Malformed { .. } => .None
+    }
+    match txt_opt {
+        .Some(txt) => .Some((rel, txt))
+        .None => .None
+    }
+}
+
+/// Queries `app.ws_index` for workspace symbols matching `query` and formats compact `file:line + signature` context.
+pub fn acp_lookup_workspace_symbol_ctx(app: moss.App, query: str) -> str {
+    let syms = app.ws_index.find_symbols(query.trim(), 8u64)
+    if syms.len() == 0u64 { return "" }
+    let lines: Vec<str> = []
+    for i in 0u64..syms.len() {
+        let s = syms[i].clone()
+        let path_lbl = if !app.project_root.is_empty() && !s.path.is_empty() {
+            acp_relative_to_root(app.project_root, s.path)
+        } else {
+            s.path.clone()
+        }
+        let line_no = s.line + 1u64
+        let qual = if !s.container.is_empty() { "${s.container}.${s.name}" } else { s.name.clone() }
+        let sig = s.detail.trim()
+        let row = if !sig.is_empty() {
+            "${path_lbl}:${line_no} — ${qual}: ${sig}"
+        } else {
+            "${path_lbl}:${line_no} — ${qual}"
+        }
+        lines.push(row)
+    }
+    std.text.join(lines, "\n")
+}
+
+/// Performs composer clipboard actions (`"copy"`, `"cut"`, `"select_all"`) over inline composer parts.
+pub fn acp_composer_edit_clipboard(mut app: moss.App, action: str) -> Option<str> {
+    moss.acp_comp_ensure_valid(mut app.acp_composer_parts, mut app.acp_composer_cursor_seg, mut app.acp_composer_cursor)
+    let plain = moss.acp_comp_plain_text(app.acp_composer_parts.view_of())
+    if plain.is_empty() && !app.acp_composer_text.is_empty() {
+        plain = app.acp_composer_text.clone()
+    }
+    let act = std.text.ascii_lower_str(action.trim())
+    if act == "copy" {
+        if plain.is_empty() { return .None }
+        app.acp_pending_copy = plain.clone()
+        return .Some(plain)
+    }
+    if act == "cut" {
+        if plain.is_empty() { return .None }
+        app.acp_pending_copy = plain.clone()
+        app.acp_composer_parts = [moss.AcpPromptPart { kind: moss.AcpPromptPartKind.Text, text: "", path: "", mime: "" }]
+        app.acp_composer_text = ""
+        app.acp_composer_cursor_seg = 0u64
+        app.acp_composer_cursor = 0u64
+        app.acp_composer_chips.clear()
+        app.acp_popover = moss.AcpPopover.None
+        app.dirty_frame = true
+        return .Some(plain)
+    }
+    if act == "select_all" {
+        if app.acp_composer_parts.len() > 0u64 {
+            let last = app.acp_composer_parts.len() - 1u64
+            app.acp_composer_cursor_seg = last
+            app.acp_composer_cursor = app.acp_composer_parts[last].text.len()
+            moss.acp_comp_ensure_valid(mut app.acp_composer_parts, mut app.acp_composer_cursor_seg, mut app.acp_composer_cursor)
+        }
+        app.acp_composer_reveal_caret = true
+        app.dirty_frame = true
+        return .Some(plain)
+    }
+    .None
+}
+
+priv fn acp_is_safe_temp_image_path(path: str) -> Option<str> {
+    let raw = path.trim()
+    if raw.is_empty() || acp_str_has_nul(raw) { return .None }
+    let raw_segs = raw.split("/")
+    for i in 0u64..raw_segs.len() {
+        if raw_segs[i] == ".." { return .None }
+    }
+    let norm = acp_norm_no_trailing_slash(raw)
+    let pfx1 = "/tmp/moss-acp-image-"
+    let pfx2 = "/private/tmp/moss-acp-image-"
+    let rest = if norm.starts_with(pfx1) {
+        norm[pfx1.len()..norm.len()].clone()
+    } else if norm.starts_with(pfx2) {
+        norm[pfx2.len()..norm.len()].clone()
+    } else {
+        return .None
+    }
+    if rest.is_empty() || rest.contains("/") { return .None }
+    .Some(norm)
+}
+
+/// Safely removes a temporary pasted ACP image (`/tmp/moss-acp-image-*`), ignoring any non-matching path.
+pub fn acp_cleanup_temp_image(path: str) needs { std.sys.Fs } {
+    let .Some(safe_path) = acp_is_safe_temp_image_path(path) else { return }
+    let exists = std.sys.Fs.exists(safe_path) catch { std.sys.IoError { .. } => false }
+    if exists {
+        let _ = try { std.sys.Fs.remove(safe_path)? } catch { std.sys.IoError { .. } => () }
+    }
+}
+
+/// Reads a temporary pasted ACP image enforcing `<= 8 MiB` (`ACP_TEMP_IMAGE_MAX_BYTES`) and always deletes it afterward.
+pub fn acp_read_and_cleanup_temp_image(path: str) -> Result<Vec<u8>, str> needs { std.sys.Fs } {
+    let .Some(safe_path) = acp_is_safe_temp_image_path(path) else {
+        return .Err("refusing to read non-temp ACP image path")
+    }
+    let stat_opt: Option<u64> = try {
+        let st = std.sys.Fs.stat(safe_path)?
+        .Some(st.len)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+    let .Some(file_len) = stat_opt else {
+        moss.acp_cleanup_temp_image(safe_path)
+        return .Err("temp image not found")
+    }
+    if file_len > moss.ACP_TEMP_IMAGE_MAX_BYTES {
+        moss.acp_cleanup_temp_image(safe_path)
+        return .Err("pasted image exceeds 8 MiB limit")
+    }
+    let bytes_opt: Option<Vec<u8>> = try { .Some(std.sys.Fs.read(safe_path)?) } catch {
+        std.sys.IoError { .. } => .None
+    }
+    moss.acp_cleanup_temp_image(safe_path)
+    match bytes_opt {
+        .Some(bytes) => {
+            if bytes.len() > moss.ACP_TEMP_IMAGE_MAX_BYTES {
+                .Err("pasted image exceeds 8 MiB limit")
+            } else {
+                .Ok(move bytes)
+            }
+        }
+        .None => .Err("failed to read temp image")
+    }
+}
+
+/// Resolves a parsed assistant prose `file:line[:col]` reference inside `app.project_root`,
+/// opens/focuses the file in the editor, and jumps to `(r.line, r.col)`.
+pub fn acp_open_prose_ref(mut app: moss.App, r: moss.AcpFileLineRef) -> bool needs { std.sys.Fs } {
+    let .Ok(full) = acp_resolve_confined_fs_path(app.project_root, r.path, false) else {
+        return false
+    }
+    let exists = std.sys.Fs.exists(full) catch { std.sys.IoError { .. } => false }
+    if !exists { return false }
+    if app.acp_mode == moss.AcpViewMode.FullScreen {
+        app.acp_mode = moss.AcpViewMode.Drawer
+    }
+    app.acp_focused = false
+    app.open_file_at(full, r.line, r.col)
+    app.dirty_frame = true
+    true
+}
