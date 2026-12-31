@@ -2,12 +2,16 @@
 
 #include "moss_cli.h"
 
+#include <arpa/inet.h>
 #include <errno.h>
 #include <limits.h>
 #include <mach-o/dyld.h>
+#include <netdb.h>
+#include <netinet/in.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -111,4 +115,124 @@ int moss_cli_install_symlink(const char *target_path, const char *link_path) {
         return 4;
     }
     return 0;
+}
+
+static int moss_is_disallowed_ipv4_host_order(uint32_t ip) {
+    uint32_t a = (ip >> 24) & 0xFFu;
+    uint32_t b = (ip >> 16) & 0xFFu;
+    uint32_t c = (ip >> 8) & 0xFFu;
+    if (a == 0u) return 1;                             /* 0.0.0.0/8 */
+    if (a == 10u) return 1;                            /* 10.0.0.0/8 RFC1918 */
+    if (a == 100u && b >= 64u && b <= 127u) return 1;  /* 100.64.0.0/10 CGNAT */
+    if (a == 127u) return 1;                           /* 127.0.0.0/8 loopback */
+    if (a == 169u && b == 254u) return 1;              /* 169.254.0.0/16 link-local / metadata */
+    if (a == 172u && b >= 16u && b <= 31u) return 1;   /* 172.16.0.0/12 RFC1918 */
+    if (a == 192u && b == 0u && c == 0u) return 1;     /* 192.0.0.0/24 IETF */
+    if (a == 192u && b == 0u && c == 2u) return 1;     /* 192.0.2.0/24 TEST-NET-1 */
+    if (a == 192u && b == 168u) return 1;              /* 192.168.0.0/16 RFC1918 */
+    if (a == 198u && (b == 18u || b == 19u)) return 1; /* 198.18.0.0/15 benchmarking */
+    if (a == 198u && b == 51u && c == 100u) return 1;  /* 198.51.100.0/24 TEST-NET-2 */
+    if (a == 203u && b == 0u && c == 113u) return 1;   /* 203.0.113.0/24 TEST-NET-3 */
+    if (a >= 224u) return 1;                           /* multicast + reserved + broadcast */
+    return 0;
+}
+
+static int moss_is_disallowed_ipv6(const uint8_t s[16]) {
+    int all_zero = 1;
+    for (int i = 0; i < 15; i++) {
+        if (s[i] != 0u) { all_zero = 0; break; }
+    }
+    if (all_zero && (s[15] == 0u || s[15] == 1u)) return 1; /* :: and ::1 */
+
+    /* IPv4-mapped ::ffff:0:0/96 or IPv4-compatible ::/96 */
+    int mapped = 1;
+    for (int i = 0; i < 10; i++) {
+        if (s[i] != 0u) { mapped = 0; break; }
+    }
+    if (mapped && ((s[10] == 0xFFu && s[11] == 0xFFu) || (s[10] == 0u && s[11] == 0u))) {
+        uint32_t v4 = ((uint32_t)s[12] << 24) | ((uint32_t)s[13] << 16) |
+                      ((uint32_t)s[14] << 8) | (uint32_t)s[15];
+        if (moss_is_disallowed_ipv4_host_order(v4)) return 1;
+    }
+
+    /* NAT64 well-known prefix 64:ff9b::/96 */
+    if (s[0] == 0x00u && s[1] == 0x64u && s[2] == 0xFFu && s[3] == 0x9Bu &&
+        s[4] == 0u && s[5] == 0u && s[6] == 0u && s[7] == 0u &&
+        s[8] == 0u && s[9] == 0u && s[10] == 0u && s[11] == 0u) {
+        uint32_t v4 = ((uint32_t)s[12] << 24) | ((uint32_t)s[13] << 16) |
+                      ((uint32_t)s[14] << 8) | (uint32_t)s[15];
+        if (moss_is_disallowed_ipv4_host_order(v4)) return 1;
+    }
+
+    if ((s[0] & 0xFEu) == 0xFCu) return 1;                      /* fc00::/7 unique local */
+    if (s[0] == 0xFEu && (s[1] & 0xC0u) == 0x80u) return 1;     /* fe80::/10 link-local */
+    if (s[0] == 0xFEu && (s[1] & 0xC0u) == 0xC0u) return 1;     /* fec0::/10 site-local */
+    if (s[0] == 0xFFu) return 1;                                /* ff00::/8 multicast */
+    if (s[0] == 0x01u && s[1] == 0x00u && s[2] == 0u && s[3] == 0u &&
+        s[4] == 0u && s[5] == 0u && s[6] == 0u && s[7] == 0u) return 1; /* 100::/64 discard */
+    if (s[0] == 0x20u && s[1] == 0x01u && s[2] == 0x0Du && s[3] == 0xB8u) return 1; /* 2001:db8::/32 */
+    return 0;
+}
+
+int moss_cli_resolve_public_ip(const char *host, char *out_buf, int out_cap) {
+    if (out_buf != NULL && out_cap > 0) out_buf[0] = '\0';
+    if (host == NULL || host[0] == '\0' || out_buf == NULL || out_cap <= 1) return -1;
+
+    struct addrinfo hints;
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+
+    struct addrinfo *res = NULL;
+    if (getaddrinfo(host, NULL, &hints, &res) != 0 || res == NULL) {
+        return -1;
+    }
+
+    char chosen_v4[INET_ADDRSTRLEN];
+    char chosen_v6[INET6_ADDRSTRLEN + 4];
+    chosen_v4[0] = '\0';
+    chosen_v6[0] = '\0';
+    int any_valid = 0;
+
+    for (struct addrinfo *p = res; p != NULL; p = p->ai_next) {
+        if (p->ai_family == AF_INET && p->ai_addrlen >= sizeof(struct sockaddr_in)) {
+            const struct sockaddr_in *sin = (const struct sockaddr_in *)p->ai_addr;
+            uint32_t ip = ntohl(sin->sin_addr.s_addr);
+            if (moss_is_disallowed_ipv4_host_order(ip)) {
+                freeaddrinfo(res);
+                return -2;
+            }
+            if (chosen_v4[0] == '\0') {
+                if (inet_ntop(AF_INET, &sin->sin_addr, chosen_v4, sizeof(chosen_v4)) != NULL) {
+                    any_valid = 1;
+                }
+            } else {
+                any_valid = 1;
+            }
+        } else if (p->ai_family == AF_INET6 && p->ai_addrlen >= sizeof(struct sockaddr_in6)) {
+            const struct sockaddr_in6 *sin6 = (const struct sockaddr_in6 *)p->ai_addr;
+            if (moss_is_disallowed_ipv6(sin6->sin6_addr.s6_addr)) {
+                freeaddrinfo(res);
+                return -2;
+            }
+            if (chosen_v6[0] == '\0') {
+                char raw6[INET6_ADDRSTRLEN];
+                if (inet_ntop(AF_INET6, &sin6->sin6_addr, raw6, sizeof(raw6)) != NULL) {
+                    snprintf(chosen_v6, sizeof(chosen_v6), "[%s]", raw6);
+                    any_valid = 1;
+                }
+            } else {
+                any_valid = 1;
+            }
+        } else {
+            freeaddrinfo(res);
+            return -2;
+        }
+    }
+
+    freeaddrinfo(res);
+    if (!any_valid) return -1;
+    const char *pick = (chosen_v4[0] != '\0') ? chosen_v4 : chosen_v6;
+    int written = copy_path_out(pick, out_buf, out_cap);
+    return (written > 0) ? written : -1;
 }

@@ -35,6 +35,19 @@ int moss_cli_inspect_path(const char *link_path, char *out_buf, int out_cap);
  */
 int moss_cli_install_symlink(const char *target_path, const char *link_path);
 
+/*
+ * Resolves `host` via `getaddrinfo` and verifies that EVERY returned IPv4/IPv6
+ * address is globally routable (rejecting loopback, RFC 1918, CGNAT, link-local,
+ * multicast, unspecified, documentation, IPv4-mapped private IPv6, etc.).
+ * Writes one validated public IP literal (formatted for curl `--resolve`) into
+ * `out_buf` and returns its byte length (> 0).
+ * Return codes:
+ *   > 0 = validated public IP written to `out_buf`
+ *    -1 = invalid arguments or DNS lookup failed
+ *    -2 = SSRF blocked (one or more resolved addresses are private/reserved)
+ */
+int moss_cli_resolve_public_ip(const char *host, char *out_buf, int out_cap);
+
 #ifdef __cplusplus
 }
 #endif

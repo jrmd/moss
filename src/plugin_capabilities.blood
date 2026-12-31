@@ -619,14 +619,70 @@ pub fn check_http_permission(url: str, permissions: [str]) -> Result<str, str> {
     .Err("permission denied: missing '$want' permission")
 }
 
-/// Performs an allowlisted HTTPS request via `curl` arg array (no redirects, no shell, 1 MiB / 10s caps).
+/// Parses an `https://` URL and returns `(lowercase_host, port)` (default port 443).
+pub fn parse_https_url_host_port(url: str) -> Result<(str, u64), str> {
+    let host = moss.parse_https_url_host(url)?
+    let rest = url[8u64..url.len()].clone()
+    let auth_end = rest.len()
+    for i in 0u64..rest.len() {
+        let b = rest.byte(i)
+        if b == 47u8 || b == 63u8 || b == 35u8 {
+            auth_end = i
+            break
+        }
+    }
+    let authority = rest[0u64..auth_end].clone()
+    let port: u64 = 443u64
+    if authority.contains(":") {
+        let parts = authority.split(":")
+        if parts.len() == 2u64 {
+            let p_val = try { std.num.parse_u64(parts[1u64])? } catch { _ => 0u64 }
+            if p_val == 0u64 || p_val > 65535u64 {
+                return .Err("invalid port in URL")
+            }
+            port = p_val
+        }
+    }
+    .Ok((host, port))
+}
+
+/// Resolves `host` via native DNS and rejects if ANY returned IPv4/IPv6 address is private,
+/// loopback, link-local, multicast, CGNAT, or reserved. Returns a single validated public IP
+/// suitable for curl `--resolve host:port:ip` pinning (preventing DNS rebinding).
+pub fn resolve_and_validate_public_ip(host: str) -> Result<str, str> needs { moss.MossCliSys } {
+    if moss.is_private_or_disallowed_host(host) {
+        return .Err("access denied: host '$host' is blocked by SSRF/private-IP guard")
+    }
+    let buf: Vec<u8> = Vec.filled<u8>(128u64, 0u8)
+    let n: i32 = provide { std.mem.Arena } {
+        try {
+            let c_host = std.ffi.CStr.from_str(host)?
+            moss.MossCliSys.resolve_public_ip(c_host, mut buf.items.slice_mut(0u64, 128u64), 128i32)
+        } catch { _ => -1i32 }
+    }
+    if n == -2i32 {
+        return .Err("access denied: host '$host' resolved to a private or disallowed IP address")
+    }
+    if n <= 0i32 || n.to_u64() >= 128u64 {
+        return .Err("DNS resolution failed for host '$host'")
+    }
+    let ip_str = std.text.from_utf8_slice(buf.items.slice(0u64, n.to_u64())) catch {
+        _ => { return .Err("DNS resolution returned invalid UTF-8 for '$host'") }
+    }
+    .Ok(ip_str)
+}
+
+/// Performs an allowlisted HTTPS request via `curl` arg array with DNS-resolved IP pinning
+/// (`--resolve host:port:ip`, no redirects, no shell, 1 MiB / 10s caps).
 pub fn plugin_http_request_in(
     method: str,
     url: str,
     body: str,
     permissions: [str],
-) -> Result<str, str> needs { std.sys.Process } {
+) -> Result<str, str> needs { std.sys.Process, moss.MossCliSys } {
     let _ = moss.check_http_permission(url, permissions)?
+    let (host, port) = moss.parse_https_url_host_port(url)?
+    let pinned_ip = moss.resolve_and_validate_public_ip(host)?
     let m = std.text.ascii_upper_str(method.trim())
     let valid_m = m == "GET" || m == "POST" || m == "PUT" || m == "PATCH" || m == "DELETE" || m == "HEAD"
     if !valid_m {
@@ -639,6 +695,7 @@ pub fn plugin_http_request_in(
         "--max-redirs", "0",
         "--max-filesize", "1048576",
         "--max-time", "10",
+        "--resolve", "${host}:${port}:${pinned_ip}",
         "-X", m,
     ]
     if !body.is_empty() {
@@ -820,7 +877,7 @@ pub fn plugin_task_spawn_in(
 }
 
 /// Spawns an allowlisted HTTPS `curl` request non-blockingly via `std.sys.spawn_io`
-/// (`--proto =https --proto-redir =https`, SSRF/allowlist checks, header validation, body cap, `own_group: true`).
+/// (`--proto =https --proto-redir =https`, DNS SSRF IP pinning via `--resolve`, header validation, body cap, `own_group: true`).
 pub fn plugin_http_spawn_in(
     method: str,
     url: str,
@@ -830,9 +887,13 @@ pub fn plugin_http_spawn_in(
     started_ms: u64 = 0u64,
     plugin_id: str = "",
     callback_id: u64 = 0u64,
-) -> moss.PluginAsyncJob needs { std.sys.Process } fails { moss.PluginAsyncError } {
+) -> moss.PluginAsyncJob needs { std.sys.Process, moss.MossCliSys } fails { moss.PluginAsyncError } {
     if moss.check_http_permission(url, permissions) is .Err(msg) {
         fail moss.PluginAsyncError { message: msg }
+    }
+    let (host, port) = match moss.parse_https_url_host_port(url) {
+        .Ok(hp) => hp
+        .Err(msg) => { fail moss.PluginAsyncError { message: msg } }
     }
     let m = std.text.ascii_upper_str(method.trim())
     let valid_m = m == "GET" || m == "POST" || m == "PUT" || m == "PATCH" || m == "DELETE" || m == "HEAD"
@@ -847,6 +908,10 @@ pub fn plugin_http_spawn_in(
             fail moss.PluginAsyncError { message: msg }
         }
     }
+    let pinned_ip = match moss.resolve_and_validate_public_ip(host) {
+        .Ok(ip) => ip
+        .Err(msg) => { fail moss.PluginAsyncError { message: msg } }
+    }
     let args: Vec<str> = [
         "-fsS",
         "--proto", "=https",
@@ -854,6 +919,7 @@ pub fn plugin_http_spawn_in(
         "--max-redirs", "0",
         "--max-filesize", "1048576",
         "--max-time", "10",
+        "--resolve", "${host}:${port}:${pinned_ip}",
         "-X", m,
     ]
     for i in 0u64..headers.len() {

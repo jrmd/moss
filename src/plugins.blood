@@ -1239,7 +1239,65 @@ pub fn scan_plugin_lua_modules(plugin_dir: str) -> Result<Vec<moss.PluginLuaModu
     .Ok(mods)
 }
 
-/// Computes a deterministic SHA-256 hex digest over `plugin.json` and all sorted `.lua` files.
+priv fn pl_collect_all_files(
+    root_real: str,
+    dir: str,
+    depth: u64,
+    mut rels: Vec<str>,
+) -> Result<(), str> needs { std.sys.Fs } {
+    if depth > moss.PLUGIN_MAX_SCAN_DEPTH {
+        return .Err("plugin directory nesting exceeds limit")
+    }
+    let entries = std.sys.Fs.list(dir) catch {
+        std.sys.IoError { .. } => { return .Err("failed to list plugin directory '$dir'") }
+    }
+    for e in entries {
+        if e.name.starts_with(".") { continue }
+        if rels.len() >= moss.PLUGIN_MAX_FILES {
+            return .Err("plugin exceeds maximum file count")
+        }
+        let full = std.path.join(dir, e.name)
+        let st = std.sys.Fs.lstat(full) catch {
+            std.sys.IoError { .. } => continue
+        }
+        if st.kind == .Symlink {
+            let resolved = std.sys.Fs.resolve(full) catch {
+                std.sys.IoError { .. } => { return .Err("broken symlink inside plugin: '$full'") }
+            }
+            if !moss.pl_path_inside_root(root_real, resolved) {
+                return .Err("symlink escape rejected: '${e.name}' escapes plugin root")
+            }
+            let target_st = std.sys.Fs.lstat(resolved) catch {
+                std.sys.IoError { .. } => continue
+            }
+            if target_st.kind == .Dir {
+                moss.pl_collect_all_files(root_real, resolved, depth + 1u64, mut rels)?
+            } else if target_st.kind == .File {
+                let rel = moss.pl_strip_root_prefix(root_real, resolved)
+                if rel != "plugin.json" {
+                    moss.pl_push_unique(mut rels, rel)
+                }
+            }
+        } else if st.kind == .Dir {
+            moss.pl_collect_all_files(root_real, full, depth + 1u64, mut rels)?
+        } else if st.kind == .File {
+            let resolved = std.sys.Fs.resolve(full) catch {
+                std.sys.IoError { .. } => { return .Err("failed to resolve '$full'") }
+            }
+            if !moss.pl_path_inside_root(root_real, resolved) {
+                return .Err("path escape rejected: '${e.name}'")
+            }
+            let rel = moss.pl_strip_root_prefix(root_real, resolved)
+            if rel != "plugin.json" {
+                moss.pl_push_unique(mut rels, rel)
+            }
+        }
+    }
+    .Ok(())
+}
+
+/// Computes a deterministic SHA-256 hex digest over `plugin.json` and ALL regular files
+/// inside `plugin_dir` (Lua scripts, skills, themes, snippets, task binaries, and other assets).
 pub fn compute_plugin_content_hash(plugin_dir: str) -> Result<str, str> needs { std.sys.Fs } {
     let root_real = std.sys.Fs.resolve(plugin_dir) catch {
         std.sys.IoError { .. } => { return .Err("plugin directory not found: '$plugin_dir'") }
@@ -1255,12 +1313,27 @@ pub fn compute_plugin_content_hash(plugin_dir: str) -> Result<str, str> needs { 
         std.sys.IoError { .. } => { return .Err("failed to read plugin.json") }
     }
     let rels: Vec<str> = []
-    moss.pl_collect_lua_files(root_real, root_real, 0u64, mut rels)?
-    // Explicitly include manifest.entry even if caller somehow bypassed scanning.
+    moss.pl_collect_all_files(root_real, root_real, 0u64, mut rels)?
+    // Explicitly include manifest.entry and any plugin-relative task binaries.
     let manifest_text = manifest_bytes.to_str() catch { std.Malformed { .. } => "" }
     if moss.parse_plugin_manifest(manifest_text) is .Ok(m) {
         if !moss.pl_has_str(rels.view_of(), m.entry) {
             moss.pl_push_unique(mut rels, m.entry)
+        }
+        for tk in m.tasks {
+            let b = tk.binary.trim()
+            if !b.is_empty() && moss.is_safe_relative_path(b) {
+                let bfull = std.path.join(root_real, b)
+                if (try { std.sys.Fs.exists(bfull)? } catch { _ => false }) {
+                    let breal = try { std.sys.Fs.resolve(bfull)? } catch { _ => "" }
+                    if !breal.is_empty() && moss.pl_path_inside_root(root_real, breal) {
+                        let brel = moss.pl_strip_root_prefix(root_real, breal)
+                        if brel != "plugin.json" {
+                            moss.pl_push_unique(mut rels, brel)
+                        }
+                    }
+                }
+            }
         }
     }
     rels.sort()
@@ -3207,11 +3280,47 @@ priv fn pm_suspend_dependents(mut pm: moss.PluginManager, failed_id: str) {
     }
 }
 
+priv fn pm_verify_disk_trust(
+    mut pm: moss.PluginManager,
+    idx: u64,
+) -> Result<(), str> needs { std.sys.Fs } {
+    let pid = pm.plugins[idx].manifest.id.clone()
+    let dir = pm.plugins[idx].dir.clone()
+    let fresh_hash = match moss.compute_plugin_content_hash(dir) {
+        .Ok(h) => h
+        .Err(e) => {
+            pm.plugins[idx].status = .Error
+            pm.plugins[idx].error = e.clone()
+            return .Err(e)
+        }
+    }
+    pm.plugins[idx].content_hash = fresh_hash.clone()
+    let ts = moss.plugin_trust_status(
+        pm.trust_store.view_of(),
+        pm.plugins[idx].source,
+        pm.plugins[idx].project_root,
+        pid,
+        fresh_hash,
+    )
+    if ts == "modified" {
+        pm.plugins[idx].status = .Modified
+        pm.plugins[idx].error = "plugin '$pid' was modified on disk and requires re-approval"
+        return .Err("plugin '$pid' was modified on disk and requires re-approval")
+    }
+    if ts == "untrusted" {
+        pm.plugins[idx].status = .Untrusted
+        pm.plugins[idx].error = "plugin '$pid' is untrusted and requires approval"
+        return .Err("plugin '$pid' is untrusted and requires approval")
+    }
+    .Ok(())
+}
+
 priv fn pm_activate_idx(
     mut pm: moss.PluginManager,
     idx: u64,
     host_ctx: moss.PluginHostCtx,
 ) -> Result<(), str> needs { std.sys.Fs, std.sys.Random } {
+    moss.pm_verify_disk_trust(mut pm, idx)?
     let pid = pm.plugins[idx].manifest.id.clone()
     let dir = pm.plugins[idx].dir.clone()
     let entry = pm.plugins[idx].manifest.entry.clone()
@@ -3681,7 +3790,7 @@ pub fn PluginManager.call_api(
     moss.lua_value_to_json(val)
 }
 
-/// Enables a disabled plugin and activates it if trusted.
+/// Enables a disabled plugin and activates it after freshly re-verifying its on-disk content hash.
 pub fn PluginManager.enable_plugin(
     mut pm: moss.PluginManager,
     id: str,
@@ -3694,21 +3803,7 @@ pub fn PluginManager.enable_plugin(
     let .Some(idx) = moss.pm_find_idx(pm, id) else {
         return .Err("plugin '$id' not found")
     }
-    let ts = moss.plugin_trust_status(
-        pm.trust_store.view_of(),
-        pm.plugins[idx].source,
-        pm.plugins[idx].project_root,
-        id,
-        pm.plugins[idx].content_hash,
-    )
-    if ts == "modified" {
-        pm.plugins[idx].status = .Modified
-        return .Err("plugin '$id' was modified on disk and requires re-approval")
-    }
-    if ts == "untrusted" {
-        pm.plugins[idx].status = .Untrusted
-        return .Err("plugin '$id' is untrusted and requires approval")
-    }
+    moss.pm_verify_disk_trust(mut pm, idx)?
     moss.pm_activate_idx(mut pm, idx, host_ctx)
 }
 
