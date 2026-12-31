@@ -611,3 +611,47 @@ test "acp thread ID allocation never collides with persisted history and direct 
         assert !app.acp_tabs[app.acp_active_tab].archived
     }
 }
+
+test "acp multi-folder workspace fs access and cross-project provider switch isolation" {
+    provide { std.sys.Host } {
+        let td1 = std.r#test.TempDir.with_prefix("moss_multi_a_")?
+        defer td1.close()?
+        let td2 = std.r#test.TempDir.with_prefix("moss_multi_b_")?
+        defer td2.close()?
+        let td_other = std.r#test.TempDir.with_prefix("moss_other_")?
+        defer td_other.close()?
+
+        let f1 = std.path.join(td1.path(), "a.txt")
+        let f2 = std.path.join(td2.path(), "b.txt")
+        let f_out = std.path.join(td_other.path(), "secret.txt")
+        moss.write_file_text(f1, "from-folder-a")?
+        moss.write_file_text(f2, "from-folder-b")?
+        moss.write_file_text(f_out, "outside")?
+
+        let app = moss.App.new(moss.default_config(), moss.theme_moss_dark(), td1.path())
+        app.project_roots = [td1.path().clone(), td2.path().clone()]
+        app.ensure_acp_initialized()
+        let terms = moss.AcpTermTable.new()
+        defer terms.stop_all()
+
+        // Agent on the multi-folder project can read BOTH folders, and is still blocked outside both.
+        let r2_req = "{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"fs/read_text_file\",\"params\":{\"sessionId\":\"\",\"path\":\"${f2}\"}}"
+        assert moss.acp_dispatch_client_request(mut app, mut terms, "vibe", r2_req)
+        assert app.acp_pending_client_resps.len() == 1u64
+        let (_, resp2) = app.acp_pending_client_resps[0u64].clone()
+        assert resp2.contains("from-folder-b")
+
+        app.acp_pending_client_resps.clear()
+        let rout_req = "{\"jsonrpc\":\"2.0\",\"id\":12,\"method\":\"fs/read_text_file\",\"params\":{\"sessionId\":\"\",\"path\":\"${f_out}\"}}"
+        assert moss.acp_dispatch_client_request(mut app, mut terms, "vibe", rout_req)
+        let (_, resp_out) = app.acp_pending_client_resps[0u64].clone()
+        assert resp_out.contains("error")
+
+        // Switching provider on a cross-project thread must NOT attach the workspace probe session!
+        app.set_acp_session_id("vibe", "probe-in-td1")
+        app.set_acp_thread_project(0u64, td_other.path(), "other")
+        moss.acp_switch_tab_provider_safe(mut app, 0u64, "vibe", "mistral-5-0-flash")
+        assert app.acp_tabs[0u64].session_id.is_empty()
+        assert !app.acp_tab_matches_workspace_root(0u64)
+    }
+}

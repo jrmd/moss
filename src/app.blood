@@ -15840,9 +15840,55 @@ pub fn run_gui(args: moss.CliArgs) -> u8 needs { std.sys.Host, std.os.Libc, ui.W
                                             }
                                         }
                                         let req_id = proc.alloc_id()
-                                        let parts = app.acp_tabs[t_idx].turns[li].parts.clone()
+                                        let wire_parts: Vec<moss.AcpPromptPart> = []
+                                        // On Turn 1, inject crisp workspace folder context whenever this thread targets
+                                        // another project OR a multi-folder project (2+ roots), without altering chat UI.
+                                        if li == 0u64 {
+                                            let th_roots = app.acp_thread_roots(t_idx)
+                                            let cross_proj = !app.acp_tab_matches_workspace_root(t_idx)
+                                            if cross_proj || th_roots.len() > 1u64 {
+                                                let th_name = if !app.acp_tabs[t_idx].project_name.trim().is_empty() {
+                                                    app.acp_tabs[t_idx].project_name.trim()
+                                                } else if th_roots.len() > 0u64 {
+                                                    moss.buf_basename(th_roots[0u64])
+                                                } else {
+                                                    "workspace"
+                                                }
+                                                let ctx_txt = ""
+                                                if th_roots.len() > 1u64 {
+                                                    let lines: Vec<str> = [
+                                                        "[Moss Workspace Context]",
+                                                        "Project: ${th_name}",
+                                                        "This project has ${th_roots.len()} workspace folders available:",
+                                                    ]
+                                                    for ri in 0u64..th_roots.len() {
+                                                        if ri == 0u64 {
+                                                            lines.push("- ${th_roots[ri]} (primary)")
+                                                        } else {
+                                                            lines.push("- ${th_roots[ri]}")
+                                                        }
+                                                    }
+                                                    lines.push("You can inspect and edit files across all listed workspace folders.")
+                                                    ctx_txt = std.text.join(lines, "\n")
+                                                } else if th_roots.len() == 1u64 {
+                                                    ctx_txt = "[Moss Workspace Context]\nProject: ${th_name}\nTarget directory: ${th_roots[0u64]}\nFocus exclusively on ${th_roots[0u64]} for this thread (ignore ${app.project_root})."
+                                                }
+                                                if !ctx_txt.is_empty() {
+                                                    wire_parts.push(moss.AcpPromptPart {
+                                                        kind: moss.AcpPromptPartKind.Context
+                                                        text: "Workspace"
+                                                        path: ""
+                                                        mime: ""
+                                                        content: ctx_txt
+                                                    })
+                                                }
+                                            }
+                                        }
+                                        for pi in 0u64..app.acp_tabs[t_idx].turns[li].parts.len() {
+                                            wire_parts.push(app.acp_tabs[t_idx].turns[li].parts[pi].clone())
+                                        }
                                         let send_ok = try {
-                                            proc.send_json(moss.build_acp_prompt_req(req_id, sid, parts.view_of()))?
+                                            proc.send_json(moss.build_acp_prompt_req(req_id, sid, wire_parts.view_of()))?
                                             true
                                         } catch { _ => false }
                                         if send_ok {
@@ -16453,7 +16499,49 @@ pub fn App.acp_thread_root(app: moss.App, tab_idx: u64) -> str {
     app.project_root.clone()
 }
 
-priv fn App.acp_tab_matches_workspace_root(app: moss.App, tab_idx: u64) -> bool {
+/// Returns ALL folder roots belonging to the project targeted by `tab_idx` (supporting multi-folder projects!).
+pub fn App.acp_thread_roots(app: moss.App, tab_idx: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let primary = app.acp_thread_root(tab_idx).trim()
+    let norm_primary = if primary.is_empty() { "" } else { std.path.normalize(primary) }
+    if !norm_primary.is_empty() {
+        out.push(norm_primary.clone())
+    }
+    if app.acp_tab_matches_workspace_root(tab_idx) {
+        for ri in 0u64..app.project_roots.len() {
+            let r = app.project_roots[ri].trim()
+            if r.is_empty() { continue }
+            let nr = std.path.normalize(r)
+            if !out.contains(nr) { out.push(nr) }
+        }
+        return out
+    }
+    let th_name = if tab_idx < app.acp_tabs.len() { app.acp_tabs[tab_idx].project_name.trim() } else { "" }
+    for pi in 0u64..app.projects.len() {
+        let p = app.projects[pi]
+        let matched = !th_name.is_empty() && p.name.trim() == th_name
+        if !matched && !norm_primary.is_empty() {
+            for ri in 0u64..p.roots.len() {
+                if !p.roots[ri].trim().is_empty() && std.path.normalize(p.roots[ri].trim()) == norm_primary {
+                    matched = true
+                    break
+                }
+            }
+        }
+        if matched {
+            for ri in 0u64..p.roots.len() {
+                let r = p.roots[ri].trim()
+                if r.is_empty() { continue }
+                let nr = std.path.normalize(r)
+                if !out.contains(nr) { out.push(nr) }
+            }
+            break
+        }
+    }
+    out
+}
+
+pub fn App.acp_tab_matches_workspace_root(app: moss.App, tab_idx: u64) -> bool {
     let th_r = app.acp_thread_root(tab_idx).trim()
     let ws_r = app.project_root.trim()
     if th_r.is_empty() || ws_r.is_empty() { return true }
@@ -16580,15 +16668,19 @@ priv fn App.stamp_acp_thread_project(app: moss.App, mut th: moss.AcpThread) {
 
 pub fn App.set_acp_thread_project(mut app: moss.App, tab_idx: u64, root: str, name: str) {
     if tab_idx >= app.acp_tabs.len() { return }
-    let norm = root.trim()
-    if norm.is_empty() { return }
+    let trimmed = root.trim()
+    if trimmed.is_empty() { return }
+    let norm = std.path.normalize(trimmed)
     let clean_name = if !name.trim().is_empty() { name.trim() } else { moss.buf_basename(norm) }
-    if app.acp_tabs[tab_idx].project_root != norm {
+    let cur_norm = if app.acp_tabs[tab_idx].project_root.trim().is_empty() { "" } else { std.path.normalize(app.acp_tabs[tab_idx].project_root.trim()) }
+    if cur_norm != norm || app.acp_tabs[tab_idx].project_name != clean_name {
         app.acp_tabs[tab_idx].project_root = norm.clone()
         app.acp_tabs[tab_idx].project_name = clean_name
-        // Before any turns have been sent, clear the bound session_id so `session/new` uses the new project cwd.
+        // Before any turns have been sent, clear any bound/in-flight session so `session/new` uses the new project cwd.
         if app.acp_tabs[tab_idx].turns.len() == 0u64 {
             app.acp_tabs[tab_idx].session_id = ""
+            let tid = app.acp_tabs[tab_idx].id.clone()
+            app.acp_clear_thread_pending(tid)
         }
     }
     app.acp_popover = moss.AcpPopover.None
@@ -17007,6 +17099,8 @@ pub fn App.build_acp_view(app: moss.App) -> moss.AcpDrawerView {
             title: app.acp_history[hi].title.clone()
             provider_name: pname
             provider_id: th_pid
+            project_name: app.acp_history[hi].project_name.clone()
+            project_root: app.acp_history[hi].project_root.clone()
             updated_label: moss.acp_relative_time_label(app.acp_history[hi].updated_at, app.acp_now_unix_secs)
             files_changed: moss.acp_thread_files_changed(app.acp_history[hi])
             added: a
@@ -18486,12 +18580,12 @@ priv fn App.handle_acp_full_click(mut app: moss.App, px: f32, py: f32) -> bool n
             if acp_parse_suffix_u64(act, 9u64) is .Some(gi) {
                 let groups = moss.acp_sidebar_project_groups(av.clone())
                 if gi < groups.len() {
-                    let (pn, pr, _) = groups[gi].clone()
+                    let g = groups[gi].clone()
                     app.new_acp_thread()
-                    if !pr.is_empty() {
-                        app.set_acp_thread_project(app.acp_active_tab, pr, pn)
-                    } else if app.acp_active_tab < app.acp_tabs.len() && !pn.is_empty() {
-                        app.acp_tabs[app.acp_active_tab].project_name = pn
+                    if !g.root.is_empty() {
+                        app.set_acp_thread_project(app.acp_active_tab, g.root, g.name)
+                    } else if app.acp_active_tab < app.acp_tabs.len() && !g.name.is_empty() {
+                        app.acp_tabs[app.acp_active_tab].project_name = g.name
                     }
                 }
             }

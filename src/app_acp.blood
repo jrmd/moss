@@ -98,6 +98,24 @@ priv fn acp_resolve_confined_fs_path(
     .Ok(full)
 }
 
+priv fn acp_resolve_confined_fs_path_multi(
+    roots: [str],
+    raw_path: str,
+    allow_missing_leaf: bool,
+) -> Result<str, str> needs { std.sys.Fs } {
+    if roots.len() == 0u64 {
+        return .Err("workspace root is empty")
+    }
+    let last_err = "path escapes workspace root"
+    for ri in 0u64..roots.len() {
+        match acp_resolve_confined_fs_path(roots[ri], raw_path, allow_missing_leaf) {
+            .Ok(full) => return .Ok(full)
+            .Err(msg) => { last_err = msg }
+        }
+    }
+    .Err(last_err)
+}
+
 priv fn acp_find_open_buffer_idx(app: moss.App, full_path: str) -> Option<u64> {
     let target = acp_norm_no_trailing_slash(full_path)
     if target.is_empty() { return .None }
@@ -396,30 +414,50 @@ pub fn AcpTermTable.create(
     req: moss.AcpTermCreateReq,
     project_root: str,
 ) -> Result<str, str> needs { std.sys.Fs, std.sys.Process } {
+    let roots: Vec<str> = [project_root.clone()]
+    tbl.create_in_roots(req, roots.view_of())
+}
+
+/// Spawns a workspace-confined managed terminal (`terminal/create`) allowing any root in `project_roots`.
+pub fn AcpTermTable.create_in_roots(
+    mut tbl: moss.AcpTermTable,
+    req: moss.AcpTermCreateReq,
+    project_roots: [str],
+) -> Result<str, str> needs { std.sys.Fs, std.sys.Process } {
     let raw_cmd = req.command.trim()
     if raw_cmd.is_empty() || acp_str_has_nul(raw_cmd) {
-        return .Err("empty or invalid terminal command")
+        return .Err("terminal command is empty or invalid")
     }
-    let norm_root = acp_norm_no_trailing_slash(project_root)
-    if norm_root.is_empty() {
+    if project_roots.len() == 0u64 {
         return .Err("workspace root is empty")
     }
-    let cwd = if req.cwd.trim().is_empty() {
-        norm_root.clone()
+    let primary_root = acp_norm_no_trailing_slash(project_roots[0u64])
+    if primary_root.is_empty() {
+        return .Err("workspace root is empty")
+    }
+    let cwd = ""
+    if req.cwd.trim().is_empty() {
+        cwd = primary_root.clone()
     } else {
-        let .Some(resolved) = moss.acp_resolve_workspace_path(norm_root, req.cwd) else {
+        for ri in 0u64..project_roots.len() {
+            let nr = acp_norm_no_trailing_slash(project_roots[ri])
+            if nr.is_empty() { continue }
+            if moss.acp_resolve_workspace_path(nr, req.cwd) is .Some(resolved) {
+                let real_r = std.sys.Fs.resolve(nr) catch { std.sys.IoError { .. } => nr.clone() }
+                let real_c = std.sys.Fs.resolve(resolved) catch { std.sys.IoError { .. } => resolved.clone() }
+                if moss.acp_path_inside_root(real_r, real_c) {
+                    cwd = resolved
+                    break
+                }
+            }
+        }
+        if cwd.is_empty() {
             return .Err("terminal cwd escapes workspace root")
         }
-        resolved
     }
     let cwd_exists = std.sys.Fs.exists(cwd) catch { std.sys.IoError { .. } => false }
     if !cwd_exists {
         return .Err("terminal cwd does not exist")
-    }
-    let real_root = std.sys.Fs.resolve(norm_root) catch { std.sys.IoError { .. } => norm_root.clone() }
-    let real_cwd = std.sys.Fs.resolve(cwd) catch { std.sys.IoError { .. } => cwd.clone() }
-    if !moss.acp_path_inside_root(real_root, real_cwd) {
-        return .Err("terminal cwd escapes workspace root")
     }
 
     let env_pairs: Vec<str> = []
@@ -612,24 +650,24 @@ pub fn AcpTermTable.stop_all(move tbl: moss.AcpTermTable) needs { std.sys.Proces
 // 2. Client-Side ACP Request Dispatcher (`fs/*` & `terminal/*`)
 // ============================================================================
 
-/// Resolves the workspace root for an incoming client-side ACP request by matching
-/// `(provider_id, session_id)` against open threads, falling back to `app.project_root`.
-priv fn acp_effective_root_for_session(app: moss.App, provider_id: str, session_id: str) -> str {
+/// Resolves all allowed workspace roots for an incoming client-side ACP request by matching
+/// `(provider_id, session_id)` against open threads, falling back to active tab / workspace roots.
+priv fn acp_effective_roots_for_session(app: moss.App, provider_id: str, session_id: str) -> Vec<str> {
     if !session_id.is_empty() {
         for ti in 0u64..app.acp_tabs.len() {
             if app.acp_tabs[ti].provider_id == provider_id && app.acp_tabs[ti].session_id == session_id {
-                if !app.acp_tabs[ti].project_root.is_empty() {
-                    return app.acp_tabs[ti].project_root.clone()
-                }
+                return app.acp_thread_roots(ti)
             }
         }
     }
     if app.acp_active_tab < app.acp_tabs.len() && app.acp_tabs[app.acp_active_tab].provider_id == provider_id {
-        if !app.acp_tabs[app.acp_active_tab].project_root.is_empty() {
-            return app.acp_tabs[app.acp_active_tab].project_root.clone()
-        }
+        return app.acp_thread_roots(app.acp_active_tab)
     }
-    app.project_root.clone()
+    if app.project_roots.len() > 0u64 {
+        return app.project_roots.clone()
+    }
+    if !app.project_root.is_empty() { return [app.project_root.clone()] }
+    []
 }
 
 /// Dispatches an incoming agent-to-client ACP JSON-RPC request (`fs/*` or `terminal/*`),
@@ -646,8 +684,8 @@ pub fn acp_dispatch_client_request(
     }
     match req {
         .FsReadTextFile(r) => {
-            let eff_root = acp_effective_root_for_session(app, provider_id, r.session_id)
-            match acp_resolve_confined_fs_path(eff_root, r.path, false) {
+            let eff_roots = acp_effective_roots_for_session(app, provider_id, r.session_id)
+            match acp_resolve_confined_fs_path_multi(eff_roots.view_of(), r.path, false) {
                 .Err(msg) => {
                     app.acp_pending_client_resps.push((
                         provider_id.clone(),
@@ -683,8 +721,8 @@ pub fn acp_dispatch_client_request(
             true
         }
         .FsWriteTextFile(r) => {
-            let eff_root = acp_effective_root_for_session(app, provider_id, r.session_id)
-            match acp_resolve_confined_fs_path(eff_root, r.path, true) {
+            let eff_roots = acp_effective_roots_for_session(app, provider_id, r.session_id)
+            match acp_resolve_confined_fs_path_multi(eff_roots.view_of(), r.path, true) {
                 .Err(msg) => {
                     app.acp_pending_client_resps.push((
                         provider_id.clone(),
@@ -721,8 +759,8 @@ pub fn acp_dispatch_client_request(
             true
         }
         .TerminalCreate(r) => {
-            let eff_root = acp_effective_root_for_session(app, provider_id, r.session_id)
-            match terms.create(r.clone(), eff_root) {
+            let eff_roots = acp_effective_roots_for_session(app, provider_id, r.session_id)
+            match terms.create_in_roots(r.clone(), eff_roots.view_of()) {
                 .Ok(tid) => {
                     app.acp_pending_client_resps.push((
                         provider_id.clone(),
@@ -1008,9 +1046,11 @@ pub fn acp_switch_tab_provider_safe(
     if provider_changed {
         app.acp_tabs[tab_idx].session_id = ""
         app.acp_tabs[tab_idx].provider_id = new_provider.clone()
-        let probe_sid = app.acp_session_id_for(new_provider)
-        if !probe_sid.is_empty() && !app.acp_session_owned_by_other(new_provider, probe_sid, tab_id) {
-            app.acp_tabs[tab_idx].session_id = probe_sid
+        if app.acp_tab_matches_workspace_root(tab_idx) {
+            let probe_sid = app.acp_session_id_for(new_provider)
+            if !probe_sid.is_empty() && !app.acp_session_owned_by_other(new_provider, probe_sid, tab_id) {
+                app.acp_tabs[tab_idx].session_id = probe_sid
+            }
         }
     }
 

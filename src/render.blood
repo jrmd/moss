@@ -8927,86 +8927,85 @@ priv const ACP_SB_PROJ_H: f32 = 28.0
 priv const ACP_SB_TAB_H: f32 = 30.0
 priv const ACP_SB_HIST_H: f32 = 28.0
 
-/// Groups open ACP threads by project for the Screen 1 calm `PROJECTS` sidebar tree.
-/// Returns `(project_name, project_root, tab_indices)`.
-pub fn acp_sidebar_project_groups(av: moss.AcpDrawerView) -> Vec<(str, str, Vec<u64>)> {
-    let groups: Vec<(str, str, Vec<u64>)> = []
-    // 1. Seed active workspace project first (if known)
+/// One non-empty project group in the zen `PROJECTS` sidebar tree (open tabs + non-archived saved threads together).
+pub struct AcpSidebarProjectGroup {
+    name: str = ""
+    root: str = ""
+    open_tabs: Vec<u64> = []
+    saved_hist: Vec<u64> = []
+}
+
+priv fn acp_sidebar_find_or_add_group(
+    mut groups: Vec<moss.AcpSidebarProjectGroup>,
+    raw_name: str,
+    raw_root: str,
+    fallback_name: str,
+    fallback_root: str,
+) -> u64 {
+    let pr = raw_root.trim()
+    let pn = if !raw_name.trim().is_empty() {
+        raw_name.trim()
+    } else if !pr.is_empty() {
+        moss.buf_basename(pr)
+    } else if !fallback_name.is_empty() {
+        fallback_name.clone()
+    } else {
+        "Workspace"
+    }
+    let eff_root = if !pr.is_empty() { pr } else if pn == fallback_name { fallback_root.clone() } else { "" }
+    for gi in 0u64..groups.len() {
+        let g = groups[gi].clone()
+        if (!eff_root.is_empty() && !g.root.is_empty() && eff_root == g.root) || g.name == pn {
+            return gi
+        }
+    }
+    groups.push(moss.AcpSidebarProjectGroup { name: pn, root: eff_root, open_tabs: [], saved_hist: [] })
+    groups.len() - 1u64
+}
+
+/// Groups open ACP threads AND non-archived saved history threads under their owning project.
+/// Zen rule: ONLY includes projects that actually contain at least one thread (zero empty project clutter!).
+pub fn acp_sidebar_project_groups(av: moss.AcpDrawerView) -> Vec<moss.AcpSidebarProjectGroup> {
+    let groups: Vec<moss.AcpSidebarProjectGroup> = []
     let ws_name = av.project_name.trim()
     let ws_root = ""
     for pi in 0u64..av.projects.len() {
         let (pn, pr) = av.projects[pi].clone()
         if !ws_name.is_empty() && pn == ws_name {
-            ws_root = pr
+            ws_root = pr.trim()
             break
         }
     }
-    if !ws_name.is_empty() {
-        groups.push((ws_name.clone(), ws_root.clone(), []))
-    }
-    // 2. Add any project referenced by open tabs (so active cross-project threads sit near the top)
-    for ti in 0u64..av.tabs.len() {
-        let th = av.tabs[ti].clone()
-        let pn = if !th.project_name.trim().is_empty() { th.project_name.trim() } else if !ws_name.is_empty() { ws_name.clone() } else { "Workspace" }
-        let pr = th.project_root.trim()
-        let found = false
-        for gi in 0u64..groups.len() {
-            let (gn, gr, _) = groups[gi].clone()
-            if (!pr.is_empty() && !gr.is_empty() && pr == gr) || gn == pn {
-                found = true
-                break
-            }
-        }
-        if !found {
-            groups.push((pn, pr, []))
-        }
-    }
-    // 3. Add remaining known projects from `av.projects`
-    for pi in 0u64..av.projects.len() {
-        let (pn, pr) = av.projects[pi].clone()
-        let found = false
-        for gi in 0u64..groups.len() {
-            let (gn, gr, _) = groups[gi].clone()
-            if (!pr.is_empty() && !gr.is_empty() && pr == gr) || gn == pn {
-                found = true
-                break
-            }
-        }
-        if !found && !pn.trim().is_empty() {
-            groups.push((pn.trim(), pr.trim(), []))
-        }
-    }
-    if groups.len() == 0u64 {
-        groups.push(("Workspace", "", []))
-    }
-    // 4. Assign matching open tabs into their project group
+    // 1. Place matching open tabs under their project (active workspace tabs naturally seed first).
     for ti in 0u64..av.tabs.len() {
         let th = av.tabs[ti].clone()
         if !acp_thread_matches_search(th.clone(), av.full_search) { continue }
-        let pn = if !th.project_name.trim().is_empty() { th.project_name.trim() } else { ws_name.clone() }
-        let pr = th.project_root.trim()
-        let target: u64 = 0u64
+        let gi = acp_sidebar_find_or_add_group(mut groups, th.project_name, th.project_root, ws_name, ws_root)
+        groups[gi].open_tabs.push(ti)
+    }
+    // 2. Place matching non-archived saved threads directly under the project they were created in.
+    for hi in 0u64..av.history.len() {
+        let h = av.history[hi].clone()
+        if h.is_open || h.archived || !acp_history_matches_search(h.clone(), av.full_search) { continue }
+        let gi = acp_sidebar_find_or_add_group(mut groups, h.project_name, h.project_root, ws_name, ws_root)
+        groups[gi].saved_hist.push(hi)
+    }
+    // 3. Keep active workspace project pinned first if it has any threads.
+    if !ws_name.is_empty() && groups.len() > 1u64 {
+        let ws_idx: Option<u64> = .None
         for gi in 0u64..groups.len() {
-            let (gn, gr, _) = groups[gi].clone()
-            if (!pr.is_empty() && !gr.is_empty() && pr == gr) || (!pn.is_empty() && gn == pn) {
-                target = gi
+            if groups[gi].name == ws_name || (!ws_root.is_empty() && groups[gi].root == ws_root) {
+                ws_idx = .Some(gi)
                 break
             }
         }
-        let (gn, gr, tids) = groups[target].clone()
-        tids.push(ti)
-        groups[target] = (gn, gr, tids)
-    }
-    // 5. When searching, drop empty project groups
-    if !av.full_search.trim().is_empty() {
-        let filtered: Vec<(str, str, Vec<u64>)> = []
-        for gi in 0u64..groups.len() {
-            let (_, _, tids) = groups[gi].clone()
-            if tids.len() > 0u64 {
-                filtered.push(groups[gi].clone())
+        if ws_idx is .Some(wi) && wi > 0u64 {
+            let ordered: Vec<moss.AcpSidebarProjectGroup> = [groups[wi].clone()]
+            for gi in 0u64..groups.len() {
+                if gi != wi { ordered.push(groups[gi].clone()) }
             }
+            return ordered
         }
-        return filtered
     }
     groups
 }
@@ -9015,31 +9014,32 @@ pub fn acp_sidebar_project_groups(av: moss.AcpDrawerView) -> Vec<(str, str, Vec<
 pub fn acp_full_sidebar_max_scroll(layout: moss.LayoutMetrics, av: moss.AcpDrawerView) -> f32 {
     let fl = moss.compute_acp_full_layout(layout, av.clone())
     let groups = moss.acp_sidebar_project_groups(av.clone())
-    let h: f32 = 6.0 + ACP_FULL_SEC_H
-    for gi in 0u64..groups.len() {
-        let (pname, _, tids) = groups[gi].clone()
-        h += ACP_SB_PROJ_H
-        if !av.sidebar_collapsed_projects.contains(pname) {
-            for k in 0u64..tids.len() {
-                let ti = tids[k]
-                h += ACP_SB_TAB_H + 1.0
-                if ti < av.tabs.len() {
-                    let (sa_tot, _, _) = acp_thread_subagent_counts(av.tabs[ti].clone())
-                    if sa_tot > 0u64 { h += 22.0 }
+    let h: f32 = 6.0
+    if groups.len() > 0u64 {
+        h += ACP_FULL_SEC_H
+        for gi in 0u64..groups.len() {
+            let g = groups[gi].clone()
+            h += ACP_SB_PROJ_H
+            if !av.sidebar_collapsed_projects.contains(g.name) {
+                for k in 0u64..g.open_tabs.len() {
+                    let ti = g.open_tabs[k]
+                    h += ACP_SB_TAB_H + 1.0
+                    if ti < av.tabs.len() {
+                        let (sa_tot, _, _) = acp_thread_subagent_counts(av.tabs[ti].clone())
+                        if sa_tot > 0u64 { h += 22.0 }
+                    }
                 }
+                h += g.saved_hist.len().to_f32() * (ACP_SB_HIST_H + 1.0)
             }
+            h += 4.0
         }
-        h += 4.0
     }
-    let recent_cnt: u64 = 0u64
     let arch_cnt: u64 = 0u64
     for i in 0u64..av.history.len() {
         let hi = av.history[i].clone()
-        if hi.is_open || !acp_history_matches_search(hi.clone(), av.full_search) { continue }
-        if hi.archived { arch_cnt += 1u64 } else { recent_cnt += 1u64 }
-    }
-    if recent_cnt > 0u64 {
-        h += 10.0 + ACP_FULL_SEC_H + recent_cnt.to_f32() * (ACP_SB_HIST_H + 1.0)
+        if !hi.is_open && hi.archived && acp_history_matches_search(hi.clone(), av.full_search) {
+            arch_cnt += 1u64
+        }
     }
     if arch_cnt > 0u64 {
         h += 10.0 + ACP_FULL_SEC_H
@@ -9100,80 +9100,80 @@ pub fn hit_acp_full_action(layout: moss.LayoutMetrics, av: moss.AcpDrawerView, p
         if fl.sidebar_mcp.contains(px, py) { return "mcp" }
         if fl.sidebar_list.contains(px, py) {
             let y = fl.sidebar_list.y + 6.0 - max_f32(av.sidebar_scroll, 0.0)
-            // PROJECTS grouped tree (exact 1:1 mirror of draw_acp_full_screen)
+            // PROJECTS grouped tree (open tabs + non-archived saved threads together, zero empty projects!)
             let groups = moss.acp_sidebar_project_groups(av.clone())
-            y += ACP_FULL_SEC_H
-            for gi in 0u64..groups.len() {
-                let (pname, _, tids) = groups[gi].clone()
-                if y >= fl.sidebar_list.bottom() { break }
-                if y + ACP_SB_PROJ_H > fl.sidebar_list.y {
-                    let pr = moss.Rect.new(fl.sidebar_list.x + 6.0, y, max_f32(fl.sidebar_list.w - 12.0, 0.0), ACP_SB_PROJ_H)
-                    if pr.contains(px, py) {
-                        let plus_r = moss.Rect.new(pr.right() - 24.0, pr.y + 4.0, 20.0, 20.0)
-                        if plus_r.contains(px, py) { return "proj_new:${gi}" }
-                        return "proj_toggle:${pname}"
-                    }
-                }
-                y += ACP_SB_PROJ_H
-                if !av.sidebar_collapsed_projects.contains(pname) {
-                    for k in 0u64..tids.len() {
-                        let ti = tids[k]
-                        if y >= fl.sidebar_list.bottom() { break }
-                        if y + ACP_SB_TAB_H > fl.sidebar_list.y {
-                            let rr = moss.Rect.new(fl.sidebar_list.x + 22.0, y, max_f32(fl.sidebar_list.w - 28.0, 0.0), ACP_SB_TAB_H)
-                            if rr.contains(px, py) {
-                                let xr = moss.Rect.new(rr.right() - 20.0, rr.y + 6.0, 18.0, 18.0)
-                                if xr.contains(px, py) { return "tab_close:${ti}" }
-                                if ti < av.tabs.len() && av.tabs[ti].turns.len() > 0u64 {
-                                    let ar = moss.Rect.new(rr.right() - 39.0, rr.y + 6.0, 18.0, 18.0)
-                                    if ar.contains(px, py) { return "tab_arch:${ti}" }
-                                }
-                                return "tab:${ti}"
-                            }
-                        }
-                        y += ACP_SB_TAB_H + 1.0
-                        if ti < av.tabs.len() {
-                            let (sa_tot, _, _) = acp_thread_subagent_counts(av.tabs[ti].clone())
-                            if sa_tot > 0u64 {
-                                if y < fl.sidebar_list.bottom() && y + 22.0 > fl.sidebar_list.y {
-                                    let sr = moss.Rect.new(fl.sidebar_list.x + 26.0, y, max_f32(fl.sidebar_list.w - 32.0, 0.0), 22.0)
-                                    if sr.contains(px, py) { return "tab_subagents:${ti}" }
-                                }
-                                y += 22.0
-                            }
-                        }
-                    }
-                }
-                y += 4.0
-            }
-            // RECENT (non-archived) compact 1-line history rows
-            let has_recent = false
-            let has_arch = false
-            for i in 0u64..av.history.len() {
-                let hi = av.history[i].clone()
-                if hi.is_open || !acp_history_matches_search(hi.clone(), av.full_search) { continue }
-                if hi.archived { has_arch = true } else { has_recent = true }
-            }
-            if has_recent {
-                y += 10.0 + ACP_FULL_SEC_H
-                for i in 0u64..av.history.len() {
-                    let h = av.history[i].clone()
-                    if h.is_open || h.archived || !acp_history_matches_search(h.clone(), av.full_search) { continue }
+            if groups.len() > 0u64 {
+                y += ACP_FULL_SEC_H
+                for gi in 0u64..groups.len() {
+                    let g = groups[gi].clone()
                     if y >= fl.sidebar_list.bottom() { break }
-                    if y + ACP_SB_HIST_H > fl.sidebar_list.y {
-                        let rr = moss.Rect.new(fl.sidebar_list.x + 6.0, y, max_f32(fl.sidebar_list.w - 12.0, 0.0), ACP_SB_HIST_H)
-                        if rr.contains(px, py) {
-                            let tr = moss.Rect.new(rr.right() - 22.0, rr.y + 4.0, 18.0, 20.0)
-                            if tr.contains(px, py) { return "hist_del:${h.history_idx}" }
-                            let ar = moss.Rect.new(rr.right() - 42.0, rr.y + 4.0, 18.0, 20.0)
-                            if ar.contains(px, py) { return "hist_arch:${h.history_idx}" }
-                            return "hist:${h.history_idx}"
+                    if y + ACP_SB_PROJ_H > fl.sidebar_list.y {
+                        let pr = moss.Rect.new(fl.sidebar_list.x + 6.0, y, max_f32(fl.sidebar_list.w - 12.0, 0.0), ACP_SB_PROJ_H)
+                        if pr.contains(px, py) {
+                            let plus_r = moss.Rect.new(pr.right() - 24.0, pr.y + 4.0, 20.0, 20.0)
+                            if plus_r.contains(px, py) { return "proj_new:${gi}" }
+                            return "proj_toggle:${g.name}"
                         }
                     }
-                    y += ACP_SB_HIST_H + 1.0
+                    y += ACP_SB_PROJ_H
+                    if !av.sidebar_collapsed_projects.contains(g.name) {
+                        for k in 0u64..g.open_tabs.len() {
+                            let ti = g.open_tabs[k]
+                            if y >= fl.sidebar_list.bottom() { break }
+                            if y + ACP_SB_TAB_H > fl.sidebar_list.y {
+                                let rr = moss.Rect.new(fl.sidebar_list.x + 22.0, y, max_f32(fl.sidebar_list.w - 28.0, 0.0), ACP_SB_TAB_H)
+                                if rr.contains(px, py) {
+                                    let xr = moss.Rect.new(rr.right() - 20.0, rr.y + 6.0, 18.0, 18.0)
+                                    if xr.contains(px, py) { return "tab_close:${ti}" }
+                                    if ti < av.tabs.len() && av.tabs[ti].turns.len() > 0u64 {
+                                        let ar = moss.Rect.new(rr.right() - 39.0, rr.y + 6.0, 18.0, 18.0)
+                                        if ar.contains(px, py) { return "tab_arch:${ti}" }
+                                    }
+                                    return "tab:${ti}"
+                                }
+                            }
+                            y += ACP_SB_TAB_H + 1.0
+                            if ti < av.tabs.len() {
+                                let (sa_tot, _, _) = acp_thread_subagent_counts(av.tabs[ti].clone())
+                                if sa_tot > 0u64 {
+                                    if y < fl.sidebar_list.bottom() && y + 22.0 > fl.sidebar_list.y {
+                                        let sr = moss.Rect.new(fl.sidebar_list.x + 26.0, y, max_f32(fl.sidebar_list.w - 32.0, 0.0), 22.0)
+                                        if sr.contains(px, py) { return "tab_subagents:${ti}" }
+                                    }
+                                    y += 22.0
+                                }
+                            }
+                        }
+                        for k in 0u64..g.saved_hist.len() {
+                            let hi = g.saved_hist[k]
+                            if hi >= av.history.len() { continue }
+                            let h = av.history[hi].clone()
+                            if y >= fl.sidebar_list.bottom() { break }
+                            if y + ACP_SB_HIST_H > fl.sidebar_list.y {
+                                let rr = moss.Rect.new(fl.sidebar_list.x + 22.0, y, max_f32(fl.sidebar_list.w - 28.0, 0.0), ACP_SB_HIST_H)
+                                if rr.contains(px, py) {
+                                    let tr = moss.Rect.new(rr.right() - 20.0, rr.y + 4.0, 18.0, 20.0)
+                                    if tr.contains(px, py) { return "hist_del:${h.history_idx}" }
+                                    let ar = moss.Rect.new(rr.right() - 39.0, rr.y + 4.0, 18.0, 20.0)
+                                    if ar.contains(px, py) { return "hist_arch:${h.history_idx}" }
+                                    return "hist:${h.history_idx}"
+                                }
+                            }
+                            y += ACP_SB_HIST_H + 1.0
+                        }
+                    }
+                    y += 4.0
                 }
             }
             // ARCHIVED (collapsible) History section
+            let has_arch = false
+            for i in 0u64..av.history.len() {
+                let hi = av.history[i].clone()
+                if !hi.is_open && hi.archived && acp_history_matches_search(hi.clone(), av.full_search) {
+                    has_arch = true
+                    break
+                }
+            }
             if has_arch {
                 y += 10.0
                 if y < fl.sidebar_list.bottom() && y + ACP_FULL_SEC_H > fl.sidebar_list.y {
@@ -13377,134 +13377,130 @@ priv fn draw_acp_full_screen(
             }
         }
 
-        // Scrollable Screen 1 Prototype `PROJECTS` grouped tree + compact `RECENT` + collapsible `ARCHIVED`.
+        // Scrollable Zen `PROJECTS` tree (only projects with threads; open + non-archived saved threads unified!) + collapsible `ARCHIVED`.
         let lc = fl.sidebar_list
         if lc.h > 0.0 {
             let sb_scroll = max_f32(av.sidebar_scroll, 0.0)
             let y = lc.y + 6.0 - sb_scroll
-            if y < lc.bottom() && y + ACP_FULL_SEC_H > lc.y {
-                dl.text_run(moss.Rect.new(lc.x + 12.0, y, max_f32(lc.w - 24.0, 0.0), ACP_FULL_SEC_H), lc, "PROJECTS", 9.5, moss.FACE_UI_SEMIBOLD, theme.fg_gutter)
-            }
-            y += ACP_FULL_SEC_H
             let groups = moss.acp_sidebar_project_groups(av.clone())
-            for gi in 0u64..groups.len() {
-                let (pname, _, tids) = groups[gi].clone()
-                let is_collapsed = av.sidebar_collapsed_projects.contains(pname)
-                let is_ws = !av.project_name.is_empty() && pname == av.project_name
-                let pr = moss.Rect.new(lc.x + 6.0, y, max_f32(lc.w - 12.0, 0.0), ACP_SB_PROJ_H)
-                if pr.y < lc.bottom() && pr.bottom() > lc.y {
-                    let pclip = intersect_rect(pr, lc)
-                    let fcol = if is_ws { theme.accent } else if tids.len() > 0u64 { theme.fg_muted } else { theme.fg_gutter }
-                    dl.icon(moss.Rect.new(pr.x + 6.0, pr.y + 8.0, 12.0, 12.0), pclip, "folder", 10.5, 1u8, fcol, false)
-                    dl.text_run(moss.Rect.new(pr.x + 23.0, pr.y, max_f32(pr.w - 48.0, 20.0), pr.h), pclip, pname, 11.5, if is_ws || tids.len() > 0u64 { moss.FACE_UI_SEMIBOLD } else { moss.FACE_UI_MEDIUM }, if is_ws || tids.len() > 0u64 { theme.fg } else { theme.fg_muted })
-                    let right_ico = if is_collapsed { "chevron.right" } else { "plus" }
-                    dl.icon(moss.Rect.new(pr.right() - 18.0, pr.y + 9.0, 10.0, 10.0), pclip, right_ico, 9.0, 1u8, color_with_alpha(theme.fg_gutter, 175u8), false)
+            if groups.len() > 0u64 {
+                if y < lc.bottom() && y + ACP_FULL_SEC_H > lc.y {
+                    dl.text_run(moss.Rect.new(lc.x + 12.0, y, max_f32(lc.w - 24.0, 0.0), ACP_FULL_SEC_H), lc, "PROJECTS", 9.5, moss.FACE_UI_SEMIBOLD, theme.fg_gutter)
                 }
-                y += ACP_SB_PROJ_H
-                if !is_collapsed && tids.len() > 0u64 {
-                    let group_start_y = y
-                    for k in 0u64..tids.len() {
-                        let ti = tids[k]
-                        if ti >= av.tabs.len() { continue }
-                        let th = av.tabs[ti].clone()
-                        let rr = moss.Rect.new(lc.x + 22.0, y, max_f32(lc.w - 28.0, 0.0), ACP_SB_TAB_H)
-                        if rr.y < lc.bottom() && rr.bottom() > lc.y {
-                            let is_act = ti == av.active_tab
-                            let rclip = intersect_rect(rr, lc)
-                            let is_renaming = if av.renaming_tab_idx is .Some(ri) { ri == ti } else { false }
-                            if is_act || is_renaming {
-                                dl.quad(rr, color_with_alpha(theme.bg_cursor_line, 215u8), if is_renaming { theme.accent } else { 0u32 }, if is_renaming { 1.0 } else { 0.0 }, 6.0, lc)
+                y += ACP_FULL_SEC_H
+                for gi in 0u64..groups.len() {
+                    let g = groups[gi].clone()
+                    let is_collapsed = av.sidebar_collapsed_projects.contains(g.name)
+                    let is_ws = !av.project_name.is_empty() && g.name == av.project_name
+                    let pr = moss.Rect.new(lc.x + 6.0, y, max_f32(lc.w - 12.0, 0.0), ACP_SB_PROJ_H)
+                    if pr.y < lc.bottom() && pr.bottom() > lc.y {
+                        let pclip = intersect_rect(pr, lc)
+                        let fcol = if is_ws { theme.accent } else { theme.fg_muted }
+                        dl.icon(moss.Rect.new(pr.x + 6.0, pr.y + 8.0, 12.0, 12.0), pclip, "folder", 10.5, 1u8, fcol, false)
+                        dl.text_run(moss.Rect.new(pr.x + 23.0, pr.y, max_f32(pr.w - 48.0, 20.0), pr.h), pclip, g.name, 11.5, moss.FACE_UI_SEMIBOLD, theme.fg)
+                        let right_ico = if is_collapsed { "chevron.right" } else { "plus" }
+                        dl.icon(moss.Rect.new(pr.right() - 18.0, pr.y + 9.0, 10.0, 10.0), pclip, right_ico, 9.0, 1u8, color_with_alpha(theme.fg_gutter, 175u8), false)
+                    }
+                    y += ACP_SB_PROJ_H
+                    if !is_collapsed && (g.open_tabs.len() > 0u64 || g.saved_hist.len() > 0u64) {
+                        let group_start_y = y
+                        for k in 0u64..g.open_tabs.len() {
+                            let ti = g.open_tabs[k]
+                            if ti >= av.tabs.len() { continue }
+                            let th = av.tabs[ti].clone()
+                            let rr = moss.Rect.new(lc.x + 22.0, y, max_f32(lc.w - 28.0, 0.0), ACP_SB_TAB_H)
+                            if rr.y < lc.bottom() && rr.bottom() > lc.y {
+                                let is_act = ti == av.active_tab
+                                let rclip = intersect_rect(rr, lc)
+                                let is_renaming = if av.renaming_tab_idx is .Some(ri) { ri == ti } else { false }
+                                if is_act || is_renaming {
+                                    dl.quad(rr, color_with_alpha(theme.bg_cursor_line, 215u8), if is_renaming { theme.accent } else { 0u32 }, if is_renaming { 1.0 } else { 0.0 }, 6.0, lc)
+                                }
+                                if is_renaming {
+                                    let rtxt = if !av.rename_buf.is_empty() { av.rename_buf } else { "Thread title..." }
+                                    dl.text_run(moss.Rect.new(rr.x + 8.0, rr.y, max_f32(rr.w - 16.0, 0.0), rr.h), rclip, rtxt, 11.0, moss.FACE_UI_MEDIUM, if !av.rename_buf.is_empty() { theme.fg } else { theme.fg_gutter })
+                                    let rcw = if av.rename_buf.is_empty() { 0.0 } else if av.rename_caret_w > 0.0 { av.rename_caret_w } else { est_ui_text_w(av.rename_buf, 11.0) }
+                                    let rcx = min_f32(rr.x + 8.0 + rcw + 1.0, rr.right() - 6.0)
+                                    dl.rect(moss.Rect.new(rcx, rr.y + 7.0, 1.5, 16.0), theme.accent, rclip)
+                                } else {
+                                    let can_arch = th.turns.len() > 0u64
+                                    let right_pad: f32 = if can_arch { 58.0 } else { 40.0 }
+                                    dl.text_run(moss.Rect.new(rr.x + 8.0, rr.y, max_f32(rr.w - right_pad, 0.0), rr.h), rclip, th.title, 11.0, if is_act { moss.FACE_UI_MEDIUM } else { moss.FACE_UI_REGULAR }, if is_act { theme.fg } else { theme.fg_muted })
+                                    if th.status != moss.AcpThreadStatus.Idle {
+                                        let dot_x = if can_arch { rr.right() - 48.0 } else { rr.right() - 28.0 }
+                                        dl.quad(moss.Rect.new(dot_x, rr.y + 12.0, 5.5, 5.5), acp_status_color(theme, th.status), 0u32, 0.0, 2.75, rclip)
+                                    }
+                                    if can_arch {
+                                        let ar = moss.Rect.new(rr.right() - 39.0, rr.y + 6.0, 18.0, 18.0)
+                                        dl.icon(moss.Rect.new(ar.x + 3.5, ar.y + 3.5, 11.0, 11.0), rclip, "archivebox", 9.0, 1u8, if is_act { color_with_alpha(theme.fg_muted, 185u8) } else { color_with_alpha(theme.fg_gutter, 130u8) }, false)
+                                    }
+                                    let xr = moss.Rect.new(rr.right() - 20.0, rr.y + 6.0, 18.0, 18.0)
+                                    dl.icon(moss.Rect.new(xr.x + 4.5, xr.y + 4.5, 9.0, 9.0), rclip, "xmark", 8.0, 1u8, if is_act { theme.fg_muted } else { color_with_alpha(theme.fg_gutter, 120u8) }, false)
+                                }
                             }
-                            if is_renaming {
-                                let rtxt = if !av.rename_buf.is_empty() { av.rename_buf } else { "Thread title..." }
-                                dl.text_run(moss.Rect.new(rr.x + 8.0, rr.y, max_f32(rr.w - 16.0, 0.0), rr.h), rclip, rtxt, 11.0, moss.FACE_UI_MEDIUM, if !av.rename_buf.is_empty() { theme.fg } else { theme.fg_gutter })
-                                let rcw = if av.rename_buf.is_empty() { 0.0 } else if av.rename_caret_w > 0.0 { av.rename_caret_w } else { est_ui_text_w(av.rename_buf, 11.0) }
-                                let rcx = min_f32(rr.x + 8.0 + rcw + 1.0, rr.right() - 6.0)
-                                dl.rect(moss.Rect.new(rcx, rr.y + 7.0, 1.5, 16.0), theme.accent, rclip)
-                            } else {
-                                let can_arch = th.turns.len() > 0u64
-                                let right_pad: f32 = if can_arch { 58.0 } else { 40.0 }
-                                dl.text_run(moss.Rect.new(rr.x + 8.0, rr.y, max_f32(rr.w - right_pad, 0.0), rr.h), rclip, th.title, 11.0, if is_act { moss.FACE_UI_MEDIUM } else { moss.FACE_UI_REGULAR }, if is_act { theme.fg } else { theme.fg_muted })
-                                if th.status != moss.AcpThreadStatus.Idle {
-                                    let dot_x = if can_arch { rr.right() - 48.0 } else { rr.right() - 28.0 }
-                                    dl.quad(moss.Rect.new(dot_x, rr.y + 12.0, 5.5, 5.5), acp_status_color(theme, th.status), 0u32, 0.0, 2.75, rclip)
+                            y += ACP_SB_TAB_H + 1.0
+                            let (sa_tot, sa_run, sa_fail) = acp_thread_subagent_counts(th.clone())
+                            if sa_tot > 0u64 {
+                                let sr_sa = moss.Rect.new(lc.x + 26.0, y, max_f32(lc.w - 32.0, 0.0), 22.0)
+                                if sr_sa.y < lc.bottom() && sr_sa.bottom() > lc.y {
+                                    let sclip = intersect_rect(sr_sa, lc)
+                                    let scol = if sa_run > 0u64 {
+                                        theme.accent
+                                    } else if sa_fail > 0u64 {
+                                        theme.diag_error
+                                    } else {
+                                        theme.fg_muted
+                                    }
+                                    let slbl = if sa_tot == 1u64 {
+                                        if sa_run > 0u64 { "1 subagent · running" } else if sa_fail > 0u64 { "1 subagent · failed" } else { "1 subagent · done" }
+                                    } else if sa_run > 0u64 {
+                                        "${sa_tot} subagents · ${sa_run} running"
+                                    } else if sa_fail > 0u64 {
+                                        "${sa_tot} subagents · ${sa_fail} failed"
+                                    } else {
+                                        "${sa_tot} subagents · done"
+                                    }
+                                    dl.icon(moss.Rect.new(sr_sa.x + 2.0, sr_sa.y + 6.5, 9.0, 9.0), sclip, "chevron.right", 8.0, 1u8, scol, false)
+                                    dl.text_run(moss.Rect.new(sr_sa.x + 15.0, sr_sa.y, max_f32(sr_sa.w - 18.0, 0.0), sr_sa.h), sclip, slbl, 10.0, if sa_run > 0u64 { moss.FACE_UI_MEDIUM } else { moss.FACE_UI_REGULAR }, scol)
                                 }
-                                if can_arch {
-                                    let ar = moss.Rect.new(rr.right() - 39.0, rr.y + 6.0, 18.0, 18.0)
-                                    dl.icon(moss.Rect.new(ar.x + 3.5, ar.y + 3.5, 11.0, 11.0), rclip, "archivebox", 9.0, 1u8, if is_act { color_with_alpha(theme.fg_muted, 185u8) } else { color_with_alpha(theme.fg_gutter, 130u8) }, false)
-                                }
-                                let xr = moss.Rect.new(rr.right() - 20.0, rr.y + 6.0, 18.0, 18.0)
-                                dl.icon(moss.Rect.new(xr.x + 4.5, xr.y + 4.5, 9.0, 9.0), rclip, "xmark", 8.0, 1u8, if is_act { theme.fg_muted } else { color_with_alpha(theme.fg_gutter, 120u8) }, false)
+                                y += 22.0
                             }
                         }
-                        y += ACP_SB_TAB_H + 1.0
-                        let (sa_tot, sa_run, sa_fail) = acp_thread_subagent_counts(th.clone())
-                        if sa_tot > 0u64 {
-                            let sr_sa = moss.Rect.new(lc.x + 26.0, y, max_f32(lc.w - 32.0, 0.0), 22.0)
-                            if sr_sa.y < lc.bottom() && sr_sa.bottom() > lc.y {
-                                let sclip = intersect_rect(sr_sa, lc)
-                                let scol = if sa_run > 0u64 {
-                                    theme.accent
-                                } else if sa_fail > 0u64 {
-                                    theme.diag_error
-                                } else {
-                                    theme.fg_muted
+                        for k in 0u64..g.saved_hist.len() {
+                            let hi = g.saved_hist[k]
+                            if hi >= av.history.len() { continue }
+                            let h = av.history[hi].clone()
+                            let rr = moss.Rect.new(lc.x + 22.0, y, max_f32(lc.w - 28.0, 0.0), ACP_SB_HIST_H)
+                            if rr.y < lc.bottom() && rr.bottom() > lc.y {
+                                let rclip = intersect_rect(rr, lc)
+                                dl.text_run(moss.Rect.new(rr.x + 8.0, rr.y, max_f32(rr.w - 86.0, 0.0), rr.h), rclip, h.title, 11.0, moss.FACE_UI_REGULAR, theme.fg_muted)
+                                if !h.updated_label.is_empty() {
+                                    dl.text_run(moss.Rect.new(rr.right() - 76.0, rr.y, 34.0, rr.h), rclip, h.updated_label, 9.5, code_face, color_with_alpha(theme.fg_gutter, 165u8))
                                 }
-                                let slbl = if sa_tot == 1u64 {
-                                    if sa_run > 0u64 { "1 subagent · running" } else if sa_fail > 0u64 { "1 subagent · failed" } else { "1 subagent · done" }
-                                } else if sa_run > 0u64 {
-                                    "${sa_tot} subagents · ${sa_run} running"
-                                } else if sa_fail > 0u64 {
-                                    "${sa_tot} subagents · ${sa_fail} failed"
-                                } else {
-                                    "${sa_tot} subagents · done"
-                                }
-                                dl.icon(moss.Rect.new(sr_sa.x + 2.0, sr_sa.y + 6.5, 9.0, 9.0), sclip, "chevron.right", 8.0, 1u8, scol, false)
-                                dl.text_run(moss.Rect.new(sr_sa.x + 15.0, sr_sa.y, max_f32(sr_sa.w - 18.0, 0.0), sr_sa.h), sclip, slbl, 10.0, if sa_run > 0u64 { moss.FACE_UI_MEDIUM } else { moss.FACE_UI_REGULAR }, scol)
+                                dl.icon(moss.Rect.new(rr.right() - 36.0, rr.y + 8.5, 11.0, 11.0), rclip, "archivebox", 9.0, 1u8, color_with_alpha(theme.fg_gutter, 150u8), false)
+                                dl.icon(moss.Rect.new(rr.right() - 17.0, rr.y + 8.5, 11.0, 11.0), rclip, "trash", 9.0, 1u8, color_with_alpha(theme.fg_gutter, 140u8), false)
                             }
-                            y += 22.0
+                            y += ACP_SB_HIST_H + 1.0
+                        }
+                        // Subtle vertical indent guide line for this project group
+                        let guide_h = max_f32(y - group_start_y - 4.0, 0.0)
+                        if guide_h > 4.0 {
+                            let gy0 = max_f32(group_start_y + 2.0, lc.y)
+                            let gy1 = min_f32(group_start_y + 2.0 + guide_h, lc.bottom())
+                            if gy1 > gy0 {
+                                dl.rect(moss.Rect.new(lc.x + 17.0, gy0, 1.0, gy1 - gy0), color_with_alpha(theme.border, 150u8), lc)
+                            }
                         }
                     }
-                    // Subtle vertical indent guide line for this project group
-                    let guide_h = max_f32(y - group_start_y - 4.0, 0.0)
-                    if guide_h > 4.0 {
-                        let gy0 = max_f32(group_start_y + 2.0, lc.y)
-                        let gy1 = min_f32(group_start_y + 2.0 + guide_h, lc.bottom())
-                        if gy1 > gy0 {
-                            dl.rect(moss.Rect.new(lc.x + 17.0, gy0, 1.0, gy1 - gy0), color_with_alpha(theme.border, 150u8), lc)
-                        }
-                    }
+                    y += 4.0
                 }
-                y += 4.0
             }
 
-            let recent_cnt: u64 = 0u64
             let arch_cnt: u64 = 0u64
             for i in 0u64..av.history.len() {
                 let hi = av.history[i].clone()
-                if hi.is_open || !acp_history_matches_search(hi.clone(), av.full_search) { continue }
-                if hi.archived { arch_cnt += 1u64 } else { recent_cnt += 1u64 }
-            }
-            if recent_cnt > 0u64 {
-                y += 10.0
-                if y < lc.bottom() && y + ACP_FULL_SEC_H > lc.y {
-                    dl.text_run(moss.Rect.new(lc.x + 12.0, y, max_f32(lc.w - 24.0, 0.0), ACP_FULL_SEC_H), lc, "RECENT", 9.5, moss.FACE_UI_SEMIBOLD, theme.fg_gutter)
-                }
-                y += ACP_FULL_SEC_H
-                for i in 0u64..av.history.len() {
-                    let h = av.history[i].clone()
-                    if h.is_open || h.archived || !acp_history_matches_search(h.clone(), av.full_search) { continue }
-                    let rr = moss.Rect.new(lc.x + 6.0, y, max_f32(lc.w - 12.0, 0.0), ACP_SB_HIST_H)
-                    if rr.y < lc.bottom() && rr.bottom() > lc.y {
-                        let rclip = intersect_rect(rr, lc)
-                        dl.text_run(moss.Rect.new(rr.x + 8.0, rr.y, max_f32(rr.w - 90.0, 0.0), rr.h), rclip, h.title, 11.0, moss.FACE_UI_REGULAR, theme.fg_muted)
-                        if !h.updated_label.is_empty() {
-                            dl.text_run(moss.Rect.new(rr.right() - 80.0, rr.y, 34.0, rr.h), rclip, h.updated_label, 9.5, code_face, color_with_alpha(theme.fg_gutter, 170u8))
-                        }
-                        dl.icon(moss.Rect.new(rr.right() - 39.0, rr.y + 8.5, 11.0, 11.0), rclip, "archivebox", 9.5, 1u8, color_with_alpha(theme.fg_gutter, 155u8), false)
-                        dl.icon(moss.Rect.new(rr.right() - 19.0, rr.y + 8.5, 11.0, 11.0), rclip, "trash", 9.5, 1u8, color_with_alpha(theme.fg_gutter, 145u8), false)
-                    }
-                    y += ACP_SB_HIST_H + 1.0
+                if !hi.is_open && hi.archived && acp_history_matches_search(hi.clone(), av.full_search) {
+                    arch_cnt += 1u64
                 }
             }
             if arch_cnt > 0u64 {
