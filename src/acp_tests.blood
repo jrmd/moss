@@ -615,9 +615,19 @@ test "acp permission preserves string json-rpc id (agy) and numeric id" {
     assert !num_reply.contains("\"id\":\"42\"")
 
     let init_req = moss.build_acp_initialize_req(1u64)
-    assert init_req.contains("\"readTextFile\":false")
-    assert init_req.contains("\"writeTextFile\":false")
-    assert init_req.contains("\"terminal\":false")
+    assert init_req.contains("\"readTextFile\":true")
+    assert init_req.contains("\"writeTextFile\":true")
+    assert init_req.contains("\"terminal\":true")
+
+    let init_off = moss.build_acp_initialize_req_with_caps(2u64, false, false, false)
+    assert init_off.contains("\"readTextFile\":false")
+    assert init_off.contains("\"writeTextFile\":false")
+    assert init_off.contains("\"terminal\":false")
+
+    let init_partial = moss.build_acp_initialize_req_with_caps(3u64, true, false, true)
+    assert init_partial.contains("\"readTextFile\":true")
+    assert init_partial.contains("\"writeTextFile\":false")
+    assert init_partial.contains("\"terminal\":true")
 }
 
 test "acp mcp parses args and env and serializes enabled provider-matching servers" {
@@ -699,7 +709,11 @@ test "acp composer word, line, forward delete, and multiline navigation" {
 
 test "acp file:line ref parsing and diff revert on disk" {
     assert moss.acp_parse_file_line_ref("src/app.blood:120") == .Some(("src/app.blood", 119u64))
+    assert moss.acp_parse_file_line_ref("src/app.blood:120:15") == .Some(("src/app.blood", 119u64))
+    assert moss.acp_parse_file_line_col_ref("src/app.blood:120:15") == .Some(("src/app.blood", 119u64, 14u64))
+    assert moss.acp_parse_file_line_col_ref("src/app.blood:120") == .Some(("src/app.blood", 119u64, 0u64))
     assert moss.acp_parse_file_line_ref("`src/acp.blood:L10-L20`") == .Some(("src/acp.blood", 9u64))
+    assert moss.acp_parse_file_line_col_ref("(src/acp.blood:L10:5),") == .Some(("src/acp.blood", 9u64, 4u64))
     assert moss.acp_parse_file_line_ref("https://example.com/foo.rs:10") == .None
     assert moss.acp_parse_file_line_ref("plainword") == .None
 
@@ -722,4 +736,256 @@ test "acp file:line ref parsing and diff revert on disk" {
         assert rev_ok
         assert after == "alpha\nOLD_LINE\nomega\n"
     }
+}
+
+test "acp workspace path boundary rejects escapes, prefix collisions, and tilde paths" {
+    assert moss.acp_path_inside_root("/Users/dev/proj", "/Users/dev/proj/src/app.blood")
+    assert moss.acp_path_inside_root("/Users/dev/proj/", "/Users/dev/proj/src/app.blood")
+    assert moss.acp_path_inside_root("/Users/dev/proj", "/Users/dev/proj")
+    assert !moss.acp_path_inside_root("/Users/dev/proj", "/Users/dev/proj2/src/app.blood")
+    assert !moss.acp_path_inside_root("/Users/dev/proj", "/Users/dev/proj-secret/a.txt")
+    assert !moss.acp_path_inside_root("/Users/dev/proj", "/etc/passwd")
+    assert !moss.acp_path_inside_root("/Users/dev/proj", "~/.ssh/id_rsa")
+    assert !moss.acp_path_inside_root("", "/Users/dev/proj/a.txt")
+
+    assert moss.acp_resolve_workspace_path("/Users/dev/proj", "src/app.blood") == .Some("/Users/dev/proj/src/app.blood")
+    assert moss.acp_resolve_workspace_path("/Users/dev/proj/", "./src/./app.blood") == .Some("/Users/dev/proj/src/app.blood")
+    assert moss.acp_resolve_workspace_path("/Users/dev/proj", "/Users/dev/proj/README.md") == .Some("/Users/dev/proj/README.md")
+    assert moss.acp_resolve_workspace_path("/Users/dev/proj", "../outside.txt") == .None
+    assert moss.acp_resolve_workspace_path("/Users/dev/proj", "src/../../etc/passwd") == .None
+    assert moss.acp_resolve_workspace_path("/Users/dev/proj", "/etc/passwd") == .None
+    assert moss.acp_resolve_workspace_path("/Users/dev/proj", "~/.ssh/authorized_keys") == .None
+    assert moss.acp_resolve_workspace_path("/Users/dev/proj", "/Users/dev/proj2/file.txt") == .None
+    assert moss.acp_resolve_workspace_path("", "src/app.blood") == .None
+    assert moss.acp_resolve_workspace_path("/Users/dev/proj", "") == .None
+}
+
+test "acp diff revert is non-destructive on missing, ambiguous, and out-of-root targets" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("moss-acp-safe-diff-")?
+        let dir = td.path().clone()
+        let fp = std.path.join(dir, "safe.txt")
+        let orig = "header\nDUP\nmiddle\nDUP\nfooter\n"
+        let _ = try { std.sys.write_text(fp, orig)?; true } catch { _ => false }
+
+        // 1. Out-of-workspace paths must be rejected.
+        let esc_rel = moss.AcpDiffItem { path: "../escape.txt", old_lines: ["a"], new_lines: ["b"] }
+        assert moss.acp_revert_diff_item_checked(dir, esc_rel).is_err()
+        let esc_abs = moss.AcpDiffItem { path: "/etc/hosts", old_lines: ["a"], new_lines: ["b"] }
+        assert moss.acp_revert_diff_item_checked(dir, esc_abs).is_err()
+        let esc_tilde = moss.AcpDiffItem { path: "~/.ssh/config", old_lines: ["a"], new_lines: ["b"] }
+        assert moss.acp_revert_diff_item_checked(dir, esc_tilde).is_err()
+
+        // 2. Ambiguous (multiple occurrences) must fail without modifying the file.
+        let ambig = moss.AcpDiffItem { path: "safe.txt", old_lines: ["OLD"], new_lines: ["DUP"] }
+        let ambig_res = moss.acp_revert_diff_item_checked(dir, ambig)
+        assert ambig_res.is_err()
+        let after_ambig = try { std.sys.Fs.read_text(fp)? } catch { _ => "" }
+        assert after_ambig == orig
+
+        // 3. Missing target hunk must NOT overwrite the whole file with old_lines!
+        let missing = moss.AcpDiffItem { path: "safe.txt", old_lines: ["ONLY_OLD"], new_lines: ["NOT_IN_FILE"] }
+        let miss_res = moss.acp_revert_diff_item_checked(dir, missing)
+        assert miss_res.is_err()
+        let after_miss = try { std.sys.Fs.read_text(fp)? } catch { _ => "" }
+        assert after_miss == orig
+
+        // 4. Pure addition hunk inside existing file removes only the inserted line, never deletes whole file.
+        let ins_diff = moss.AcpDiffItem { path: "safe.txt", old_lines: [], new_lines: ["middle"] }
+        assert moss.acp_revert_diff_item_checked(dir, ins_diff).is_ok()
+        let after_ins = try { std.sys.Fs.read_text(fp)? } catch { _ => "" }
+        assert after_ins == "header\nDUP\nDUP\nfooter\n"
+
+        // 5. Newly created file (entire file equals new_lines) is removed cleanly.
+        let created_fp = std.path.join(dir, "created.txt")
+        let _ = try { std.sys.write_text(created_fp, "hello\nworld\n")?; true } catch { _ => false }
+        let new_file_diff = moss.AcpDiffItem { path: "created.txt", old_lines: [], new_lines: ["hello", "world"] }
+        assert moss.acp_revert_diff_item_checked(dir, new_file_diff).is_ok()
+        let still_there = std.sys.Fs.exists(created_fp) catch { std.sys.IoError { .. } => true }
+        assert !still_there
+
+        std.r#test.TempDir.close(move td)?
+    }
+}
+
+test "acp auth error specificity avoids api_key variable false positives" {
+    assert moss.acp_is_auth_error("Error: 401 Unauthorized - please run claude auth login")
+    assert moss.acp_is_auth_error("ANTHROPIC_API_KEY is not set")
+    assert moss.acp_is_auth_error("Error: missing API_KEY in environment")
+    assert moss.acp_is_auth_error("Invalid api_key provided")
+    assert moss.acp_is_auth_error("OAuth token expired, please sign in")
+    assert moss.acp_is_auth_error("Authentication failed for session")
+
+    // Generic code/compiler/runtime errors mentioning `api_key` must NOT trigger auth prompts.
+    assert !moss.acp_is_auth_error("error[E0425]: cannot find value `api_key` in this scope")
+    assert !moss.acp_is_auth_error("unused variable: api_key at src/client.blood:42")
+    assert !moss.acp_is_auth_error("TypeError: cannot read property 'api_key' of undefined")
+    assert !moss.acp_is_auth_error("src/authentication.blood:12: expected `)`")
+    assert !moss.acp_is_auth_error("")
+}
+
+test "acp client request parsing and response builders for fs and terminal" {
+    // 1. fs/read_text_file (numeric id + optional line/limit)
+    let read_json = r#"{"jsonrpc":"2.0","id":11,"method":"fs/read_text_file","params":{"sessionId":"s-1","path":"src/app.blood","line":10,"limit":25}}"#
+    match moss.parse_acp_client_request(read_json) {
+        .Some(moss.AcpClientRequest.FsReadTextFile(req)) => {
+            assert req.req_id_raw == "11"
+            assert req.session_id == "s-1"
+            assert req.path == "src/app.blood"
+            assert req.line == .Some(10u64)
+            assert req.limit == .Some(25u64)
+            let resp = moss.build_acp_fs_read_resp(req.req_id_raw, "line10\nline11")
+            assert resp.contains("\"id\":11")
+            assert resp.contains("\"content\":\"line10\\nline11\"")
+        }
+        _ => assert false
+    }
+    assert moss.acp_slice_file_lines("a\nb\nc\nd", .Some(2u64), .Some(2u64)) == "b\nc"
+    assert moss.acp_slice_file_lines("a\nb\nc", .None, .None) == "a\nb\nc"
+
+    // 2. fs/write_text_file (string id)
+    let write_json = r#"{"jsonrpc":"2.0","id":"req-w1","method":"fs/write_text_file","params":{"sessionId":"s-1","path":"out.txt","content":"hello"}}"#
+    match moss.parse_acp_client_request(write_json) {
+        .Some(moss.AcpClientRequest.FsWriteTextFile(req)) => {
+            assert req.req_id_raw == "\"req-w1\""
+            assert req.path == "out.txt"
+            assert req.content == "hello"
+            let resp = moss.build_acp_fs_write_resp(req.req_id_raw)
+            assert resp.contains("\"id\":\"req-w1\"")
+            assert resp.contains("\"result\":{}")
+        }
+        _ => assert false
+    }
+
+    // 3. terminal/create (array env + args + outputByteLimit)
+    let tcreate_json = r#"{"jsonrpc":"2.0","id":21,"method":"terminal/create","params":{"sessionId":"s-1","command":"blood","args":["test","-k","acp"],"cwd":"/proj","env":[{"name":"RUST_LOG","value":"info"}],"outputByteLimit":65536}}"#
+    match moss.parse_acp_client_request(tcreate_json) {
+        .Some(moss.AcpClientRequest.TerminalCreate(req)) => {
+            assert req.req_id_raw == "21"
+            assert req.command == "blood"
+            assert req.args.len() == 3u64 && req.args[1] == "-k"
+            assert req.cwd == "/proj"
+            assert req.env.len() == 1u64 && req.env[0].name == "RUST_LOG" && req.env[0].value == "info"
+            assert req.output_byte_limit == .Some(65536u64)
+            let resp = moss.build_acp_terminal_create_resp(req.req_id_raw, "term-1")
+            assert resp.contains("\"id\":21")
+            assert resp.contains("\"terminalId\":\"term-1\"")
+        }
+        _ => assert false
+    }
+
+    // 4. terminal/output (running vs exited)
+    let tout_json = r#"{"jsonrpc":"2.0","id":22,"method":"terminal/output","params":{"sessionId":"s-1","terminalId":"term-1"}}"#
+    match moss.parse_acp_client_request(tout_json) {
+        .Some(moss.AcpClientRequest.TerminalOutput(req)) => {
+            assert req.terminal_id == "term-1"
+            let run_resp = moss.build_acp_terminal_output_resp(req.req_id_raw, "ok\n", false, false, 0i64)
+            assert run_resp.contains("\"output\":\"ok\\n\"")
+            assert run_resp.contains("\"truncated\":false")
+            assert !run_resp.contains("exitStatus")
+            let done_resp = moss.build_acp_terminal_output_resp(req.req_id_raw, "done", true, true, 2i64)
+            assert done_resp.contains("\"truncated\":true")
+            assert done_resp.contains("\"exitCode\":2")
+        }
+        _ => assert false
+    }
+
+    // 5. terminal/wait_for_exit, terminal/kill, terminal/release, error response
+    let twait_json = r#"{"jsonrpc":"2.0","id":23,"method":"terminal/wait_for_exit","params":{"sessionId":"s-1","terminalId":"term-1"}}"#
+    match moss.parse_acp_client_request(twait_json) {
+        .Some(moss.AcpClientRequest.TerminalWaitForExit(req)) => {
+            assert req.terminal_id == "term-1"
+            let resp = moss.build_acp_terminal_wait_resp(req.req_id_raw, 0i64)
+            assert resp.contains("\"exitCode\":0")
+        }
+        _ => assert false
+    }
+    let tkill_json = r#"{"jsonrpc":"2.0","id":24,"method":"terminal/kill","params":{"terminalId":"term-1"}}"#
+    assert moss.parse_acp_client_request(tkill_json) is .Some(moss.AcpClientRequest.TerminalKill(_))
+    let trel_json = r#"{"jsonrpc":"2.0","id":25,"method":"terminal/release","params":{"terminalId":"term-1"}}"#
+    assert moss.parse_acp_client_request(trel_json) is .Some(moss.AcpClientRequest.TerminalRelease(_))
+    let ok_empty = moss.build_acp_empty_ok_resp("25")
+    assert ok_empty.contains("\"id\":25") && ok_empty.contains("\"result\":{}")
+
+    let err_resp = moss.build_acp_error_resp("\"req-err\"", -32602i64, "path outside workspace")
+    assert err_resp.contains("\"id\":\"req-err\"")
+    assert err_resp.contains("\"code\":-32602")
+    assert err_resp.contains("\"message\":\"path outside workspace\"")
+
+    // Non-client notifications return .None
+    let notif = r#"{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"agent_message_chunk"}}}"#
+    assert moss.parse_acp_client_request(notif).is_none()
+}
+
+test "acp builtin slash commands and history image blob stripping" {
+    let cmds = moss.acp_builtin_slash_commands()
+    assert cmds.len() == 8u64
+    let names: Vec<str> = []
+    for i in 0u64..cmds.len() {
+        assert cmds[i].is_command
+        assert cmds[i].source == "builtin"
+        assert !cmds[i].description.is_empty()
+        names.push(cmds[i].name.clone())
+    }
+    assert names.contains("/new")
+    assert names.contains("/clear")
+    assert names.contains("/model")
+    assert names.contains("/mode")
+    assert names.contains("/tasks")
+    assert names.contains("/activity")
+    assert names.contains("/mcp")
+    assert names.contains("/history")
+
+    // Merge avoids duplicating built-ins when agent advertises `model` without leading slash.
+    let live = [
+        moss.AcpSkillInfo { name: "model", description: "agent model", source: "claude", is_command: true },
+        moss.AcpSkillInfo { name: "/review", description: "Review diff", source: "claude", is_command: true },
+    ]
+    let merged = moss.acp_merge_slash_commands(live)
+    assert merged.len() == 9u64
+
+    // Build a >4096-byte base64 blob and verify history serialization strips it while keeping small thumbnails & metadata.
+    let big_b = std.bytes.Bytes.with_capacity(5000u64)
+    for _ in 0u64..5000u64 { big_b.push_byte('A') }
+    let big_blob = try { big_b.to_str()? } catch { _ => "" }
+    assert big_blob.len() == 5000u64
+
+    let prov = moss.AcpProviderDef { id: "claude", name: "Claude", binary: "claude", installed: true, enabled: true }
+    let th = moss.acp_new_thread("t-img", prov)
+    th.turns.push(moss.AcpTurn {
+        id: 1u64
+        parts: [
+            moss.AcpPromptPart { kind: moss.AcpPromptPartKind.Text, text: "Check screenshot" },
+            moss.AcpPromptPart { kind: moss.AcpPromptPartKind.Image, text: big_blob, path: "large.png", mime: "image/png" },
+            moss.AcpPromptPart { kind: moss.AcpPromptPartKind.Image, text: "TINY_B64", path: "thumb.png", mime: "image/png" },
+        ]
+    })
+    let json = moss.acp_serialize_history_json([th])
+    assert json.contains("large.png")
+    assert json.contains("TINY_B64")
+    assert !json.contains("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA")
+    assert json.len() < 4096u64
+}
+
+test "acp inline prose file:line:col finder and frame buffer cap" {
+    let prose = "Check `src/app.blood:120:15` and (src/acp.blood:L10-L20), plus README.md:4; ignore https://example.com/a.rs:10, v1.0:2, and 12:34."
+    let refs = moss.acp_find_file_line_refs_in_text(prose)
+    assert refs.len() == 3u64
+    assert refs[0].path == "src/app.blood"
+    assert refs[0].line == 119u64 && refs[0].col == 14u64 && refs[0].has_col
+    assert prose[refs[0].start..refs[0].end] == "src/app.blood:120:15"
+    assert refs[1].path == "src/acp.blood"
+    assert refs[1].line == 9u64 && !refs[1].has_col
+    assert prose[refs[1].start..refs[1].end] == "src/acp.blood:L10-L20"
+    assert refs[2].path == "README.md"
+    assert refs[2].line == 3u64
+    assert prose[refs[2].start..refs[2].end] == "README.md:4"
+
+    // Frame drain handles newline-delimited, Content-Length, and rejects oversized Content-Length headers.
+    let buf = std.bytes.Bytes.new()
+    buf.push_str("{\"a\":1}\nContent-Length: 99999999\r\n\r\npartial")
+    let frames = moss.acp_drain_frames_from_buf(mut buf)
+    assert frames.len() == 1u64
+    assert frames[0] == "{\"a\":1}"
+    assert buf.len() == 0u64
 }

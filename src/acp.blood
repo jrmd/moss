@@ -364,6 +364,104 @@ pub fn merge_acp_skills(local: [moss.AcpSkillInfo], live: [moss.AcpSkillInfo]) -
     move out
 }
 
+/// Returns the built-in Moss slash commands (`/new`, `/clear`, `/model`, `/mode`,
+/// `/tasks`, `/activity`, `/mcp`, `/history`) ready to merge into `app.acp_slash_cmds`.
+pub fn acp_builtin_slash_commands() -> Vec<moss.AcpSkillInfo> {
+    let out: Vec<moss.AcpSkillInfo> = []
+    out.push(moss.AcpSkillInfo {
+        name: "/new"
+        description: "Start a new agent thread"
+        source: "builtin"
+        path: ""
+        enabled: true
+        is_command: true
+    })
+    out.push(moss.AcpSkillInfo {
+        name: "/clear"
+        description: "Clear the current thread"
+        source: "builtin"
+        path: ""
+        enabled: true
+        is_command: true
+    })
+    out.push(moss.AcpSkillInfo {
+        name: "/model"
+        description: "Switch agent provider or model"
+        source: "builtin"
+        path: ""
+        enabled: true
+        is_command: true
+    })
+    out.push(moss.AcpSkillInfo {
+        name: "/mode"
+        description: "Switch agent permission or reasoning mode"
+        source: "builtin"
+        path: ""
+        enabled: true
+        is_command: true
+    })
+    out.push(moss.AcpSkillInfo {
+        name: "/tasks"
+        description: "Show running tasks and subagents"
+        source: "builtin"
+        path: ""
+        enabled: true
+        is_command: true
+    })
+    out.push(moss.AcpSkillInfo {
+        name: "/activity"
+        description: "Show running tasks and recent tool activity"
+        source: "builtin"
+        path: ""
+        enabled: true
+        is_command: true
+    })
+    out.push(moss.AcpSkillInfo {
+        name: "/mcp"
+        description: "Manage MCP servers"
+        source: "builtin"
+        path: ""
+        enabled: true
+        is_command: true
+    })
+    out.push(moss.AcpSkillInfo {
+        name: "/history"
+        description: "Browse past workspace threads"
+        source: "builtin"
+        path: ""
+        enabled: true
+        is_command: true
+    })
+    move out
+}
+
+priv fn acp_norm_cmd_key(name: str) -> str {
+    let t = std.text.ascii_lower_str(name.trim())
+    if t.starts_with("/") { t[1u64..t.len()].clone() } else { t }
+}
+
+/// Merges built-in Moss slash commands with live ACP-advertised slash commands without duplicates.
+pub fn acp_merge_slash_commands(live: [moss.AcpSkillInfo]) -> Vec<moss.AcpSkillInfo> {
+    let out = moss.acp_builtin_slash_commands()
+    for i in 0u64..live.len() {
+        let lv = live[i].clone()
+        if !lv.is_command { continue }
+        let lv_key = acp_norm_cmd_key(lv.name)
+        if lv_key.is_empty() { continue }
+        let found = false
+        for j in 0u64..out.len() {
+            if acp_norm_cmd_key(out[j].name) == lv_key {
+                found = true
+                break
+            }
+        }
+        if !found {
+            out.push(move lv)
+        }
+    }
+    move out
+}
+
 /// Filters skills or slash commands by a prefix query (case-insensitive).
 pub fn filter_acp_skills(items: [moss.AcpSkillInfo], query: str, enabled_only: bool) -> Vec<moss.AcpSkillInfo> {
     let q = std.text.ascii_lower_str(query.trim())
@@ -504,7 +602,8 @@ pub fn encode_acp_line(json_body: str) -> Vec<u8> {
     std.bytes.Bytes.into_vec(move b)
 }
 
-pub fn build_acp_initialize_req(id: u64) -> str {
+/// Builds an ACP `initialize` JSON-RPC request with explicit client capability flags.
+pub fn build_acp_initialize_req_with_caps(id: u64, fs_read: bool, fs_write: bool, terminal: bool) -> str {
     let w = std.json.Writer.new()
     w.begin_object()
     w.field_str("jsonrpc", "2.0")
@@ -517,14 +616,171 @@ pub fn build_acp_initialize_req(id: u64) -> str {
     w.begin_object()
     w.key("fs")
     w.begin_object()
-    w.field_bool("readTextFile", false)
-    w.field_bool("writeTextFile", false)
+    w.field_bool("readTextFile", fs_read)
+    w.field_bool("writeTextFile", fs_write)
     w.end_object()
-    w.field_bool("terminal", false)
+    w.field_bool("terminal", terminal)
     w.end_object()
     w.end_object()
     w.end_object()
     w.finish()
+}
+
+/// Builds an ACP `initialize` JSON-RPC request advertising Moss's client capabilities (`fs/*` & `terminal/*`).
+pub fn build_acp_initialize_req(id: u64) -> str {
+    moss.build_acp_initialize_req_with_caps(id, true, true, true)
+}
+
+priv fn acp_write_rpc_id(mut w: std.json.Writer, req_id_raw: str) {
+    let clean = req_id_raw.trim()
+    if clean.is_empty() {
+        w.field_null("id")
+        return
+    }
+    let is_num = {
+        let p_i: Option<i64> = try { .Some(std.num.parse_i64(clean)?) } catch { _ => .None }
+        if p_i.is_some() {
+            true
+        } else {
+            let p_u: Option<u64> = try { .Some(std.num.parse_u64(clean)?) } catch { _ => .None }
+            p_u.is_some()
+        }
+    }
+    let is_quoted = clean.starts_with("\"") && clean.ends_with("\"") && clean.len() >= 2u64
+    if clean == "null" || is_num || is_quoted {
+        let _ = try { w.field_raw("id", clean)?; true } catch { _ => { w.field_null("id"); false } }
+    } else {
+        w.field_str("id", clean)
+    }
+}
+
+/// Builds a JSON-RPC response for `fs/read_text_file`.
+pub fn build_acp_fs_read_resp(req_id_raw: str, content: str) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("jsonrpc", "2.0")
+    acp_write_rpc_id(mut w, req_id_raw)
+    w.key("result")
+    w.begin_object()
+    w.field_str("content", content)
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+/// Builds a JSON-RPC response for `fs/write_text_file`.
+pub fn build_acp_fs_write_resp(req_id_raw: str) -> str {
+    moss.build_acp_empty_ok_resp(req_id_raw)
+}
+
+/// Builds a JSON-RPC response for `terminal/create`.
+pub fn build_acp_terminal_create_resp(req_id_raw: str, terminal_id: str) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("jsonrpc", "2.0")
+    acp_write_rpc_id(mut w, req_id_raw)
+    w.key("result")
+    w.begin_object()
+    w.field_str("terminalId", terminal_id)
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+/// Builds a JSON-RPC response for `terminal/output`.
+pub fn build_acp_terminal_output_resp(
+    req_id_raw: str,
+    output: str,
+    truncated: bool,
+    exited: bool,
+    exit_code: i64,
+) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("jsonrpc", "2.0")
+    acp_write_rpc_id(mut w, req_id_raw)
+    w.key("result")
+    w.begin_object()
+    w.field_str("output", output)
+    w.field_bool("truncated", truncated)
+    if exited {
+        w.key("exitStatus")
+        w.begin_object()
+        w.field_i64("exitCode", exit_code)
+        w.field_null("signal")
+        w.end_object()
+    }
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+/// Builds a JSON-RPC response for `terminal/wait_for_exit`.
+pub fn build_acp_terminal_wait_resp(req_id_raw: str, exit_code: i64) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("jsonrpc", "2.0")
+    acp_write_rpc_id(mut w, req_id_raw)
+    w.key("result")
+    w.begin_object()
+    w.field_i64("exitCode", exit_code)
+    w.field_null("signal")
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+/// Builds an empty success JSON-RPC response (`result: {}`) for `fs/write_text_file`, `terminal/kill`, or `terminal/release`.
+pub fn build_acp_empty_ok_resp(req_id_raw: str) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("jsonrpc", "2.0")
+    acp_write_rpc_id(mut w, req_id_raw)
+    w.key("result")
+    w.begin_object()
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+/// Builds a JSON-RPC error response for a failed or rejected client request.
+pub fn build_acp_error_resp(req_id_raw: str, code: i64, message: str) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("jsonrpc", "2.0")
+    acp_write_rpc_id(mut w, req_id_raw)
+    w.key("error")
+    w.begin_object()
+    w.field_i64("code", code)
+    w.field_str("message", message)
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+/// Slices `content` according to ACP `fs/read_text_file` 1-based `line` and `limit` parameters.
+pub fn acp_slice_file_lines(content: str, line: Option<u64>, limit: Option<u64>) -> str {
+    if line.is_none() && limit.is_none() { return content.clone() }
+    let all = content.lines()
+    let start = match line {
+        .Some(l) => if l > 0u64 { l - 1u64 } else { 0u64 }
+        .None => 0u64
+    }
+    if start >= all.len() { return "" }
+    let end = match limit {
+        .Some(lim) => {
+            if lim == 0u64 { return "" }
+            let avail = all.len() - start
+            let take = if lim < avail { lim } else { avail }
+            start + take
+        }
+        .None => all.len()
+    }
+    let out: Vec<str> = []
+    for i in start..end {
+        out.push(all[i].clone())
+    }
+    std.text.join(out, "\n")
 }
 
 priv fn write_acp_mcp_servers(mut w: std.json.Writer, mcps: [moss.AcpMcpServer], provider_id: str) {
@@ -759,19 +1015,222 @@ pub struct AcpParsedEvent {
     diffs: Vec<moss.AcpDiffItem> = []
 }
 
+/// Incoming ACP `fs/read_text_file` request payload.
+@derive(Eq, Show)
+pub struct AcpFsReadReq {
+    req_id_raw: str = ""
+    session_id: str = ""
+    path: str = ""
+    line: Option<u64> = .None
+    limit: Option<u64> = .None
+}
+
+/// Incoming ACP `fs/write_text_file` request payload.
+@derive(Eq, Show)
+pub struct AcpFsWriteReq {
+    req_id_raw: str = ""
+    session_id: str = ""
+    path: str = ""
+    content: str = ""
+}
+
+/// Incoming ACP `terminal/create` request payload.
+@derive(Eq, Show)
+pub struct AcpTermCreateReq {
+    req_id_raw: str = ""
+    session_id: str = ""
+    command: str = ""
+    args: Vec<str> = []
+    cwd: str = ""
+    env: Vec<moss.AcpEnvPair> = []
+    output_byte_limit: Option<u64> = .None
+}
+
+/// Incoming ACP `terminal/output`, `terminal/wait_for_exit`, `terminal/kill`, or `terminal/release` request payload.
+@derive(Eq, Show)
+pub struct AcpTermIdReq {
+    req_id_raw: str = ""
+    session_id: str = ""
+    terminal_id: str = ""
+}
+
+/// Incoming agent-to-client ACP JSON-RPC request (`fs/*` and `terminal/*`).
+@derive(Eq, Show)
+pub enum AcpClientRequest {
+    FsReadTextFile(moss.AcpFsReadReq)
+    FsWriteTextFile(moss.AcpFsWriteReq)
+    TerminalCreate(moss.AcpTermCreateReq)
+    TerminalOutput(moss.AcpTermIdReq)
+    TerminalWaitForExit(moss.AcpTermIdReq)
+    TerminalKill(moss.AcpTermIdReq)
+    TerminalRelease(moss.AcpTermIdReq)
+}
+
+priv fn acp_parse_term_env(env_v: view std.json.Value) -> Vec<moss.AcpEnvPair> {
+    let out: Vec<moss.AcpEnvPair> = []
+    if env_v.is_array() {
+        for i in 0u64..env_v.len() {
+            let .Some(it) = env_v.at_view(i) else { continue }
+            let name = acp_json_str(it, "name") ?? ""
+            let value = acp_json_str(it, "value") ?? ""
+            if !name.is_empty() {
+                out.push(moss.AcpEnvPair { name, value })
+            }
+        }
+        return move out
+    }
+    if env_v.is_object() {
+        let raw = std.bytes.of_str(env_v.encode())
+        let cur = std.json.Cursor.new(raw.view_of())
+        let ok = try { cur.kind()? == .Object } catch { _ => false }
+        if ok {
+            let iter = cur
+            loop {
+                let f_opt: Option<Option<std.json.Field>> = try { .Some(iter.next_field()?) } catch { _ => .None }
+                let .Some(mf) = f_opt else { break }
+                let .Some(field) = mf else { break }
+                let name = try { std.text.from_utf8_slice(field.key_raw)? } catch { _ => "" }
+                let value = try { field.value.as_str()? } catch { _ => "" }
+                if !name.is_empty() {
+                    out.push(moss.AcpEnvPair { name, value })
+                }
+            }
+        }
+    }
+    move out
+}
+
+/// Parses an incoming agent-to-client ACP JSON-RPC request (`fs/*` or `terminal/*`).
+/// Returns `.None` for notifications, responses, or non-client methods.
+pub fn parse_acp_client_request(line: str) -> Option<moss.AcpClientRequest> {
+    let parsed: Option<std.json.Value> = try { .Some(std.json.Value.parse(line)?) } catch { _ => .None }
+    let .Some(root) = parsed else { return .None }
+    let method = acp_json_str(root, "method") ?? ""
+    if method.is_empty() { return .None }
+    let req_id_raw = if root.get_view("id") is .Some(idv) { idv.encode() } else { "null" }
+    let .Some(params) = root.get_view("params") else { return .None }
+    let session_id = acp_json_str(params, "sessionId") ?? ""
+    if method == "fs/read_text_file" {
+        let path = acp_json_str(params, "path") ?? ""
+        let line_opt = acp_json_u64(params, "line")
+        let limit_opt = acp_json_u64(params, "limit")
+        return .Some(moss.AcpClientRequest.FsReadTextFile(moss.AcpFsReadReq {
+            req_id_raw
+            session_id
+            path
+            line: line_opt
+            limit: limit_opt
+        }))
+    }
+    if method == "fs/write_text_file" {
+        let path = acp_json_str(params, "path") ?? ""
+        let content = acp_json_str(params, "content") ?? ""
+        return .Some(moss.AcpClientRequest.FsWriteTextFile(moss.AcpFsWriteReq {
+            req_id_raw
+            session_id
+            path
+            content
+        }))
+    }
+    if method == "terminal/create" {
+        let command = acp_json_str(params, "command") ?? ""
+        let cwd = acp_json_str(params, "cwd") ?? ""
+        let args: Vec<str> = []
+        if params.get_view("args") is .Some(arr) {
+            if arr.is_array() {
+                for i in 0u64..arr.len() {
+                    let .Some(it) = arr.at_view(i) else { continue }
+                    if it.as_str() is .Some(s) { args.push(s) }
+                }
+            }
+        }
+        let env: Vec<moss.AcpEnvPair> = if params.get_view("env") is .Some(ev) {
+            acp_parse_term_env(ev)
+        } else {
+            []
+        }
+        let output_byte_limit = acp_json_u64(params, "outputByteLimit")
+        return .Some(moss.AcpClientRequest.TerminalCreate(moss.AcpTermCreateReq {
+            req_id_raw
+            session_id
+            command
+            args: move args
+            cwd
+            env: move env
+            output_byte_limit
+        }))
+    }
+    if method == "terminal/output" {
+        let terminal_id = acp_json_str(params, "terminalId") ?? ""
+        return .Some(moss.AcpClientRequest.TerminalOutput(moss.AcpTermIdReq { req_id_raw, session_id, terminal_id }))
+    }
+    if method == "terminal/wait_for_exit" {
+        let terminal_id = acp_json_str(params, "terminalId") ?? ""
+        return .Some(moss.AcpClientRequest.TerminalWaitForExit(moss.AcpTermIdReq { req_id_raw, session_id, terminal_id }))
+    }
+    if method == "terminal/kill" {
+        let terminal_id = acp_json_str(params, "terminalId") ?? ""
+        return .Some(moss.AcpClientRequest.TerminalKill(moss.AcpTermIdReq { req_id_raw, session_id, terminal_id }))
+    }
+    if method == "terminal/release" {
+        let terminal_id = acp_json_str(params, "terminalId") ?? ""
+        return .Some(moss.AcpClientRequest.TerminalRelease(moss.AcpTermIdReq { req_id_raw, session_id, terminal_id }))
+    }
+    .None
+}
+
 /// Heuristic detector for authentication/login errors from ACP agents or stderr.
+/// Requires explicit authentication failure context for generic token/key identifiers (such as `api_key`)
+/// so compiler/runtime errors mentioning variable names do not false-positive.
 pub fn acp_is_auth_error(text: str) -> bool {
-    let lo = std.text.ascii_lower_str(text)
-    lo.contains("not logged in")
+    let lo = std.text.ascii_lower_str(text.trim())
+    if lo.is_empty() { return false }
+    if lo.contains("not logged in")
+        || lo.contains("please log in")
+        || lo.contains("please login")
         || lo.contains("unauthorized")
-        || lo.contains("authentication")
+        || lo.contains("unauthenticated")
+        || lo.contains("authentication failed")
+        || lo.contains("authentication required")
+        || lo.contains("authentication error")
+        || lo.contains("authentication invalid")
+        || lo.contains("failed to authenticate")
         || lo.contains("auth login")
         || lo.contains("invalid api key")
         || lo.contains("missing api key")
-        || lo.contains("api_key")
-        || lo.contains("sign in")
+        || lo.contains("invalid credentials")
+        || lo.contains("sign in required")
+        || lo.contains("please sign in")
+        || lo.contains("not signed in")
         || lo.contains("token expired")
+        || lo.contains("expired token")
+        || lo.contains("session expired")
         || lo.contains("401 ")
+        || lo.contains("http 401")
+        || lo.contains("status 401")
+        || lo.ends_with(" 401")
+    {
+        return true
+    }
+    let has_key_term = lo.contains("api_key")
+        || lo.contains("api key")
+        || lo.contains("oauth")
+        || lo.contains("bearer token")
+        || lo.contains("access token")
+    if !has_key_term { return false }
+    lo.contains("invalid")
+        || lo.contains("missing")
+        || lo.contains("expired")
+        || lo.contains("unauthorized")
+        || lo.contains("unauthenticated")
+        || lo.contains("401")
+        || lo.contains("authentication")
+        || lo.contains("not set")
+        || lo.contains("unset")
+        || lo.contains("required")
+        || lo.contains("revoked")
+        || lo.contains("denied")
+        || lo.contains("rejected")
 }
 
 /// Returns the session ID embedded directly inside an `AcpEvent` (if any).
@@ -2416,70 +2875,347 @@ pub fn acp_dequeue_prompt_parts(mut thread: moss.AcpThread) -> Option<Vec<moss.A
     .Some(move parts)
 }
 
-/// Restores a single rejected `AcpDiffItem` on disk using its `old_lines` (or removes if newly created).
-pub fn acp_revert_diff_item(project_root: str, d: moss.AcpDiffItem) -> bool needs { std.sys.Fs } {
-    if d.path.trim().is_empty() { return false }
-    let full = if d.path.starts_with("/") || project_root.is_empty() {
-        d.path.clone()
-    } else {
-        std.path.join(project_root, d.path)
+priv fn acp_has_nul_byte(s: str) -> bool {
+    for i in 0u64..s.len() {
+        if s.byte(i) == 0u8 { return true }
     }
-    if d.old_lines.len() == 0u64 && d.new_lines.len() > 0u64 {
-        return try { std.sys.Fs.remove(full)?; true } catch { _ => false }
-    }
-    if d.old_lines.len() == 0u64 { return false }
-    let old_txt = std.text.join(d.old_lines.clone(), "\n")
-    let new_txt = std.text.join(d.new_lines.clone(), "\n")
-    let cur_opt: Option<str> = try { .Some(std.sys.Fs.read_text(full)?) } catch { _ => .None }
-    if cur_opt is .Some(cur) {
-        if !new_txt.is_empty() && cur.contains(new_txt) {
-            let patched = cur.replace(new_txt, old_txt)
-            return try { std.sys.write_text(full, patched)?; true } catch { _ => false }
-        }
-    }
-    try { std.sys.write_text(full, old_txt)?; true } catch { _ => false }
+    false
 }
 
-/// Parses a `"path/to/file.ext:120"` or `"path/to/file.ext"` reference into `(path, zero_based_line)`.
-pub fn acp_parse_file_line_ref(raw: str) -> Option<(str, u64)> {
-    let t = raw.trim()
-    if t.is_empty() { return .None }
-    // Strip surrounding backticks, quotes, or trailing punctuation.
-    let s = t.clone()
-    while s.len() > 0u64 && (s.starts_with("`") || s.starts_with("\"") || s.starts_with("'") || s.starts_with("(") || s.starts_with("[")) {
-        s = s[1u64..s.len()].clone()
+priv fn acp_has_parent_segment(p: str) -> bool {
+    let segs = p.split("/")
+    for i in 0u64..segs.len() {
+        if segs[i] == ".." { return true }
     }
-    while s.len() > 0u64 && (s.ends_with("`") || s.ends_with("\"") || s.ends_with("'") || s.ends_with(")") || s.ends_with("]") || s.ends_with(",") || s.ends_with(".") || s.ends_with(";")) {
-        s = s[0u64..(s.len() - 1u64)].clone()
+    false
+}
+
+priv fn acp_clean_norm_path(p: str) -> str {
+    let trimmed = p.trim()
+    if trimmed.is_empty() { return "" }
+    let norm = std.path.normalize(trimmed)
+    let end = norm.len()
+    while end > 1u64 && norm.byte(end - 1u64) == '/' {
+        end -= 1u64
     }
-    if s.is_empty() { return .None }
-    // Split trailing `:line` (and optional `:col`)
-    let colon_idx: i64 = -1i64
+    norm[0u64..end].clone()
+}
+
+/// Returns `true` when `target` normalizes to a path inside `root` (or equal to `root`),
+/// rejecting `..` escapes, NUL bytes, tilde paths, and prefix collisions (`/proj` vs `/proj2`).
+pub fn acp_path_inside_root(root: str, target: str) -> bool {
+    let r_raw = root.trim()
+    let t_raw = target.trim()
+    if r_raw.is_empty() || t_raw.is_empty() { return false }
+    if acp_has_nul_byte(r_raw) || acp_has_nul_byte(t_raw) { return false }
+    if t_raw == "~" || t_raw.starts_with("~/") { return false }
+    let r = acp_clean_norm_path(r_raw)
+    let t = acp_clean_norm_path(t_raw)
+    if r.is_empty() || t.is_empty() { return false }
+    if acp_has_parent_segment(r) || acp_has_parent_segment(t) { return false }
+    if r.starts_with("/") != t.starts_with("/") { return false }
+    if t == r { return true }
+    if r == "/" { return t.starts_with("/") }
+    let prefix = r.clone()
+    prefix.push("/")
+    t.starts_with(prefix)
+}
+
+/// Resolves `raw_path` relative to `root` (or validates it if absolute), normalizing paths
+/// and rejecting empty paths, NUL bytes, tilde-prefixed paths, `..` escapes, and paths outside `root`.
+pub fn acp_resolve_workspace_path(root: str, raw_path: str) -> Option<str> {
+    let r_raw = root.trim()
+    let p_raw = raw_path.trim()
+    if r_raw.is_empty() || p_raw.is_empty() { return .None }
+    if acp_has_nul_byte(r_raw) || acp_has_nul_byte(p_raw) { return .None }
+    if p_raw.starts_with("~") { return .None }
+    let norm_root = acp_clean_norm_path(r_raw)
+    if norm_root.is_empty() || acp_has_parent_segment(norm_root) { return .None }
+    let candidate = if p_raw.starts_with("/") {
+        acp_clean_norm_path(p_raw)
+    } else {
+        acp_clean_norm_path(std.path.join(norm_root, p_raw))
+    }
+    if candidate.is_empty() || acp_has_parent_segment(candidate) { return .None }
+    if !moss.acp_path_inside_root(norm_root, candidate) { return .None }
+    .Some(move candidate)
+}
+
+priv fn acp_find_unique_occurrence(haystack: str, needle: str) -> Result<u64, str> {
+    if needle.is_empty() { return .Err("empty diff target text") }
+    let first_opt: Option<u64> = try { .Some(haystack.find(needle)?) } catch { std.NotFound { .. } => .None }
+    let .Some(first) = first_opt else {
+        return .Err("diff target text not found in file")
+    }
+    let next_start = first + 1u64
+    while next_start < haystack.len() && !haystack.is_char_boundary(next_start) {
+        next_start += 1u64
+    }
+    if next_start <= haystack.len() {
+        let second_opt: Option<u64> = try { .Some(haystack.find_from(needle, next_start)?) } catch { std.NotFound { .. } => .None }
+        if second_opt.is_some() {
+            return .Err("diff target text is ambiguous (multiple occurrences)")
+        }
+    }
+    .Ok(first)
+}
+
+/// Safely reverts a single rejected `AcpDiffItem` inside `project_root` using a targeted
+/// single-occurrence replacement. Never overwrites the entire file if the diff hunk is missing
+/// or ambiguous, returning `.Err(reason)` so callers can fall back to `AcpFileSnapshot` or notify the user.
+pub fn acp_revert_diff_item_checked(project_root: str, d: moss.AcpDiffItem) -> Result<(), str> needs { std.sys.Fs } {
+    if d.path.trim().is_empty() { return .Err("empty diff path") }
+    let .Some(full) = moss.acp_resolve_workspace_path(project_root, d.path) else {
+        return .Err("path escapes workspace root")
+    }
+    let norm_root = acp_clean_norm_path(project_root)
+    if full == norm_root {
+        return .Err("refusing to modify workspace root directory")
+    }
+    let exists = std.sys.Fs.exists(full) catch { std.sys.IoError { .. } => false }
+    if !exists {
+        return .Err("target file does not exist")
+    }
+    let real_root = std.sys.Fs.resolve(norm_root) catch { std.sys.IoError { .. } => norm_root.clone() }
+    let real_full = std.sys.Fs.resolve(full) catch { std.sys.IoError { .. } => full.clone() }
+    if !moss.acp_path_inside_root(real_root, real_full) {
+        return .Err("resolved target escapes workspace root")
+    }
+    let cur_opt: Option<str> = try { .Some(std.sys.Fs.read_text(full)?) } catch { _ => .None }
+    let .Some(cur) = cur_opt else {
+        return .Err("failed to read target file")
+    }
+    let new_txt = std.text.join(d.new_lines.clone(), "\n")
+    if d.old_lines.len() == 0u64 && d.new_lines.len() > 0u64 {
+        let with_nl = new_txt.clone()
+        with_nl.push("\n")
+        if cur == new_txt || cur == with_nl {
+            let rm_ok = try { std.sys.Fs.remove(full)?; true } catch { _ => false }
+            return if rm_ok { .Ok(()) } else { .Err("failed to remove newly created file") }
+        }
+        // Pure addition hunk inside an existing file: remove uniquely matched inserted text.
+        if acp_find_unique_occurrence(cur, with_nl) is .Ok(pos) {
+            let patched = cur[0u64..pos].clone()
+            patched.push(cur[(pos + with_nl.len())..cur.len()])
+            let w_ok = try { std.sys.write_text(full, patched)?; true } catch { _ => false }
+            return if w_ok { .Ok(()) } else { .Err("failed to write reverted file") }
+        }
+        match acp_find_unique_occurrence(cur, new_txt) {
+            .Ok(pos) => {
+                let patched = cur[0u64..pos].clone()
+                patched.push(cur[(pos + new_txt.len())..cur.len()])
+                let w_ok = try { std.sys.write_text(full, patched)?; true } catch { _ => false }
+                return if w_ok { .Ok(()) } else { .Err("failed to write reverted file") }
+            }
+            .Err(msg) => return .Err(msg)
+        }
+    }
+    if d.old_lines.len() == 0u64 {
+        return .Err("empty diff item")
+    }
+    if new_txt.is_empty() {
+        return .Err("cannot safely revert pure deletion without file snapshot")
+    }
+    let old_txt = std.text.join(d.old_lines.clone(), "\n")
+    match acp_find_unique_occurrence(cur, new_txt) {
+        .Ok(pos) => {
+            let patched = cur[0u64..pos].clone()
+            patched.push(old_txt)
+            patched.push(cur[(pos + new_txt.len())..cur.len()])
+            let w_ok = try { std.sys.write_text(full, patched)?; true } catch { _ => false }
+            if w_ok { .Ok(()) } else { .Err("failed to write reverted file") }
+        }
+        .Err(msg) => .Err(msg)
+    }
+}
+
+/// Restores a single rejected `AcpDiffItem` on disk safely within `project_root`.
+pub fn acp_revert_diff_item(project_root: str, d: moss.AcpDiffItem) -> bool needs { std.sys.Fs } {
+    moss.acp_revert_diff_item_checked(project_root, d).is_ok()
+}
+
+/// Parsed clickable `file:line[:col]` reference found inside assistant prose.
+@derive(Eq, Show)
+pub struct AcpFileLineRef {
+    path: str = ""
+    line: u64 = 0u64
+    col: u64 = 0u64
+    has_col: bool = false
+    start: u64 = 0u64
+    end: u64 = 0u64
+}
+
+priv fn acp_parse_line_num_token(tok: str) -> Option<u64> {
+    if tok.is_empty() { return .None }
+    let num_str = if tok.starts_with("L") || tok.starts_with("l") {
+        tok[1u64..tok.len()].clone()
+    } else {
+        tok.clone()
+    }
+    if num_str.is_empty() { return .None }
+    let dash = num_str.find("-") catch { std.NotFound { .. } => num_str.len() }
+    let first_num = num_str[0u64..dash].clone()
+    if first_num.is_empty() { return .None }
+    try { .Some(std.num.parse_u64(first_num)?) } catch { _ => .None }
+}
+
+priv fn acp_last_colon(s: str) -> i64 {
     let i = s.len()
     while i > 0u64 {
         if s.byte(i - 1u64) == ':' {
-            colon_idx = (i - 1u64).to_i64()
+            return (i - 1u64).to_i64()
+        }
+        i -= 1u64
+    }
+    -1i64
+}
+
+priv fn acp_is_ascii_alpha(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+priv fn acp_str_has_alpha(s: str) -> bool {
+    for i in 0u64..s.len() {
+        if acp_is_ascii_alpha(s.byte(i)) { return true }
+    }
+    false
+}
+
+priv fn acp_parse_file_ref_inner(raw: str) -> Option<(str, u64, u64, bool, bool)> {
+    let t = raw.trim()
+    if t.is_empty() { return .None }
+    let s = t.clone()
+    while s.len() > 0u64 && (s.starts_with("`") || s.starts_with("\"") || s.starts_with("'") || s.starts_with("(") || s.starts_with("[") || s.starts_with("<")) {
+        s = s[1u64..s.len()].clone()
+    }
+    while s.len() > 0u64 && (s.ends_with("`") || s.ends_with("\"") || s.ends_with("'") || s.ends_with(")") || s.ends_with("]") || s.ends_with(">") || s.ends_with(",") || s.ends_with(".") || s.ends_with(";") || s.ends_with(":") || s.ends_with("!") || s.ends_with("?")) {
+        s = s[0u64..(s.len() - 1u64)].clone()
+    }
+    if s.is_empty() { return .None }
+    if s.starts_with("http://") || s.starts_with("https://") || s.contains("://") { return .None }
+
+    let path_part = s.clone()
+    let line_zero: u64 = 0u64
+    let col_zero: u64 = 0u64
+    let has_line = false
+    let has_col = false
+
+    let c1 = acp_last_colon(s)
+    if c1 > 0i64 {
+        let i1 = c1.to_u64()
+        let suf1 = s[(i1 + 1u64)..s.len()].clone()
+        if acp_parse_line_num_token(suf1) is .Some(n1) {
+            let before1 = s[0u64..i1].clone()
+            let c2 = acp_last_colon(before1)
+            if c2 > 0i64 {
+                let i2 = c2.to_u64()
+                let suf2 = before1[(i2 + 1u64)..before1.len()].clone()
+                if acp_parse_line_num_token(suf2) is .Some(n2) {
+                    path_part = before1[0u64..i2].clone()
+                    line_zero = if n2 > 0u64 { n2 - 1u64 } else { 0u64 }
+                    col_zero = if n1 > 0u64 { n1 - 1u64 } else { 0u64 }
+                    has_line = true
+                    has_col = true
+                } else {
+                    path_part = before1
+                    line_zero = if n1 > 0u64 { n1 - 1u64 } else { 0u64 }
+                    has_line = true
+                }
+            } else {
+                path_part = before1
+                line_zero = if n1 > 0u64 { n1 - 1u64 } else { 0u64 }
+                has_line = true
+            }
+        }
+    }
+    if path_part.is_empty() || path_part == "." || path_part == ".." { return .None }
+    if path_part.ends_with("/") || path_part.ends_with(".") { return .None }
+    if !path_part.contains(".") && !path_part.contains("/") { return .None }
+    if path_part.starts_with("http://") || path_part.starts_with("https://") || path_part.contains("://") { return .None }
+    if path_part.contains(":") { return .None }
+    .Some((path_part, line_zero, col_zero, has_line, has_col))
+}
+
+/// Parses `"path/to/file.ext:120:15"`, `"path/to/file.ext:120"`, `"path/to/file.ext:L10-L20"`,
+/// or `"path/to/file.ext"` into `(path, zero_based_line, zero_based_col)`.
+pub fn acp_parse_file_line_col_ref(raw: str) -> Option<(str, u64, u64)> {
+    let .Some((path, line, col, _, _)) = acp_parse_file_ref_inner(raw) else { return .None }
+    .Some((path, line, col))
+}
+
+/// Parses a `"path/to/file.ext:120"`, `"path/to/file.ext:120:15"`, or `"path/to/file.ext"` reference
+/// into `(path, zero_based_line)`.
+pub fn acp_parse_file_line_ref(raw: str) -> Option<(str, u64)> {
+    let .Some((path, line, _)) = moss.acp_parse_file_line_col_ref(raw) else { return .None }
+    .Some((path, line))
+}
+
+priv fn acp_is_ref_trim_lead(b: u8) -> bool {
+    b == '`' || b == '"' || b == '\'' || b == '(' || b == '[' || b == '<'
+}
+
+priv fn acp_is_ref_trim_trail(b: u8) -> bool {
+    b == '`' || b == '"' || b == '\'' || b == ')' || b == ']' || b == '>' || b == ',' || b == '.' || b == ';' || b == ':' || b == '!' || b == '?'
+}
+
+priv fn acp_prose_path_looks_like_file(path: str) -> bool {
+    if !acp_str_has_alpha(path) { return false }
+    if path.contains("/") { return true }
+    // Bare filename without `/`: require an extension containing at least one ASCII letter (rejects `v1.0:2`).
+    let last_dot: i64 = -1i64
+    let i = path.len()
+    while i > 0u64 {
+        if path.byte(i - 1u64) == '.' {
+            last_dot = (i - 1u64).to_i64()
             break
         }
         i -= 1u64
     }
-    let path_part = s.clone()
-    let line_zero: u64 = 0u64
-    if colon_idx > 0i64 {
-        let ci = colon_idx.to_u64()
-        let suf = s[(ci + 1u64)..s.len()].clone()
-        let num_str = if suf.starts_with("L") || suf.starts_with("l") { suf[1u64..suf.len()].clone() } else { suf }
-        let dash = num_str.find("-") catch { std.NotFound { .. } => num_str.len() }
-        let first_num = num_str[0u64..dash].clone()
-        let parsed_opt: Option<u64> = try { .Some(std.num.parse_u64(first_num)?) } catch { _ => .None }
-        if parsed_opt is .Some(ln) {
-            path_part = s[0u64..ci].clone()
-            line_zero = if ln > 0u64 { ln - 1u64 } else { 0u64 }
+    if last_dot <= 0i64 { return false }
+    let ext = path[(last_dot.to_u64() + 1u64)..path.len()].clone()
+    acp_str_has_alpha(ext)
+}
+
+/// Scans assistant prose for clickable `file:line[:col]` references and returns their parsed targets
+/// alongside exact `[start, end)` byte spans in `text`.
+pub fn acp_find_file_line_refs_in_text(text: str) -> Vec<moss.AcpFileLineRef> {
+    let out: Vec<moss.AcpFileLineRef> = []
+    let n = text.len()
+    let i: u64 = 0u64
+    while i < n {
+        while i < n && (text.byte(i) == ' ' || text.byte(i) == '\t' || text.byte(i) == '\n' || text.byte(i) == '\r') {
+            i += 1u64
+        }
+        if i >= n { break }
+        let tok_start = i
+        while i < n && text.byte(i) != ' ' && text.byte(i) != '\t' && text.byte(i) != '\n' && text.byte(i) != '\r' {
+            i += 1u64
+        }
+        let s_start = tok_start
+        let s_end = i
+        while s_start < s_end && acp_is_ref_trim_lead(text.byte(s_start)) {
+            s_start += 1u64
+        }
+        while s_end > s_start && acp_is_ref_trim_trail(text.byte(s_end - 1u64)) {
+            s_end -= 1u64
+        }
+        if s_start >= s_end { continue }
+        let tok = text[s_start..s_end].clone()
+        if !tok.contains(":") { continue }
+        if acp_parse_file_ref_inner(tok) is .Some((path, line, col, has_line, has_col)) {
+            if !has_line { continue }
+            if !acp_prose_path_looks_like_file(path) { continue }
+            out.push(moss.AcpFileLineRef {
+                path
+                line
+                col
+                has_col
+                start: s_start
+                end: s_end
+            })
         }
     }
-    if !path_part.contains(".") && !path_part.contains("/") { return .None }
-    if path_part.starts_with("http://") || path_part.starts_with("https://") { return .None }
-    .Some((path_part, line_zero))
+    move out
 }
 
 // ============================================================================
@@ -2549,11 +3285,44 @@ pub fn acp_history_path(project_root: str) -> str needs { std.sys.Env } {
     std.path.join(dir, "${acp_ws_slug(project_root)}.json")
 }
 
+/// Maximum base64 image data size (bytes) kept verbatim in persisted ACP history JSON.
+pub const ACP_HISTORY_MAX_IMAGE_BYTES: u64 = 4096u64
+
+/// Strips oversized base64 image payloads (`> ACP_HISTORY_MAX_IMAGE_BYTES`) from a thread copy
+/// before persisting history JSON, preserving attachment metadata (`path`, `mime`).
+pub fn acp_strip_large_history_blobs(mut th: moss.AcpThread) {
+    for ti in 0u64..th.turns.len() {
+        for pi in 0u64..th.turns[ti].parts.len() {
+            if th.turns[ti].parts[pi].kind == moss.AcpPromptPartKind.Image {
+                if th.turns[ti].parts[pi].text.len() > moss.ACP_HISTORY_MAX_IMAGE_BYTES {
+                    th.turns[ti].parts[pi].text = ""
+                }
+                if th.turns[ti].parts[pi].content.len() > moss.ACP_HISTORY_MAX_IMAGE_BYTES {
+                    th.turns[ti].parts[pi].content = ""
+                }
+            }
+        }
+    }
+    for qi in 0u64..th.queued_parts.len() {
+        for pi in 0u64..th.queued_parts[qi].len() {
+            if th.queued_parts[qi][pi].kind == moss.AcpPromptPartKind.Image {
+                if th.queued_parts[qi][pi].text.len() > moss.ACP_HISTORY_MAX_IMAGE_BYTES {
+                    th.queued_parts[qi][pi].text = ""
+                }
+                if th.queued_parts[qi][pi].content.len() > moss.ACP_HISTORY_MAX_IMAGE_BYTES {
+                    th.queued_parts[qi][pi].content = ""
+                }
+            }
+        }
+    }
+}
+
 /// Inserts or updates a sanitized copy of `th` in `history`, sorted descending by `updated_at`, capped at `max_keep`.
 pub fn acp_upsert_history(mut history: Vec<moss.AcpThread>, th: moss.AcpThread, max_keep: u64) {
     if th.id.trim().is_empty() || th.turns.len() == 0u64 { return }
     let copy = th.clone()
     moss.sanitize_acp_loaded_thread(mut copy)
+    moss.acp_strip_large_history_blobs(mut copy)
     let found = false
     for i in 0u64..history.len() {
         if history[i].id == copy.id {
@@ -2614,6 +3383,20 @@ pub fn load_acp_history(path: str) -> Vec<moss.AcpThread> needs { std.sys.Fs } {
     move list
 }
 
+/// Serializes non-empty ACP threads for persistence, sanitizing live state and stripping large image blobs.
+pub fn acp_serialize_history_json(threads: [moss.AcpThread]) -> str {
+    let list: Vec<moss.AcpThread> = []
+    for i in 0u64..threads.len() {
+        if threads[i].turns.len() > 0u64 {
+            let copy = threads[i].clone()
+            moss.sanitize_acp_loaded_thread(mut copy)
+            moss.acp_strip_large_history_blobs(mut copy)
+            list.push(move copy)
+        }
+    }
+    std.json.encode(list)
+}
+
 pub fn save_acp_history(threads: [moss.AcpThread], path: str) needs { std.sys.Fs } {
     if path.is_empty() { return }
     let parent_opt: Option<str> = try { .Some(std.path.parent(path)?) } catch { _ => .None }
@@ -2622,21 +3405,129 @@ pub fn save_acp_history(threads: [moss.AcpThread], path: str) needs { std.sys.Fs
             let _ = try { std.sys.Fs.make_dir_all(parent)? } catch { _ => () }
         }
     }
-    let list: Vec<moss.AcpThread> = []
-    for i in 0u64..threads.len() {
-        if threads[i].turns.len() > 0u64 {
-            let copy = threads[i].clone()
-            moss.sanitize_acp_loaded_thread(mut copy)
-            list.push(move copy)
-        }
-    }
-    let encoded = std.json.encode(list)
+    let encoded = moss.acp_serialize_history_json(threads)
     let _ = try { std.sys.write_text(path, encoded)? } catch { _ => () }
 }
 
 // ============================================================================
 // Live Non-Blocking ACP Stdio Process (`std.sys.spawn_io`)
 // ============================================================================
+
+/// Maximum buffered ACP frame / line length (16 MiB) before discarding malformed payloads.
+pub const ACP_MAX_FRAME_BYTES: u64 = 16777216u64
+priv const ACP_STDERR_MAX_BYTES: u64 = 65536u64
+priv const ACP_STDERR_KEEP_BYTES: u64 = 8192u64
+priv const ACP_MAX_DRAIN_ITERS: u64 = 256u64
+priv const ACP_MAX_HEADER_BYTES: u64 = 65536u64
+
+priv fn acp_append_ring_tail(mut buf: std.bytes.Bytes, data: [u8], max_bytes: u64, keep_bytes: u64) {
+    if data.len() == 0u64 { return }
+    if data.len() >= keep_bytes && buf.len() + data.len() > max_bytes {
+        let start = data.len() - keep_bytes
+        buf.clear()
+        buf.push_bytes(data[start..data.len()])
+        return
+    }
+    buf.push_bytes(data)
+    if buf.len() > max_bytes && buf.len() > keep_bytes {
+        let raw = buf.view_of()
+        let start = raw.len() - keep_bytes
+        let tail: Vec<u8> = []
+        for i in start..raw.len() { tail.push(raw[i]) }
+        buf.clear()
+        buf.push_bytes(tail.view_of())
+    }
+}
+
+/// Parses complete newline-delimited or `Content-Length:` ACP frames from `buf`,
+/// enforcing `ACP_MAX_FRAME_BYTES` (16 MiB) so malformed payloads cannot grow unboundedly.
+pub fn acp_drain_frames_from_buf(mut buf: std.bytes.Bytes) -> Vec<str> {
+    let out: Vec<str> = []
+    let raw = buf.view_of()
+    let pos: u64 = 0u64
+    let n = raw.len()
+    while pos < n {
+        while pos < n && (raw[pos] == '\n' || raw[pos] == '\r') {
+            pos += 1u64
+        }
+        if pos >= n { break }
+        let is_cl = (pos + 15u64 <= n) && {
+            let hdr_pfx = try { std.text.from_utf8_slice(raw[pos..(pos + 15u64)])? } catch { _ => "" }
+            std.text.ascii_lower_str(hdr_pfx) == "content-length:"
+        }
+        if is_cl {
+            let sep_end: u64 = 0u64
+            let j = pos
+            while j + 1u64 < n {
+                if j + 3u64 < n && raw[j] == '\r' && raw[j + 1u64] == '\n' && raw[j + 2u64] == '\r' && raw[j + 3u64] == '\n' {
+                    sep_end = j + 4u64
+                    break
+                }
+                if raw[j] == '\n' && raw[j + 1u64] == '\n' {
+                    sep_end = j + 2u64
+                    break
+                }
+                j += 1u64
+            }
+            if sep_end == 0u64 {
+                if n - pos > ACP_MAX_HEADER_BYTES {
+                    pos = n
+                }
+                break
+            }
+            let hdr_txt = try { std.text.from_utf8_slice(raw[pos..sep_end])? } catch { _ => "" }
+            let cl_len: u64 = 0u64
+            let hlines = hdr_txt.lines()
+            for hi in 0u64..hlines.len() {
+                let hl = hlines[hi].trim()
+                if std.text.ascii_lower_str(hl).starts_with("content-length:") {
+                    let v = hl[15u64..hl.len()].trim()
+                    cl_len = try { std.num.parse_u64(v)? } catch { _ => 0u64 }
+                    break
+                }
+            }
+            let avail = n - sep_end
+            if cl_len > moss.ACP_MAX_FRAME_BYTES {
+                // Reject oversized Content-Length frames immediately to prevent OOM.
+                if cl_len <= avail {
+                    pos = sep_end + cl_len
+                    continue
+                }
+                pos = n
+                break
+            }
+            if cl_len > avail { break }
+            let body = try { std.text.from_utf8_slice(raw[sep_end..(sep_end + cl_len)])? } catch { _ => "" }
+            let trimmed = body.trim()
+            if !trimmed.is_empty() { out.push(trimmed) }
+            pos = sep_end + cl_len
+        } else {
+            let nl: u64 = n
+            for j in pos..n {
+                if raw[j] == '\n' { nl = j; break }
+            }
+            if nl >= n {
+                if n - pos > moss.ACP_MAX_FRAME_BYTES {
+                    pos = n
+                }
+                break
+            }
+            if nl - pos <= moss.ACP_MAX_FRAME_BYTES {
+                let line = try { std.text.from_utf8_slice(raw[pos..nl])? } catch { _ => "" }
+                let trimmed = line.trim()
+                if !trimmed.is_empty() { out.push(trimmed) }
+            }
+            pos = nl + 1u64
+        }
+    }
+    if pos > 0u64 {
+        let rem: Vec<u8> = []
+        for i in pos..n { rem.push(raw[i]) }
+        buf.clear()
+        buf.push_bytes(rem.view_of())
+    }
+    move out
+}
 
 /// Live stdio ACP agent process backed by Blood's `std.sys.spawn_io`.
 pub linear struct AcpProcess {
@@ -2661,7 +3552,7 @@ pub fn AcpProcess.start(
         stdin: std.sys.StdinMode.Pipe
         stdout: std.sys.Stream.Capture
         stderr: std.sys.Stream.Capture
-        own_group: false
+        own_group: true
         reset_sigpipe: false
         detached: false
     }
@@ -2687,97 +3578,41 @@ pub fn AcpProcess.send_json(mut p: moss.AcpProcess, json_body: str) fails { std.
 }
 
 /// Non-blocking poll draining stdout lines (supporting both newline-delimited JSON and
-/// `Content-Length` framing) and buffering stderr.
+/// `Content-Length` framing with a 16 MiB frame cap) and fully draining stderr into a bounded ring tail.
 pub fn AcpProcess.poll_lines(mut p: moss.AcpProcess) -> Vec<str> fails { std.sys.IoError } {
     let chunk = std.bytes.Bytes.with_capacity(4096u64)
     loop {
+        if p.line_buf.len() > moss.ACP_MAX_FRAME_BYTES { break }
+        chunk.clear()
         let res = try { p.child.read_stdout_within(mut chunk, 0u64)? }
         match res {
             .Ok(0u64) => { break }
             .Ok(_) => {
                 p.line_buf.push_bytes(chunk.view_of())
-                chunk.clear()
             }
             .Err(std.sys.IoError { kind: .TimedOut, .. }) => { break }
             .Err(std.sys.IoError { kind: .WouldBlock, .. }) => { break }
             .Err(e) => { fail e }
         }
     }
-    let _ = try { p.child.read_stderr_within(mut p.stderr_buf, 0u64)? } catch { _ => 0u64 }
-    if p.stderr_buf.len() > 65536u64 {
-        let keep = p.stderr_buf.view_of()[(p.stderr_buf.len() - 8192u64)..p.stderr_buf.len()]
-        let tail: Vec<u8> = []
-        for i in 0u64..keep.len() { tail.push(keep[i]) }
-        p.stderr_buf.clear()
-        p.stderr_buf.push_bytes(tail.view_of())
-    }
-
-    let out: Vec<str> = []
-    let raw = p.line_buf.view_of()
-    let pos: u64 = 0u64
-    let n = raw.len()
-    while pos < n {
-        // Skip leading whitespace/CR/LF between frames
-        while pos < n && (raw[pos] == '\n' || raw[pos] == '\r') {
-            pos += 1u64
-        }
-        if pos >= n { break }
-        // Check for LSP-style `Content-Length:` framing
-        let is_cl = (pos + 15u64 <= n) && {
-            let hdr_pfx = try { std.text.from_utf8_slice(raw[pos..(pos + 15u64)])? } catch { _ => "" }
-            std.text.ascii_lower_str(hdr_pfx) == "content-length:"
-        }
-        if is_cl {
-            // Find `\r\n\r\n` or `\n\n` header terminator
-            let sep_end: u64 = 0u64
-            let j = pos
-            while j + 1u64 < n {
-                if j + 3u64 < n && raw[j] == '\r' && raw[j + 1u64] == '\n' && raw[j + 2u64] == '\r' && raw[j + 3u64] == '\n' {
-                    sep_end = j + 4u64
-                    break
-                }
-                if raw[j] == '\n' && raw[j + 1u64] == '\n' {
-                    sep_end = j + 2u64
-                    break
-                }
-                j += 1u64
+    let err_chunk = std.bytes.Bytes.with_capacity(4096u64)
+    let err_iters: u64 = 0u64
+    loop {
+        if err_iters >= ACP_MAX_DRAIN_ITERS { break }
+        err_iters += 1u64
+        err_chunk.clear()
+        let eres = try { p.child.read_stderr_within(mut err_chunk, 0u64)? }
+        match eres {
+            .Ok(0u64) => { break }
+            .Ok(_) => {
+                acp_append_ring_tail(mut p.stderr_buf, err_chunk.view_of(), ACP_STDERR_MAX_BYTES, ACP_STDERR_KEEP_BYTES)
             }
-            if sep_end == 0u64 { break }
-            let hdr_txt = try { std.text.from_utf8_slice(raw[pos..sep_end])? } catch { _ => "" }
-            let cl_len: u64 = 0u64
-            let hlines = hdr_txt.lines()
-            for hi in 0u64..hlines.len() {
-                let hl = hlines[hi].trim()
-                if std.text.ascii_lower_str(hl).starts_with("content-length:") {
-                    let v = hl[15u64..hl.len()].trim()
-                    cl_len = try { std.num.parse_u64(v)? } catch { _ => 0u64 }
-                    break
-                }
-            }
-            if sep_end + cl_len > n { break }
-            let body = try { std.text.from_utf8_slice(raw[sep_end..(sep_end + cl_len)])? } catch { _ => "" }
-            let trimmed = body.trim()
-            if !trimmed.is_empty() { out.push(trimmed) }
-            pos = sep_end + cl_len
-        } else {
-            let nl: u64 = n
-            for j in pos..n {
-                if raw[j] == '\n' { nl = j; break }
-            }
-            if nl >= n { break }
-            let line = try { std.text.from_utf8_slice(raw[pos..nl])? } catch { _ => "" }
-            let trimmed = line.trim()
-            if !trimmed.is_empty() { out.push(trimmed) }
-            pos = nl + 1u64
+            .Err(std.sys.IoError { kind: .TimedOut, .. }) => { break }
+            .Err(std.sys.IoError { kind: .WouldBlock, .. }) => { break }
+            .Err(_) => { break }
         }
     }
-    if pos > 0u64 {
-        let rem: Vec<u8> = []
-        for i in pos..n { rem.push(raw[i]) }
-        p.line_buf.clear()
-        p.line_buf.push_bytes(rem.view_of())
-    }
-    move out
+    moss.acp_drain_frames_from_buf(mut p.line_buf)
 }
 
 /// Returns the trimmed tail of captured stderr (up to 400 bytes) for error diagnostics.
