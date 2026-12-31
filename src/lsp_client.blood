@@ -250,6 +250,53 @@ fn lsp_registry_lang(lang: str) -> str {
     }
 }
 
+/// Canonical server-sharing key so languages backed by the same LSP binary
+/// (`typescript`/`javascript`/`tsx`/`jsx`, `css`/`scss`/`less`, etc.) share one server instance.
+pub fn canonical_lsp_server_key(lang: str) -> str {
+    let l = lsp_ascii_lower(lang.trim())
+    match l {
+        "ts" => "typescript"
+        "tsx" => "typescript"
+        "typescript" => "typescript"
+        "typescriptreact" => "typescript"
+        "mts" => "typescript"
+        "cts" => "typescript"
+        "js" => "typescript"
+        "jsx" => "typescript"
+        "javascript" => "typescript"
+        "javascriptreact" => "typescript"
+        "mjs" => "typescript"
+        "cjs" => "typescript"
+        "css" => "css"
+        "scss" => "css"
+        "sass" => "css"
+        "less" => "css"
+        "json" => "json"
+        "jsonc" => "json"
+        "html" => "html"
+        "htm" => "html"
+        "php" => "php"
+        "phtml" => "php"
+        "py" => "python"
+        "python" => "python"
+        "rs" => "rust"
+        "rust" => "rust"
+        "md" => "markdown"
+        "markdown" => "markdown"
+        "yml" => "yaml"
+        "yaml" => "yaml"
+        "c" => "c"
+        "cpp" => "c"
+        "cc" => "c"
+        "cxx" => "c"
+        "h" => "c"
+        "hpp" => "c"
+        "objc" => "c"
+        "objcpp" => "c"
+        _ => l
+    }
+}
+
 pub fn blood_lsp_spec() -> moss.LspServerSpec {
     moss.LspServerSpec {
         lang: "blood"
@@ -883,6 +930,67 @@ fn lsp_is_existing_file(path: str) -> bool needs { std.sys.Fs } {
     st.kind == .File || st.kind == .Symlink
 }
 
+fn lsp_strip_version_prefix(s: str) -> str {
+    let t = s.trim()
+    if !t.is_empty() && (t.byte(0u64) == 'v' || t.byte(0u64) == 'V') {
+        t[1u64..t.len()].clone()
+    } else {
+        t
+    }
+}
+
+fn lsp_version_core_and_pre(s: str) -> (str, bool) {
+    let v = lsp_strip_version_prefix(s)
+    let cut = v.len()
+    let has_pre = false
+    for i in 0u64..v.len() {
+        let ch = v.byte(i)
+        if ch == '-' {
+            cut = i
+            has_pre = true
+            break
+        }
+        if ch == '+' {
+            cut = i
+            break
+        }
+    }
+    (v[0u64..cut].clone(), has_pre)
+}
+
+fn lsp_parse_leading_u64(seg: str) -> u64 {
+    let end: u64 = 0u64
+    while end < seg.len() {
+        let b = seg.byte(end)
+        if b < '0' || b > '9' { break }
+        end += 1u64
+    }
+    if end == 0u64 { return 0u64 }
+    try { std.num.parse_u64(seg[0u64..end].clone())? } catch { _ => 0u64 }
+}
+
+/// Compares version directory strings numerically by dot-separated integer segments
+/// (e.g. `v20.10.0 > v20.9.0 > v9.0.0`, and release `20.10.0 > 20.10.0-rc1`).
+pub fn compare_version_strings(a: str, b: str) -> Ordering {
+    if a == b { return Ordering.Equal }
+    if a.trim().is_empty() { return Ordering.Less }
+    if b.trim().is_empty() { return Ordering.Greater }
+    let (ac, a_pre) = lsp_version_core_and_pre(a)
+    let (bc, b_pre) = lsp_version_core_and_pre(b)
+    let ap = ac.split(".")
+    let bp = bc.split(".")
+    let max_len = if ap.len() > bp.len() { ap.len() } else { bp.len() }
+    for i in 0u64..max_len {
+        let an = if i < ap.len() { lsp_parse_leading_u64(ap[i]) } else { 0u64 }
+        let bn = if i < bp.len() { lsp_parse_leading_u64(bp[i]) } else { 0u64 }
+        if an > bn { return Ordering.Greater }
+        if an < bn { return Ordering.Less }
+    }
+    if !a_pre && b_pre { return Ordering.Greater }
+    if a_pre && !b_pre { return Ordering.Less }
+    if a > b { Ordering.Greater } else if a < b { Ordering.Less } else { Ordering.Equal }
+}
+
 /// Picks the newest versioned bin directory under `parent` (e.g. `~/.local/share/mise/installs/node`).
 fn find_in_versioned_bins(parent: str, bin: str) -> Option<str> needs { std.sys.Fs } {
     let entries: Vec<std.sys.DirEntry> = try {
@@ -895,7 +1003,7 @@ fn find_in_versioned_bins(parent: str, bin: str) -> Option<str> needs { std.sys.
     for i in 0..entries.len() {
         let e = entries[i]
         let cand = std.path.join(std.path.join(parent, e.name), std.path.join("bin", bin))
-        if lsp_is_existing_file(cand) && e.name > best_name {
+        if lsp_is_existing_file(cand) && (best_name.is_empty() || compare_version_strings(e.name, best_name) == Ordering.Greater) {
             best_name = e.name.clone()
             best_path = cand
         }
@@ -904,7 +1012,8 @@ fn find_in_versioned_bins(parent: str, bin: str) -> Option<str> needs { std.sys.
 }
 
 /// Resolves a binary across explicit path, real mise/nvm installs (avoiding unset shims),
-/// `$PATH`, `~/.cargo/bin`, `/opt/homebrew/bin`, `/usr/local/bin`, `~/.blood/bin`, and `xcrun --find`.
+/// `$PATH`, `/opt/homebrew/bin`, `/usr/local/bin`, `~/.cargo/bin`, `~/.blood/bin`,
+/// `~/go/bin`, `~/.local/bin`, Composer global bins, and `xcrun --find`.
 pub fn resolve_binary_on_path(binary: str, allow_xcrun: bool) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     let bin = lsp_expand_tilde(binary)
     if bin.is_empty() { return .None }
@@ -938,11 +1047,15 @@ pub fn resolve_binary_on_path(binary: str, allow_xcrun: bool) -> Option<str> nee
     }
     if std.sys.Env.var("HOME") is .Some(home) {
         if !home.trim().is_empty() {
-            let home_dirs: [str; 2] = [
+            let home_dirs: [str; 6] = [
                 std.path.join(home, ".cargo/bin"),
                 std.path.join(home, ".blood/bin"),
+                std.path.join(home, "go/bin"),
+                std.path.join(home, ".local/bin"),
+                std.path.join(home, ".composer/vendor/bin"),
+                std.path.join(home, ".config/composer/vendor/bin"),
             ]
-            for i in 0..2 {
+            for i in 0..6 {
                 let cand = std.path.join(home_dirs[i], bin)
                 if lsp_is_existing_file(cand) { return .Some(cand) }
             }
@@ -2130,41 +2243,90 @@ pub fn LspDecoder.push_str(mut d: moss.LspDecoder, chunk: str) {
     d.buf.push_str(chunk)
 }
 
+pub const LSP_MAX_FRAME_BYTES: u64 = 33_554_432u64
+priv const LSP_MAX_HEADER_BYTES: u64 = 65_536u64
+
+fn is_lsp_header_line(line: str) -> bool {
+    let trimmed = line.trim()
+    if trimmed.is_empty() { return false }
+    if (try { trimmed.find(":")? }) is .Ok(colon) {
+        let key = trimmed[0u64..colon].clone().trim()
+        return std.text.eq_fold(key, "content-length") || std.text.eq_fold(key, "content-type")
+    }
+    false
+}
+
 /// Attempts to decode one complete `Content-Length`-framed JSON-RPC payload.
+/// Skips stray non-header stdout lines before frames and enforces the 32 MB frame cap.
 /// Returns `.None` if more bytes are needed.
 pub fn LspDecoder.try_next(mut d: moss.LspDecoder) -> Option<str> fails { std.Malformed } {
-    let total = d.buf.len()
-    if total == 0u64 { return .None }
-
-    // Find header terminator: `\r\n\r\n` or `\n\n`
-    let header_end: Option<(u64, u64)> = .None // (header_len, sep_len)
-    let i: u64 = 0u64
     loop {
-        if i >= total { break }
-        if i + 3u64 < total &&
-           d.buf.byte(i) == '\r' && d.buf.byte(i + 1u64) == '\n' &&
-           d.buf.byte(i + 2u64) == '\r' && d.buf.byte(i + 3u64) == '\n' {
-            header_end = .Some((i, 4u64))
-            break
-        }
-        if i + 1u64 < total &&
-           d.buf.byte(i) == '\n' && d.buf.byte(i + 1u64) == '\n' {
-            header_end = .Some((i, 2u64))
-            break
-        }
-        i += 1u64
-    }
+        let total = d.buf.len()
+        if total == 0u64 { return .None }
 
-    let .Some((hdr_len, sep_len)) = header_end else { return .None }
-    let header_str = d.buf.to_str_range(0u64, hdr_len)?
-    let content_len = parse_content_length(header_str)?
-    let body_start = hdr_len + sep_len
-    if total < body_start + content_len {
-        return .None
+        // Inspect first line to skip leading blank/stray non-header noise lines.
+        let first_nl: Option<u64> = .None
+        let scan_lim = if total < LSP_MAX_HEADER_BYTES { total } else { LSP_MAX_HEADER_BYTES }
+        for i in 0u64..scan_lim {
+            if d.buf.byte(i) == '\n' {
+                first_nl = .Some(i)
+                break
+            }
+        }
+        let .Some(nl_pos) = first_nl else {
+            if total >= LSP_MAX_HEADER_BYTES {
+                d.buf.clear()
+                fail std.Malformed { at: 0u64 }
+            }
+            return .None
+        }
+        let line_end = if nl_pos > 0u64 && d.buf.byte(nl_pos - 1u64) == '\r' { nl_pos - 1u64 } else { nl_pos }
+        let first_line = try { d.buf.to_str_range(0u64, line_end)? } catch { _ => "" }
+        if !is_lsp_header_line(first_line) {
+            d.buf.consume(nl_pos + 1u64)
+            continue
+        }
+
+        // Find header terminator: `\r\n\r\n` or `\n\n`
+        let header_end: Option<(u64, u64)> = .None
+        let i: u64 = 0u64
+        loop {
+            if i >= scan_lim { break }
+            if i + 3u64 < total &&
+               d.buf.byte(i) == '\r' && d.buf.byte(i + 1u64) == '\n' &&
+               d.buf.byte(i + 2u64) == '\r' && d.buf.byte(i + 3u64) == '\n' {
+                header_end = .Some((i, 4u64))
+                break
+            }
+            if i + 1u64 < total &&
+               d.buf.byte(i) == '\n' && d.buf.byte(i + 1u64) == '\n' {
+                header_end = .Some((i, 2u64))
+                break
+            }
+            i += 1u64
+        }
+
+        let .Some((hdr_len, sep_len)) = header_end else {
+            if total >= LSP_MAX_HEADER_BYTES {
+                d.buf.clear()
+                fail std.Malformed { at: 0u64 }
+            }
+            return .None
+        }
+        let header_str = d.buf.to_str_range(0u64, hdr_len)?
+        let content_len = parse_content_length(header_str)?
+        if content_len > LSP_MAX_FRAME_BYTES {
+            d.buf.consume(hdr_len + sep_len)
+            fail std.Malformed { at: hdr_len }
+        }
+        let body_start = hdr_len + sep_len
+        if total < body_start + content_len {
+            return .None
+        }
+        let body = d.buf.to_str_range(body_start, body_start + content_len)?
+        d.buf.consume(body_start + content_len)
+        return .Some(body)
     }
-    let body = d.buf.to_str_range(body_start, body_start + content_len)?
-    d.buf.consume(body_start + content_len)
-    .Some(body)
 }
 
 fn parse_content_length(headers: str) -> u64 fails { std.Malformed } {
@@ -2275,6 +2437,10 @@ pub fn build_initialize_req_with_opts(
     w.field_bool("refreshSupport", true)
     w.end_object()
     w.end_object()
+    w.key("window")
+    w.begin_object()
+    w.field_bool("workDoneProgress", true)
+    w.end_object()
     w.key("textDocument")
     w.begin_object()
     w.key("completion")
@@ -2321,9 +2487,32 @@ pub fn build_initialize_req_with_opts(
     w.str("plaintext")
     w.end_array()
     w.end_object()
+    w.key("signatureHelp")
+    w.begin_object()
+    w.key("signatureInformation")
+    w.begin_object()
+    w.key("documentationFormat")
+    w.begin_array()
+    w.str("markdown")
+    w.str("plaintext")
+    w.end_array()
+    w.key("parameterInformation")
+    w.begin_object()
+    w.field_bool("labelOffsetSupport", true)
+    w.end_object()
+    w.end_object()
+    w.end_object()
     w.key("definition")
     w.begin_object()
     w.field_bool("linkSupport", true)
+    w.end_object()
+    w.key("references")
+    w.begin_object()
+    w.field_bool("dynamicRegistration", false)
+    w.end_object()
+    w.key("rename")
+    w.begin_object()
+    w.field_bool("prepareSupport", true)
     w.end_object()
     w.key("documentSymbol")
     w.begin_object()
@@ -2344,6 +2533,10 @@ pub fn build_initialize_req_with_opts(
     w.key("publishDiagnostics")
     w.begin_object()
     w.field_bool("relatedInformation", true)
+    w.key("tagSupport")
+    w.begin_object()
+    let _ = try { w.field_raw("valueSet", "[1,2]")?; true } catch { _ => false }
+    w.end_object()
     w.end_object()
     w.end_object()
     w.end_object()
@@ -2384,7 +2577,8 @@ pub fn find_tsserver_lib(root: str) -> Option<str> needs { std.sys.Fs, std.sys.E
             let best_lib = ""
             for i in 0..entries.len() {
                 let cand_lib = std.path.join(std.path.join(parents[pi], entries[i].name), "lib/node_modules/typescript/lib")
-                if lsp_is_existing_file(std.path.join(cand_lib, "tsserver.js")) && entries[i].name > best_name {
+                if lsp_is_existing_file(std.path.join(cand_lib, "tsserver.js")) &&
+                   (best_name.is_empty() || compare_version_strings(entries[i].name, best_name) == Ordering.Greater) {
                     best_name = entries[i].name.clone()
                     best_lib = cand_lib
                 }
@@ -2421,47 +2615,105 @@ pub fn build_tsserver_init_options(root: str) -> str needs { std.sys.Fs, std.sys
     w.finish()
 }
 
-/// Strips LSP snippet placeholders (`$1`, `$0`, `${1}`, `${1:default}`) from `insert_text`
-/// and returns `(plain_text, cursor_offset)` pointing at the first tabstop (`$1` or `$0`).
-pub fn strip_snippet_placeholders(raw: str) -> (str, Option<u64>) {
-    let n = raw.len()
-    let out = std.bytes.Bytes.with_capacity(n)
-    let cursor_off: Option<u64> = .None
-    let i = 0u64
-    while i < n {
+fn find_matching_snippet_brace(raw: str, start: u64, end: u64) -> Option<u64> {
+    let depth: u64 = 1u64
+    let i = start
+    while i < end {
         let ch = raw.byte(i)
-        if ch == 92u8 && i + 1u64 < n && (raw.byte(i + 1u64) == 36u8 || raw.byte(i + 1u64) == 125u8 || raw.byte(i + 1u64) == 92u8) {
-            out.push_byte(raw.byte(i + 1u64))
+        if ch == 92u8 && i + 1u64 < end {
             i += 2u64
             continue
         }
-        if ch == 36u8 && i + 1u64 < n {
+        if ch == 36u8 && i + 1u64 < end && raw.byte(i + 1u64) == 123u8 {
+            depth += 1u64
+            i += 2u64
+            continue
+        }
+        if ch == 125u8 {
+            depth -= 1u64
+            if depth == 0u64 { return .Some(i) }
+        }
+        i += 1u64
+    }
+    .None
+}
+
+fn find_matching_snippet_choice_end(raw: str, start: u64, end: u64) -> Option<u64> {
+    let i = start
+    while i < end {
+        let ch = raw.byte(i)
+        if ch == 92u8 && i + 1u64 < end {
+            i += 2u64
+            continue
+        }
+        if ch == 124u8 && i + 1u64 < end && raw.byte(i + 1u64) == 125u8 {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+fn strip_snippet_range(
+    raw: str,
+    start: u64,
+    end: u64,
+    mut out: std.bytes.Bytes,
+    mut cursor_off: Option<u64>,
+) {
+    let i = start
+    while i < end {
+        let ch = raw.byte(i)
+        if ch == 92u8 && i + 1u64 < end {
+            let nx = raw.byte(i + 1u64)
+            if nx == 36u8 || nx == 125u8 || nx == 92u8 {
+                out.push_byte(nx)
+                i += 2u64
+                continue
+            }
+        }
+        if ch == 36u8 && i + 1u64 < end {
             let nx = raw.byte(i + 1u64)
             if nx >= 48u8 && nx <= 57u8 {
                 if cursor_off is .None { cursor_off = .Some(out.len()) }
                 i += 2u64
-                while i < n && raw.byte(i) >= 48u8 && raw.byte(i) <= 57u8 { i += 1u64 }
+                while i < end && raw.byte(i) >= 48u8 && raw.byte(i) <= 57u8 { i += 1u64 }
                 continue
             }
             if nx == 123u8 {
                 let j = i + 2u64
-                while j < n && raw.byte(j) >= 48u8 && raw.byte(j) <= 57u8 { j += 1u64 }
-                if j > i + 2u64 && j < n {
-                    if raw.byte(j) == 125u8 {
+                while j < end && raw.byte(j) >= 48u8 && raw.byte(j) <= 57u8 { j += 1u64 }
+                if j > i + 2u64 && j < end {
+                    let sep = raw.byte(j)
+                    if sep == 125u8 {
                         if cursor_off is .None { cursor_off = .Some(out.len()) }
                         i = j + 1u64
                         continue
                     }
-                    if raw.byte(j) == 58u8 {
-                        let k = j + 1u64
-                        let d_start = out.len()
-                        while k < n && raw.byte(k) != 125u8 {
-                            out.push_byte(raw.byte(k))
-                            k += 1u64
+                    if sep == 58u8 {
+                        if find_matching_snippet_brace(raw, j + 1u64, end) is .Some(close_pos) {
+                            if cursor_off is .None { cursor_off = .Some(out.len()) }
+                            strip_snippet_range(raw, j + 1u64, close_pos, mut out, mut cursor_off)
+                            i = close_pos + 1u64
+                            continue
                         }
-                        if k < n && raw.byte(k) == 125u8 {
-                            if cursor_off is .None { cursor_off = .Some(d_start) }
-                            i = k + 1u64
+                    }
+                    if sep == 124u8 {
+                        if find_matching_snippet_choice_end(raw, j + 1u64, end) is .Some(pipe_pos) {
+                            if cursor_off is .None { cursor_off = .Some(out.len()) }
+                            let k = j + 1u64
+                            while k < pipe_pos {
+                                let c = raw.byte(k)
+                                if c == 92u8 && k + 1u64 < pipe_pos {
+                                    out.push_byte(raw.byte(k + 1u64))
+                                    k += 2u64
+                                    continue
+                                }
+                                if c == 44u8 { break }
+                                out.push_byte(c)
+                                k += 1u64
+                            }
+                            i = pipe_pos + 2u64
                             continue
                         }
                     }
@@ -2471,6 +2723,16 @@ pub fn strip_snippet_placeholders(raw: str) -> (str, Option<u64>) {
         out.push_byte(ch)
         i += 1u64
     }
+}
+
+/// Strips LSP snippet placeholders (`$1`, `$0`, `${1}`, `${1:default}`, nested `${1:a ${2:b}}`,
+/// and choices `${1|a,b|}`) from `insert_text` and returns `(plain_text, cursor_offset)`
+/// pointing at the first tabstop.
+pub fn strip_snippet_placeholders(raw: str) -> (str, Option<u64>) {
+    let n = raw.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let cursor_off: Option<u64> = .None
+    strip_snippet_range(raw, 0u64, n, mut out, mut cursor_off)
     let clean = out.to_str() catch { std.Malformed { .. } => raw.clone() }
     (clean, cursor_off)
 }
@@ -2664,6 +2926,170 @@ pub fn build_workspace_config_reply(
     build_workspace_config_reply_raw(id_str, lang, root, cfg, wp_detected)
 }
 
+fn lsp_json_walk_parts(cur: view std.json.Value, parts: [str], idx: u64) -> Option<str> {
+    if idx >= parts.len() {
+        return .Some(cur.encode())
+    }
+    if !cur.is_object() { return .None }
+    if idx + 1u64 < parts.len() {
+        let rem = ""
+        for i in idx..parts.len() {
+            if i > idx { rem.push(".") }
+            rem.push(parts[i])
+        }
+        if cur.get_view(rem) is .Some(v) {
+            return .Some(v.encode())
+        }
+    }
+    let seg = parts[idx]
+    let .Some(next) = cur.get_view(seg) else { return .None }
+    lsp_json_walk_parts(next, parts, idx + 1u64)
+}
+
+fn lsp_json_lookup_section_encoded(val: view std.json.Value, section: str) -> Option<str> {
+    if !val.is_object() { return .None }
+    let sec = section.trim()
+    if sec.is_empty() {
+        return .Some(val.encode())
+    }
+    if val.get_view(sec) is .Some(direct) {
+        return .Some(direct.encode())
+    }
+    if !sec.contains(".") {
+        return .None
+    }
+    let parts = sec.split(".")
+    lsp_json_walk_parts(val, parts.view_of(), 0u64)
+}
+
+fn lsp_json_merge_views(b: view std.json.Value, c: view std.json.Value) -> str {
+    if !b.is_object() || !c.is_object() {
+        return c.encode()
+    }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    let seen: Set<str> = Set.new()
+    match b {
+        .Object { keys, values } => {
+            for i in 0u64..keys.len() {
+                let k = keys[i]
+                let _ = seen.insert(k.clone())
+                if c.get_view(k) is .Some(cv) {
+                    let merged = if values[i].is_object() && cv.is_object() {
+                        lsp_json_merge_views(values[i], cv)
+                    } else {
+                        cv.encode()
+                    }
+                    let _ = try { w.field_raw(k, merged)?; true } catch { _ => false }
+                } else {
+                    let _ = try { w.field_raw(k, values[i].encode())?; true } catch { _ => false }
+                }
+            }
+        }
+        _ => {}
+    }
+    match c {
+        .Object { keys, values } => {
+            for i in 0u64..keys.len() {
+                let k = keys[i]
+                if !seen.contains(k) {
+                    let _ = try { w.field_raw(k, values[i].encode())?; true } catch { _ => false }
+                }
+            }
+        }
+        _ => {}
+    }
+    w.end_object()
+    w.finish()
+}
+
+fn lsp_json_merge_encoded(base_json: str, custom_json: str) -> str {
+    let b_val = try { std.json.Value.parse(base_json)? } catch { _ => { return custom_json.clone() } }
+    let c_val = try { std.json.Value.parse(custom_json)? } catch { _ => { return base_json.clone() } }
+    lsp_json_merge_views(b_val, c_val)
+}
+
+fn lsp_lookup_opt_val(v_opt: Option<std.json.Value>, section: str) -> Option<str> {
+    if v_opt is .Some(v) {
+        lsp_json_lookup_section_encoded(v, section)
+    } else {
+        .None
+    }
+}
+
+/// Spec-compliant `workspace/configuration` reply builder.
+/// Parses `params.items[]` from `msg_json`, resolves each `item.section` against
+/// `custom_settings_json` (priority) and `base_settings_json` (fallback, supporting both
+/// dotted keys and nested JSON objects), and returns a JSON array with the exact same
+/// length and order as `params.items` (`null` for unmatched sections).
+pub fn build_workspace_config_reply_for_items(
+    req_id_raw: str,
+    msg_json: str,
+    base_settings_json: str,
+    custom_settings_json: str,
+) -> str {
+    let clean_id = if req_id_raw.trim().is_empty() { "null" } else { req_id_raw.trim() }
+    let base_opt: Option<std.json.Value> = if base_settings_json.trim().is_empty() {
+        .None
+    } else {
+        try { .Some(std.json.Value.parse(base_settings_json)?) } catch { _ => .None }
+    }
+    let custom_opt: Option<std.json.Value> = if custom_settings_json.trim().is_empty() {
+        .None
+    } else {
+        try { .Some(std.json.Value.parse(custom_settings_json)?) } catch { _ => .None }
+    }
+
+    let results: Vec<str> = []
+    let msg_opt: Option<std.json.Value> = try { .Some(std.json.Value.parse(msg_json)?) } catch { _ => .None }
+    if msg_opt is .Some(msg_v) {
+        if msg_v.get_view("params") is .Some(params) {
+            if params.get_view("items") is .Some(items) {
+                if items.is_array() {
+                    for i in 0u64..items.len() {
+                        let section = if items.at_view(i) is .Some(it) {
+                            lsp_val_str(it, "section") ?? ""
+                        } else {
+                            ""
+                        }
+                        let base_hit = lsp_lookup_opt_val(base_opt, section)
+                        let custom_hit = lsp_lookup_opt_val(custom_opt, section)
+                        let chosen = if custom_hit is .Some(ch) {
+                            if base_hit is .Some(bh) {
+                                lsp_json_merge_encoded(bh, ch)
+                            } else {
+                                ch
+                            }
+                        } else if base_hit is .Some(bh) {
+                            bh
+                        } else {
+                            "null"
+                        }
+                        results.push(chosen)
+                    }
+                }
+            }
+        }
+    }
+
+    let arr_buf = std.bytes.Bytes.new()
+    arr_buf.push_byte('[')
+    for i in 0u64..results.len() {
+        if i > 0u64 { arr_buf.push_byte(',') }
+        arr_buf.push_str(results[i])
+    }
+    arr_buf.push_byte(']')
+    let arr_raw = arr_buf.into_str_lossy()
+
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("jsonrpc", "2.0")
+    let _ = try { w.field_raw("id", clean_id)?; true } catch { _ => { w.field_null("id"); false } }
+    let _ = try { w.field_raw("result", arr_raw)?; true } catch { _ => { w.field_null("result"); false } }
+    w.end_object()
+    w.finish()
+}
+
 /// Returns `Some((id, method))` if `msg_json` is a server-to-client request with a numeric id.
 pub fn is_server_request(msg_json: str) -> Option<(u64, str)> {
     let root = try { std.json.Value.parse(msg_json)? } catch { _ => { return .None } }
@@ -2740,7 +3166,7 @@ pub fn build_did_change_full_notif(path: str, version: u64, text: str) -> str {
     w.begin_object()
     w.key("textDocument")
     w.begin_object()
-    w.field_str("uri", path_to_uri(path))
+    w.field_str("uri", ensure_file_uri(path))
     w.field_u64("version", version)
     w.end_object()
     w.key("contentChanges")
@@ -2749,6 +3175,71 @@ pub fn build_did_change_full_notif(path: str, version: u64, text: str) -> str {
     w.field_str("text", text)
     w.end_object()
     w.end_array()
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+/// Incremental text sync (`textDocumentSync.change: 2`) with UTF-16 character offsets.
+pub fn build_did_change_incremental_notif(
+    path: str,
+    version: u64,
+    start_line: u64,
+    start_col_u16: u64,
+    end_line: u64,
+    end_col_u16: u64,
+    text: str,
+) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    write_rpc_header(mut w, .None, "textDocument/didChange")
+    w.key("params")
+    w.begin_object()
+    w.key("textDocument")
+    w.begin_object()
+    w.field_str("uri", ensure_file_uri(path))
+    w.field_u64("version", version)
+    w.end_object()
+    w.key("contentChanges")
+    w.begin_array()
+    w.begin_object()
+    w.key("range")
+    write_range(mut w, moss.Range.new(moss.Pos.new(start_line, start_col_u16), moss.Pos.new(end_line, end_col_u16)))
+    w.field_str("text", text)
+    w.end_object()
+    w.end_array()
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+/// Cancels an in-flight LSP request (`$/cancelRequest`).
+pub fn build_cancel_request_notif(id: u64) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    write_rpc_header(mut w, .None, r"$/cancelRequest")
+    w.key("params")
+    w.begin_object()
+    w.field_u64("id", id)
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+/// Sends a `workspace/didChangeConfiguration` notification with the provided settings JSON.
+pub fn build_did_change_configuration_notif(settings_json: str) -> str {
+    let raw = if settings_json.trim().is_empty() { "{}" } else { settings_json.trim() }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    write_rpc_header(mut w, .None, "workspace/didChangeConfiguration")
+    w.key("params")
+    w.begin_object()
+    let ok = try { w.field_raw("settings", raw)?; true } catch { _ => false }
+    if !ok {
+        w.key("settings")
+        w.begin_object()
+        w.end_object()
+    }
     w.end_object()
     w.end_object()
     w.finish()
@@ -2809,6 +3300,57 @@ pub fn build_hover_req(id: u64, path: str, pos_utf16: moss.Pos) -> str {
 /// MOSS-50: Build a `textDocument/signatureHelp` LSP request.
 pub fn build_signature_help_req(id: u64, path: str, pos_utf16: moss.Pos) -> str {
     build_text_doc_pos_req(id, "textDocument/signatureHelp", path, pos_utf16)
+}
+
+pub fn build_references_req(
+    id: u64,
+    path: str,
+    line: u64,
+    col_u16: u64,
+    include_decl: bool,
+) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    write_rpc_header(mut w, .Some(id), "textDocument/references")
+    w.key("params")
+    w.begin_object()
+    w.key("textDocument")
+    write_text_doc_id(mut w, path)
+    w.key("position")
+    write_position(mut w, moss.Pos.new(line, col_u16))
+    w.key("context")
+    w.begin_object()
+    w.field_bool("includeDeclaration", include_decl)
+    w.end_object()
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+pub fn build_prepare_rename_req(id: u64, path: str, line: u64, col_u16: u64) -> str {
+    build_text_doc_pos_req(id, "textDocument/prepareRename", path, moss.Pos.new(line, col_u16))
+}
+
+pub fn build_rename_req(
+    id: u64,
+    path: str,
+    line: u64,
+    col_u16: u64,
+    new_name: str,
+) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    write_rpc_header(mut w, .Some(id), "textDocument/rename")
+    w.key("params")
+    w.begin_object()
+    w.key("textDocument")
+    write_text_doc_id(mut w, path)
+    w.key("position")
+    write_position(mut w, moss.Pos.new(line, col_u16))
+    w.field_str("newName", new_name)
+    w.end_object()
+    w.end_object()
+    w.finish()
 }
 
 pub fn build_completion_req(id: u64, path: str, pos_utf16: moss.Pos, trigger: str) -> str {
@@ -2884,7 +3426,7 @@ pub fn build_inlay_hint_req(id: u64, uri: str, start_line: u64, end_line: u64) -
     w.key("start")
     write_position(mut w, moss.Pos.new(start_line, 0u64))
     w.key("end")
-    write_position(mut w, moss.Pos.new(end_line, 1000000u64))
+    write_position(mut w, moss.Pos.new(end_line + 1u64, 0u64))
     w.end_object()
     w.end_object()
     w.end_object()
@@ -2988,18 +3530,121 @@ pub fn build_exit_notif() -> str {
 // LSP Response & Notification Parsers
 // ============================================================================
 
-@derive(Copy, Eq, Show)
+@derive(Eq, Show)
 pub struct LspCapabilities {
     completion: bool = false
+    trigger_characters: Vec<str> = []
+    resolve_provider: bool = false
     hover: bool = false
     definition: bool = false
+    references: bool = false
+    rename: bool = false
+    prepare_rename: bool = false
+    code_action: bool = false
+    signature_help: bool = false
+    sig_trigger_characters: Vec<str> = []
     doc_symbol: bool = false
+    document_symbol: bool = false
     workspace_symbol: bool = false
     folding_range: bool = false
     inlay_hint: bool = false
     formatting: bool = false
+    save_include_text: bool = false
+    sync_kind: u64 = 1u64
+    position_encoding: str = "utf-16"
     utf16: bool = true
     full_sync: bool = true
+}
+
+@derive(Eq, Show)
+pub struct LspLocation {
+    path: str = ""
+    range: moss.Range = moss.Range {}
+}
+
+@derive(Eq, Show)
+pub struct LspPrepareRename {
+    range: moss.Range = moss.Range {}
+    placeholder: str = ""
+    default_behavior: bool = false
+}
+
+@derive(Eq, Show)
+pub struct LspFileEdits {
+    path: str = ""
+    edits: Vec<moss.TextEdit> = []
+}
+
+@derive(Eq, Show)
+pub struct LspProgressUpdate {
+    token: str = ""
+    kind: str = ""
+    title: str = ""
+    message: str = ""
+    percentage: Option<u64> = .None
+    cancellable: bool = false
+}
+
+@derive(Eq, Show)
+pub struct LspWindowMessage {
+    method: str = ""
+    msg_type: u64 = 3u64
+    message: str = ""
+    is_show: bool = false
+}
+
+@derive(Eq, Show)
+pub struct LspDiagnosticRelated {
+    path: str = ""
+    range: moss.Range = moss.Range {}
+    message: str = ""
+}
+
+@derive(Eq, Show)
+pub struct LspDiagnostic {
+    diag: moss.Diagnostic = moss.Diagnostic {}
+    unnecessary: bool = false
+    deprecated: bool = false
+    related: Vec<moss.LspDiagnosticRelated> = []
+    related_summary: str = ""
+}
+
+@derive(Eq, Show)
+pub struct LspCompletionItem {
+    label: str = ""
+    detail: str = ""
+    insert_text: str = ""
+    filter_text: str = ""
+    insert_text_format: u64 = 1u64
+    kind: moss.CompletionKind = moss.CompletionKind.Text
+    doc: str = ""
+    sort_text: str = ""
+    has_text_edit: bool = false
+    edit_start_line: u64 = 0u64
+    edit_start_col: u64 = 0u64
+    edit_end_line: u64 = 0u64
+    edit_end_col: u64 = 0u64
+    snippet_cursor_offset: Option<u64> = .None
+    additional_text_edits: Vec<moss.TextEdit> = []
+    raw_item_json: str = ""
+}
+
+pub fn LspCompletionItem.to_completion_item(it: moss.LspCompletionItem) -> moss.CompletionItem {
+    let ins = if it.has_text_edit && it.insert_text.starts_with(".") && !it.label.starts_with(".") {
+        it.insert_text[1u64..it.insert_text.len()].clone()
+    } else {
+        it.insert_text.clone()
+    }
+    moss.CompletionItem {
+        label: it.label.clone(),
+        detail: it.detail.clone(),
+        insert_text: ins,
+        kind: it.kind,
+        doc: it.doc.clone(),
+        sort_text: it.sort_text.clone(),
+        additional_text_edits: it.additional_text_edits.clone(),
+        raw_item_json: it.raw_item_json.clone(),
+    }
 }
 
 @derive(Eq, Show)
@@ -3106,29 +3751,85 @@ pub fn parse_initialize_caps(json_text: str) -> moss.LspCapabilities fails { std
     let .Some(res) = root.get_view("result") else { return caps }
     let .Some(cv) = res.get_view("capabilities") else { return caps }
     caps.completion = lsp_val_present(cv, "completionProvider")
+    if cv.get_view("completionProvider") is .Some(comp_v) {
+        if comp_v.is_object() {
+            caps.resolve_provider = lsp_val_bool(comp_v, "resolveProvider") ?? false
+            if comp_v.get_view("triggerCharacters") is .Some(tcs) {
+                if tcs.is_array() {
+                    for i in 0u64..tcs.len() {
+                        if tcs.at_view(i) is .Some(tc) {
+                            if tc.as_str() is .Some(s) {
+                                if !s.is_empty() { caps.trigger_characters.push(s) }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
     caps.hover = lsp_val_present(cv, "hoverProvider")
     caps.definition = lsp_val_present(cv, "definitionProvider")
-    caps.doc_symbol = lsp_val_present(cv, "documentSymbolProvider")
+    caps.references = lsp_val_present(cv, "referencesProvider")
+    caps.rename = lsp_val_present(cv, "renameProvider")
+    if cv.get_view("renameProvider") is .Some(rv) {
+        if rv.is_object() {
+            caps.prepare_rename = lsp_val_bool(rv, "prepareProvider") ?? false
+        }
+    }
+    caps.code_action = lsp_val_present(cv, "codeActionProvider")
+    caps.signature_help = lsp_val_present(cv, "signatureHelpProvider")
+    if cv.get_view("signatureHelpProvider") is .Some(sh_v) {
+        if sh_v.is_object() {
+            if sh_v.get_view("triggerCharacters") is .Some(stcs) {
+                if stcs.is_array() {
+                    for i in 0u64..stcs.len() {
+                        if stcs.at_view(i) is .Some(tc) {
+                            if tc.as_str() is .Some(s) {
+                                if !s.is_empty() { caps.sig_trigger_characters.push(s) }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let has_doc_sym = lsp_val_present(cv, "documentSymbolProvider")
+    caps.doc_symbol = has_doc_sym
+    caps.document_symbol = has_doc_sym
     caps.workspace_symbol = lsp_val_present(cv, "workspaceSymbolProvider")
     caps.folding_range = lsp_val_present(cv, "foldingRangeProvider")
     caps.inlay_hint = lsp_val_present(cv, "inlayHintProvider")
     caps.formatting = lsp_val_present(cv, "documentFormattingProvider")
     if lsp_val_str(cv, "positionEncoding") is .Some(enc) {
-        caps.utf16 = (enc == "utf-16")
+        if !enc.is_empty() {
+            caps.position_encoding = enc.clone()
+            caps.utf16 = (enc == "utf-16")
+        }
     }
     if cv.get_view("textDocumentSync") is .Some(sync) {
         if sync.as_u64() is .Some(n) {
+            caps.sync_kind = n
             caps.full_sync = (n == 1u64)
-        } else if lsp_val_u64(sync, "change") is .Some(ch) {
-            caps.full_sync = (ch == 1u64)
+        } else if sync.is_object() {
+            if lsp_val_u64(sync, "change") is .Some(ch) {
+                caps.sync_kind = ch
+                caps.full_sync = (ch == 1u64)
+            }
+            if sync.get_view("save") is .Some(save_v) {
+                if save_v.is_object() {
+                    caps.save_include_text = lsp_val_bool(save_v, "includeText") ?? false
+                }
+            }
         }
     }
     caps
 }
 
-pub fn parse_publish_diagnostics(json_text: str, doc_text: str) -> (str, Vec<moss.Diagnostic>) fails { std.json.Bad } {
+/// Parses `textDocument/publishDiagnostics` with full LSP tag (`1=Unnecessary`, `2=Deprecated`)
+/// and `relatedInformation` metadata.
+pub fn parse_publish_diagnostics_rich(json_text: str, doc_text: str) -> (str, Vec<moss.LspDiagnostic>) fails { std.json.Bad } {
     let root = std.json.Value.parse(json_text)?
-    let diags: Vec<moss.Diagnostic> = []
+    let diags: Vec<moss.LspDiagnostic> = []
     let .Some(params) = root.get_view("params") else { return ("", diags) }
     let uri = lsp_val_str(params, "uri") ?? ""
     let path = uri_to_path(uri)
@@ -3152,9 +3853,278 @@ pub fn parse_publish_diagnostics(json_text: str, doc_text: str) -> (str, Vec<mos
         }
         let message = lsp_val_str(dv, "message") ?? ""
         let source = lsp_val_str(dv, "source") ?? ""
-        diags.push(moss.Diagnostic { range, severity, code, message, source })
+
+        let unnecessary = false
+        let deprecated = false
+        if dv.get_view("tags") is .Some(tv) {
+            if tv.is_array() {
+                for ti in 0u64..tv.len() {
+                    if tv.at_view(ti) is .Some(tag_v) {
+                        if tag_v.as_u64() is .Some(tn) {
+                            if tn == 1u64 { unnecessary = true }
+                            else if tn == 2u64 { deprecated = true }
+                        }
+                    }
+                }
+            }
+        }
+
+        let related: Vec<moss.LspDiagnosticRelated> = []
+        let rel_parts: Vec<str> = []
+        if dv.get_view("relatedInformation") is .Some(riv) {
+            if riv.is_array() {
+                for ri in 0u64..riv.len() {
+                    let .Some(rel_v) = riv.at_view(ri) else { continue }
+                    let r_msg = lsp_val_str(rel_v, "message") ?? ""
+                    let r_path = ""
+                    let r_range = moss.Range.empty(moss.Pos.zero())
+                    if rel_v.get_view("location") is .Some(loc_v) {
+                        if lsp_val_str(loc_v, "uri") is .Some(ru) {
+                            r_path = uri_to_path(ru)
+                        }
+                        if loc_v.get_view("range") is .Some(rrv) {
+                            r_range = parse_lsp_range(rrv)
+                        }
+                    }
+                    if !r_msg.is_empty() || !r_path.is_empty() {
+                        let base = if r_path.is_empty() { "" } else { lsp_base_name(r_path) }
+                        let line_1 = r_range.start.line + 1u64
+                        let summary_part = if !base.is_empty() {
+                            let s = "${base}:"
+                            std.text.push_u64(mut s, line_1)
+                            if !r_msg.is_empty() {
+                                s.push(": ")
+                                s.push(r_msg)
+                            }
+                            s
+                        } else {
+                            r_msg.clone()
+                        }
+                        if !summary_part.is_empty() {
+                            rel_parts.push(summary_part)
+                        }
+                        related.push(moss.LspDiagnosticRelated {
+                            path: r_path,
+                            range: r_range,
+                            message: r_msg,
+                        })
+                    }
+                }
+            }
+        }
+        let related_summary = if rel_parts.is_empty() { "" } else { std.text.join(rel_parts, "; ") }
+        diags.push(moss.LspDiagnostic {
+            diag: moss.Diagnostic { range, severity, code, message, source },
+            unnecessary,
+            deprecated,
+            related,
+            related_summary,
+        })
     }
     (path, diags)
+}
+
+pub fn parse_publish_diagnostics(json_text: str, doc_text: str) -> (str, Vec<moss.Diagnostic>) fails { std.json.Bad } {
+    let (path, rich) = parse_publish_diagnostics_rich(json_text, doc_text)?
+    let out: Vec<moss.Diagnostic> = []
+    for i in 0u64..rich.len() {
+        let rd = rich[i]
+        let msg = rd.diag.message.clone()
+        if rd.deprecated && !lsp_ascii_lower(msg).contains("deprecated") {
+            if !msg.is_empty() { msg.push(" ") }
+            msg.push("[deprecated]")
+        }
+        if rd.unnecessary && !lsp_ascii_lower(msg).contains("unnecessary") && !lsp_ascii_lower(msg).contains("unused") {
+            if !msg.is_empty() { msg.push(" ") }
+            msg.push("[unnecessary]")
+        }
+        if !rd.related_summary.is_empty() {
+            if !msg.is_empty() { msg.push("\n") }
+            msg.push("related: ")
+            msg.push(rd.related_summary)
+        }
+        out.push(moss.Diagnostic {
+            range: rd.diag.range,
+            severity: rd.diag.severity,
+            code: rd.diag.code.clone(),
+            message: msg,
+            source: rd.diag.source.clone(),
+        })
+    }
+    (path, out)
+}
+
+pub fn parse_references_response(json: str) -> Vec<moss.LspLocation> {
+    let out: Vec<moss.LspLocation> = []
+    let trimmed = json.trim()
+    if trimmed.is_empty() { return out }
+    let locs = try { parse_definition_response(trimmed)? } catch { _ => [] }
+    for i in 0u64..locs.len() {
+        out.push(moss.LspLocation {
+            path: locs[i].path.clone(),
+            range: locs[i].range,
+        })
+    }
+    out
+}
+
+pub fn parse_prepare_rename_response(json: str) -> Option<moss.LspPrepareRename> {
+    let trimmed = json.trim()
+    if trimmed.is_empty() { return .None }
+    let root = try { std.json.Value.parse(trimmed)? } catch { _ => { return .None } }
+    let .Some(res) = root.get_view("result") else { return .None }
+    if res.is_null() || !res.is_object() { return .None }
+    if res.get_view("range") is .Some(rv) {
+        let placeholder = lsp_val_str(res, "placeholder") ?? ""
+        return .Some(moss.LspPrepareRename {
+            range: parse_lsp_range(rv),
+            placeholder,
+            default_behavior: false,
+        })
+    }
+    if res.get_view("start").is_some() && res.get_view("end").is_some() {
+        return .Some(moss.LspPrepareRename {
+            range: parse_lsp_range(res),
+            placeholder: "",
+            default_behavior: false,
+        })
+    }
+    if lsp_val_bool(res, "defaultBehavior") is .Some(db) {
+        if db {
+            return .Some(moss.LspPrepareRename {
+                range: moss.Range {},
+                placeholder: "",
+                default_behavior: true,
+            })
+        }
+    }
+    .None
+}
+
+fn push_file_edits(mut out: Vec<moss.LspFileEdits>, path: str, edits: [moss.TextEdit]) {
+    if path.is_empty() || edits.is_empty() { return }
+    for i in 0u64..out.len() {
+        if out[i].path == path {
+            for ei in 0u64..edits.len() {
+                out[i].edits.push(edits[ei].clone())
+            }
+            return
+        }
+    }
+    let copied: Vec<moss.TextEdit> = []
+    for ei in 0u64..edits.len() {
+        copied.push(edits[ei].clone())
+    }
+    out.push(moss.LspFileEdits { path: path.clone(), edits: move copied })
+}
+
+fn parse_workspace_edit_view(edit_v: view std.json.Value, mut out: Vec<moss.LspFileEdits>) {
+    if edit_v.is_null() || !edit_v.is_object() { return }
+
+    if edit_v.get_view("documentChanges") is .Some(dc_v) {
+        if dc_v.is_array() {
+            for di in 0u64..dc_v.len() {
+                let .Some(entry) = dc_v.at_view(di) else { continue }
+                let .Some(td) = entry.get_view("textDocument") else { continue }
+                let .Some(uri_s) = lsp_val_str(td, "uri") else { continue }
+                let .Some(ev) = entry.get_view("edits") else { continue }
+                let parsed = parse_lsp_text_edit_array(ev, [])
+                if !parsed.is_empty() {
+                    let fpath = std.path.normalize(uri_to_path(uri_s))
+                    push_file_edits(mut out, fpath, parsed.view_of())
+                }
+            }
+        }
+    }
+
+    if out.is_empty() {
+        if edit_v.get_view("changes") is .Some(changes_v) {
+            match changes_v {
+                .Object { keys, values } => {
+                    for ki in 0u64..keys.len() {
+                        let fpath = std.path.normalize(uri_to_path(keys[ki]))
+                        let parsed = parse_lsp_text_edit_array(values[ki], [])
+                        if !parsed.is_empty() {
+                            push_file_edits(mut out, fpath, parsed.view_of())
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+/// Parses an LSP `WorkspaceEdit` (either full JSON-RPC response `{"result": ...}` or bare
+/// edit object) supporting both `documentChanges` (`TextDocumentEdit[]`) and `changes`.
+pub fn parse_workspace_edit(json: str) -> Vec<moss.LspFileEdits> {
+    let out: Vec<moss.LspFileEdits> = []
+    let trimmed = json.trim()
+    if trimmed.is_empty() { return out }
+    let root = try { std.json.Value.parse(trimmed)? } catch { _ => { return out } }
+    if root.get_view("result") is .Some(res) {
+        parse_workspace_edit_view(res, mut out)
+    } else {
+        parse_workspace_edit_view(root, mut out)
+    }
+    out
+}
+
+/// Parses an LSP `$/progress` notification (`begin`, `report`, or `end`).
+pub fn parse_progress_notif(json: str) -> Option<moss.LspProgressUpdate> {
+    let trimmed = json.trim()
+    if trimmed.is_empty() { return .None }
+    let root = try { std.json.Value.parse(trimmed)? } catch { _ => { return .None } }
+    if lsp_val_str(root, "method") != .Some(r"$/progress") { return .None }
+    let .Some(params) = root.get_view("params") else { return .None }
+    let .Some(tok_v) = params.get_view("token") else { return .None }
+    let token = if tok_v.as_str() is .Some(ts) {
+        ts
+    } else if tok_v.as_u64() is .Some(tn) {
+        let s = ""
+        std.text.push_u64(mut s, tn)
+        s
+    } else if tok_v.as_i64() is .Some(ti) {
+        let s = ""
+        std.text.push_i64(mut s, ti)
+        s
+    } else {
+        tok_v.encode()
+    }
+    let .Some(val) = params.get_view("value") else { return .None }
+    if !val.is_object() { return .None }
+    let kind = lsp_val_str(val, "kind") ?? ""
+    if kind != "begin" && kind != "report" && kind != "end" { return .None }
+    let title = lsp_val_str(val, "title") ?? ""
+    let message = lsp_val_str(val, "message") ?? ""
+    let percentage = lsp_val_u64(val, "percentage")
+    let cancellable = lsp_val_bool(val, "cancellable") ?? false
+    .Some(moss.LspProgressUpdate {
+        token,
+        kind,
+        title,
+        message,
+        percentage,
+        cancellable,
+    })
+}
+
+/// Parses an LSP `window/showMessage` or `window/logMessage` notification.
+pub fn parse_window_message_notif(json: str) -> Option<moss.LspWindowMessage> {
+    let trimmed = json.trim()
+    if trimmed.is_empty() { return .None }
+    let root = try { std.json.Value.parse(trimmed)? } catch { _ => { return .None } }
+    let method = lsp_val_str(root, "method") ?? ""
+    if method != "window/showMessage" && method != "window/logMessage" { return .None }
+    let .Some(params) = root.get_view("params") else { return .None }
+    let msg_type = lsp_val_u64(params, "type") ?? 3u64
+    let message = lsp_val_str(params, "message") ?? ""
+    .Some(moss.LspWindowMessage {
+        method: method.clone(),
+        msg_type,
+        message,
+        is_show: method == "window/showMessage",
+    })
 }
 
 pub fn parse_definition_response(json_text: str) -> Vec<moss.Location> fails { std.json.Bad } {
@@ -3250,10 +4220,12 @@ pub fn parse_signature_help_response(json_text: str, source: str, cursor_line: u
                 let .Some(param) = pv.at_view(i) else { continue }
                 if param.get_view("label") is .Some(lv) {
                     if lv.is_array() && lv.len() >= 2u64 {
-                        let s = if lv.at_view(0u64) is .Some(v) { v.as_u64() ?? 0u64 } else { 0u64 }
-                        let e = if lv.at_view(1u64) is .Some(v) { v.as_u64() ?? 0u64 } else { 0u64 }
+                        let s_u16 = if lv.at_view(0u64) is .Some(v) { v.as_u64() ?? 0u64 } else { 0u64 }
+                        let e_u16 = if lv.at_view(1u64) is .Some(v) { v.as_u64() ?? 0u64 } else { 0u64 }
+                        let s = utf16_col_to_utf8(label, s_u16)
+                        let e = utf16_col_to_utf8(label, e_u16)
                         p_starts.push(s)
-                        p_ends.push(e)
+                        p_ends.push(if e >= s { e } else { s })
                     } else if lv.as_str() is .Some(ps) {
                         if !ps.is_empty() {
                             let found: Option<u64> = try { .Some(label.find_from(ps, search_from)?) } catch { NotFound { .. } => .None }
@@ -3331,37 +4303,85 @@ pub fn completion_kind_to_lsp(k: moss.CompletionKind) -> u64 {
     }
 }
 
-pub fn parse_completion_response_with_lines(json_text: str, doc_lines: [str]) -> Vec<moss.CompletionItem> fails { std.json.Bad } {
+/// Parses a `textDocument/completion` response with full metadata (`filterText`,
+/// `insertTextFormat`, `textEdit` range, snippet cursor offset, and `isIncomplete`).
+/// Precedence follows the LSP spec: `textEdit.newText` > `insertText` > `label`.
+/// Snippet placeholder stripping runs ONLY when `insertTextFormat == 2` (Snippet).
+pub fn parse_completion_response_full(
+    json_text: str,
+    doc_lines: [str],
+) -> (Vec<moss.LspCompletionItem>, bool) fails { std.json.Bad } {
     let root = std.json.Value.parse(json_text)?
-    let out: Vec<moss.CompletionItem> = []
-    let .Some(res) = root.get_view("result") else { return out }
-    if res.is_null() { return out }
+    let out: Vec<moss.LspCompletionItem> = []
+    let .Some(res) = root.get_view("result") else { return (out, false) }
+    if res.is_null() { return (out, false) }
+    let is_incomplete = false
     let items = if res.is_array() {
         res
     } else if res.get_view("items") is .Some(iv) {
+        is_incomplete = lsp_val_bool(res, "isIncomplete") ?? false
         iv
     } else {
-        return out
+        return (out, false)
     }
     for i in 0..items.len() {
         let .Some(iv) = items.at_view(i) else { continue }
         let label = lsp_val_str(iv, "label") ?? ""
         if label.is_empty() { continue }
         let detail = lsp_val_str(iv, "detail") ?? ""
-        let insert_text = if lsp_val_str(iv, "insertText") is .Some(it) {
-            it
-        } else if iv.get_view("textEdit") is .Some(te) {
-            let nt = lsp_val_str(te, "newText") ?? label.clone()
-            // `typescript-language-server` emits `textEdit.newText: ".charAt"` for `label: "charAt"`.
-            // Strip the leading dot so prefix replacement after `.` does not produce `msg..charAt`.
-            if nt.starts_with(".") && !label.starts_with(".") {
-                nt[1u64..nt.len()].clone()
-            } else {
-                nt
+        let filter_text = lsp_val_str(iv, "filterText") ?? ""
+        let insert_text_format = lsp_val_u64(iv, "insertTextFormat") ?? 1u64
+
+        let has_text_edit = false
+        let edit_start_line = 0u64
+        let edit_start_col = 0u64
+        let edit_end_line = 0u64
+        let edit_end_col = 0u64
+        let raw_insert = ""
+
+        if iv.get_view("textEdit") is .Some(te) {
+            if te.is_object() {
+                raw_insert = lsp_val_str(te, "newText") ?? label.clone()
+                let range_v_opt: Option<view std.json.Value> = if te.get_view("range") is .Some(rv) {
+                    .Some(rv)
+                } else if te.get_view("replace") is .Some(rv) {
+                    .Some(rv)
+                } else if te.get_view("insert") is .Some(rv) {
+                    .Some(rv)
+                } else {
+                    .None
+                }
+                if range_v_opt is .Some(rv) {
+                    let raw_r = parse_lsp_range(rv)
+                    let r = if doc_lines.len() > 0u64 {
+                        lsp_range_to_utf8(raw_r, doc_lines)
+                    } else {
+                        raw_r
+                    }
+                    has_text_edit = true
+                    edit_start_line = r.start.line
+                    edit_start_col = r.start.col
+                    edit_end_line = r.end.line
+                    edit_end_col = r.end.col
+                }
             }
-        } else {
-            label.clone()
         }
+        if raw_insert.is_empty() && !has_text_edit {
+            raw_insert = if lsp_val_str(iv, "insertText") is .Some(it) {
+                it
+            } else {
+                label.clone()
+            }
+        }
+
+        let insert_text = raw_insert.clone()
+        let snippet_cursor_offset: Option<u64> = .None
+        if insert_text_format == 2u64 {
+            let (stripped, off) = strip_snippet_placeholders(raw_insert)
+            insert_text = stripped
+            snippet_cursor_offset = off
+        }
+
         let kind = lsp_kind_to_completion_kind(lsp_val_u64(iv, "kind") ?? 1u64)
         let doc = ""
         if iv.get_view("documentation") is .Some(dv) {
@@ -3382,16 +4402,33 @@ pub fn parse_completion_response_with_lines(json_text: str, doc_lines: [str]) ->
                 }
             }
         }
-        out.push(moss.CompletionItem {
+        out.push(moss.LspCompletionItem {
             label,
             detail,
             insert_text,
+            filter_text,
+            insert_text_format,
             kind,
             doc,
             sort_text,
+            has_text_edit,
+            edit_start_line,
+            edit_start_col,
+            edit_end_line,
+            edit_end_col,
+            snippet_cursor_offset,
             additional_text_edits,
             raw_item_json,
         })
+    }
+    (out, is_incomplete)
+}
+
+pub fn parse_completion_response_with_lines(json_text: str, doc_lines: [str]) -> Vec<moss.CompletionItem> fails { std.json.Bad } {
+    let (full, _) = parse_completion_response_full(json_text, doc_lines)?
+    let out: Vec<moss.CompletionItem> = []
+    for i in 0u64..full.len() {
+        out.push(full[i].to_completion_item())
     }
     out
 }
@@ -3865,7 +4902,7 @@ pub fn BloodLspProcess.start_with_env(
         stdin: std.sys.StdinMode.Pipe
         stdout: std.sys.Stream.Capture
         stderr: std.sys.Stream.Capture
-        own_group: false
+        own_group: true
         reset_sigpipe: false
         detached: false
     }
@@ -3935,9 +4972,28 @@ pub fn BloodLspProcess.poll_messages(mut p: moss.BloodLspProcess) -> Vec<str> fa
             .Err(e) => { fail e }
         }
     }
-    // Drain stderr without blocking so child never fills its stderr pipe
-    let _ = try { p.child.read_stderr_within(mut p.stderr_buf, 0u64)? } catch { _ => 0u64 }
-    if p.stderr_buf.len() > 65536u64 { p.stderr_buf.clear() }
+    // Loop-drain stderr without blocking so child never fills its stderr pipe,
+    // retaining a UTF-8-safe 64 KB ring tail instead of clearing recent errors.
+    let err_chunk = std.bytes.Bytes.with_capacity(4096u64)
+    for _ in 0u64..64u64 {
+        let eres = try { p.child.read_stderr_within(mut err_chunk, 0u64)? }
+        match eres {
+            .Ok(0u64) => { break }
+            .Ok(_) => {
+                p.stderr_buf.push_bytes(err_chunk.view_of())
+                err_chunk.clear()
+                if p.stderr_buf.len() > 65536u64 {
+                    let drop = p.stderr_buf.len() - 65536u64
+                    let adj: u64 = 0u64
+                    while adj < 3u64 && drop + adj < p.stderr_buf.len() && (p.stderr_buf.byte(drop + adj) & 0xC0u8) == 0x80u8 {
+                        adj += 1u64
+                    }
+                    p.stderr_buf.consume(drop + adj)
+                }
+            }
+            .Err(_) => { break }
+        }
+    }
 
     let msgs: Vec<str> = []
     loop {

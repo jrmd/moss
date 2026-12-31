@@ -525,7 +525,8 @@ test "lsp inlay hints request and parsing with utf16 and label parts" {
     let req = moss.build_inlay_hint_req(5u64, "/proj/main.swift", 10u64, 50u64)
     assert req.contains("\"method\":\"textDocument/inlayHint\"")
     assert req.contains("\"line\":10")
-    assert req.contains("\"line\":50")
+    assert req.contains("\"line\":51")
+    assert !req.contains("1000000")
 
     // Line: "let 🚀 = f(1)" -> '🚀' starts at UTF-8 byte 4 / UTF-16 unit 4, ends at UTF-8 byte 8 / UTF-16 unit 6
     let lines: Vec<str> = ["let 🚀 = f(1)"]
@@ -1697,5 +1698,401 @@ test "lsp build_workspace_config_reply_raw_with_extras json output" {
     assert plain.contains("\"id\":5")
     assert plain.contains("\"wordpress\"")
     assert !plain.contains("\"woocommerce\"")
+}
+
+test "lsp complete capabilities parsing" {
+    let init_resp = r#"{"jsonrpc":"2.0","id":1,"result":{"capabilities":{
+        "positionEncoding":"utf-8",
+        "textDocumentSync":{"openClose":true,"change":2,"save":{"includeText":true}},
+        "completionProvider":{"resolveProvider":true,"triggerCharacters":[".","::","@"]},
+        "hoverProvider":true,
+        "definitionProvider":true,
+        "referencesProvider":true,
+        "renameProvider":{"prepareProvider":true},
+        "codeActionProvider":{"codeActionKinds":["quickfix"]},
+        "signatureHelpProvider":{"triggerCharacters":["(",","]},
+        "documentSymbolProvider":true,
+        "workspaceSymbolProvider":true,
+        "foldingRangeProvider":true,
+        "inlayHintProvider":true,
+        "documentFormattingProvider":true
+    }}}"#
+    let caps = moss.parse_initialize_caps(init_resp)?
+    assert caps.completion
+    assert caps.resolve_provider
+    assert caps.trigger_characters == [".", "::", "@"]
+    assert caps.hover
+    assert caps.definition
+    assert caps.references
+    assert caps.rename
+    assert caps.prepare_rename
+    assert caps.code_action
+    assert caps.signature_help
+    assert caps.sig_trigger_characters == ["(", ","]
+    assert caps.doc_symbol
+    assert caps.document_symbol
+    assert caps.workspace_symbol
+    assert caps.folding_range
+    assert caps.inlay_hint
+    assert caps.formatting
+    assert caps.save_include_text
+    assert caps.sync_kind == 2u64
+    assert !caps.full_sync
+    assert caps.position_encoding == "utf-8"
+    assert !caps.utf16
+
+    // Numeric textDocumentSync and boolean renameProvider
+    let simple_resp = r#"{"jsonrpc":"2.0","id":2,"result":{"capabilities":{"textDocumentSync":1,"renameProvider":true}}}"#
+    let simple = moss.parse_initialize_caps(simple_resp)?
+    assert simple.sync_kind == 1u64
+    assert simple.full_sync
+    assert simple.rename
+    assert !simple.prepare_rename
+    assert simple.position_encoding == "utf-16"
+    assert simple.utf16
+}
+
+test "lsp spec-compliant workspace/configuration reply for items" {
+    let req = r#"{"jsonrpc":"2.0","id":"cfg-42","method":"workspace/configuration","params":{"items":[
+        {"section":"typescript.inlayHints"},
+        {"section":"rust-analyzer.check.command"},
+        {"section":"unknown.section"},
+        {"section":"pyright.analysis"},
+        {"section":""}
+    ]}}"#
+    let base = r#"{"typescript":{"inlayHints":{"includeInlayParameterNameHints":"all","includeInlayVariableTypeHints":true}},"pyright":{"analysis":{"autoSearchPaths":true}}}"#
+    let custom = r#"{"typescript":{"inlayHints":{"includeInlayVariableTypeHints":false}},"rust-analyzer":{"check":{"command":"clippy"}},"pyright.analysis":{"typeCheckingMode":"strict"}}"#
+
+    let reply = moss.build_workspace_config_reply_for_items("\"cfg-42\"", req, base, custom)
+    let root = std.json.Value.parse(reply)?
+    assert root.get_view("id") is .Some(idv) && idv.as_str() == .Some("cfg-42")
+    let .Some(res) = root.get_view("result") else { assert false; return }
+    assert res.is_array()
+    assert res.len() == 5u64
+
+    // Item 0: merged base + custom nested object
+    let .Some(i0) = res.at_view(0u64) else { assert false; return }
+    assert i0.get_view("includeInlayParameterNameHints") is .Some(v0a) && v0a.as_str() == .Some("all")
+    assert i0.get_view("includeInlayVariableTypeHints") is .Some(v0b) && v0b.as_bool() == .Some(false)
+
+    // Item 1: nested key in custom
+    let .Some(i1) = res.at_view(1u64) else { assert false; return }
+    assert i1.as_str() == .Some("clippy")
+
+    // Item 2: unmatched section -> null
+    let .Some(i2) = res.at_view(2u64) else { assert false; return }
+    assert i2.is_null()
+
+    // Item 3: flat dotted key in custom merged with nested base
+    let .Some(i3) = res.at_view(3u64) else { assert false; return }
+    assert i3.get_view("autoSearchPaths") is .Some(v3a) && v3a.as_bool() == .Some(true)
+    assert i3.get_view("typeCheckingMode") is .Some(v3b) && v3b.as_str() == .Some("strict")
+
+    // Item 4: empty section -> merged root object
+    let .Some(i4) = res.at_view(4u64) else { assert false; return }
+    assert i4.is_object()
+    assert i4.get_view("rust-analyzer").is_some()
+    assert i4.get_view("typescript").is_some()
+
+    // Empty items array returns empty result array
+    let empty_req = r#"{"jsonrpc":"2.0","id":7,"method":"workspace/configuration","params":{"items":[]}}"#
+    let empty_reply = moss.build_workspace_config_reply_for_items("7", empty_req, base, custom)
+    let eroot = std.json.Value.parse(empty_reply)?
+    assert eroot.get_view("result") is .Some(eres) && eres.is_array() && eres.len() == 0u64
+}
+
+test "lsp missing request builders and parsers" {
+    // $/cancelRequest
+    let cancel = moss.build_cancel_request_notif(99u64)
+    assert cancel.contains(r#""method":"$/cancelRequest""#)
+    assert cancel.contains("\"id\":99")
+
+    // build_did_change_full_notif uses ensure_file_uri consistently
+    let full_uri = moss.build_did_change_full_notif("file:///proj/a.ts", 2u64, "hello")
+    assert full_uri.contains("\"uri\":\"file:///proj/a.ts\"")
+    assert !full_uri.contains("file:///file://")
+
+    // build_did_change_incremental_notif
+    let inc = moss.build_did_change_incremental_notif("/proj/a.ts", 3u64, 1u64, 4u64, 1u64, 8u64, "xyz")
+    assert inc.contains("\"method\":\"textDocument/didChange\"")
+    assert inc.contains("\"uri\":\"file:///proj/a.ts\"")
+    assert inc.contains("\"version\":3")
+    assert inc.contains("\"character\":4")
+    assert inc.contains("\"character\":8")
+    assert inc.contains("\"text\":\"xyz\"")
+
+    // build_did_change_configuration_notif
+    let cfg_notif = moss.build_did_change_configuration_notif(r#"{"tabSize":4}"#)
+    assert cfg_notif.contains("\"method\":\"workspace/didChangeConfiguration\"")
+    assert cfg_notif.contains("\"tabSize\":4")
+
+    // References request + parser
+    let ref_req = moss.build_references_req(10u64, "/proj/a.rs", 5u64, 12u64, false)
+    assert ref_req.contains("\"method\":\"textDocument/references\"")
+    assert ref_req.contains("\"includeDeclaration\":false")
+    let ref_resp = r#"{"jsonrpc":"2.0","id":10,"result":[
+        {"uri":"file:///proj/a.rs","range":{"start":{"line":5,"character":4},"end":{"line":5,"character":10}}},
+        {"targetUri":"file:///proj/b.rs","targetSelectionRange":{"start":{"line":9,"character":2},"end":{"line":9,"character":8}}}
+    ]}"#
+    let refs = moss.parse_references_response(ref_resp)
+    assert refs.len() == 2u64
+    assert refs[0u64].path == "/proj/a.rs" && refs[0u64].range.start == moss.Pos.new(5u64, 4u64)
+    assert refs[1u64].path == "/proj/b.rs" && refs[1u64].range.start == moss.Pos.new(9u64, 2u64)
+
+    // PrepareRename request + all 3 response shapes
+    let prep_req = moss.build_prepare_rename_req(11u64, "/proj/a.rs", 2u64, 6u64)
+    assert prep_req.contains("\"method\":\"textDocument/prepareRename\"")
+    let prep1 = moss.parse_prepare_rename_response(r#"{"jsonrpc":"2.0","id":11,"result":{"range":{"start":{"line":2,"character":4},"end":{"line":2,"character":9}},"placeholder":"count"}}"#)
+    assert prep1 is .Some(p1) && p1.placeholder == "count" && p1.range.start == moss.Pos.new(2u64, 4u64) && !p1.default_behavior
+    let prep2 = moss.parse_prepare_rename_response(r#"{"jsonrpc":"2.0","id":11,"result":{"start":{"line":2,"character":4},"end":{"line":2,"character":9}}}"#)
+    assert prep2 is .Some(p2) && p2.placeholder.is_empty() && p2.range.end == moss.Pos.new(2u64, 9u64)
+    let prep3 = moss.parse_prepare_rename_response(r#"{"jsonrpc":"2.0","id":11,"result":{"defaultBehavior":true}}"#)
+    assert prep3 is .Some(p3) && p3.default_behavior
+    assert moss.parse_prepare_rename_response(r#"{"jsonrpc":"2.0","id":11,"result":null}"#).is_none()
+
+    // Rename request + WorkspaceEdit parser (changes & documentChanges)
+    let ren_req = moss.build_rename_req(12u64, "/proj/a.rs", 2u64, 6u64, "total")
+    assert ren_req.contains("\"method\":\"textDocument/rename\"")
+    assert ren_req.contains("\"newName\":\"total\"")
+
+    let edit_changes = r#"{"jsonrpc":"2.0","id":12,"result":{"changes":{
+        "file:///proj/a.rs":[{"range":{"start":{"line":2,"character":4},"end":{"line":2,"character":9}},"newText":"total"}],
+        "file:///proj/b.rs":[{"range":{"start":{"line":0,"character":0},"end":{"line":0,"character":5}},"newText":"total"}]
+    }}}"#
+    let parsed_c = moss.parse_workspace_edit(edit_changes)
+    assert parsed_c.len() == 2u64
+    assert parsed_c[0u64].path == "/proj/a.rs" && parsed_c[0u64].edits[0u64].new_text == "total"
+    assert parsed_c[1u64].path == "/proj/b.rs" && parsed_c[1u64].edits.len() == 1u64
+
+    let edit_doc_changes = r#"{"jsonrpc":"2.0","id":12,"result":{"documentChanges":[
+        {"kind":"create","uri":"file:///proj/new.rs"},
+        {"textDocument":{"uri":"file:///proj/a.rs","version":1},"edits":[{"range":{"start":{"line":1,"character":0},"end":{"line":1,"character":3}},"newText":"foo"}]},
+        {"textDocument":{"uri":"file:///proj/a.rs","version":1},"edits":[{"range":{"start":{"line":4,"character":2},"end":{"line":4,"character":5}},"newText":"foo"}]}
+    ]}}"#
+    let parsed_dc = moss.parse_workspace_edit(edit_doc_changes)
+    assert parsed_dc.len() == 1u64
+    assert parsed_dc[0u64].path == "/proj/a.rs"
+    assert parsed_dc[0u64].edits.len() == 2u64
+
+    // $/progress notifications (begin, report, end)
+    let p_begin = moss.parse_progress_notif(r#"{"jsonrpc":"2.0","method":"$/progress","params":{"token":"ra/index","value":{"kind":"begin","title":"Indexing","message":"starting","percentage":0,"cancellable":true}}}"#)
+    assert p_begin is .Some(pb) && pb.token == "ra/index" && pb.kind == "begin" && pb.title == "Indexing" && pb.percentage == .Some(0u64) && pb.cancellable
+    let p_rep = moss.parse_progress_notif(r#"{"jsonrpc":"2.0","method":"$/progress","params":{"token":42,"value":{"kind":"report","message":"50%","percentage":50}}}"#)
+    assert p_rep is .Some(pr) && pr.token == "42" && pr.kind == "report" && pr.message == "50%" && pr.percentage == .Some(50u64)
+    let p_end = moss.parse_progress_notif(r#"{"jsonrpc":"2.0","method":"$/progress","params":{"token":"ra/index","value":{"kind":"end","message":"done"}}}"#)
+    assert p_end is .Some(pe) && pe.kind == "end" && pe.message == "done" && pe.percentage.is_none()
+    assert moss.parse_progress_notif(r#"{"jsonrpc":"2.0","method":"window/logMessage","params":{}}"#).is_none()
+
+    // window/showMessage & window/logMessage
+    let w_show = moss.parse_window_message_notif(r#"{"jsonrpc":"2.0","method":"window/showMessage","params":{"type":2,"message":"Config reloaded"}}"#)
+    assert w_show is .Some(ws) && ws.is_show && ws.msg_type == 2u64 && ws.message == "Config reloaded"
+    let w_log = moss.parse_window_message_notif(r#"{"jsonrpc":"2.0","method":"window/logMessage","params":{"type":4,"message":"debug line"}}"#)
+    assert w_log is .Some(wl) && !wl.is_show && wl.msg_type == 4u64 && wl.message == "debug line"
+    assert moss.parse_window_message_notif(r#"{"jsonrpc":"2.0","method":"$/progress","params":{}}"#).is_none()
+}
+
+test "lsp completion full textEdit precedence snippet format nested and choices" {
+    let lines: Vec<str> = ["const 🚀 = foo"]
+    let resp = r#"{"jsonrpc":"2.0","id":8,"result":{"isIncomplete":true,"items":[
+        {
+            "label":"fooBar",
+            "filterText":"foobar",
+            "insertText":"WRONG_INSERT",
+            "insertTextFormat":2,
+            "textEdit":{"range":{"start":{"line":0,"character":11},"end":{"line":0,"character":14}},"newText":"fooBar(${1:a ${2:b}})"}
+        },
+        {
+            "label":"$var",
+            "insertText":"$1_literal",
+            "insertTextFormat":1
+        },
+        {
+            "label":"pickMode",
+            "insertText":"mode=${1|fast,slow|}",
+            "insertTextFormat":2
+        }
+    ]}}"#
+    let (items, is_inc) = moss.parse_completion_response_full(resp, lines.view_of())?
+    assert is_inc
+    assert items.len() == 3u64
+
+    // Item 0: textEdit wins over insertText, UTF-16 col 11..14 -> UTF-8 byte 13..16, nested snippet stripped
+    assert items[0u64].filter_text == "foobar"
+    assert items[0u64].insert_text_format == 2u64
+    assert items[0u64].has_text_edit
+    assert items[0u64].edit_start_line == 0u64
+    assert items[0u64].edit_start_col == 13u64
+    assert items[0u64].edit_end_line == 0u64
+    assert items[0u64].edit_end_col == 16u64
+    assert items[0u64].insert_text == "fooBar(a b)"
+    assert items[0u64].snippet_cursor_offset == .Some(7u64)
+
+    // Item 1: PlainText (format 1) MUST NOT strip `$1`
+    assert items[1u64].insert_text_format == 1u64
+    assert !items[1u64].has_text_edit
+    assert items[1u64].insert_text == r"$1_literal"
+    assert items[1u64].snippet_cursor_offset.is_none()
+
+    // Item 2: Snippet choice `${1|fast,slow|}` -> `fast`
+    assert items[2u64].insert_text == "mode=fast"
+    assert items[2u64].snippet_cursor_offset == .Some(5u64)
+
+    // Direct strip_snippet_placeholders edge cases
+    let (n1, c1) = moss.strip_snippet_placeholders(r"call(${1:a ${2:b}}, ${3:c})")
+    assert n1 == "call(a b, c)" && c1 == .Some(5u64)
+    let (n2, c2) = moss.strip_snippet_placeholders(r"${1|alpha\,1,beta|}")
+    assert n2 == "alpha,1" && c2 == .Some(0u64)
+    let (n3, c3) = moss.strip_snippet_placeholders(r"\$1 + $2")
+    assert n3 == r"$1 + " && c3 == .Some(5u64)
+}
+
+test "lsp signature help converts utf16 parameter label offsets to utf8" {
+    // Label: "fn f(π: f64, 🚀: u64)"
+    // Bytes: "fn f(" = 5B (5 u16), "π" = 2B (1 u16), ": f64" = 5B (5 u16) -> "π: f64" is u16 [5, 11), UTF-8 [5, 12)
+    // ", " = 2B (2 u16) -> "🚀" starts at u16 13 / UTF-8 14, len 2 u16 / 4B; ": u64" = 5B -> "🚀: u64" is u16 [13, 20), UTF-8 [14, 23)
+    let resp = r#"{"jsonrpc":"2.0","id":1,"result":{"signatures":[{
+        "label":"fn f(π: f64, 🚀: u64)",
+        "parameters":[{"label":[5,11]},{"label":[13,20]}]
+    }],"activeSignature":0,"activeParameter":1}}"#
+    let sh_opt = moss.parse_signature_help_response(resp, "test", 0u64, 0u64)?
+    assert sh_opt.is_some()
+    let .Some(sh) = sh_opt else { assert false; return }
+    assert sh.param_starts.len() == 2u64
+    assert sh.label[sh.param_starts[0u64]..sh.param_ends[0u64]] == "π: f64"
+    assert sh.label[sh.param_starts[1u64]..sh.param_ends[1u64]] == "🚀: u64"
+}
+
+test "lsp publishDiagnostics rich tags and relatedInformation" {
+    let msg = r#"{"jsonrpc":"2.0","method":"textDocument/publishDiagnostics","params":{
+        "uri":"file:///proj/main.rs",
+        "diagnostics":[
+            {
+                "range":{"start":{"line":1,"character":4},"end":{"line":1,"character":8}},
+                "severity":2,
+                "code":"unused_var",
+                "source":"rustc",
+                "message":"variable `x` is never read",
+                "tags":[1],
+                "relatedInformation":[
+                    {"location":{"uri":"file:///proj/lib.rs","range":{"start":{"line":9,"character":0},"end":{"line":9,"character":5}}},"message":"shadowed here"}
+                ]
+            },
+            {
+                "range":{"start":{"line":3,"character":0},"end":{"line":3,"character":6}},
+                "severity":4,
+                "code":"deprecated_fn",
+                "source":"rustc",
+                "message":"old_api is superseded",
+                "tags":[2]
+            }
+        ]
+    }}"#
+    let (path, rich) = moss.parse_publish_diagnostics_rich(msg, "")?
+    assert path == "/proj/main.rs"
+    assert rich.len() == 2u64
+    assert rich[0u64].unnecessary && !rich[0u64].deprecated
+    assert rich[0u64].related.len() == 1u64
+    assert rich[0u64].related[0u64].path == "/proj/lib.rs"
+    assert rich[0u64].related[0u64].range.start.line == 9u64
+    assert rich[0u64].related_summary.contains("lib.rs:10: shadowed here")
+    assert !rich[1u64].unnecessary && rich[1u64].deprecated
+
+    // Compatible wrapper preserves Diagnostic shape and attaches clean tag/related summary
+    let (cpath, compat) = moss.parse_publish_diagnostics(msg, "")?
+    assert cpath == "/proj/main.rs"
+    assert compat.len() == 2u64
+    assert compat[0u64].message.contains("related: lib.rs:10: shadowed here")
+    assert compat[1u64].message.contains("[deprecated]")
+}
+
+test "lsp numeric version compare canonical server key and decoder hygiene" {
+    assert moss.compare_version_strings("v20.10.0", "v20.9.0") == Ordering.Greater
+    assert moss.compare_version_strings("v20.9.0", "v9.0.0") == Ordering.Greater
+    assert moss.compare_version_strings("v20.10.0", "v9.0.0") == Ordering.Greater
+    assert moss.compare_version_strings("22.1.0", "20.10.0") == Ordering.Greater
+    assert moss.compare_version_strings("v20.10.0", "v20.10.0-rc1") == Ordering.Greater
+    assert moss.compare_version_strings("v20.10.0", "v20.10.0") == Ordering.Equal
+
+    assert moss.canonical_lsp_server_key("typescript") == "typescript"
+    assert moss.canonical_lsp_server_key("javascript") == "typescript"
+    assert moss.canonical_lsp_server_key("tsx") == "typescript"
+    assert moss.canonical_lsp_server_key("jsx") == "typescript"
+    assert moss.canonical_lsp_server_key("css") == "css"
+    assert moss.canonical_lsp_server_key("scss") == "css"
+    assert moss.canonical_lsp_server_key("less") == "css"
+    assert moss.canonical_lsp_server_key("jsonc") == "json"
+
+    // LspDecoder skips stray non-header stdout lines and supports Content-Type headers
+    let dec = moss.LspDecoder.new()
+    dec.push_str("[WARN] node experimental loader\nstray banner line\r\n\r\nContent-Type: application/vscode-jsonrpc; charset=utf-8\r\nContent-Length: 11\r\n\r\n{\"ok\":true}")
+    let got = dec.try_next()?
+    assert got == .Some("{\"ok\":true}")
+    assert dec.pending_len() == 0u64
+
+    // LspDecoder enforces 32 MB frame size cap
+    let dec2 = moss.LspDecoder.new()
+    dec2.push_str("Content-Length: 33554433\r\n\r\n{}")
+    let oversized = try { let _ = dec2.try_next()?; false } catch { std.Malformed { .. } => true }
+    assert oversized
+}
+
+test "lsp server multiline strings formatting newline preserved blood diags string ids cancel" {
+    // 1. Multi-line triple-quoted and raw strings do not trigger false diagnostics
+    let str_src = "pub fn fixtures() -> (str, str) {\n    let a = \"\"\"\n        /* not a block comment */\n        let mut x = 1;\n        region { { }\n    \"\"\"\n    let b = r#\"\n        /* also ignored */\n        let mut y = 2;\n        recur(0);\n    \"#\n    let _c = std.r#test\n    (a, b)\n}\n"
+    let sdiags = moss.compute_basic_diagnostics(str_src)
+    assert sdiags.is_empty()
+
+    // Real diagnostic after multiline string is still detected
+    let bad_after = "let s = r#\"\nlet mut ok = 1;\n\"#\nlet mut real = 2;\n"
+    let bdiags = moss.compute_basic_diagnostics(bad_after)
+    assert bdiags.len() == 2u64 // legacy-let-mut + trailing-semicolon on line 3
+    assert bdiags[0u64].range.start.line == 3u64
+
+    // 2. Formatting response trailing newline range covers trailing `\n` without doubling
+    let st = moss.LspServerState.new()
+    let path = "/proj/fmt.blood"
+    let orig = "pub fn a() {\nlet x = 1u64\n}\n"
+    let _ = moss.handle_lsp_message(mut st, moss.build_did_open_notif(path, "blood", 1u64, orig))
+    let fmt_req = r#"{"jsonrpc":"2.0","id":"fmt-1","method":"textDocument/formatting","params":{"textDocument":{"uri":"file:///proj/fmt.blood"},"options":{"tabSize":4,"insertSpaces":true}}}"#
+    let r_fmt = moss.handle_lsp_message(mut st, fmt_req)
+    assert r_fmt.len() == 1u64
+    let froot = std.json.Value.parse(r_fmt[0u64])?
+    assert froot.get_view("id") is .Some(fid) && fid.as_str() == .Some("fmt-1")
+    let .Some(fres) = froot.get_view("result") else { assert false; return }
+    assert fres.is_array() && fres.len() == 1u64
+    let .Some(ed0) = fres.at_view(0u64) else { assert false; return }
+    let .Some(rng) = ed0.get_view("range") else { assert false; return }
+    let .Some(end_p) = rng.get_view("end") else { assert false; return }
+    // `orig` has 3 '\n' bytes -> end position MUST be (line: 3, character: 0)
+    assert end_p.get_view("line") is .Some(el) && el.as_u64() == .Some(3u64)
+    assert end_p.get_view("character") is .Some(ec) && ec.as_u64() == .Some(0u64)
+
+    // 3. didChange preserves prior `blood check` diagnostics instead of wiping them
+    let chk = moss.BloodCheckDiag {
+        path: path.clone()
+        diag: moss.Diagnostic {
+            range: moss.Range.new(moss.Pos.new(1u64, 4u64), moss.Pos.new(1u64, 5u64))
+            severity: moss.DiagSeverity.Error
+            code: "type_mismatch"
+            message: "expected `str`, found `u64`"
+            source: "blood"
+        }
+        hint: ""
+    }
+    let _ = moss.apply_blood_check_diagnostics(mut st, path, [chk])
+    let r_chg = moss.handle_lsp_message(mut st, moss.build_did_change_full_notif(path, 2u64, "pub fn a() {\n    let x = 2u64\n}\n"))
+    assert r_chg.len() == 1u64
+    assert r_chg[0u64].contains("type_mismatch")
+    assert r_chg[0u64].contains("\"source\":\"blood\"")
+
+    // 4. String JSON-RPC IDs and $/cancelRequest
+    let r_init_s = moss.handle_lsp_message(mut st, r#"{"jsonrpc":"2.0","id":"init-str","method":"initialize","params":{"rootUri":"file:///proj"}}"#)
+    assert r_init_s.len() == 1u64 && r_init_s[0u64].contains("\"id\":\"init-str\"")
+
+    let r_cancel = moss.handle_lsp_message(mut st, moss.build_cancel_request_notif(123u64))
+    assert r_cancel.is_empty()
+
+    let r_unk = moss.handle_lsp_message(mut st, r#"{"jsonrpc":"2.0","id":"bad-id","method":"custom/doesNotExist"}"#)
+    assert r_unk.len() == 1u64 && r_unk[0u64].contains("\"id\":\"bad-id\"") && r_unk[0u64].contains("-32601")
 }
 

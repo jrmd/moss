@@ -33,38 +33,128 @@ pub fn LspServerState.new() -> moss.LspServerState {
 }
 
 /// Scans basic Blood 0.0.26 syntax/pitfall diagnostics for an open document.
+/// Tracks multi-line `"""..."""` and raw `r"..."`/`r#"..."#` string state across lines.
 pub fn compute_basic_diagnostics(text: str) -> Vec<moss.Diagnostic> {
     let diags: Vec<moss.Diagnostic> = []
     let lines = text.lines()
     let brace_stack: Vec<moss.Pos> = []
     let paren_stack: Vec<moss.Pos> = []
     let bracket_stack: Vec<moss.Pos> = []
+    let in_triple_str = false
+    let in_raw_str = false
+    let raw_hashes: u64 = 0u64
 
     for li in 0..lines.len() {
         let line = lines[li]
         let in_str = false
         let in_char = false
         let esc = false
+        let last_code_byte: u8 = 0u8
+        let last_code_col: u64 = 0u64
         let i: u64 = 0u64
         let n = line.len()
         loop {
             if i >= n { break }
             let c = line.byte(i)
+            if in_triple_str {
+                if esc {
+                    esc = false
+                    i += 1u64
+                    continue
+                }
+                if c == '\\' {
+                    esc = true
+                    i += 1u64
+                    continue
+                }
+                if c == '"' && i + 2u64 < n && line.byte(i + 1u64) == '"' && line.byte(i + 2u64) == '"' {
+                    in_triple_str = false
+                    last_code_byte = '"'
+                    last_code_col = i + 2u64
+                    i += 3u64
+                    continue
+                }
+                i += 1u64
+                continue
+            }
+            if in_raw_str {
+                if c == '"' && i + 1u64 + raw_hashes <= n {
+                    let matched = true
+                    for hi in 0u64..raw_hashes {
+                        if line.byte(i + 1u64 + hi) != '#' {
+                            matched = false
+                            break
+                        }
+                    }
+                    if matched {
+                        in_raw_str = false
+                        last_code_byte = if raw_hashes > 0u64 { '#' } else { '"' }
+                        last_code_col = i + raw_hashes
+                        i += 1u64 + raw_hashes
+                        continue
+                    }
+                }
+                i += 1u64
+                continue
+            }
             if esc { esc = false; i += 1u64; continue }
             if in_str {
                 if c == '\\' { esc = true }
-                else if c == '"' { in_str = false }
+                else if c == '"' {
+                    in_str = false
+                    last_code_byte = '"'
+                    last_code_col = i
+                }
                 i += 1u64
                 continue
             }
             if in_char {
                 if c == '\\' { esc = true }
-                else if c == '\'' { in_char = false }
+                else if c == '\'' {
+                    in_char = false
+                    last_code_byte = '\''
+                    last_code_col = i
+                }
                 i += 1u64
                 continue
             }
-            if c == '"' { in_str = true; i += 1u64; continue }
-            if c == '\'' { in_char = true; i += 1u64; continue }
+            // Raw string start: `r"..."`, `r#"..."#`, `r##"..."##`, etc.
+            if c == 'r' && (i == 0u64 || !is_ident_byte_srv(line.byte(i - 1u64))) {
+                let h: u64 = 0u64
+                while i + 1u64 + h < n && line.byte(i + 1u64 + h) == '#' {
+                    h += 1u64
+                }
+                if i + 1u64 + h < n && line.byte(i + 1u64 + h) == '"' {
+                    in_raw_str = true
+                    raw_hashes = h
+                    last_code_byte = '"'
+                    last_code_col = i + 1u64 + h
+                    i += 2u64 + h
+                    continue
+                }
+            }
+            // Multi-line triple-quoted string `"""..."""`
+            if c == '"' && i + 2u64 < n && line.byte(i + 1u64) == '"' && line.byte(i + 2u64) == '"' {
+                in_triple_str = true
+                last_code_byte = '"'
+                last_code_col = i + 2u64
+                i += 3u64
+                continue
+            }
+            if c == '"' {
+                in_str = true
+                last_code_byte = '"'
+                last_code_col = i
+                i += 1u64
+                continue
+            }
+            if c == '\'' {
+                in_char = true
+                last_code_byte = '\''
+                last_code_col = i
+                i += 1u64
+                continue
+            }
             if c == '/' && i + 1u64 < n && line.byte(i + 1u64) == '/' {
                 break
             }
@@ -76,6 +166,8 @@ pub fn compute_basic_diagnostics(text: str) -> Vec<moss.Diagnostic> {
                     message: "Blood only allows `//` and `///` comments (`/* */` is rejected)."
                     source: "moss-lsp"
                 })
+                last_code_byte = '*'
+                last_code_col = i + 1u64
                 i += 2u64
                 continue
             }
@@ -114,8 +206,14 @@ pub fn compute_basic_diagnostics(text: str) -> Vec<moss.Diagnostic> {
                         })
                     }
                 }
+                last_code_byte = line.byte(end - 1u64)
+                last_code_col = end - 1u64
                 i = end
                 continue
+            }
+            if c != ' ' && c != '\t' && c != '\r' {
+                last_code_byte = c
+                last_code_col = i
             }
             if c == '{' { brace_stack.push(moss.Pos.new(li, i)) }
             else if c == '}' {
@@ -159,15 +257,10 @@ pub fn compute_basic_diagnostics(text: str) -> Vec<moss.Diagnostic> {
             }
             i += 1u64
         }
-        // Check trailing semicolon outside strings/comments
-        let (code_only, _) = split_code_and_comment(line)
-        let trim_end = code_only.len()
-        while trim_end > 0u64 && (code_only.byte(trim_end - 1u64) == ' ' || code_only.byte(trim_end - 1u64) == '\t' || code_only.byte(trim_end - 1u64) == '\r') {
-            trim_end -= 1u64
-        }
-        if trim_end > 0u64 && code_only.byte(trim_end - 1u64) == ';' {
+        // Check trailing semicolon outside strings/comments/multi-line strings
+        if !in_triple_str && !in_raw_str && last_code_byte == ';' {
             diags.push(moss.Diagnostic {
-                range: moss.Range.new(moss.Pos.new(li, trim_end - 1u64), moss.Pos.new(li, trim_end))
+                range: moss.Range.new(moss.Pos.new(li, last_code_col), moss.Pos.new(li, last_code_col + 1u64))
                 severity: moss.DiagSeverity.Warning
                 code: "trailing-semicolon"
                 message: "Blood does not use trailing semicolons."
@@ -224,19 +317,24 @@ fn is_ident_byte_srv(b: u8) -> bool {
 // JSON-RPC Response Builders
 // ============================================================================
 
-fn write_id_field(mut w: std.json.Writer, id: Option<u64>) {
-    if id is .Some(rid) {
-        w.field_u64("id", rid)
+fn write_id_field(mut w: std.json.Writer, id_raw: Option<str>) {
+    if id_raw is .Some(rid) {
+        let clean = rid.trim()
+        if clean.is_empty() {
+            w.field_null("id")
+        } else {
+            let _ = try { w.field_raw("id", clean)?; true } catch { _ => { w.field_null("id"); false } }
+        }
     } else {
         w.field_null("id")
     }
 }
 
-fn build_error_response(id: Option<u64>, code: i64, msg: str) -> str {
+fn build_error_response(id_raw: Option<str>, code: i64, msg: str) -> str {
     let w = std.json.Writer.new()
     w.begin_object()
     w.field_str("jsonrpc", "2.0")
-    write_id_field(mut w, id)
+    write_id_field(mut w, id_raw)
     w.key("error")
     w.begin_object()
     w.field_i64("code", code)
@@ -246,11 +344,11 @@ fn build_error_response(id: Option<u64>, code: i64, msg: str) -> str {
     w.finish()
 }
 
-fn build_null_response(id: u64) -> str {
+fn build_null_response(id_raw: str) -> str {
     let w = std.json.Writer.new()
     w.begin_object()
     w.field_str("jsonrpc", "2.0")
-    w.field_u64("id", id)
+    write_id_field(mut w, .Some(id_raw.clone()))
     w.field_null("result")
     w.end_object()
     w.finish()
@@ -307,11 +405,11 @@ fn build_publish_diags_notif(path: str, text: str, diags: [moss.Diagnostic]) -> 
     w.finish()
 }
 
-fn build_initialize_response(id: u64) -> str {
+fn build_initialize_response(id_raw: str) -> str {
     let w = std.json.Writer.new()
     w.begin_object()
     w.field_str("jsonrpc", "2.0")
-    w.field_u64("id", id)
+    write_id_field(mut w, .Some(id_raw.clone()))
     w.key("result")
     w.begin_object()
     w.key("capabilities")
@@ -374,17 +472,29 @@ fn build_initialize_response(id: u64) -> str {
     w.finish()
 }
 
-fn build_formatting_response(id: u64, orig: str, formatted: str) -> str {
+fn build_formatting_response(id_raw: str, orig: str, formatted: str) -> str {
     let w = std.json.Writer.new()
     w.begin_object()
     w.field_str("jsonrpc", "2.0")
-    w.field_u64("id", id)
+    write_id_field(mut w, .Some(id_raw.clone()))
     w.key("result")
     w.begin_array()
     if orig != formatted {
-        let lines = orig.lines()
-        let end_line = if lines.is_empty() { 0u64 } else { lines.len() - 1u64 }
-        let end_char = if lines.is_empty() { 0u64 } else { utf8_col_to_utf16(lines[end_line], lines[end_line].len()) }
+        let nl_count: u64 = 0u64
+        let last_start: u64 = 0u64
+        for i in 0u64..orig.len() {
+            if orig.byte(i) == '\n' {
+                nl_count += 1u64
+                last_start = i + 1u64
+            }
+        }
+        let end_line = nl_count
+        let last_end = orig.len()
+        if last_end > last_start && orig.byte(last_end - 1u64) == '\r' {
+            last_end -= 1u64
+        }
+        let last_slice = orig[last_start..last_end].clone()
+        let end_char = utf8_col_to_utf16(last_slice, last_slice.len())
         w.begin_object()
         w.key("range")
         w.begin_object()
@@ -407,11 +517,11 @@ fn build_formatting_response(id: u64, orig: str, formatted: str) -> str {
     w.finish()
 }
 
-fn build_completion_response(id: u64, items: [moss.CompletionItem]) -> str {
+fn build_completion_response(id_raw: str, items: [moss.CompletionItem]) -> str {
     let w = std.json.Writer.new()
     w.begin_object()
     w.field_str("jsonrpc", "2.0")
-    w.field_u64("id", id)
+    write_id_field(mut w, .Some(id_raw.clone()))
     w.key("result")
     w.begin_object()
     w.field_bool("isIncomplete", false)
@@ -440,11 +550,11 @@ fn build_completion_response(id: u64, items: [moss.CompletionItem]) -> str {
     w.finish()
 }
 
-fn build_hover_response(id: u64, md: str) -> str {
+fn build_hover_response(id_raw: str, md: str) -> str {
     let w = std.json.Writer.new()
     w.begin_object()
     w.field_str("jsonrpc", "2.0")
-    w.field_u64("id", id)
+    write_id_field(mut w, .Some(id_raw.clone()))
     w.key("result")
     w.begin_object()
     w.key("contents")
@@ -457,12 +567,12 @@ fn build_hover_response(id: u64, md: str) -> str {
     w.finish()
 }
 
-fn build_location_response(id: u64, loc: moss.Location, target_text: str) -> str {
+fn build_location_response(id_raw: str, loc: moss.Location, target_text: str) -> str {
     let lines = target_text.lines()
     let w = std.json.Writer.new()
     w.begin_object()
     w.field_str("jsonrpc", "2.0")
-    w.field_u64("id", id)
+    write_id_field(mut w, .Some(id_raw.clone()))
     w.key("result")
     w.begin_object()
     w.field_str("uri", path_to_uri(loc.path))
@@ -473,12 +583,12 @@ fn build_location_response(id: u64, loc: moss.Location, target_text: str) -> str
     w.finish()
 }
 
-fn build_doc_symbols_response(id: u64, syms: [moss.IndexedSym], text: str) -> str {
+fn build_doc_symbols_response(id_raw: str, syms: [moss.IndexedSym], text: str) -> str {
     let lines = text.lines()
     let w = std.json.Writer.new()
     w.begin_object()
     w.field_str("jsonrpc", "2.0")
-    w.field_u64("id", id)
+    write_id_field(mut w, .Some(id_raw.clone()))
     w.key("result")
     w.begin_array()
     for i in 0..syms.len() {
@@ -500,11 +610,11 @@ fn build_doc_symbols_response(id: u64, syms: [moss.IndexedSym], text: str) -> st
     w.finish()
 }
 
-fn build_workspace_symbols_response(id: u64, syms: [moss.IndexedSym], idx: moss.WorkspaceIndex) -> str {
+fn build_workspace_symbols_response(id_raw: str, syms: [moss.IndexedSym], idx: moss.WorkspaceIndex) -> str {
     let w = std.json.Writer.new()
     w.begin_object()
     w.field_str("jsonrpc", "2.0")
-    w.field_u64("id", id)
+    write_id_field(mut w, .Some(id_raw.clone()))
     w.key("result")
     w.begin_array()
     for i in 0..syms.len() {
@@ -531,11 +641,11 @@ fn build_workspace_symbols_response(id: u64, syms: [moss.IndexedSym], idx: moss.
     w.finish()
 }
 
-fn build_folding_ranges_response(id: u64, ranges: [(u64, u64)]) -> str {
+fn build_folding_ranges_response(id_raw: str, ranges: [(u64, u64)]) -> str {
     let w = std.json.Writer.new()
     w.begin_object()
     w.field_str("jsonrpc", "2.0")
-    w.field_u64("id", id)
+    write_id_field(mut w, .Some(id_raw.clone()))
     w.key("result")
     w.begin_array()
     for i in 0..ranges.len() {
@@ -549,11 +659,11 @@ fn build_folding_ranges_response(id: u64, ranges: [(u64, u64)]) -> str {
     w.finish()
 }
 
-priv fn build_locations_response(id: u64, locs: [moss.Location], st: moss.LspServerState) -> str {
+priv fn build_locations_response(id_raw: str, locs: [moss.Location], st: moss.LspServerState) -> str {
     let w = std.json.Writer.new()
     w.begin_object()
     w.field_str("jsonrpc", "2.0")
-    w.field_u64("id", id)
+    write_id_field(mut w, .Some(id_raw.clone()))
     w.key("result")
     w.begin_array()
     for i in 0..locs.len() {
@@ -570,12 +680,12 @@ priv fn build_locations_response(id: u64, locs: [moss.Location], st: moss.LspSer
     w.finish()
 }
 
-priv fn build_prepare_rename_response(id: u64, r: moss.Range, placeholder: str, text: str) -> str {
+priv fn build_prepare_rename_response(id_raw: str, r: moss.Range, placeholder: str, text: str) -> str {
     let lines = text.lines()
     let w = std.json.Writer.new()
     w.begin_object()
     w.field_str("jsonrpc", "2.0")
-    w.field_u64("id", id)
+    write_id_field(mut w, .Some(id_raw.clone()))
     w.key("result")
     w.begin_object()
     w.key("range")
@@ -586,11 +696,11 @@ priv fn build_prepare_rename_response(id: u64, r: moss.Range, placeholder: str, 
     w.finish()
 }
 
-priv fn build_workspace_edit_response(id: u64, edits_by_file: Map<str, Vec<moss.TextEdit>>, st: moss.LspServerState) -> str {
+priv fn build_workspace_edit_response(id_raw: str, edits_by_file: Map<str, Vec<moss.TextEdit>>, st: moss.LspServerState) -> str {
     let w = std.json.Writer.new()
     w.begin_object()
     w.field_str("jsonrpc", "2.0")
-    w.field_u64("id", id)
+    write_id_field(mut w, .Some(id_raw.clone()))
     w.key("result")
     w.begin_object()
     w.key("changes")
@@ -617,11 +727,11 @@ priv fn build_workspace_edit_response(id: u64, edits_by_file: Map<str, Vec<moss.
     w.finish()
 }
 
-priv fn build_signature_help_response(id: u64, info: moss.SignatureHelpInfo) -> str {
+priv fn build_signature_help_response(id_raw: str, info: moss.SignatureHelpInfo) -> str {
     let w = std.json.Writer.new()
     w.begin_object()
     w.field_str("jsonrpc", "2.0")
-    w.field_u64("id", id)
+    write_id_field(mut w, .Some(id_raw.clone()))
     w.key("result")
     w.begin_object()
     w.key("signatures")
@@ -652,12 +762,12 @@ priv fn build_signature_help_response(id: u64, info: moss.SignatureHelpInfo) -> 
     w.finish()
 }
 
-priv fn build_inlay_hints_response(id: u64, hints: [moss.InlayHint], text: str) -> str {
+priv fn build_inlay_hints_response(id_raw: str, hints: [moss.InlayHint], text: str) -> str {
     let lines = text.lines()
     let w = std.json.Writer.new()
     w.begin_object()
     w.field_str("jsonrpc", "2.0")
-    w.field_u64("id", id)
+    write_id_field(mut w, .Some(id_raw.clone()))
     w.key("result")
     w.begin_array()
     for i in 0..hints.len() {
@@ -684,13 +794,13 @@ priv fn build_inlay_hints_response(id: u64, hints: [moss.InlayHint], text: str) 
     w.finish()
 }
 
-priv fn build_code_actions_response(id: u64, path: str, actions: [moss.BloodCodeAction], text: str) -> str {
+priv fn build_code_actions_response(id_raw: str, path: str, actions: [moss.BloodCodeAction], text: str) -> str {
     let lines = text.lines()
     let uri = path_to_uri(path)
     let w = std.json.Writer.new()
     w.begin_object()
     w.field_str("jsonrpc", "2.0")
-    w.field_u64("id", id)
+    write_id_field(mut w, .Some(id_raw.clone()))
     w.key("result")
     w.begin_array()
     for ai in 0..actions.len() {
@@ -761,9 +871,17 @@ pub fn handle_lsp_message(mut st: moss.LspServerState, json_text: str) -> Vec<st
         }
     }
 
-    let id: Option<u64> = if root.get_view("id") is .Some(idv) { idv.as_u64() } else { .None }
+    let id: Option<str> = if root.get_view("id") is .Some(idv) {
+        if idv.is_null() { .None } else { .Some(idv.encode()) }
+    } else {
+        .None
+    }
     let method = if root.get_view("method") is .Some(mv) { mv.as_str() ?? "" } else { "" }
     if method.is_empty() { return out }
+
+    if method == r"$/cancelRequest" {
+        return out
+    }
 
     if method == "initialize" {
         if root.get_view("params") is .Some(params) {
@@ -832,6 +950,25 @@ pub fn handle_lsp_message(mut st: moss.LspServerState, json_text: str) -> Vec<st
                         st.doc_versions.insert(path.clone(), ver)
                         st.idx.index_file(path, text)
                         let diags = compute_basic_diagnostics(text)
+                        let norm_p = std.path.normalize(path)
+                        let kept_blood = false
+                        if st.doc_diags.get_view(path) is .Some(prev) {
+                            for pi in 0u64..prev.len() {
+                                if prev[pi].source == "blood" {
+                                    diags.push(prev[pi].clone())
+                                    kept_blood = true
+                                }
+                            }
+                        }
+                        if !kept_blood && norm_p != path {
+                            if st.doc_diags.get_view(norm_p) is .Some(prev) {
+                                for pi in 0u64..prev.len() {
+                                    if prev[pi].source == "blood" {
+                                        diags.push(prev[pi].clone())
+                                    }
+                                }
+                            }
+                        }
                         st.doc_diags.insert(path.clone(), diags.clone())
                         out.push(build_publish_diags_notif(path, text, diags.view_of()))
                     }
@@ -1017,7 +1154,15 @@ pub fn handle_lsp_message(mut st: moss.LspServerState, json_text: str) -> Vec<st
                 if sv.get_view("line") is .Some(lv) { start_l = lv.as_u64() ?? 0u64 }
             }
             if rv.get_view("end") is .Some(ev) {
-                if ev.get_view("line") is .Some(lv) { end_l = lv.as_u64() ?? end_l }
+                if ev.get_view("line") is .Some(lv) {
+                    let raw_end = lv.as_u64() ?? end_l
+                    let end_ch = if ev.get_view("character") is .Some(cv) { cv.as_u64() ?? 0u64 } else { 0u64 }
+                    if end_ch == 0u64 && raw_end > start_l {
+                        end_l = raw_end - 1u64
+                    } else {
+                        end_l = raw_end
+                    }
+                }
             }
         }
         let hints = compute_inlay_hints(st.idx, path, text, start_l, end_l)

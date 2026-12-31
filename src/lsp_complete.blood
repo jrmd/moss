@@ -4858,7 +4858,8 @@ priv fn arg_matches_param_name(arg_text: str, pname: str) -> bool {
     false
 }
 
-/// Computes Blood inlay hints (inferred types on untyped `let` + parameter names on calls).
+/// Computes Blood inlay hints (inferred types on untyped `let` + parameter names on calls),
+/// scanning only `[start_line..=end_line]` plus minimal enclosing function context.
 pub fn compute_inlay_hints(
     idx: moss.WorkspaceIndex,
     path: str,
@@ -4868,24 +4869,97 @@ pub fn compute_inlay_hints(
 ) -> Vec<moss.InlayHint> {
     let _ = path
     let out: Vec<moss.InlayHint> = []
-    let lines = text.lines()
-    if lines.is_empty() { return out }
-    let max_l = if end_line < lines.len() { end_line } else { lines.len() - 1u64 }
+    if text.is_empty() { return out }
+
+    // Record byte spans only up through `end_line + 8` (for multi-line fn headers)
+    // instead of splitting and cloning every line in the entire file.
+    let stop_after = if end_line > std.u64.MAX - 8u64 { std.u64.MAX } else { end_line + 8u64 }
+    let line_starts: Vec<u64> = []
+    let line_ends: Vec<u64> = []
+    let n = text.len()
+    let cur_start: u64 = 0u64
+    let pos: u64 = 0u64
+    while pos < n {
+        if text.byte(pos) == '\n' {
+            let le = if pos > cur_start && text.byte(pos - 1u64) == '\r' { pos - 1u64 } else { pos }
+            line_starts.push(cur_start)
+            line_ends.push(le)
+            cur_start = pos + 1u64
+            if line_starts.len() > stop_after { break }
+        }
+        pos += 1u64
+    }
+    if cur_start < n && line_starts.len() <= stop_after {
+        let le = if n > cur_start && text.byte(n - 1u64) == '\r' { n - 1u64 } else { n }
+        line_starts.push(cur_start)
+        line_ends.push(le)
+    }
+
+    if line_starts.is_empty() { return out }
+    let max_l = if end_line < line_starts.len() { end_line } else { line_starts.len() - 1u64 }
     if start_line > max_l { return out }
 
-    let locals: Vec<moss.LocalBinding> = if start_line > 0u64 {
-        let prev_fn = find_enclosing_fn_start(lines.view_of(), start_line - 1u64)
-        extract_local_bindings_from_lines(lines.view_of(), start_line - 1u64, idx, prev_fn)
-    } else {
-        []
+    // Locate minimal enclosing function context above `start_line` without scanning the whole file.
+    let ctx_start = start_line
+    let has_enclosing_fn = false
+    let start_tr = text[line_starts[start_line]..line_ends[start_line]].trim()
+    if start_line > 0u64 && !is_fn_decl_trimmed(start_tr) && !start_tr.starts_with("test \"") {
+        let lookback_min = if start_line > 400u64 { start_line - 400u64 } else { 0u64 }
+        let rev = start_line - 1u64
+        loop {
+            let ls = line_starts[rev]
+            let le = line_ends[rev]
+            let tr_r = text[ls..le].trim()
+            if is_fn_decl_trimmed(tr_r) || tr_r.starts_with("test \"") {
+                ctx_start = rev
+                has_enclosing_fn = true
+                break
+            }
+            if le > ls && text.byte(ls) == '}' {
+                break
+            }
+            if le > ls && text.byte(ls) != ' ' && text.byte(ls) != '\t' && (
+                tr_r.starts_with("struct ") || tr_r.starts_with("pub struct ") ||
+                tr_r.starts_with("enum ") || tr_r.starts_with("pub enum ") ||
+                tr_r.starts_with("trait ") || tr_r.starts_with("pub trait ") ||
+                tr_r.starts_with("namespace ")
+            ) {
+                break
+            }
+            if rev <= lookback_min { break }
+            rev -= 1u64
+        }
+    }
+
+    // Materialize only the needed line window `[ctx_start..=win_end]`.
+    let win_end = if max_l + 8u64 < line_starts.len() { max_l + 8u64 } else { line_starts.len() - 1u64 }
+    let win_lines: Vec<str> = []
+    for li in ctx_start..=win_end {
+        win_lines.push(text[line_starts[li]..line_ends[li]].clone())
+    }
+
+    let locals: Vec<moss.LocalBinding> = []
+    if has_enclosing_fn && ctx_start < start_line {
+        if is_fn_decl_trimmed(win_lines[0u64].trim()) {
+            append_fn_param_bindings(win_lines.view_of(), 0u64, mut locals)
+        }
+        let ctx_count = start_line - ctx_start
+        for wi in 0u64..ctx_count {
+            append_line_local_bindings(win_lines.view_of(), wi, mut locals, idx)
+        }
     }
 
     for li in start_line..=max_l {
-        let raw = lines[li]
+        let wi = li - ctx_start
+        let raw = win_lines[wi]
         let raw_tr = raw.trim()
         if is_fn_decl_trimmed(raw_tr) {
             locals.clear()
-            append_fn_param_bindings(lines.view_of(), li, mut locals)
+            append_fn_param_bindings(win_lines.view_of(), wi, mut locals)
+            continue
+        }
+        if raw_tr.starts_with("test \"") {
+            locals.clear()
             continue
         }
         let (code, _) = split_code_and_comment(raw)
@@ -4898,8 +4972,8 @@ pub fn compute_inlay_hints(
             tr.starts_with("pub enum ") || tr.starts_with("trait ") || tr.starts_with("pub trait ")
         if is_decl { continue }
 
-        // Incrementally track local bindings once per line (true O(N) across the file).
-        append_line_local_bindings(lines.view_of(), li, mut locals, idx)
+        // Incrementally track local bindings once per line within the window.
+        append_line_local_bindings(win_lines.view_of(), wi, mut locals, idx)
 
         let need_let = tr.starts_with("let ")
         let need_call = tr.contains("(")
