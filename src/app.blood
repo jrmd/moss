@@ -16271,8 +16271,77 @@ pub fn App.queue_acp_cancel(mut app: moss.App, tab_idx: u64) {
 
 pub fn App.upsert_acp_history(mut app: moss.App, th: moss.AcpThread) {
     if th.turns.len() == 0u64 { return }
-    moss.acp_upsert_history(mut app.acp_history, th, 100u64)
+    let copy = th.clone()
+    if copy.updated_at == 0u64 {
+        if app.acp_now_unix_secs > 0u64 {
+            copy.updated_at = app.acp_now_unix_secs
+        } else {
+            let max_ts: u64 = 0u64
+            for i in 0u64..app.acp_history.len() {
+                if app.acp_history[i].updated_at > max_ts { max_ts = app.acp_history[i].updated_at }
+            }
+            copy.updated_at = max_ts + 1u64
+        }
+    }
+    moss.acp_upsert_history(mut app.acp_history, copy, 100u64)
     app.acp_history_dirty = true
+}
+
+priv fn App.acp_thread_id_exists(app: moss.App, cand: str) -> bool {
+    for i in 0u64..app.acp_tabs.len() {
+        if app.acp_tabs[i].id == cand { return true }
+    }
+    for i in 0u64..app.acp_history.len() {
+        if app.acp_history[i].id == cand { return true }
+    }
+    false
+}
+
+/// Allocates a collision-proof thread ID guaranteed not to overlap any open tab or persisted history entry.
+pub fn App.alloc_acp_thread_id(mut app: moss.App) -> str {
+    loop {
+        let n = app.acp_next_thread_num
+        app.acp_next_thread_num += 1u64
+        let cand = if app.acp_now_unix_secs > 0u64 {
+            "t-${app.acp_now_unix_secs}-${n}"
+        } else {
+            "t-${n}"
+        }
+        if !app.acp_thread_id_exists(cand) {
+            return cand
+        }
+    }
+}
+
+priv fn App.sync_acp_next_thread_num(mut app: moss.App) {
+    let max_n: u64 = if app.acp_next_thread_num > 1u64 { app.acp_next_thread_num - 1u64 } else { 0u64 }
+    for i in 0u64..app.acp_history.len() {
+        let id = app.acp_history[i].id
+        if id.starts_with("t-") && id.len() > 2u64 {
+            let last_dash: u64 = 1u64
+            for bi in 2u64..id.len() {
+                if id.byte(bi) == '-' { last_dash = bi }
+            }
+            let tail = "${id[(last_dash + 1u64)..id.len()]}"
+            let v = try { std.num.parse_u64(tail)? } catch { _ => 0u64 }
+            if v > max_n { max_n = v }
+        }
+    }
+    for i in 0u64..app.acp_tabs.len() {
+        let id = app.acp_tabs[i].id
+        if id.starts_with("t-") && id.len() > 2u64 {
+            let last_dash: u64 = 1u64
+            for bi in 2u64..id.len() {
+                if id.byte(bi) == '-' { last_dash = bi }
+            }
+            let tail = "${id[(last_dash + 1u64)..id.len()]}"
+            let v = try { std.num.parse_u64(tail)? } catch { _ => 0u64 }
+            if v > max_n { max_n = v }
+        }
+    }
+    if max_n + 1u64 > app.acp_next_thread_num {
+        app.acp_next_thread_num = max_n + 1u64
+    }
 }
 
 pub fn App.archive_open_acp_tabs(mut app: moss.App) {
@@ -16289,6 +16358,7 @@ pub fn App.load_acp_history_file(mut app: moss.App) needs { std.sys.Env, std.sys
     app.acp_history_root = std.path.normalize(app.project_root)
     app.acp_history_file = hpath.clone()
     app.acp_history = moss.load_acp_history(hpath)
+    app.sync_acp_next_thread_num()
     app.acp_history_dirty = false
 }
 
@@ -16362,9 +16432,9 @@ pub fn App.reset_acp_for_project(mut app: moss.App) needs { std.sys.Env, std.sys
     } else {
         moss.builtin_acp_providers(app.cfg.clone())[0].clone()
     }
-    let th = moss.acp_new_thread("t-${app.acp_next_thread_num}", def_p)
+    let tid_reset = app.alloc_acp_thread_id()
+    let th = moss.acp_new_thread(tid_reset, def_p)
     app.stamp_acp_thread_project(mut th)
-    app.acp_next_thread_num += 1u64
     app.acp_tabs.push(move th)
     app.acp_active_tab = 0u64
     if app.acp_mode != moss.AcpViewMode.Closed {
@@ -16561,6 +16631,10 @@ priv fn App.acp_known_projects(app: moss.App) -> Vec<(str, str)> {
 }
 
 pub fn App.ensure_acp_initialized(mut app: moss.App) needs { std.sys.Env, std.sys.Fs } {
+    let norm_root = if app.project_root.is_empty() { "" } else { std.path.normalize(app.project_root) }
+    if !norm_root.is_empty() && norm_root != "/" && app.acp_history_root != norm_root {
+        app.load_acp_history_file()
+    }
     if app.acp_providers.len() == 0u64 {
         app.acp_providers = moss.discover_acp_providers(app.cfg.clone())
     }
@@ -16575,19 +16649,15 @@ pub fn App.ensure_acp_initialized(mut app: moss.App) needs { std.sys.Env, std.sy
             let all = moss.builtin_acp_providers(app.cfg.clone())
             all[0].clone()
         }
-        let th = moss.acp_new_thread("t-${app.acp_next_thread_num}", def_p)
+        let tid_init = app.alloc_acp_thread_id()
+        let th = moss.acp_new_thread(tid_init, def_p)
         app.stamp_acp_thread_project(mut th)
-        app.acp_next_thread_num += 1u64
         app.acp_tabs.push(move th)
         app.acp_active_tab = 0u64
     }
     app.refresh_acp_skills()
     app.refresh_acp_mcps()
     moss.acp_merge_builtin_slash_cmds(mut app)
-    let norm_root = if app.project_root.is_empty() { "" } else { std.path.normalize(app.project_root) }
-    if !norm_root.is_empty() && norm_root != "/" && app.acp_history_root != norm_root {
-        app.load_acp_history_file()
-    }
 }
 
 pub fn App.refresh_acp_skills(mut app: moss.App) needs { std.sys.Env, std.sys.Fs } {
@@ -16703,9 +16773,9 @@ pub fn App.new_acp_thread(mut app: moss.App) needs { std.sys.Env, std.sys.Fs } {
     } else {
         moss.builtin_acp_providers(app.cfg.clone())[0].clone()
     }
-    let th = moss.acp_new_thread("t-${app.acp_next_thread_num}", def_p)
+    let tid_new = app.alloc_acp_thread_id()
+    let th = moss.acp_new_thread(tid_new, def_p)
     app.stamp_acp_thread_project(mut th)
-    app.acp_next_thread_num += 1u64
     app.acp_tabs.push(move th)
     app.acp_active_tab = app.acp_tabs.len() - 1u64
     app.acp_sub_view = moss.AcpSubView.Chat
@@ -16787,9 +16857,9 @@ pub fn App.close_acp_thread(mut app: moss.App, tab_idx: u64) needs { std.sys.Env
         let def_p = if vis.len() > 0u64 { vis[0].clone() }
         else if app.acp_providers.len() > 0u64 { app.acp_providers[0].clone() }
         else { moss.builtin_acp_providers(app.cfg.clone())[0].clone() }
-        let fresh = moss.acp_new_thread("t-${app.acp_next_thread_num}", def_p)
+        let fresh_id = app.alloc_acp_thread_id()
+        let fresh = moss.acp_new_thread(fresh_id, def_p)
         app.stamp_acp_thread_project(mut fresh)
-        app.acp_next_thread_num += 1u64
         next_tabs.push(move fresh)
         app.acp_active_tab = 0u64
     } else if app.acp_active_tab > tab_idx {
@@ -16798,12 +16868,23 @@ pub fn App.close_acp_thread(mut app: moss.App, tab_idx: u64) needs { std.sys.Env
         app.acp_active_tab = next_tabs.len() - 1u64
     }
     app.acp_tabs = next_tabs
+    app.acp_renaming_tab_idx = .None
+    app.acp_rename_buf = ""
     app.acp_popover = moss.AcpPopover.None
     app.acp_scroll_y = 0.0
     app.acp_follow_bottom = true
     app.clear_active_done_unread()
     app.refresh_acp_skills()
     app.dirty_frame = true
+}
+
+/// Archives an open thread immediately (marks `archived = true`, persists to history, and closes its open tab).
+pub fn App.archive_acp_thread(mut app: moss.App, tab_idx: u64) needs { std.sys.Env, std.sys.Fs } {
+    if tab_idx >= app.acp_tabs.len() { return }
+    if app.acp_tabs[tab_idx].turns.len() > 0u64 {
+        app.acp_tabs[tab_idx].archived = true
+    }
+    app.close_acp_thread(tab_idx)
 }
 
 pub fn App.open_acp_history_idx(mut app: moss.App, hidx: u64) needs { std.sys.Env, std.sys.Fs } {
@@ -16822,6 +16903,11 @@ pub fn App.open_acp_history_idx(mut app: moss.App, hidx: u64) needs { std.sys.En
             app.dirty_frame = true
             return
         }
+    }
+    if picked.archived {
+        picked.archived = false
+        app.acp_history[hidx].archived = false
+        app.save_acp_history_file()
     }
     moss.sanitize_acp_loaded_thread(mut picked)
     let load_pid = picked.provider_id.clone()
@@ -18454,6 +18540,10 @@ priv fn App.handle_acp_full_click(mut app: moss.App, px: f32, py: f32) -> bool n
         } else if act == "queue_drop" {
             if app.acp_active_tab < app.acp_tabs.len() {
                 let _ = moss.acp_dequeue_prompt(mut app.acp_tabs[app.acp_active_tab])
+            }
+        } else if act.starts_with("tab_arch:") {
+            if acp_parse_suffix_u64(act, 9u64) is .Some(ti) {
+                app.archive_acp_thread(ti)
             }
         } else if act.starts_with("tab_close:") {
             if acp_parse_suffix_u64(act, 10u64) is .Some(ti) {

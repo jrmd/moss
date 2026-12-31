@@ -548,3 +548,66 @@ test "acp slash merge, fuzzy @File, dirty context read, @Symbol, clipboard, temp
         assert !moss.acp_open_prose_ref(mut app, moss.AcpFileLineRef { path: "../../etc/passwd", line: 0u64, col: 0u64 })
     }
 }
+
+test "acp thread ID allocation never collides with persisted history and direct archive persists cleanly" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("moss_acp_sync_")?
+        defer tmp.close()?
+        let root = tmp.path().clone()
+
+        // Seed history on disk with t-1 and t-2 (simulating a prior session).
+        let hpath = moss.acp_history_path(root)
+        let saved: Vec<moss.AcpThread> = [
+            moss.AcpThread {
+                id: "t-1", title: "Saved chat one", provider_id: "agy", updated_at: 100u64,
+                turns: [moss.AcpTurn { id: 1u64, parts: [moss.AcpPromptPart { kind: moss.AcpPromptPartKind.Text, text: "First" }] }],
+            },
+            moss.AcpThread {
+                id: "t-2", title: "Saved chat two", provider_id: "vibe", updated_at: 200u64,
+                turns: [moss.AcpTurn { id: 1u64, parts: [moss.AcpPromptPart { kind: moss.AcpPromptPartKind.Text, text: "Second" }] }],
+            },
+        ]
+        moss.save_acp_history(saved.view_of(), hpath)
+
+        // Fresh App opening the same project must NOT allocate t-1 or hide saved history!
+        let app = moss.App.new(moss.default_config(), moss.theme_moss_dark(), root.clone())
+        app.ensure_acp_initialized()
+        assert app.acp_history.len() == 2u64
+        assert app.acp_tabs.len() == 1u64
+        assert app.acp_tabs[0u64].id != "t-1"
+        assert app.acp_tabs[0u64].id != "t-2"
+
+        let av = app.build_acp_view()
+        assert av.history.len() == 2u64
+        assert !av.history[0u64].is_open
+        assert !av.history[1u64].is_open
+
+        // Add a turn to the active thread and archive it directly via `archive_acp_thread`.
+        app.acp_tabs[0u64].title = "Live work"
+        app.acp_tabs[0u64].turns.push(moss.AcpTurn {
+            id: 1u64,
+            parts: [moss.AcpPromptPart { kind: moss.AcpPromptPartKind.Text, text: "Build feature" }],
+        })
+        let live_id = app.acp_tabs[0u64].id.clone()
+        app.archive_acp_thread(0u64)
+
+        // Archived thread is now in history with `archived == true` and non-zero `updated_at`, not lost!
+        let found_arch = false
+        let arch_idx: u64 = 0u64
+        for i in 0u64..app.acp_history.len() {
+            if app.acp_history[i].id == live_id {
+                found_arch = true
+                arch_idx = i
+                assert app.acp_history[i].archived
+                assert app.acp_history[i].updated_at > 0u64
+            }
+        }
+        assert found_arch
+
+        // Reopening an archived thread unarchives it cleanly.
+        app.open_acp_history_idx(arch_idx)
+        assert !app.acp_history[arch_idx].archived
+        assert app.acp_tabs[app.acp_active_tab].id == live_id
+        assert !app.acp_tabs[app.acp_active_tab].archived
+    }
+}
