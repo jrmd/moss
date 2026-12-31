@@ -402,8 +402,10 @@ test "byte_col_for_visual handles tabs and multi-byte utf8 and hover strips code
     assert moss.byte_col_for_visual(s, 0u64) == 0u64
     assert moss.byte_col_for_visual(s, 1u64) == 1u64
     assert moss.byte_col_for_visual(s, 2u64) == 3u64
-    assert moss.byte_col_for_visual(s, 3u64) == 7u64
-    assert moss.byte_col_for_visual(s, 4u64) == 8u64
+    // Wide emoji `🦀` occupies visual columns 2..4 (2 display cells).
+    assert moss.byte_col_for_visual(s, 3u64) == 3u64
+    assert moss.byte_col_for_visual(s, 4u64) == 7u64
+    assert moss.byte_col_for_visual(s, 5u64) == 8u64
 
     let t = "\tfoo"
     assert moss.byte_col_for_visual(t, 0u64) == 0u64
@@ -2272,6 +2274,10 @@ test "phase 6: unified settings agents page merges agents, skills, and mcp with 
     assert raw.contains("Mistral Vibe")
     assert raw.contains("Skills")
     assert raw.contains("4 skill(s) discovered")
+    assert raw.contains(".agy/skills")
+    assert raw.contains("~/.gemini/config/skills")
+    assert raw.contains(".opencode/skills")
+    assert raw.contains("~/.config/opencode/skills")
     assert raw.contains("MCP servers")
     assert raw.contains("tern")
 
@@ -2285,7 +2291,9 @@ test "phase 6: unified settings agents page merges agents, skills, and mcp with 
         .AutoOpenToggle => assert true
         _ => assert false
     }
-    match moss.hit_settings_agents_item(layout, sv, col_x, base_y + 30.0 + 2.0 * 48.0 + 14.0 + 40.0 + 24.0 + 52.0 + 5.0 * 32.0 + 24.0 + 44.0 + 16.0) {
+    let sv_scrolled = sv.clone()
+    sv_scrolled.scroll_y = 160.0
+    match moss.hit_settings_agents_item(layout, sv_scrolled, col_x, base_y - 160.0 + 30.0 + 2.0 * 48.0 + 14.0 + 40.0 + 24.0 + 52.0 + 9.0 * 32.0 + 24.0 + 44.0 + 16.0) {
         .McpToggle(0u64) => assert true
         _ => assert false
     }
@@ -3154,4 +3162,310 @@ test "v2 declarative plugin sidebar panel draw and hit-test" {
     }
     assert hit0 && hit1
     assert moss.hit_plugin_panel_item(area, panel, 0.0, 20.0, 45.0) == .None
+}
+
+test "wave2a: O(L) horizontal viewport culling on 20KB single line skips off-screen tokens" {
+    let m = moss.LayoutMetrics { win_w: 1200.0, win_h: 720.0, cell_w: 8.0, show_sidebar: false, show_term: false }
+    let layout = moss.compute_layout(m, false, 10u64)
+
+    // Build a 20KB single line with 2,500 tokens ("abcdefgh" * 2500 = 20,000 bytes).
+    let long_line: str = ""
+    let toks: Vec<moss.SyntaxToken> = []
+    for k in 0u64..2500u64 {
+        let s = k * 8u64
+        if k == 1250u64 {
+            long_line.push("MID_MARK")
+        } else {
+            long_line.push("tok_word")
+        }
+        toks.push(moss.SyntaxToken.new(s, s + 8u64, if (k % 2u64) == 0u64 { moss.TokenKind.Keyword } else { moss.TokenKind.Variable }))
+    }
+    assert long_line.len() == 20000u64
+
+    // Scroll to visual column 9980 so MID_MARK (at col 10000) is inside the viewport (~140 cols wide).
+    let scene = moss.RenderScene {
+        code_lines: [moss.CodeLineView { line_num: 0u64, text: long_line, tokens: move toks }]
+        line_count: 1u64
+        scroll_col: 9980u64
+        wrap: false
+    }
+    let dl = moss.build_frame(layout, m, sample_theme(), scene, 16u32, 0u32)
+    let raw = dl.text.to_str()?
+    assert raw.contains("MID_MARK")
+    // Must cull the vast majority of the 2,500 off-screen tokens (< 80 runs emitted vs 2,500!).
+    assert dl.runs.len() < 80u64
+    assert dl.text.len() < 2048u64
+}
+
+test "wave2a: dynamic tab_width (2/4/8) and CJK wide display column alignment" {
+    let m = moss.LayoutMetrics { win_w: 1200.0, win_h: 720.0, cell_w: 8.0, show_sidebar: false, show_term: false }
+    let layout = moss.compute_layout(m, false, 10u64)
+    let line = "\t中文x"
+    let empty_hints: Vec<moss.InlayHint> = []
+
+    // "\t" expands to 2, 4, or 8 columns; "中文" takes 4 visual columns (2 + 2); "x" starts at tw + 4.
+    let x_base = layout.code_area.x + 16.0
+    assert moss.line_x_for_byte_with_tab(x_base, line, 1u64, 8.0, empty_hints.view_of(), 7.0, 2u64) == x_base + 2.0 * 8.0
+    assert moss.line_x_for_byte_with_tab(x_base, line, 1u64, 8.0, empty_hints.view_of(), 7.0, 4u64) == x_base + 4.0 * 8.0
+    assert moss.line_x_for_byte_with_tab(x_base, line, 1u64, 8.0, empty_hints.view_of(), 7.0, 8u64) == x_base + 8.0 * 8.0
+    // Byte offset of "x" is 1 (tab) + 3 ('中') + 3 ('文') = 7.
+    assert moss.line_x_for_byte_with_tab(x_base, line, 7u64, 8.0, empty_hints.view_of(), 7.0, 2u64) == x_base + 6.0 * 8.0
+    assert moss.line_x_for_byte_with_tab(x_base, line, 7u64, 8.0, empty_hints.view_of(), 7.0, 8u64) == x_base + 12.0 * 8.0
+
+    // Soft-wrap respects dynamic tab_width and CJK 2-cell width.
+    let segs_tw2 = moss.wrap_line_segments_with_tab("\t中文中文", 8u64, 2u64)
+    assert segs_tw2.len() == 2u64
+    let segs_tw8 = moss.wrap_line_segments_with_tab("\t中文", 8u64, 8u64)
+    assert segs_tw8.len() == 2u64
+
+    // Render with tab_width=8 and confirm token `x` lands at visual col 12.
+    let toks: Vec<moss.SyntaxToken> = [moss.SyntaxToken.new(7u64, 8u64, moss.TokenKind.Variable)]
+    let scene = moss.RenderScene {
+        code_lines: [moss.CodeLineView { line_num: 0u64, text: line, tokens: move toks }]
+        line_count: 1u64
+        tab_width: 8u64
+    }
+    let dl = moss.build_frame(layout, m, sample_theme(), scene, 16u32, 0u32)
+    let raw = dl.text.to_str()?
+    let found_x = false
+    for i in 0u64..dl.runs.len() {
+        let r = dl.runs[i]
+        let txt = raw[r.byte_off.to_u64()..(r.byte_off + r.byte_len).to_u64()]
+        if txt == "x" {
+            let arr = std.simd.f32x4.to_array(run_rect_val(r))
+            assert arr[0u64] == x_base + 12.0 * 8.0
+            found_x = true
+        }
+    }
+    assert found_x
+}
+
+test "wave2a: render_scene_into reuses persistent DrawList without leaking prior frame data" {
+    let m = moss.LayoutMetrics { win_w: 1200.0, win_h: 720.0, show_sidebar: false, show_term: false }
+    let layout = moss.compute_layout(m, false, 10u64)
+    let theme = sample_theme()
+    let dl = moss.DrawList.new()
+
+    let scene1 = moss.RenderScene {
+        code_lines: [moss.CodeLineView { line_num: 0u64, text: "FIRST_FRAME_TOKEN" }]
+        line_count: 1u64
+    }
+    moss.render_scene_into(layout, m, theme, scene1, 16u32, 0u32, mut dl)
+    let raw1 = dl.text.to_str()?
+    assert raw1.contains("FIRST_FRAME_TOKEN")
+
+    let scene2 = moss.RenderScene {
+        code_lines: [moss.CodeLineView { line_num: 0u64, text: "SECOND_FRAME_TOKEN" }]
+        line_count: 1u64
+    }
+    moss.render_scene_into(layout, m, theme, scene2.clone(), 16u32, 0u32, mut dl)
+    let raw2 = dl.text.to_str()?
+    assert !raw2.contains("FIRST_FRAME_TOKEN")
+    assert raw2.contains("SECOND_FRAME_TOKEN")
+
+    let fresh = moss.build_frame(layout, m, theme, scene2, 16u32, 0u32)
+    assert dl.quads.len() == fresh.quads.len()
+    assert dl.runs.len() == fresh.runs.len()
+    assert dl.text.len() == fresh.text.len()
+}
+
+test "wave2a: search matches, bracket highlights, diagnostic tags, indent guides, column ruler, and scrollbar" {
+    let m = moss.LayoutMetrics { win_w: 1200.0, win_h: 720.0, cell_w: 8.0, line_h: 24.0, show_sidebar: false, show_term: false }
+    let layout = moss.compute_layout(m, false, 200u64)
+    let theme = sample_theme()
+
+    let plain_scene = moss.RenderScene {
+        code_lines: [moss.CodeLineView { line_num: 0u64, text: "        foo(bar) + foo(baz)" }]
+        line_count: 20u64
+        vis_lines: 25u64
+        tab_width: 4u64
+    }
+    let dl_plain = moss.build_frame(layout, m, theme, plain_scene, 16u32, 0u32)
+
+    let rich_scene = moss.RenderScene {
+        code_lines: [moss.CodeLineView {
+            line_num: 0u64
+            text: "        foo(bar) + foo(baz)"
+            search_matches: [(8u64, 11u64), (19u64, 22u64)]
+            current_match: .Some((8u64, 11u64))
+            bracket_cols: [11u64, 15u64]
+            diag_unnecessary: [(12u64, 15u64)]
+            diag_deprecated: [(23u64, 26u64)]
+        }]
+        line_count: 200u64
+        scroll_line: 40u64
+        vis_lines: 25u64
+        tab_width: 4u64
+        indent_guides: true
+        column_ruler: 80u64
+    }
+    let dl_rich = moss.build_frame(layout, m, theme, rich_scene, 16u32, 0u32)
+    // Expect extra quads: column ruler (1) + indent guide (1) + 2 search matches + 1 current match + 2 brackets + 1 deprecated strike + 1 scrollbar thumb = +9 quads!
+    assert dl_rich.quads.len() >= dl_plain.quads.len() + 9u64
+
+    // Editor scrollbar helper returns zero when document fits and valid thumb when overflowing.
+    let (tr0, th0) = moss.editor_scrollbar_rect(layout.code_area, 20u64, 0u64, 25u64, false)
+    assert tr0.w == 0.0 && th0.w == 0.0
+    let (tr1, th1) = moss.editor_scrollbar_rect(layout.code_area, 200u64, 87u64, 25u64, false)
+    assert tr1.w == 8.0 && th1.w == 4.0 && th1.h >= 24.0
+    assert th1.y > tr1.y + 10.0 && th1.bottom() < tr1.bottom()
+    assert moss.editor_scrollbar_line_for_y(layout.code_area, 200u64, 25u64, layout.code_area.y + 4.0) == 0u64
+    assert moss.editor_scrollbar_line_for_y(layout.code_area, 200u64, 25u64, layout.code_area.bottom() - 4.0) == 175u64
+}
+
+test "wave2a: in-file Find & Replace overlay bar renders and hit-tests all controls with zero drift" {
+    let m = moss.LayoutMetrics { win_w: 1440.0, win_h: 900.0, show_sidebar: true, show_term: false }
+    let layout = moss.compute_layout(m, false, 40u64)
+    let fr = moss.FindReplaceView {
+        open: true
+        replace_open: true
+        query: "render"
+        replace_text: "paint"
+        focus_replace: false
+        case_sensitive: true
+        use_regex: false
+        whole_word: true
+        match_index: 2u64
+        match_count: 12u64
+    }
+    let bar = moss.find_replace_bar_rect(layout.code_area, fr.clone())
+    assert bar.w > 300.0 && bar.h == 72.0
+
+    let scene = moss.RenderScene { find_replace: fr.clone() }
+    let dl = moss.build_frame(layout, m, sample_theme(), scene, 16u32, 0u32)
+    let raw = dl.text.to_str()?
+    assert raw.contains("render")
+    assert raw.contains("paint")
+    assert raw.contains("3/12")
+    assert raw.contains("Aa")
+    assert raw.contains(".*")
+    assert raw.contains("\\b")
+    assert raw.contains("Replace")
+    assert raw.contains("All")
+
+    // Hit-test every interactive control.
+    assert moss.hit_find_replace_bar(layout.code_area, fr.clone(), bar.x + 12.0, bar.y + 16.0) == .ToggleReplace
+    assert moss.hit_find_replace_bar(layout.code_area, fr.clone(), bar.x + 60.0, bar.y + 16.0) == .QueryInput
+    assert moss.hit_find_replace_bar(layout.code_area, fr.clone(), bar.x + 60.0, bar.y + 52.0) == .ReplaceInput
+    assert moss.hit_find_replace_bar(layout.code_area, fr.clone(), bar.right() - 16.0, bar.y + 16.0) == .Close
+    assert moss.hit_find_replace_bar(layout.code_area, fr.clone(), bar.right() - 40.0, bar.y + 16.0) == .Next
+    assert moss.hit_find_replace_bar(layout.code_area, fr.clone(), bar.right() - 64.0, bar.y + 16.0) == .Prev
+    assert moss.hit_find_replace_bar(layout.code_area, fr.clone(), bar.right() - 24.0, bar.y + 52.0) == .ReplaceAll
+    assert moss.hit_find_replace_bar(layout.code_area, fr.clone(), bar.right() - 72.0, bar.y + 52.0) == .ReplaceOne
+    assert moss.hit_find_replace_bar(layout.code_area, fr, 10.0, 10.0) == .None
+}
+
+test "wave2a: ACP code-block syntax positioning with non-ASCII chars, prose file:line links, scrolling, and expansions" {
+    let m = moss.LayoutMetrics { win_w: 1280.0, win_h: 860.0, cell_w: 8.1, font_size: 13.5, show_acp: true, acp_w: 420.0 }
+    let layout = moss.compute_layout(m, false, 40u64)
+
+    let diff_lines = "+line1\n+line2\n+line3\n+line4\n+line5\n+line6\n+line7\n+line8"
+    let long_think = "step1\nstep2\nstep3\nstep4\nstep5\nstep6\nstep7\nstep8\nstep9\nstep10\nstep11\nstep12\nstep13\nstep14"
+    let ap = moss.AcpApprovalReq { id: "ap_exp", kind: "Edit", title: "Edit file", diff_preview: diff_lines, risk: moss.AcpRisk.Low }
+    let al_collapsed = moss.acp_approval_layout_ex(14.0, 20.0, 360.0, ap.clone(), false)
+    let al_expanded = moss.acp_approval_layout_ex(14.0, 20.0, 360.0, ap.clone(), true)
+    assert al_collapsed.diff_lines.len() == 4u64 && al_collapsed.extra_diff_lines == 4u64
+    assert al_expanded.diff_lines.len() == 8u64 && al_expanded.extra_diff_lines == 0u64
+    assert al_expanded.card.h > al_collapsed.card.h
+
+    let turn = moss.AcpTurn {
+        id: 7u64
+        parts: [moss.AcpPromptPart { kind: moss.AcpPromptPartKind.Text, text: "Check bug" }]
+        thinking: long_think
+        thinking_expanded: false
+        response: "See src/render.blood:42:5 for details.\n```blood\nlet s = \"中文\" + 42\n```"
+        approval: .Some(ap)
+    }
+    let th = moss.AcpThread { id: "t_md", title: "Unicode code", provider_id: "claude", turns: [turn] }
+    let av = moss.AcpDrawerView {
+        mode: moss.AcpViewMode.Drawer
+        width: 420.0
+        tabs: [th.clone()]
+        active_tab: 0u64
+        expanded_thinking: [7u64]
+        approval_diff_expanded: true
+    }
+    let dl = moss.build_frame(layout, m, sample_theme(), moss.RenderScene { acp: .Some(av.clone()) }, 16u32, 0u32)
+    let raw = dl.text.to_str()?
+    assert raw.contains("src/render.blood:42:5")
+    assert raw.contains("step14")
+    assert raw.contains("+line8")
+
+    // Verify token `42` in code block is positioned using visual columns (not byte offsets!).
+    // `"let s = \"中文\" + "` has 13 ASCII chars + 2 CJK chars (width 2 each) = 17 visual cols (19 bytes!).
+    // With cell_w=8.1, font_size=13.5 -> char_w = 6.0; expected x = (acp_pane.x + 14 + 10) + 17 * 6.0.
+    let expected_code_x0 = layout.acp_pane.x + 24.0
+    let found_42 = false
+    for i in 0u64..dl.runs.len() {
+        let r = dl.runs[i]
+        let txt = raw[r.byte_off.to_u64()..(r.byte_off + r.byte_len).to_u64()]
+        if txt == "42" {
+            let arr = std.simd.f32x4.to_array(run_rect_val(r))
+            let diff_vis = arr[0u64] - (expected_code_x0 + 17.0 * 6.0)
+            assert diff_vis > -0.5 && diff_vis < 0.5
+            found_42 = true
+        }
+    }
+    assert found_42
+
+    // Verify prose file:line:col link hit-testing matches rendered link position.
+    let body = moss.active_acp_transcript_rect(m, av.clone())
+    let hit_link = false
+    for i in 0u64..dl.runs.len() {
+        let r = dl.runs[i]
+        let txt = raw[r.byte_off.to_u64()..(r.byte_off + r.byte_len).to_u64()]
+        if txt == "src/render.blood:42:5" {
+            let arr = std.simd.f32x4.to_array(run_rect_val(r))
+            let mx = arr[0u64] + arr[2u64] * 0.5
+            let my = arr[1u64] + arr[3u64] * 0.5
+            let rf_opt = moss.hit_acp_prose_file_ref_ex(body, th.clone(), 0.0, av.expanded_thinking.view_of(), true, mx, my)
+            assert rf_opt is .Some(rf) && rf.path == "src/render.blood" && rf.line == 41u64 && rf.col == 4u64 && rf.has_col
+            hit_link = true
+        }
+    }
+    assert hit_link
+
+    // Verify History / MCP / Tasks / FullScreen sidebar scrolling reveals items beyond viewport height.
+    let hist_items: Vec<moss.AcpHistoryMeta> = []
+    for hi in 0u64..20u64 {
+        hist_items.push(moss.AcpHistoryMeta { id: "h_$hi", title: "HistThread_$hi", provider_id: "claude", provider_name: "Claude", history_idx: hi, is_open: false })
+    }
+    let h_area = moss.Rect.new(layout.acp_pane.x, layout.acp_pane.y + 36.0, layout.acp_pane.w, 240.0)
+    let av_h = moss.AcpDrawerView { mode: moss.AcpViewMode.Drawer, sub_view: moss.AcpSubView.History, history: move hist_items, history_scroll: 480.0 }
+    assert moss.acp_history_max_scroll(h_area, av_h.clone()) > 400.0
+    assert moss.hit_acp_history_action(h_area, av_h, h_area.x + 40.0, h_area.y + 52.0) == "open:10"
+}
+
+test "wave2a: UTF-8-safe signature help and multi-line completion doc card" {
+    let m = moss.LayoutMetrics { win_w: 1280.0, win_h: 720.0, show_sidebar: false, show_term: false }
+    let layout = moss.compute_layout(m, false, 10u64)
+
+    // Intentionally pass unaligned mid-codepoint byte offsets (7 inside 'é', 10 inside 'α') to verify floor_char_boundary safety!
+    let sh = moss.SignatureHelpView {
+        label: "fn café(α: str, β: u64)"
+        active_param: 0u64
+        param_starts: [7u64]
+        param_ends: [10u64]
+        doc: "Greets a café user"
+        line: 0u64
+        col: 4u64
+    }
+    let comp = moss.OverlayView {
+        items: [moss.PopupItemView { label: "render_scene_into", detail: "fn(...) -> ()", badge: "fn", selected: true }]
+        selected_idx: 0u64
+        footer_left: "Line one of docs.\nLine two explains DrawList reuse.\nLine three notes zero reallocs."
+        footer_right: "blood-lsp"
+    }
+    let scene = moss.RenderScene {
+        code_lines: [moss.CodeLineView { line_num: 0u64, text: "café(" }]
+        sig_help: .Some(sh)
+        completion: .Some(comp)
+        cursor: moss.Pos.new(0u64, 5u64)
+    }
+    let dl = moss.build_frame(layout, m, sample_theme(), scene, 16u32, 0u32)
+    let raw = dl.text.to_str()?
+    assert raw.contains("Greets a café user")
+    assert raw.contains("Line one of docs.")
+    assert raw.contains("Line two explains DrawList reuse.")
+    assert raw.contains("Line three notes zero reallocs.")
 }
