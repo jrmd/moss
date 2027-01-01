@@ -2289,6 +2289,18 @@ pub fn App.stop_acp_subagent(mut app: moss.App, thread_idx: u64, turn_idx: u64, 
     app.dirty_frame = true
 }
 
+/// Builds a collision-free, project- and provider-scoped key for `acp_always_allow`.
+/// Returns `""` if any component is empty so unscoped or blank patterns are never persisted/matched.
+pub fn acp_always_allow_key(project_root: str, provider_id: str, pattern: str) -> str {
+    let raw_r = project_root.trim()
+    let p = provider_id.trim()
+    let pat = pattern.trim()
+    if raw_r.is_empty() || p.is_empty() || pat.is_empty() { return "" }
+    let r = std.path.normalize(raw_r)
+    if r.is_empty() { return "" }
+    "v2:${r.len()}:${r}:${p.len()}:${p}:${pat}"
+}
+
 pub fn App.resolve_acp_approval(mut app: moss.App, turn_idx: u64, option_idx: u64) needs { std.sys.Fs, std.sys.Env } {
     if app.acp_active_tab >= app.acp_tabs.len() { return }
     let idx = app.acp_active_tab
@@ -2335,9 +2347,12 @@ pub fn App.resolve_acp_approval(mut app: moss.App, turn_idx: u64, option_idx: u6
             is_always = !is_reject && !is_session && chosen_kind == "allow_always"
         }
         sent_cancel_outcome = chosen_id == "cancel"
-        if is_always && !ap.pattern.is_empty() && !app.cfg.acp_always_allow.contains(ap.pattern) {
-            app.cfg.acp_always_allow.push(ap.pattern.clone())
-            app.persist_config()
+        if is_always && !ap.pattern.is_empty() {
+            let scoped_key = moss.acp_always_allow_key(app.acp_thread_root(idx), app.acp_tabs[idx].provider_id, ap.pattern)
+            if !scoped_key.is_empty() && !app.cfg.acp_always_allow.contains(scoped_key) {
+                app.cfg.acp_always_allow.push(scoped_key)
+                app.persist_config()
+            }
         }
         if ap.id.starts_with("client-req-") {
             moss.acp_resolve_client_approval(mut app, ap.id.clone(), !is_deny, "Permission denied by user")
@@ -3824,15 +3839,16 @@ pub fn App.apply_acp_parsed_event(mut app: moss.App, provider_id: str, session_i
         }
     }
     if app.acp_tabs.len() == 0u64 { return }
-    let idx_opt: Option<u64> = .None
+    let exact_session_idx: Option<u64> = .None
     if !session_id.is_empty() {
         for i in 0u64..app.acp_tabs.len() {
             if app.acp_tabs[i].provider_id == provider_id && app.acp_tabs[i].session_id == session_id {
-                idx_opt = .Some(i)
+                exact_session_idx = .Some(i)
                 break
             }
         }
     }
+    let idx_opt: Option<u64> = exact_session_idx
     if idx_opt.is_none() && req_id > 0u64 {
         for qi in 0u64..app.acp_prompt_req_ids.len() {
             if app.acp_prompt_req_pids[qi] == provider_id && app.acp_prompt_req_ids[qi] == req_id {
@@ -4334,101 +4350,117 @@ pub fn App.apply_acp_parsed_event(mut app: moss.App, provider_id: str, session_i
             moss.acp_merge_builtin_slash_cmds(mut app)
         }
         .PermissionReq(_, req) => {
-            if last_t is .Some(ti) {
-                // Backfill missing title/kind/command from matching tool_call (or latest active tool).
-                let matched_tc: Option<moss.AcpToolCall> = .None
-                if !req.tool_call_id.is_empty() {
-                    for j in 0u64..app.acp_tabs[idx].turns[ti].tools.len() {
-                        if app.acp_tabs[idx].turns[ti].tools[j].id == req.tool_call_id {
-                            matched_tc = .Some(app.acp_tabs[idx].turns[ti].tools[j].clone())
-                            break
-                        }
-                    }
-                    if matched_tc.is_none() {
-                        for si in 0u64..app.acp_tabs[idx].turns[ti].subagents.len() {
-                            for sj in 0u64..app.acp_tabs[idx].turns[ti].subagents[si].tools.len() {
-                                if app.acp_tabs[idx].turns[ti].subagents[si].tools[sj].id == req.tool_call_id {
-                                    matched_tc = .Some(app.acp_tabs[idx].turns[ti].subagents[si].tools[sj].clone())
-                                    break
-                                }
-                            }
-                            if matched_tc.is_some() { break }
-                        }
-                    }
-                }
-                if matched_tc.is_none() && req.command.is_empty() {
-                    let tn = app.acp_tabs[idx].turns[ti].tools.len()
-                    for k in 0u64..tn {
-                        let rev_i = tn - 1u64 - k
-                        if moss.acp_task_is_active(app.acp_tabs[idx].turns[ti].tools[rev_i].status) {
-                            matched_tc = .Some(app.acp_tabs[idx].turns[ti].tools[rev_i].clone())
-                            break
-                        }
-                    }
-                    if matched_tc.is_none() && tn > 0u64 {
-                        matched_tc = .Some(app.acp_tabs[idx].turns[ti].tools[tn - 1u64].clone())
-                    }
-                }
-                if matched_tc is .Some(tc) {
-                    if req.title.is_empty() && !tc.title.is_empty() {
-                        req.title = tc.title.clone()
-                    }
-                    if (req.kind.is_empty() || req.kind == "Run command") && !tc.kind.is_empty() {
-                        req.kind = tc.kind.clone()
-                    }
-                    if req.command.is_empty() {
-                        if !tc.args.is_empty() {
-                            req.command = tc.args.clone()
-                        } else if !tc.title.is_empty() && tc.title != req.kind {
-                            req.command = tc.title.clone()
-                        }
-                    }
-                    if req.pattern.is_empty() && !req.command.is_empty() {
-                        req.pattern = req.command.clone()
-                    }
-                    req.risk = moss.classify_acp_risk(req.kind, req.command)
-                }
-                // Auto-approve if `req.pattern` matches user's saved `acp_always_allow` list.
-                if !req.pattern.is_empty() && app.cfg.acp_always_allow.contains(req.pattern) {
-                    let chosen_id = "allow"
-                    for oi in 0u64..req.options.len() {
-                        let o = req.options[oi].clone()
-                        if o.kind == "allow_once" || o.kind == "allow_always" {
-                            chosen_id = o.option_id.clone()
-                            break
-                        }
-                    }
+            // Fail closed on missing or unmatched (provider_id, session_id): never display or route
+            // a permission request onto an unrelated session or another provider's tab.
+            let .Some(perm_idx) = exact_session_idx else {
+                if !provider_id.is_empty() {
                     app.acp_pending_perm_pids.push(provider_id.clone())
-                    app.acp_pending_perm_jsons.push(moss.build_acp_permission_response_id(req.rpc_id, req.rpc_id_str, chosen_id))
+                    app.acp_pending_perm_jsons.push(moss.build_acp_permission_response_id(req.rpc_id, req.rpc_id_str, "cancel"))
                     app.dirty_frame = true
-                    return
                 }
-                if app.acp_tabs[idx].turns[ti].approval.is_none() {
-                    app.acp_tabs[idx].turns[ti].approval = .Some(move req)
-                } else {
-                    // Queue concurrent permission requests (e.g. parallel shell calls from agy acp)
-                    // instead of overwriting the active prompt and leaving earlier RPCs deadlocked.
-                    let dup = false
-                    if app.acp_tabs[idx].turns[ti].approval is .Some(cur_ap) {
-                        if !req.id.is_empty() && cur_ap.id == req.id && cur_ap.rpc_id_str == req.rpc_id_str && cur_ap.rpc_id == req.rpc_id {
-                            dup = true
-                        }
+                return
+            }
+            let perm_last_t: Option<u64> = if app.acp_tabs[perm_idx].turns.len() > 0u64 {
+                .Some(app.acp_tabs[perm_idx].turns.len() - 1u64)
+            } else { .None }
+            let .Some(ti) = perm_last_t else {
+                if !provider_id.is_empty() {
+                    app.acp_pending_perm_pids.push(provider_id.clone())
+                    app.acp_pending_perm_jsons.push(moss.build_acp_permission_response_id(req.rpc_id, req.rpc_id_str, "cancel"))
+                    app.dirty_frame = true
+                }
+                return
+            }
+            // Backfill missing title/kind/command ONLY from an exact matching `tool_call_id`
+            // (never fabricate from an unrelated tool call in the turn).
+            let matched_tc: Option<moss.AcpToolCall> = .None
+            if !req.tool_call_id.is_empty() {
+                for j in 0u64..app.acp_tabs[perm_idx].turns[ti].tools.len() {
+                    if app.acp_tabs[perm_idx].turns[ti].tools[j].id == req.tool_call_id {
+                        matched_tc = .Some(app.acp_tabs[perm_idx].turns[ti].tools[j].clone())
+                        break
                     }
-                    if !dup {
-                        for qi in 0u64..app.acp_tabs[idx].turns[ti].approval_queue.len() {
-                            let qap = app.acp_tabs[idx].turns[ti].approval_queue[qi].clone()
-                            if !req.id.is_empty() && qap.id == req.id && qap.rpc_id_str == req.rpc_id_str && qap.rpc_id == req.rpc_id {
-                                dup = true
+                }
+                if matched_tc.is_none() {
+                    for si in 0u64..app.acp_tabs[perm_idx].turns[ti].subagents.len() {
+                        for sj in 0u64..app.acp_tabs[perm_idx].turns[ti].subagents[si].tools.len() {
+                            if app.acp_tabs[perm_idx].turns[ti].subagents[si].tools[sj].id == req.tool_call_id {
+                                matched_tc = .Some(app.acp_tabs[perm_idx].turns[ti].subagents[si].tools[sj].clone())
                                 break
                             }
                         }
-                    }
-                    if !dup {
-                        app.acp_tabs[idx].turns[ti].approval_queue.push(move req)
+                        if matched_tc.is_some() { break }
                     }
                 }
             }
-            app.acp_tabs[idx].status = moss.AcpThreadStatus.WaitingApproval
+            if matched_tc is .Some(tc) {
+                if req.title.is_empty() && !tc.title.is_empty() {
+                    req.title = tc.title.clone()
+                }
+                if (req.kind.is_empty() || req.kind == "Run command") && !tc.kind.is_empty() {
+                    req.kind = tc.kind.clone()
+                }
+                if req.command.is_empty() {
+                    if !tc.args.is_empty() {
+                        req.command = tc.args.clone()
+                    } else if !tc.title.is_empty() && tc.title != req.kind {
+                        req.command = tc.title.clone()
+                    }
+                }
+                if req.pattern.is_empty() && !req.command.is_empty() {
+                    req.pattern = req.command.clone()
+                }
+                req.risk = moss.classify_acp_risk(req.kind, req.pattern)
+            } else if req.command.is_empty() && req.pattern.is_empty() {
+                if req.title.is_empty() {
+                    req.title = "Unspecified agent operation"
+                }
+                req.command = "(unspecified agent operation)"
+                req.pattern = ""
+                req.risk = moss.AcpRisk.High
+            }
+            // Auto-approve ONLY when the full untruncated pattern matches a project- and provider-scoped
+            // entry saved by the user in `acp_always_allow`.
+            let scoped_key = moss.acp_always_allow_key(app.acp_thread_root(perm_idx), provider_id, req.pattern)
+            if !scoped_key.is_empty() && app.cfg.acp_always_allow.contains(scoped_key) {
+                let chosen_id = "allow"
+                for oi in 0u64..req.options.len() {
+                    let o = req.options[oi].clone()
+                    if o.kind == "allow_once" || o.kind == "allow_always" {
+                        chosen_id = o.option_id.clone()
+                        break
+                    }
+                }
+                app.acp_pending_perm_pids.push(provider_id.clone())
+                app.acp_pending_perm_jsons.push(moss.build_acp_permission_response_id(req.rpc_id, req.rpc_id_str, chosen_id))
+                app.dirty_frame = true
+                return
+            }
+            if app.acp_tabs[perm_idx].turns[ti].approval.is_none() {
+                app.acp_tabs[perm_idx].turns[ti].approval = .Some(move req)
+            } else {
+                // Queue concurrent permission requests (e.g. parallel shell calls from agy acp)
+                // instead of overwriting the active prompt and leaving earlier RPCs deadlocked.
+                let dup = false
+                if app.acp_tabs[perm_idx].turns[ti].approval is .Some(cur_ap) {
+                    if !req.id.is_empty() && cur_ap.id == req.id && cur_ap.rpc_id_str == req.rpc_id_str && cur_ap.rpc_id == req.rpc_id {
+                        dup = true
+                    }
+                }
+                if !dup {
+                    for qi in 0u64..app.acp_tabs[perm_idx].turns[ti].approval_queue.len() {
+                        let qap = app.acp_tabs[perm_idx].turns[ti].approval_queue[qi].clone()
+                        if !req.id.is_empty() && qap.id == req.id && qap.rpc_id_str == req.rpc_id_str && qap.rpc_id == req.rpc_id {
+                            dup = true
+                            break
+                        }
+                    }
+                }
+                if !dup {
+                    app.acp_tabs[perm_idx].turns[ti].approval_queue.push(move req)
+                }
+            }
+            app.acp_tabs[perm_idx].status = moss.AcpThreadStatus.WaitingApproval
             want_follow = true
         }
         .TurnDone => {
