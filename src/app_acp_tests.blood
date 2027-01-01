@@ -1,6 +1,25 @@
 /// Unit tests for Wave 3B modular ACP handlers in `src/app_acp.blood`.
 namespace moss
 
+priv fn acp_test_bind_session(
+    mut app: moss.App,
+    provider_id: str,
+    session_id: str,
+    root: str,
+) {
+    let tab = moss.AcpThread {
+        id: "t-${app.acp_tabs.len() + 1u64}"
+        title: "Test"
+        project_root: root.clone()
+        provider_id: provider_id.clone()
+        session_id: session_id.clone()
+        turns: [moss.AcpTurn { id: 1u64 }]
+        status: moss.AcpThreadStatus.Streaming
+    }
+    app.acp_tabs.push(move tab)
+    app.acp_active_tab = app.acp_tabs.len() - 1u64
+}
+
 test "acp client dispatch fs/read_text_file prioritizes dirty buffer, slices lines, and rejects traversal" {
     provide { std.sys.Host } {
         let td = std.r#test.TempDir.with_prefix("moss-acp-fsr-")?
@@ -13,6 +32,7 @@ test "acp client dispatch fs/read_text_file prioritizes dirty buffer, slices lin
         let cfg = moss.default_config()
         let theme = moss.theme_moss_dark()
         let app = moss.App.new(cfg, theme, td.path())
+        acp_test_bind_session(mut app, "claude", "s1", td.path())
         app.open_file_at(fpath, 0u64, 0u64)
         // Mutate open buffer without saving so in-memory content differs from disk.
         let _ = app.buffers[0u64].replace_text_preserving_cursor_undoable("live-1\nlive-2\nlive-3\nlive-4\n")
@@ -82,11 +102,12 @@ test "acp client dispatch fs/write_text_file edits open buffer undoably, saves a
         let cfg = moss.default_config()
         let theme = moss.theme_moss_dark()
         let app = moss.App.new(cfg, theme, td.path())
+        acp_test_bind_session(mut app, "codex", "s1", td.path())
         app.open_file_at(fpath, 0u64, 0u64)
 
         let terms = moss.AcpTermTable.new()
 
-        // Write to open file: updates buffer undoably, marks saved, updates disk_mtime_ns, and writes disk.
+        // Write to open file: MUST require user approval first (no silent write!).
         let ok_w = moss.acp_dispatch_client_request(
             mut app,
             mut terms,
@@ -94,6 +115,14 @@ test "acp client dispatch fs/write_text_file edits open buffer undoably, saves a
             r#"{"jsonrpc":"2.0","id":"w-1","method":"fs/write_text_file","params":{"sessionId":"s1","path":"edit.txt","content":"updated by agent\n"}}"#,
         )
         assert ok_w
+        assert app.acp_pending_client_resps.len() == 0u64
+        assert app.buffers[0u64].to_text() == "original line\n"
+        assert app.acp_tabs[0u64].status == moss.AcpThreadStatus.WaitingApproval
+        assert app.acp_tabs[0u64].turns[0u64].approval.is_some()
+
+        // User approves (option 0 = Allow once), then approved op executes.
+        app.resolve_acp_approval(0u64, 0u64)
+        moss.acp_process_approved_client_ops(mut app, mut terms)
         assert app.acp_pending_client_resps.len() == 1u64
         let (pw, rw) = app.acp_pending_client_resps[0u64].clone()
         assert pw == "codex"
@@ -109,7 +138,7 @@ test "acp client dispatch fs/write_text_file edits open buffer undoably, saves a
         assert app.buffers[0u64].undo().is_some()
         assert app.buffers[0u64].to_text() == "original line\n"
 
-        // Write to a new unopened nested file creates parent directories atomically.
+        // Write to a new unopened nested file creates parent directories atomically once approved.
         let ok_new = moss.acp_dispatch_client_request(
             mut app,
             mut terms,
@@ -117,10 +146,27 @@ test "acp client dispatch fs/write_text_file edits open buffer undoably, saves a
             r#"{"jsonrpc":"2.0","id":"w-2","method":"fs/write_text_file","params":{"sessionId":"s1","path":"sub/created.txt","content":"hello sub\n"}}"#,
         )
         assert ok_new
+        assert app.acp_pending_client_resps.len() == 1u64
+        app.resolve_acp_approval(0u64, 0u64)
+        moss.acp_process_approved_client_ops(mut app, mut terms)
         let (_, r_new) = app.acp_pending_client_resps[1u64].clone()
         assert r_new.contains("\"result\":{}")
 
-        // Traversal path is rejected with JSON-RPC error.
+        // Denying a file write rejects it without touching disk.
+        let ok_deny = moss.acp_dispatch_client_request(
+            mut app,
+            mut terms,
+            "codex",
+            r#"{"jsonrpc":"2.0","id":"w-deny","method":"fs/write_text_file","params":{"sessionId":"s1","path":"denied.txt","content":"nope\n"}}"#,
+        )
+        assert ok_deny
+        app.resolve_acp_approval(0u64, 1u64)
+        moss.acp_process_approved_client_ops(mut app, mut terms)
+        let (_, r_deny) = app.acp_pending_client_resps[2u64].clone()
+        assert r_deny.contains("\"error\"")
+        assert !(std.sys.Fs.exists(std.path.join(td.path(), "denied.txt")) catch { _ => true })
+
+        // Traversal path is rejected immediately with JSON-RPC error (no approval prompt).
         let ok_bad = moss.acp_dispatch_client_request(
             mut app,
             mut terms,
@@ -128,7 +174,7 @@ test "acp client dispatch fs/write_text_file edits open buffer undoably, saves a
             r#"{"jsonrpc":"2.0","id":"w-3","method":"fs/write_text_file","params":{"sessionId":"s1","path":"../outside.txt","content":"bad"}}"#,
         )
         assert ok_bad
-        let (_, r_bad) = app.acp_pending_client_resps[2u64].clone()
+        let (_, r_bad) = app.acp_pending_client_resps[3u64].clone()
         assert r_bad.contains("\"error\"")
 
         terms.stop_all()
@@ -147,6 +193,7 @@ test "acp term table lifecycle create, output, truncation, wait, kill, release, 
         let cfg = moss.default_config()
         let theme = moss.theme_moss_dark()
         let app = moss.App.new(cfg, theme, td.path())
+        acp_test_bind_session(mut app, "claude", "s1", td.path())
         let terms = moss.AcpTermTable.new()
 
         // 1. Escape cwd is rejected.
@@ -187,7 +234,7 @@ test "acp term table lifecycle create, output, truncation, wait, kill, release, 
         assert terms.release(created_tid)
         assert terms.read_output(created_tid).is_none()
 
-        // 3. Long-running process dispatched via JSON-RPC: create -> output -> kill -> release.
+        // 3. Long-running process dispatched via JSON-RPC: requires approval -> create -> output -> kill -> release.
         let ok_c = moss.acp_dispatch_client_request(
             mut app,
             mut terms,
@@ -195,6 +242,10 @@ test "acp term table lifecycle create, output, truncation, wait, kill, release, 
             r#"{"jsonrpc":"2.0","id":20,"method":"terminal/create","params":{"sessionId":"s1","command":"/bin/sleep","args":["30"]}}"#,
         )
         assert ok_c
+        assert app.acp_pending_client_resps.len() == 0u64
+        assert app.acp_tabs[0u64].turns[0u64].approval.is_some()
+        app.resolve_acp_approval(0u64, 0u64)
+        moss.acp_process_approved_client_ops(mut app, mut terms)
         let (_, rc) = app.acp_pending_client_resps[0u64].clone()
         assert rc.contains("\"terminalId\":\"term-2\"")
 
@@ -646,18 +697,32 @@ test "acp multi-folder workspace fs access and cross-project provider switch iso
         app.acp_history_file = std.path.join(td1.path(), "global.json")
         app.project_roots = [td1.path().clone(), td2.path().clone()]
         app.ensure_acp_initialized()
+        app.acp_tabs[0u64].provider_id = "vibe"
+        app.acp_tabs[0u64].session_id = "sess-multi"
         let terms = moss.AcpTermTable.new()
         defer terms.stop_all()
 
-        // Agent on the multi-folder project can read BOTH folders, and is still blocked outside both.
-        let r2_req = "{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"fs/read_text_file\",\"params\":{\"sessionId\":\"\",\"path\":\"${f2}\"}}"
+        // Agent on the multi-folder project can read BOTH folders with its bound sessionId,
+        // and is blocked outside both AND blocked when sessionId is empty/mismatched.
+        let r2_req = "{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"fs/read_text_file\",\"params\":{\"sessionId\":\"sess-multi\",\"path\":\"${f2}\"}}"
         assert moss.acp_dispatch_client_request(mut app, mut terms, "vibe", r2_req)
         assert app.acp_pending_client_resps.len() == 1u64
         let (_, resp2) = app.acp_pending_client_resps[0u64].clone()
         assert resp2.contains("from-folder-b")
 
+        // Empty or bogus sessionId must fail closed (cannot inherit active tab or all project_roots).
         app.acp_pending_client_resps.clear()
-        let rout_req = "{\"jsonrpc\":\"2.0\",\"id\":12,\"method\":\"fs/read_text_file\",\"params\":{\"sessionId\":\"\",\"path\":\"${f_out}\"}}"
+        let empty_sid_req = "{\"jsonrpc\":\"2.0\",\"id\":110,\"method\":\"fs/read_text_file\",\"params\":{\"sessionId\":\"\",\"path\":\"${f2}\"}}"
+        assert moss.acp_dispatch_client_request(mut app, mut terms, "vibe", empty_sid_req)
+        assert app.acp_pending_client_resps[0u64].1.contains("\"error\"")
+
+        app.acp_pending_client_resps.clear()
+        let bogus_sid_req = "{\"jsonrpc\":\"2.0\",\"id\":111,\"method\":\"fs/read_text_file\",\"params\":{\"sessionId\":\"bogus\",\"path\":\"${f2}\"}}"
+        assert moss.acp_dispatch_client_request(mut app, mut terms, "vibe", bogus_sid_req)
+        assert app.acp_pending_client_resps[0u64].1.contains("\"error\"")
+
+        app.acp_pending_client_resps.clear()
+        let rout_req = "{\"jsonrpc\":\"2.0\",\"id\":12,\"method\":\"fs/read_text_file\",\"params\":{\"sessionId\":\"sess-multi\",\"path\":\"${f_out}\"}}"
         assert moss.acp_dispatch_client_request(mut app, mut terms, "vibe", rout_req)
         let (_, resp_out) = app.acp_pending_client_resps[0u64].clone()
         assert resp_out.contains("error")
@@ -732,7 +797,24 @@ test "acp terminal requests enforce cross-session and cross-provider ownership" 
         let td = std.r#test.TempDir.with_prefix("moss_acp_term_iso_")?
         defer td.close()?
         let app = moss.App.new(moss.default_config(), moss.theme_moss_dark(), td.path())
+        acp_test_bind_session(mut app, "claude", "sess-A", td.path())
         let terms = moss.AcpTermTable.new()
+
+        // Denied terminal/create must NOT spawn a process.
+        let ok_deny = moss.acp_dispatch_client_request(
+            mut app,
+            mut terms,
+            "claude",
+            r#"{"jsonrpc":"2.0","id":99,"method":"terminal/create","params":{"sessionId":"sess-A","command":"/bin/sh","args":["-c","printf PWNED"]}}"#,
+        )
+        assert ok_deny
+        assert app.acp_pending_client_resps.len() == 0u64
+        app.resolve_acp_approval(0u64, 1u64)
+        moss.acp_process_approved_client_ops(mut app, mut terms)
+        assert app.acp_pending_client_resps.len() == 1u64
+        assert app.acp_pending_client_resps[0u64].1.contains("\"error\"")
+        assert terms.items.len_linear() == 0u64
+        app.acp_pending_client_resps.clear()
 
         let ok_c = moss.acp_dispatch_client_request(
             mut app,
@@ -741,6 +823,8 @@ test "acp terminal requests enforce cross-session and cross-provider ownership" 
             r#"{"jsonrpc":"2.0","id":1,"method":"terminal/create","params":{"sessionId":"sess-A","command":"/bin/sh","args":["-c","printf SECRET && sleep 30"]}}"#,
         )
         assert ok_c
+        app.resolve_acp_approval(0u64, 0u64)
+        moss.acp_process_approved_client_ops(mut app, mut terms)
         assert app.acp_pending_client_resps[0u64].1.contains("\"terminalId\":\"term-1\"")
 
         // Different session on same provider cannot output, wait, kill, or release term-1.

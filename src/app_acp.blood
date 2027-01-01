@@ -790,28 +790,262 @@ pub fn AcpTermTable.stop_all(move tbl: moss.AcpTermTable) needs { std.sys.Proces
 // 2. Client-Side ACP Request Dispatcher (`fs/*` & `terminal/*`)
 // ============================================================================
 
-/// Resolves all allowed workspace roots for an incoming client-side ACP request by matching
-/// `(provider_id, session_id)` against open threads, falling back to active tab / workspace roots.
-priv fn acp_effective_roots_for_session(app: moss.App, provider_id: str, session_id: str) -> Vec<str> {
-    if !session_id.is_empty() {
-        for ti in 0u64..app.acp_tabs.len() {
-            if app.acp_tabs[ti].provider_id == provider_id && app.acp_tabs[ti].session_id == session_id {
-                return app.acp_thread_roots(ti)
-            }
+/// Pending client-side ACP operation awaiting explicit user approval.
+@derive(Eq, Show)
+pub enum AcpPendingClientOp {
+    FsWrite(moss.AcpFsWriteReq, Vec<str>)
+    TermCreate(moss.AcpTermCreateReq, Vec<str>)
+}
+
+/// Queue item binding an in-UI `AcpApprovalReq` (`client-req-<n>`) to a client-side ACP op.
+@derive(Eq, Show)
+pub struct AcpPendingClientApproval {
+    approval_id: str = ""
+    provider_id: str = ""
+    session_id: str = ""
+    op: moss.AcpPendingClientOp
+}
+
+/// Finds the open ACP thread tab strictly matching `(provider_id, session_id)`.
+priv fn acp_find_session_tab_idx(app: moss.App, provider_id: str, session_id: str) -> Option<u64> {
+    if session_id.is_empty() { return .None }
+    for ti in 0u64..app.acp_tabs.len() {
+        if app.acp_tabs[ti].provider_id == provider_id && app.acp_tabs[ti].session_id == session_id {
+            return .Some(ti)
         }
     }
-    if app.acp_active_tab < app.acp_tabs.len() && app.acp_tabs[app.acp_active_tab].provider_id == provider_id {
-        return app.acp_thread_roots(app.acp_active_tab)
+    .None
+}
+
+/// Resolves all allowed workspace roots for an incoming client-side ACP request by strictly
+/// matching `(provider_id, session_id)` against open threads. Fails closed (`[]`) when the
+/// `session_id` is empty or unmatched so an agent cannot bypass per-thread root scoping.
+priv fn acp_effective_roots_for_session(app: moss.App, provider_id: str, session_id: str) -> Vec<str> {
+    if acp_find_session_tab_idx(app, provider_id, session_id) is .Some(ti) {
+        return app.acp_thread_roots(ti)
     }
-    if app.project_roots.len() > 0u64 {
-        return app.project_roots.clone()
-    }
-    if !app.project_root.is_empty() { return [app.project_root.clone()] }
     []
 }
 
+priv fn acp_validate_term_create_req(
+    req: moss.AcpTermCreateReq,
+    project_roots: [str],
+    active_term_count: u64,
+) -> Result<(), str> needs { std.sys.Fs } {
+    let raw_cmd = req.command.trim()
+    if raw_cmd.is_empty() || acp_str_has_nul(raw_cmd) {
+        return .Err("terminal command is empty or invalid")
+    }
+    for ai in 0u64..req.args.len() {
+        if acp_str_has_nul(req.args[ai]) {
+            return .Err("terminal argument contains NUL byte")
+        }
+    }
+    if active_term_count >= 32u64 {
+        return .Err("too many active managed terminals")
+    }
+    if project_roots.len() == 0u64 {
+        return .Err("workspace root is empty")
+    }
+    let primary_root = acp_norm_no_trailing_slash(project_roots[0u64])
+    if primary_root.is_empty() {
+        return .Err("workspace root is empty")
+    }
+    let cwd = ""
+    if req.cwd.trim().is_empty() {
+        cwd = primary_root.clone()
+    } else {
+        for ri in 0u64..project_roots.len() {
+            let nr = acp_norm_no_trailing_slash(project_roots[ri])
+            if nr.is_empty() { continue }
+            if moss.acp_resolve_workspace_path(nr, req.cwd) is .Some(resolved) {
+                let real_r = std.sys.Fs.resolve(nr) catch { std.sys.IoError { .. } => continue }
+                let real_c = std.sys.Fs.resolve(resolved) catch { std.sys.IoError { .. } => continue }
+                if moss.acp_path_inside_root(real_r, real_c) {
+                    cwd = resolved
+                    break
+                }
+            }
+        }
+        if cwd.is_empty() {
+            return .Err("terminal cwd escapes workspace root")
+        }
+    }
+    let cwd_exists = std.sys.Fs.exists(cwd) catch { std.sys.IoError { .. } => false }
+    if !cwd_exists {
+        return .Err("terminal cwd does not exist")
+    }
+    .Ok(())
+}
+
+priv fn acp_format_term_create_summary(req: moss.AcpTermCreateReq) -> str {
+    let out = req.command.trim()
+    for ai in 0u64..req.args.len() {
+        out.push(" ")
+        out.push(req.args[ai])
+    }
+    if !req.cwd.trim().is_empty() {
+        out.push(" (cwd: ${req.cwd.trim()})")
+    }
+    if req.env.len() > 0u64 {
+        out.push(" [env:")
+        for ei in 0u64..req.env.len() {
+            if ei > 0u64 { out.push(",") }
+            out.push(" ")
+            out.push(req.env[ei].name.trim())
+        }
+        out.push("]")
+    }
+    out
+}
+
+priv fn acp_client_approval_options() -> Vec<moss.AcpPermissionOption> {
+    [
+        moss.AcpPermissionOption { option_id: "allow_once", name: "Allow once", kind: "allow_once" },
+        moss.AcpPermissionOption { option_id: "reject_once", name: "Deny", kind: "reject_once" },
+    ]
+}
+
+priv fn acp_enqueue_client_approval(
+    mut app: moss.App,
+    tab_idx: u64,
+    provider_id: str,
+    session_id: str,
+    move approval_req: moss.AcpApprovalReq,
+    move op: moss.AcpPendingClientOp,
+) -> Result<(), str> {
+    if tab_idx >= app.acp_tabs.len() {
+        return .Err("no active ACP thread for approval")
+    }
+    let turns_n = app.acp_tabs[tab_idx].turns.len()
+    if turns_n == 0u64 {
+        return .Err("no active turn to authorize client request")
+    }
+    let ti = turns_n - 1u64
+    let aid = approval_req.id.clone()
+    app.acp_pending_client_approvals.push(moss.AcpPendingClientApproval {
+        approval_id: aid
+        provider_id: provider_id.clone()
+        session_id: session_id.clone()
+        op: move op
+    })
+    if app.acp_tabs[tab_idx].turns[ti].approval.is_none() {
+        app.acp_tabs[tab_idx].turns[ti].approval = .Some(move approval_req)
+    } else {
+        app.acp_tabs[tab_idx].turns[ti].approval_queue.push(move approval_req)
+    }
+    app.acp_tabs[tab_idx].status = moss.AcpThreadStatus.WaitingApproval
+    app.dirty_frame = true
+    .Ok(())
+}
+
+/// Resolves a pending client-side ACP approval (`client-req-<n>`). When approved, queues the
+/// operation for execution by `acp_process_approved_client_ops`; when denied/canceled, queues
+/// a JSON-RPC error response immediately.
+pub fn acp_resolve_client_approval(
+    mut app: moss.App,
+    approval_id: str,
+    approved: bool,
+    deny_msg: str,
+) {
+    let keep: Vec<moss.AcpPendingClientApproval> = []
+    let matched_opt: Option<moss.AcpPendingClientApproval> = .None
+    for i in 0u64..app.acp_pending_client_approvals.len() {
+        let item = app.acp_pending_client_approvals[i].clone()
+        if item.approval_id == approval_id && matched_opt.is_none() {
+            matched_opt = .Some(move item)
+        } else {
+            keep.push(move item)
+        }
+    }
+    app.acp_pending_client_approvals = move keep
+    let .Some(item) = matched_opt else { return }
+    if approved {
+        app.acp_approved_client_ops.push(move item)
+        app.dirty_frame = true
+        return
+    }
+    let req_id_raw = match item.op {
+        .FsWrite(r, _) => r.req_id_raw.clone()
+        .TermCreate(r, _) => r.req_id_raw.clone()
+    }
+    app.acp_pending_client_resps.push((
+        item.provider_id.clone(),
+        moss.build_acp_error_resp(req_id_raw, -32000i64, deny_msg),
+    ))
+    app.dirty_frame = true
+}
+
+/// Executes user-approved client-side ACP operations (`fs/write_text_file`, `terminal/create`)
+/// and queues their JSON-RPC responses on `app.acp_pending_client_resps`.
+pub fn acp_process_approved_client_ops(
+    mut app: moss.App,
+    mut terms: moss.AcpTermTable,
+) needs { std.sys.Fs, std.sys.Process } {
+    if app.acp_approved_client_ops.is_empty() { return }
+    let ops = std.mem.replace(mut app.acp_approved_client_ops, [])
+    for i in 0u64..ops.len() {
+        let item = ops[i].clone()
+        match item.op {
+            .FsWrite(r, eff_roots) => {
+                match acp_resolve_confined_fs_path_multi(eff_roots.view_of(), r.path, true) {
+                    .Err(msg) => {
+                        app.acp_pending_client_resps.push((
+                            item.provider_id.clone(),
+                            moss.build_acp_error_resp(r.req_id_raw, -32602i64, msg),
+                        ))
+                    }
+                    .Ok(full) => {
+                        let write_ok = try {
+                            moss.write_file_text_atomic(full, r.content)?
+                            true
+                        } catch {
+                            std.sys.IoError { .. } => false
+                        }
+                        if !write_ok {
+                            app.acp_pending_client_resps.push((
+                                item.provider_id.clone(),
+                                moss.build_acp_error_resp(r.req_id_raw, -32000i64, "failed to write file: ${r.path}"),
+                            ))
+                        } else {
+                            if acp_find_open_buffer_idx(app, full) is .Some(bi) {
+                                let _ = app.buffers[bi].replace_text_preserving_cursor_undoable(r.content)
+                                app.buffers[bi].mark_saved()
+                                acp_stamp_buffer_stat(mut app, bi, full)
+                                app.ensure_cache(bi)
+                                app.dirty_frame = true
+                            }
+                            app.acp_pending_client_resps.push((
+                                item.provider_id.clone(),
+                                moss.build_acp_fs_write_resp(r.req_id_raw),
+                            ))
+                        }
+                    }
+                }
+            }
+            .TermCreate(r, eff_roots) => {
+                match terms.create_in_roots_for(r.clone(), eff_roots.view_of(), item.provider_id) {
+                    .Ok(tid) => {
+                        app.acp_pending_client_resps.push((
+                            item.provider_id.clone(),
+                            moss.build_acp_terminal_create_resp(r.req_id_raw, tid),
+                        ))
+                    }
+                    .Err(msg) => {
+                        app.acp_pending_client_resps.push((
+                            item.provider_id.clone(),
+                            moss.build_acp_error_resp(r.req_id_raw, -32602i64, msg),
+                        ))
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Dispatches an incoming agent-to-client ACP JSON-RPC request (`fs/*` or `terminal/*`),
-/// queuing the JSON-RPC reply on `app.acp_pending_client_resps`.
+/// queuing the JSON-RPC reply on `app.acp_pending_client_resps` (or queuing an explicit
+/// user approval card before mutating files or spawning terminal commands).
 /// Returns `false` if `raw_line` is not a client request.
 pub fn acp_dispatch_client_request(
     mut app: moss.App,
@@ -825,6 +1059,13 @@ pub fn acp_dispatch_client_request(
     match req {
         .FsReadTextFile(r) => {
             let eff_roots = acp_effective_roots_for_session(app, provider_id, r.session_id)
+            if eff_roots.is_empty() {
+                app.acp_pending_client_resps.push((
+                    provider_id.clone(),
+                    moss.build_acp_error_resp(r.req_id_raw, -32602i64, "unknown or unbound sessionId"),
+                ))
+                return true
+            }
             match acp_resolve_confined_fs_path_multi(eff_roots.view_of(), r.path, false) {
                 .Err(msg) => {
                     app.acp_pending_client_resps.push((
@@ -864,7 +1105,14 @@ pub fn acp_dispatch_client_request(
             true
         }
         .FsWriteTextFile(r) => {
-            let eff_roots = acp_effective_roots_for_session(app, provider_id, r.session_id)
+            let .Some(tab_idx) = acp_find_session_tab_idx(app, provider_id, r.session_id) else {
+                app.acp_pending_client_resps.push((
+                    provider_id.clone(),
+                    moss.build_acp_error_resp(r.req_id_raw, -32602i64, "unknown or unbound sessionId"),
+                ))
+                return true
+            }
+            let eff_roots = app.acp_thread_roots(tab_idx)
             match acp_resolve_confined_fs_path_multi(eff_roots.view_of(), r.path, true) {
                 .Err(msg) => {
                     app.acp_pending_client_resps.push((
@@ -872,29 +1120,30 @@ pub fn acp_dispatch_client_request(
                         moss.build_acp_error_resp(r.req_id_raw, -32602i64, msg),
                     ))
                 }
-                .Ok(full) => {
-                    let write_ok = try {
-                        moss.write_file_text_atomic(full, r.content)?
-                        true
-                    } catch {
-                        std.sys.IoError { .. } => false
+                .Ok(_) => {
+                    app.acp_client_approval_seq += 1u64
+                    let aid = "client-req-${app.acp_client_approval_seq}"
+                    let ap = moss.AcpApprovalReq {
+                        id: aid
+                        session_id: r.session_id.clone()
+                        title: "Write file: ${r.path}"
+                        kind: "Edit file"
+                        command: r.path.clone()
+                        locations: [r.path.clone()]
+                        options: acp_client_approval_options()
+                        risk: moss.classify_acp_risk("Edit", r.path)
                     }
-                    if !write_ok {
+                    if acp_enqueue_client_approval(
+                        mut app,
+                        tab_idx,
+                        provider_id,
+                        r.session_id,
+                        move ap,
+                        moss.AcpPendingClientOp.FsWrite(r.clone(), move eff_roots),
+                    ) is .Err(msg) {
                         app.acp_pending_client_resps.push((
                             provider_id.clone(),
-                            moss.build_acp_error_resp(r.req_id_raw, -32000i64, "failed to write file: ${r.path}"),
-                        ))
-                    } else {
-                        if acp_find_open_buffer_idx(app, full) is .Some(bi) {
-                            let _ = app.buffers[bi].replace_text_preserving_cursor_undoable(r.content)
-                            app.buffers[bi].mark_saved()
-                            acp_stamp_buffer_stat(mut app, bi, full)
-                            app.ensure_cache(bi)
-                            app.dirty_frame = true
-                        }
-                        app.acp_pending_client_resps.push((
-                            provider_id.clone(),
-                            moss.build_acp_fs_write_resp(r.req_id_raw),
+                            moss.build_acp_error_resp(r.req_id_raw, -32000i64, msg),
                         ))
                     }
                 }
@@ -902,20 +1151,51 @@ pub fn acp_dispatch_client_request(
             true
         }
         .TerminalCreate(r) => {
-            let eff_roots = acp_effective_roots_for_session(app, provider_id, r.session_id)
-            match terms.create_in_roots_for(r.clone(), eff_roots.view_of(), provider_id) {
-                .Ok(tid) => {
-                    app.acp_pending_client_resps.push((
-                        provider_id.clone(),
-                        moss.build_acp_terminal_create_resp(r.req_id_raw, tid),
-                    ))
-                }
-                .Err(msg) => {
-                    app.acp_pending_client_resps.push((
-                        provider_id.clone(),
-                        moss.build_acp_error_resp(r.req_id_raw, -32602i64, msg),
-                    ))
-                }
+            let .Some(tab_idx) = acp_find_session_tab_idx(app, provider_id, r.session_id) else {
+                app.acp_pending_client_resps.push((
+                    provider_id.clone(),
+                    moss.build_acp_error_resp(r.req_id_raw, -32602i64, "unknown or unbound sessionId"),
+                ))
+                return true
+            }
+            let eff_roots = app.acp_thread_roots(tab_idx)
+            if acp_validate_term_create_req(r.clone(), eff_roots.view_of(), terms.items.len_linear()) is .Err(msg) {
+                app.acp_pending_client_resps.push((
+                    provider_id.clone(),
+                    moss.build_acp_error_resp(r.req_id_raw, -32602i64, msg),
+                ))
+                return true
+            }
+            let summary = acp_format_term_create_summary(r.clone())
+            let base_risk = moss.classify_acp_risk("Run command", summary)
+            let risk = if r.env.len() > 0u64 && base_risk == moss.AcpRisk.Low {
+                moss.AcpRisk.Medium
+            } else {
+                base_risk
+            }
+            app.acp_client_approval_seq += 1u64
+            let aid = "client-req-${app.acp_client_approval_seq}"
+            let ap = moss.AcpApprovalReq {
+                id: aid
+                session_id: r.session_id.clone()
+                title: "Run terminal command"
+                kind: "Run command"
+                command: summary
+                options: acp_client_approval_options()
+                risk
+            }
+            if acp_enqueue_client_approval(
+                mut app,
+                tab_idx,
+                provider_id,
+                r.session_id,
+                move ap,
+                moss.AcpPendingClientOp.TermCreate(r.clone(), move eff_roots),
+            ) is .Err(msg) {
+                app.acp_pending_client_resps.push((
+                    provider_id.clone(),
+                    moss.build_acp_error_resp(r.req_id_raw, -32000i64, msg),
+                ))
             }
             true
         }
@@ -1183,6 +1463,22 @@ pub fn acp_reset_provider_state(mut app: moss.App, provider_id: str) {
         }
     }
     app.acp_pending_client_resps = move keep_cr
+
+    let keep_ca: Vec<moss.AcpPendingClientApproval> = []
+    for i in 0u64..app.acp_pending_client_approvals.len() {
+        if app.acp_pending_client_approvals[i].provider_id != provider_id {
+            keep_ca.push(app.acp_pending_client_approvals[i].clone())
+        }
+    }
+    app.acp_pending_client_approvals = move keep_ca
+
+    let keep_ao: Vec<moss.AcpPendingClientApproval> = []
+    for i in 0u64..app.acp_approved_client_ops.len() {
+        if app.acp_approved_client_ops[i].provider_id != provider_id {
+            keep_ao.push(app.acp_approved_client_ops[i].clone())
+        }
+    }
+    app.acp_approved_client_ops = move keep_ao
 
     let keep_send: Vec<str> = []
     for i in 0u64..app.acp_pending_send_tabs.len() {
