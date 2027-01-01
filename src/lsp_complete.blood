@@ -234,24 +234,64 @@ pub fn WorkspaceIndex.index_file(mut idx: moss.WorkspaceIndex, path: str, text: 
     idx.file_texts.insert(path.clone(), text.clone())
 }
 
+priv const WS_MAX_MANIFEST_BYTES: u64 = 1048576u64
+priv const WS_MAX_SOURCE_FILE_BYTES: u64 = 1048576u64
+priv const WS_MAX_INDEX_FILES: u64 = 2000u64
+priv const WS_MAX_INDEX_BYTES: u64 = 33554432u64
+
+priv fn ws_read_bounded_text(path: str, max_bytes: u64) -> Option<str> needs { std.sys.Fs } {
+    try {
+        let raw = std.sys.Fs.read_regular_bounded_nofollow(path, max_bytes)?
+        .Some(std.text.from_utf8_slice(raw.view_of())?)
+    } catch {
+        std.sys.IoError { .. } => .None
+        std.Malformed { .. } => .None
+    }
+}
+
+priv fn ws_resolve_confined_dir(root_real: str, raw_target: str) -> Option<str> needs { std.sys.Fs } {
+    let t = raw_target.trim()
+    if t.is_empty() { return .None }
+    let joined = if t.starts_with("/") {
+        std.path.normalize(t)
+    } else {
+        std.path.normalize(std.path.join(root_real, t))
+    }
+    if joined.is_empty() || joined == "/" { return .None }
+    let resolved = std.sys.Fs.resolve(joined) catch { std.sys.IoError { .. } => { return .None } }
+    if !moss.acp_path_inside_root(root_real, resolved) {
+        return .None
+    }
+    let st = std.sys.Fs.lstat(resolved) catch { std.sys.IoError { .. } => { return .None } }
+    if st.kind != .Dir { return .None }
+    .Some(resolved)
+}
+
 pub fn WorkspaceIndex.index_dir(mut idx: moss.WorkspaceIndex, root: str) needs { std.sys.Fs } {
     let raw = root.trim()
     if raw.is_empty() { return }
     let clean = std.path.normalize(raw)
     if clean.is_empty() || clean == "/" { return }
-    index_dir_walk(mut idx, clean, 0u64)
+    let root_real = std.sys.Fs.resolve(clean) catch { std.sys.IoError { .. } => { return } }
+    let files_n: u64 = 0u64
+    let bytes_n: u64 = 0u64
+    index_dir_walk(mut idx, root_real, root_real, 0u64, mut files_n, mut bytes_n)
 }
 
-/// Indexes project dependencies from `package.blood`, `package.lock`, and `.blood/pkgs/`.
+/// Indexes project dependencies from `package.blood`, `package.lock`, `.blood/pkgs/`, and
+/// `workspace.blood` with strict workspace-root confinement and per-file/total-budget bounds.
 pub fn WorkspaceIndex.index_deps(mut idx: moss.WorkspaceIndex, root: str) needs { std.sys.Fs } {
     let raw = root.trim()
     if raw.is_empty() { return }
     let clean = std.path.normalize(raw)
     if clean.is_empty() || clean == "/" { return }
+    let root_real = std.sys.Fs.resolve(clean) catch { std.sys.IoError { .. } => { return } }
+    let files_n: u64 = 0u64
+    let bytes_n: u64 = 0u64
 
     // 1. Parse `<root>/package.blood` for `Dep { name: "...", source: .Path { path: "..." } }`
-    let pkg_blood_path = std.path.join(clean, "package.blood")
-    let pkg_blood_opt: Option<str> = try { std.sys.Fs.read_text(pkg_blood_path)? }
+    let pkg_blood_path = std.path.join(root_real, "package.blood")
+    let pkg_blood_opt = ws_read_bounded_text(pkg_blood_path, moss.WS_MAX_MANIFEST_BYTES)
     if pkg_blood_opt is .Some(pkg_text) {
         let lines = pkg_text.lines()
         let in_dep = false
@@ -280,15 +320,8 @@ pub fn WorkspaceIndex.index_deps(mut idx: moss.WorkspaceIndex, root: str) needs 
                 }
                 if is_path_dep {
                     if extract_quoted_field(code, "path") is .Some(rel_path) {
-                        if !rel_path.is_empty() {
-                            let resolved = if rel_path.starts_with("/") {
-                                std.path.normalize(rel_path)
-                            } else {
-                                std.path.normalize(std.path.join(clean, rel_path))
-                            }
-                            if !resolved.is_empty() && resolved != "/" {
-                                index_deps_walk(mut idx, resolved, 0u64)
-                            }
+                        if ws_resolve_confined_dir(root_real, rel_path) is .Some(confined_dep) {
+                            index_deps_walk(mut idx, root_real, confined_dep, 0u64, mut files_n, mut bytes_n)
                         }
                     }
                 }
@@ -311,8 +344,8 @@ pub fn WorkspaceIndex.index_deps(mut idx: moss.WorkspaceIndex, root: str) needs 
     }
 
     // 2. Parse `<root>/package.lock` for `name: "..."` entries
-    let lock_path = std.path.join(clean, "package.lock")
-    let lock_opt: Option<str> = try { std.sys.Fs.read_text(lock_path)? }
+    let lock_path = std.path.join(root_real, "package.lock")
+    let lock_opt = ws_read_bounded_text(lock_path, moss.WS_MAX_MANIFEST_BYTES)
     if lock_opt is .Some(lock_text) {
         let lines = lock_text.lines()
         for li in 0..lines.len() {
@@ -326,23 +359,26 @@ pub fn WorkspaceIndex.index_deps(mut idx: moss.WorkspaceIndex, root: str) needs 
         }
     }
 
-    // 3. Walk `<root>/.blood/pkgs/` directly (do not skip `.blood` itself)
-    let pkgs_dir = std.path.join(clean, ".blood/pkgs")
-    let pkgs_exists: Option<bool> = try { std.sys.Fs.exists(pkgs_dir)? }
-    if pkgs_exists == .Some(true) {
-        index_deps_walk(mut idx, pkgs_dir, 0u64)
+    // 3. Walk `<root>/.blood/pkgs/` directly (confined strictly inside `root_real`)
+    if ws_resolve_confined_dir(root_real, ".blood/pkgs") is .Some(pkgs_real) {
+        index_deps_walk(mut idx, root_real, pkgs_real, 0u64, mut files_n, mut bytes_n)
     }
 
-    // 4. Parse `<root>/workspace.blood` `members: [...]` (supports `dir/*` globs & nested dirs)
-    index_workspace_members(mut idx, clean)
+    // 4. Parse `<root>/workspace.blood` `members: [...]` (supports `dir/*` globs & nested dirs, strictly inside `root_real`)
+    index_workspace_members(mut idx, root_real, mut files_n, mut bytes_n)
 }
 
-priv fn index_workspace_members(mut idx: moss.WorkspaceIndex, root: str) needs { std.sys.Fs } {
-    let ws_path = std.path.join(root, "workspace.blood")
-    let ws_opt: Option<str> = try { std.sys.Fs.read_text(ws_path)? }
-    let .Some(ws_text) = ws_opt else { return }
+priv fn index_workspace_members(
+    mut idx: moss.WorkspaceIndex,
+    root_real: str,
+    mut files_n: u64,
+    mut bytes_n: u64,
+) needs { std.sys.Fs } {
+    let ws_path = std.path.join(root_real, "workspace.blood")
+    let .Some(ws_text) = ws_read_bounded_text(ws_path, moss.WS_MAX_MANIFEST_BYTES) else { return }
     let members = extract_workspace_members_list(ws_text)
     for mi in 0..members.len() {
+        if files_n >= moss.WS_MAX_INDEX_FILES || bytes_n >= moss.WS_MAX_INDEX_BYTES { break }
         let pattern = members[mi].trim()
         if pattern.is_empty() { continue }
         if pattern.ends_with("/*") || pattern.ends_with("*") {
@@ -351,33 +387,32 @@ priv fn index_workspace_members(mut idx: moss.WorkspaceIndex, root: str) needs {
             } else {
                 lsp_sub_str(pattern, 0u64, pattern.len() - 1u64)
             }
-            let base_dir = if base_rel.is_empty() {
-                root.clone()
-            } else if base_rel.starts_with("/") {
-                std.path.normalize(base_rel)
+            let base_dir_opt: Option<str> = if base_rel.is_empty() {
+                .Some(root_real.clone())
             } else {
-                std.path.normalize(std.path.join(root, base_rel))
+                ws_resolve_confined_dir(root_real, base_rel)
             }
+            let .Some(base_dir) = base_dir_opt else { continue }
             let entries = std.sys.Fs.list(base_dir) catch { std.sys.IoError { .. } => { continue } }
             for ei in 0..entries.len() {
+                if files_n >= moss.WS_MAX_INDEX_FILES || bytes_n >= moss.WS_MAX_INDEX_BYTES { break }
                 let e = entries[ei]
                 if e.name.starts_with(".") { continue }
                 match e.kind {
                     .Dir => {
                         let mdir = std.path.join(base_dir, e.name)
-                        index_dir_walk(mut idx, mdir, 0u64)
+                        if ws_resolve_confined_dir(root_real, mdir) is .Some(confined_m) {
+                            index_dir_walk(mut idx, root_real, confined_m, 0u64, mut files_n, mut bytes_n)
+                        }
                     }
                     _ => ()
                 }
             }
         } else {
-            let mdir = if pattern.starts_with("/") {
-                std.path.normalize(pattern)
-            } else {
-                std.path.normalize(std.path.join(root, pattern))
-            }
-            if !mdir.is_empty() && mdir != "/" && mdir != root {
-                index_dir_walk(mut idx, mdir, 0u64)
+            if ws_resolve_confined_dir(root_real, pattern) is .Some(mdir) {
+                if mdir != root_real {
+                    index_dir_walk(mut idx, root_real, mdir, 0u64, mut files_n, mut bytes_n)
+                }
             }
         }
     }
@@ -987,21 +1022,34 @@ pub fn WorkspaceIndex.hydrate_deps(mut idx: moss.WorkspaceIndex, root: str) need
     }
 }
 
-fn index_deps_walk(mut idx: moss.WorkspaceIndex, dir: str, depth: u64) needs { std.sys.Fs } {
-    if depth > 6u64 { return }
-    let entries = std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => { return } }
+fn index_deps_walk(
+    mut idx: moss.WorkspaceIndex,
+    root_real: str,
+    dir: str,
+    depth: u64,
+    mut files_n: u64,
+    mut bytes_n: u64,
+) needs { std.sys.Fs } {
+    if depth > 6u64 || files_n >= moss.WS_MAX_INDEX_FILES || bytes_n >= moss.WS_MAX_INDEX_BYTES { return }
+    let dir_real = std.sys.Fs.resolve(dir) catch { std.sys.IoError { .. } => { return } }
+    if !moss.acp_path_inside_root(root_real, dir_real) { return }
+    let entries = std.sys.Fs.list(dir_real) catch { std.sys.IoError { .. } => { return } }
     for i in 0..entries.len() {
+        if files_n >= moss.WS_MAX_INDEX_FILES || bytes_n >= moss.WS_MAX_INDEX_BYTES { break }
         let e = entries[i]
         if e.name.starts_with(".") || e.name == "target" || e.name == "build" || e.name == "node_modules" || e.name == "vendor" {
             continue
         }
-        let full = std.path.join(dir, e.name)
+        let full = std.path.join(dir_real, e.name)
         match e.kind {
-            .Dir => index_deps_walk(mut idx, full, depth + 1u64)
+            .Dir => index_deps_walk(mut idx, root_real, full, depth + 1u64, mut files_n, mut bytes_n)
             .File => {
                 if e.name.ends_with(".blood") {
-                    let opt_text: Option<str> = try { std.sys.Fs.read_text(full)? }
-                    if opt_text is .Some(text) {
+                    let remain = moss.WS_MAX_INDEX_BYTES - bytes_n
+                    let cap = if remain < moss.WS_MAX_SOURCE_FILE_BYTES { remain } else { moss.WS_MAX_SOURCE_FILE_BYTES }
+                    if ws_read_bounded_text(full, cap) is .Some(text) {
+                        files_n += 1u64
+                        bytes_n += text.len()
                         idx.index_file(full, text)
                     }
                 }
@@ -1074,21 +1122,34 @@ fn extract_quoted_field(line: str, field: str) -> Option<str> {
     .None
 }
 
-fn index_dir_walk(mut idx: moss.WorkspaceIndex, dir: str, depth: u64) needs { std.sys.Fs } {
-    if depth > 12u64 { return }
-    let entries = std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => { return } }
+fn index_dir_walk(
+    mut idx: moss.WorkspaceIndex,
+    root_real: str,
+    dir: str,
+    depth: u64,
+    mut files_n: u64,
+    mut bytes_n: u64,
+) needs { std.sys.Fs } {
+    if depth > 12u64 || files_n >= moss.WS_MAX_INDEX_FILES || bytes_n >= moss.WS_MAX_INDEX_BYTES { return }
+    let dir_real = std.sys.Fs.resolve(dir) catch { std.sys.IoError { .. } => { return } }
+    if !moss.acp_path_inside_root(root_real, dir_real) { return }
+    let entries = std.sys.Fs.list(dir_real) catch { std.sys.IoError { .. } => { return } }
     for i in 0..entries.len() {
+        if files_n >= moss.WS_MAX_INDEX_FILES || bytes_n >= moss.WS_MAX_INDEX_BYTES { break }
         let e = entries[i]
         if e.name.starts_with(".") || e.name == "target" || e.name == "build" || e.name == "node_modules" || e.name == "vendor" {
             continue
         }
-        let full = std.path.join(dir, e.name)
+        let full = std.path.join(dir_real, e.name)
         match e.kind {
-            .Dir => index_dir_walk(mut idx, full, depth + 1u64)
+            .Dir => index_dir_walk(mut idx, root_real, full, depth + 1u64, mut files_n, mut bytes_n)
             .File => {
                 if e.name.ends_with(".blood") {
-                    let opt_text: Option<str> = try { std.sys.Fs.read_text(full)? }
-                    if opt_text is .Some(text) {
+                    let remain = moss.WS_MAX_INDEX_BYTES - bytes_n
+                    let cap = if remain < moss.WS_MAX_SOURCE_FILE_BYTES { remain } else { moss.WS_MAX_SOURCE_FILE_BYTES }
+                    if ws_read_bounded_text(full, cap) is .Some(text) {
+                        files_n += 1u64
+                        bytes_n += text.len()
                         idx.index_file(full, text)
                     }
                 }

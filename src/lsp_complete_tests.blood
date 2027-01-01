@@ -575,3 +575,37 @@ pub fn last_fn(z: str) -> u64 {
     // Out-of-bounds range returns empty cleanly
     assert moss.compute_inlay_hints(idx, path, src, 500u64, 600u64).is_empty()
 }
+
+test "lsp complete index_deps and index_dir confine manifest paths to workspace root and bound file sizes" {
+    provide { std.sys.Host } {
+        let ws = std.r#test.TempDir.with_prefix("moss-ws-idx-")?
+        defer ws.close_quiet()
+        let outside = std.r#test.TempDir.with_prefix("moss-ws-out-")?
+        defer outside.close_quiet()
+        let out_sub = std.path.join(outside.path(), "secret_pkg")
+        std.sys.Fs.make_dir_all(out_sub)?
+        std.sys.write_text(std.path.join(out_sub, "leak.blood"), "namespace leaked\npub fn secret_fn() -> u64 { 1u64 }\n")?
+
+        // Malicious package.blood and workspace.blood try absolute and .. paths outside workspace.
+        let pkg_blood = "Package {\n  name: \"evil\"\n  deps: [\n    Dep { name: \"leak\", source: .Path { path: \"${out_sub}\" } }\n  ]\n}\n"
+        std.sys.write_text(std.path.join(ws.path(), "package.blood"), pkg_blood)?
+        let ws_blood = "Workspace {\n  members: [\"${outside.path()}/*\", \"${out_sub}\", \"../outside\"]\n}\n"
+        std.sys.write_text(std.path.join(ws.path(), "workspace.blood"), ws_blood)?
+
+        // Also plant an oversized .blood file (> 1 MiB) inside workspace.
+        let big = std.bytes.Bytes.with_capacity(1048640u64)
+        big.push_str("pub fn huge_fn() -> u64 { 1u64 }\n// ")
+        for _ in 0u64..1048576u64 { big.push_byte(65u8) }
+        std.sys.Fs.write_atomic(std.path.join(ws.path(), "huge.blood"), big.view_of())?
+
+        let idx = moss.WorkspaceIndex.new()
+        idx.index_dir(ws.path())
+        idx.index_deps(ws.path())
+
+        // Neither the external directory nor the oversized file should have been indexed.
+        for k in idx.file_texts.keys_view() {
+            assert !k.contains("leak.blood")
+            assert !k.contains("huge.blood")
+        }
+    }
+}
