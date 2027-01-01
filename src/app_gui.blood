@@ -1649,6 +1649,29 @@ priv fn drain_fs_watcher(mut app: moss.App, mut watches: Vec<watch.Watch>) needs
 }
 
 priv fn sync_native_webview_core(mut app: moss.App) needs { std.sys.Fs, moss.MossWebViewSys } {
+    if !app.workspace_trusted {
+        if app.acp_preview_has_content
+            || !app.acp_preview_pending_html.is_empty()
+            || !app.acp_preview_pending_url.is_empty()
+            || app.acp_preview_pending_nav == "unload"
+        {
+            app.clear_acp_preview_state()
+            app.acp_preview_pending_nav = ""
+            provide { std.mem.Arena } {
+                let _ = try {
+                    let c_blank = std.ffi.CStr.from_str("about:blank")?
+                    moss.MossWebViewSys.load_url(c_blank)
+                } catch { _ => 0i32 }
+            }
+        }
+        if app.acp_preview_inspector_synced {
+            moss.MossWebViewSys.set_inspector(0i32)
+            app.acp_preview_inspector_synced = false
+        }
+        app.acp_preview_inspecting = false
+        moss.MossWebViewSys.sync(0i32, 0.0, 0.0, 0.0, 0.0)
+        return
+    }
     if app.acp_preview_theme_synced != app.theme.name {
         app.acp_preview_theme_synced = app.theme.name.clone()
         let (css, is_light) = moss.acp_theme_css_vars(app.theme)
@@ -1713,7 +1736,8 @@ priv fn sync_native_webview_core(mut app: moss.App) needs { std.sys.Fs, moss.Mos
             moss.MossWebViewSys.resign_focus()
         }
     }
-    let want_vis = app.acp_mode == moss.AcpViewMode.FullScreen
+    let want_vis = app.workspace_trusted
+        && app.acp_mode == moss.AcpViewMode.FullScreen
         && app.acp_sub_view == moss.AcpSubView.Preview
         && app.acp_preview_has_content
         && !app.settings_active
@@ -1773,6 +1797,18 @@ priv fn sync_native_webview_core(mut app: moss.App) needs { std.sys.Fs, moss.Mos
 }
 
 priv fn poll_native_webview_events(mut app: moss.App) needs { std.sys.Env, std.sys.Fs, moss.MossWebViewSys } {
+    if !app.workspace_trusted {
+        // Drain and discard any residual bridge/inspector messages after trust revocation.
+        for _ in 0u64..4u64 {
+            let ibuf: Vec<u8> = Vec.filled<u8>(64u64, 0u8)
+            if moss.MossWebViewSys.poll_inspect(mut ibuf.items.slice_mut(0u64, 64u64), 64i32) <= 0i32 { break }
+        }
+        for _ in 0u64..4u64 {
+            let mbuf: Vec<u8> = Vec.filled<u8>(64u64, 0u8)
+            if moss.MossWebViewSys.poll_message(mut mbuf.items.slice_mut(0u64, 64u64), 64i32) <= 0i32 { break }
+        }
+        return
+    }
     if !app.acp_preview_has_content { return }
     // 1. Drain point-and-click DOM inspector captures -> attach `@Element` context chip in composer.
     if app.acp_preview_inspecting || app.acp_preview_inspector_synced {
