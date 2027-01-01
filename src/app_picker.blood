@@ -1,0 +1,1208 @@
+/// Completion controller and fuzzy picker / command palette controller.
+namespace moss
+
+// ============================================================================
+// Completion Controller
+// ============================================================================
+
+pub fn word_prefix_len_before(line: str, col: u64) -> u64 {
+    let limit = if col < line.len() { col } else { line.len() }
+    loop (i: u64 = limit) {
+        if i == 0u64 { break limit }
+        let b = line.byte(i - 1u64)
+        let is_id = (b >= 97u8 && b <= 122u8) || (b >= 65u8 && b <= 90u8)
+            || (b >= 48u8 && b <= 57u8) || b == 95u8 || b == 35u8
+        if !is_id { break limit - i }
+        continue(i - 1u64)
+    }
+}
+
+priv fn parse_plugin_completion_kind(raw: str) -> moss.CompletionKind {
+    let k = std.text.lower(raw.trim())
+    if k == "function" || k == "func" || k == "fn" { .Function }
+    else if k == "method" { .Method }
+    else if k == "variable" || k == "var" { .Variable }
+    else if k == "parameter" || k == "param" { .Parameter }
+    else if k == "field" || k == "property" { .Field }
+    else if k == "type" || k == "class" || k == "struct" || k == "interface" { .Type }
+    else if k == "trait" { .Trait }
+    else if k == "enum" { .Enum }
+    else if k == "variant" || k == "enummember" { .Variant }
+    else if k == "module" { .Module }
+    else if k == "keyword" { .Keyword }
+    else if k == "snippet" { .Snippet }
+    else if k == "constant" || k == "const" { .Constant }
+    else if k == "attribute" || k == "attr" { .Attribute }
+    else { .Text }
+}
+
+priv fn push_unique_completion_item(mut items: Vec<moss.CompletionItem>, cand: moss.CompletionItem) {
+    for i in 0u64..items.len() {
+        if items[i].label == cand.label { return }
+    }
+    items.push(cand.clone())
+}
+
+priv fn parse_plugin_completion_reply(raw_json: str, mut out: Vec<moss.CompletionItem>) {
+    let trimmed = raw_json.trim()
+    if trimmed.is_empty() || trimmed == "null" { return }
+    let rb = std.bytes.of_str(trimmed)
+    let cur = std.json.Cursor.new(rb.view_of())
+    let kind = try { cur.kind()? } catch { std.json.Bad { .. } => { return } }
+    let list_cur = match kind {
+        .Array => cur
+        .Object => {
+            let .Some(fv) = try { cur.opt_field("items")? } catch { std.json.Bad { .. } => .None } else { return }
+            let fk = try { fv.kind()? } catch { std.json.Bad { .. } => { return } }
+            if fk != std.json.Kind.Array { return }
+            fv
+        }
+        _ => { return }
+    }
+    loop {
+        let next = try { list_cur.next_elem()? } catch { std.json.Bad { .. } => { break } }
+        let .Some(el) = next else { break }
+        let ek = try { el.kind()? } catch { std.json.Bad { .. } => { continue } }
+        if ek == std.json.Kind.Str {
+            let label = try { el.as_str()? } catch { std.json.Bad { .. } => "" }
+            if !label.is_empty() {
+                push_unique_completion_item(mut out, moss.CompletionItem {
+                    label: label.clone()
+                    detail: "plugin"
+                    insert_text: label
+                })
+            }
+            continue
+        }
+        if ek != std.json.Kind.Object { continue }
+        let label = try { el.str_or("label", "")? } catch { std.json.Bad { .. } => "" }
+        if label.is_empty() { continue }
+        let detail = try { el.str_or("detail", "")? } catch { std.json.Bad { .. } => "" }
+        let insert_raw = try { el.str_or("insert_text", "")? } catch { std.json.Bad { .. } => "" }
+        let insert_text = if insert_raw.is_empty() { label.clone() } else { insert_raw }
+        let kind_s = try { el.str_or("kind", "")? } catch { std.json.Bad { .. } => "" }
+        let doc = try { el.str_or("doc", "")? } catch { std.json.Bad { .. } => "" }
+        push_unique_completion_item(mut out, moss.CompletionItem {
+            label
+            detail
+            insert_text
+            kind: parse_plugin_completion_kind(kind_s)
+            doc
+        })
+    }
+}
+
+priv fn App.collect_plugin_completions(mut app: moss.App, lang_key: str, path: str, pos: moss.Pos, prefix: str) -> Vec<moss.CompletionItem> {
+    let out: Vec<moss.CompletionItem> = []
+    if app.plugin_mgr.complete_providers.is_empty() { return out }
+    let req_json = "{\"path\":${app_json_str(path)},\"line\":${pos.line},\"col\":${pos.col},\"prefix\":${app_json_str(prefix)}}"
+    let replies = app.plugin_mgr.dispatch_completions(lang_key, req_json, app.plugin_host_ctx())
+    app.drain_plugin_effects()
+    for rj in replies {
+        parse_plugin_completion_reply(rj, mut out)
+    }
+    move out
+}
+
+pub fn extract_plugin_hover_text(raw_json: str) -> str {
+    let trimmed = raw_json.trim()
+    if trimmed.is_empty() || trimmed == "null" { return "" }
+    let rb = std.bytes.of_str(trimmed)
+    let cur = std.json.Cursor.new(rb.view_of())
+    let kind = try { cur.kind()? } catch { std.json.Bad { .. } => { return trimmed.clone() } }
+    match kind {
+        .Str => try { cur.as_str()? } catch { std.json.Bad { .. } => "" }
+        .Object => {
+            let t = try { cur.str_or("text", "")? } catch { std.json.Bad { .. } => "" }
+            if !t.is_empty() { return t }
+            let rb2 = std.bytes.of_str(trimmed)
+            let cur2 = std.json.Cursor.new(rb2.view_of())
+            let c = try { cur2.str_or("contents", "")? } catch { std.json.Bad { .. } => "" }
+            if !c.is_empty() { return c }
+            let rb3 = std.bytes.of_str(trimmed)
+            let cur3 = std.json.Cursor.new(rb3.view_of())
+            try { cur3.str_or("markdown", "")? } catch { std.json.Bad { .. } => "" }
+        }
+        _ => ""
+    }
+}
+
+/// Recomputes autocomplete suggestions for the active buffer cursor (local Blood index, live LSP, or plugins).
+pub fn App.trigger_completion(mut app: moss.App) {
+    if app.active_buf >= app.buffers.len() { return }
+    let bi = app.active_buf
+    let text = app.buffers[bi].to_text()
+    let pos = app.buffers[bi].cursor
+    let path = app.buffers[bi].path.clone()
+    let line = app.buffers[bi].line(pos.line)
+    app.comp_prefix_len = word_prefix_len_before(line, pos.col)
+    let pstart = if pos.col >= app.comp_prefix_len { pos.col - app.comp_prefix_len } else { 0u64 }
+    let pend = if pos.col <= line.len() { pos.col } else { line.len() }
+    let prefix = if pstart < pend { moss.str_slice(line, pstart, pend) } else { "" }
+    let lh = app.buffers[bi].lang_hint.clone()
+    let lk = active_buffer_lang_key(app)
+    let eff_lang = if !lh.is_empty() && lk == "plain" { lh.clone() } else { lk }
+    let plugin_items = app.collect_plugin_completions(eff_lang, path.clone(), pos, prefix)
+    if lh == "blood" {
+        let items = moss.complete(app.ws_index, path, text, pos, 40u64)
+        for pi in plugin_items {
+            push_unique_completion_item(mut items, pi.clone())
+        }
+        app.comp_lsp_items = []
+        app.comp_is_incomplete = false
+        app.comp_server_label = "blood-lsp"
+        if items.len() == 0u64 {
+            app.comp_items = []
+            app.comp_active = false
+            app.comp_selected = 0u64
+        } else {
+            app.comp_items = move items
+            app.comp_selected = 0u64
+            app.comp_active = true
+        }
+    } else {
+        let lsp_live_comp = app_has_live_lsp(app)
+        if lsp_live_comp {
+            app.lsp_want_comp = true
+        }
+        if plugin_items.len() > 0u64 {
+            app.comp_lsp_items = []
+            app.comp_is_incomplete = false
+            app.comp_server_label = "plugin"
+            app.comp_items = move plugin_items
+            app.comp_selected = 0u64
+            app.comp_active = true
+        } else if !lsp_live_comp {
+            app.comp_lsp_items = []
+            app.comp_is_incomplete = false
+            app.comp_items = []
+            app.comp_active = false
+        }
+    }
+    app.dirty_frame = true
+}
+
+pub fn App.accept_completion(mut app: moss.App) {
+    if !app.comp_active || app.comp_items.len() == 0u64 || app.active_buf >= app.buffers.len() {
+        app.comp_active = false
+        return
+    }
+    let idx = if app.comp_selected < app.comp_items.len() { app.comp_selected } else { 0u64 }
+    if idx < app.comp_lsp_items.len() {
+        if moss.lsp_accept_completion_ext(mut app, idx) {
+            return
+        }
+    }
+    let item = app.comp_items[idx].clone()
+    let raw_insert = if item.insert_text.len() > 0u64 { item.insert_text } else { item.label }
+    let (insert, snippet_off) = moss.strip_snippet_placeholders(raw_insert)
+    let bi = app.active_buf
+    let cur = app.buffers[bi].cursor
+    let cur_line = app.buffers[bi].line(cur.line)
+    let pfx_len = word_prefix_len_before(cur_line, cur.col)
+    let start_col = if cur.col > pfx_len { cur.col - pfx_len } else { 0u64 }
+    let rng = moss.Range.new(moss.Pos.new(cur.line, start_col), cur)
+    let end_cursor = app.buffers[bi].replace_range(rng, insert)
+    let new_cursor = match snippet_off {
+        .Some(off) => app.buffers[bi].clamp_pos(moss.Pos.new(cur.line, start_col + off))
+        .None => end_cursor
+    }
+    app.buffers[bi].cursor = new_cursor
+    app.buffers[bi].preferred_col = new_cursor.col
+    if item.additional_text_edits.len() > 0u64 {
+        let _ = moss.app_apply_lsp_edits_to_buf(mut app, bi, item.additional_text_edits.view_of())
+    } else if item.raw_item_json.len() > 0u64 {
+        app.lsp_want_resolve_json = item.raw_item_json.clone()
+    }
+    app.comp_active = false
+    app.comp_items = []
+    app.comp_lsp_items = []
+    app.comp_is_incomplete = false
+    app.ensure_cache(bi)
+    app.dirty_frame = true
+}
+
+// ============================================================================
+// Fuzzy Picker / Command Palette Controller
+// ============================================================================
+
+priv fn default_browse_seed(project_root: str) -> str {
+    let norm = std.path.normalize(project_root)
+    let parent_opt: Option<str> = try { .Some(std.path.parent(norm)?) } catch { NotFound { .. } => .None }
+    let base = match parent_opt {
+        .Some(p) => if p.is_empty() { norm } else { p }
+        .None => norm
+    }
+    if base.ends_with("/") { base } else { "${base}/" }
+}
+
+priv fn split_browse_query(raw: str) -> (str, str) needs { std.sys.Fs, std.sys.Env } {
+    let exp = expand_tilde_path(raw)
+    if exp.is_empty() {
+        let home = std.sys.Env.var("HOME") ?? "/"
+        return (home, "")
+    }
+    if exp.ends_with("/") {
+        let clean = if exp.len() > 1u64 { std.path.normalize(exp) } else { "/" }
+        return (clean, "")
+    }
+    if moss.is_dir(exp) {
+        return (std.path.normalize(exp), "")
+    }
+    let last_slash: u64 = 0u64
+    let found = false
+    for i in 0u64..exp.len() {
+        if exp.byte(i) == 47u8 { last_slash = i; found = true }
+    }
+    if !found {
+        let home = std.sys.Env.var("HOME") ?? "/"
+        return (home, exp)
+    }
+    let dir = if last_slash == 0u64 { "/" } else { moss.str_slice(exp, 0u64, last_slash) }
+    let flt = moss.str_slice(exp, last_slash + 1u64, exp.len())
+    (dir, flt)
+}
+
+priv fn list_dirs_in(dir: str, filter_low: str, show_hidden: bool, max_items: u64) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let listed_opt: Option<Vec<std.sys.DirEntry>> = try { .Some(std.sys.Fs.list(dir)?) } catch {
+        std.sys.IoError { .. } => .None
+    }
+    let .Some(entries) = listed_opt else { return out }
+    let names: Vec<str> = []
+    for i in 0u64..entries.len() {
+        let e = entries[i]
+        if e.kind != .Dir { continue }
+        if !show_hidden && e.name.starts_with(".") { continue }
+        if filter_low.len() > 0u64 && !std.text.lower(e.name).contains(filter_low) { continue }
+        names.push(e.name.clone())
+    }
+    names.sort_by { a, b => std.text.cmp(std.text.lower(a), std.text.lower(b)) }
+    for i in 0u64..names.len() {
+        out.push(std.path.normalize(std.path.join(dir, names[i])))
+        if out.len() >= max_items { break }
+    }
+    move out
+}
+
+pub fn App.open_picker(mut app: moss.App, kind: moss.PickerKind) needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    app.clear_all_drags()
+    app.picker_active = true
+    app.picker_kind = kind
+    app.picker_query = if kind == moss.PickerKind.AddProject || kind == moss.PickerKind.AddFolder {
+        shorten_home_path(default_browse_seed(app.project_root))
+    } else {
+        ""
+    }
+    app.picker_selected = 0u64
+    app.comp_active = false
+    app.hover_active = false
+    app.clear_plugin_key_seq()
+    app.ws_dropdown_open = false
+    app.git_branch_dropdown_open = false
+    app.git_commit_focused = false
+    app.term_menu_open = false
+    app.ctx_menu_active = false
+    app.lsp_popover_open = false
+    app.refresh_picker_items()
+    if kind == moss.PickerKind.DocSymbols && active_buffer_lang_key(app) != "blood" {
+        app.lsp_want_doc_symbols = true
+    } else if kind == moss.PickerKind.WorkspaceSymbols && active_buffer_lang_key(app) != "blood" {
+        app.lsp_want_ws_symbols = true
+    }
+    app.dirty_frame = true
+}
+
+pub fn App.close_picker(mut app: moss.App) {
+    app.picker_active = false
+    app.picker_query = ""
+    app.picker_items = []
+    app.picker_paths = []
+    app.picker_lines = []
+    app.picker_cols = []
+    app.picker_selected = 0u64
+    app.dirty_frame = true
+}
+
+pub fn App.refresh_picker_items(mut app: moss.App) needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    app.picker_items = []
+    app.picker_paths = []
+    app.picker_lines = []
+    app.picker_cols = []
+    let q = app.picker_query.clone()
+    let q_low = std.text.lower(q)
+
+    match app.picker_kind {
+        .Files => {
+            let hits = moss.fuzzy_find_files(app.all_files.view_of(), q, 32u64)
+            for i in 0..hits.len() {
+                let p = hits[i].clone()
+                app.picker_items.push(moss.PopupItemView { label: p.clone(), detail: "file", selected: i == 0u64 })
+                app.picker_paths.push(p)
+                app.picker_lines.push(0u64)
+                app.picker_cols.push(0u64)
+            }
+        }
+        .Grep => {
+            if q.len() >= 2u64 {
+                let hits = moss.grep_project_smart_rg(app.project_root, q, true, 32u64)
+                for i in 0..hits.len() {
+                    let h = hits[i]
+                    app.picker_items.push(moss.PopupItemView {
+                        label: "${moss.buf_basename(h.path)}:${h.line + 1u64}"
+                        detail: h.preview.clone()
+                        selected: i == 0u64
+                    })
+                    app.picker_paths.push(h.path.clone())
+                    app.picker_lines.push(h.line)
+                    app.picker_cols.push(h.col)
+                }
+            }
+        }
+        .Buffers => {
+            for i in 0..app.buffers.len() {
+                let b = app.buffers[i]
+                if q_low.len() > 0u64 && !std.text.lower(b.title).contains(q_low) && !std.text.lower(b.path).contains(q_low) { continue }
+                let idx_s = "${i}"
+                app.picker_items.push(moss.PopupItemView {
+                    label: if b.dirty { "${b.title} ●" } else { b.title.clone() }
+                    detail: relative_display_path(app.project_root, b.path)
+                    selected: app.picker_items.len() == 0u64
+                    active: i == app.active_buf
+                })
+                app.picker_paths.push(idx_s)
+                app.picker_lines.push(0u64)
+                app.picker_cols.push(0u64)
+            }
+        }
+        .Themes => {
+            let extra: [str] = []
+            let names = moss.discover_themes(extra)
+            for i in 0..names.len() {
+                let n = names[i].clone()
+                let disp = theme_display_name(n)
+                let agy_match: Option<moss.AgyThemeSwatch> = .None
+                for ai in 0u64..app.agy_theme_swatches.len() {
+                    if app.agy_theme_swatches[ai].id == n {
+                        agy_match = .Some(app.agy_theme_swatches[ai].clone())
+                        break
+                    }
+                }
+                if agy_match is .Some(asw) {
+                    disp = asw.label.clone()
+                }
+                if q_low.len() > 0u64 && !std.text.lower(n).contains(q_low) && !std.text.lower(disp).contains(q_low) { continue }
+                let is_active = n == app.cfg.theme || n == app.theme.name
+                let detail = if agy_match is .Some(asw) {
+                    if is_active {
+                        if asw.animated { "Active · Antigravity (Animated)" } else { "Active · Antigravity" }
+                    } else {
+                        if asw.animated { "Antigravity · Animated" } else { "Antigravity" }
+                    }
+                } else if is_active {
+                    "Active"
+                } else {
+                    "Theme"
+                }
+                let sws: Vec<u32> = if agy_match is .Some(asw) {
+                    [asw.bg, asw.accent, asw.kw, asw.border]
+                } else {
+                    theme_swatches(n)
+                }
+                app.picker_items.push(moss.PopupItemView {
+                    label: disp
+                    detail
+                    selected: app.picker_items.len() == 0u64
+                    active: is_active
+                    swatches: sws
+                })
+                app.picker_paths.push(n)
+                app.picker_lines.push(0u64)
+                app.picker_cols.push(0u64)
+            }
+            for tp in app.plugin_theme_paths {
+                let base = moss.buf_basename(tp)
+                let stem = if base.ends_with(".jsonc") && base.len() > 6u64 {
+                    moss.str_slice(base, 0u64, base.len() - 6u64)
+                } else if base.ends_with(".json") && base.len() > 5u64 {
+                    moss.str_slice(base, 0u64, base.len() - 5u64)
+                } else {
+                    base.clone()
+                }
+                let disp = theme_display_name(stem)
+                if q_low.len() > 0u64 && !std.text.lower(stem).contains(q_low) && !std.text.lower(disp).contains(q_low) && !std.text.lower(tp).contains(q_low) { continue }
+                let is_active = tp == app.cfg.theme || tp == app.cfg.theme_path || stem == app.theme.name
+                let detail = if is_active { "Active · Plugin theme" } else { "Plugin theme" }
+                app.picker_items.push(moss.PopupItemView {
+                    label: disp
+                    detail
+                    selected: app.picker_items.len() == 0u64
+                    active: is_active
+                    swatches: []
+                })
+                app.picker_paths.push(tp.clone())
+                app.picker_lines.push(0u64)
+                app.picker_cols.push(0u64)
+            }
+        }
+        .DocSymbols => {
+            if app.active_buf < app.buffers.len() {
+                let syms = app.ws_index.file_symbols(app.buffers[app.active_buf].path)
+                for i in 0..syms.len() {
+                    let s = syms[i]
+                    if q_low.len() > 0u64 && !std.text.lower(s.name).contains(q_low) { continue }
+                    app.picker_items.push(moss.PopupItemView {
+                        label: s.name.clone()
+                        detail: s.detail.clone()
+                        selected: app.picker_items.len() == 0u64
+                    })
+                    app.picker_paths.push(s.path.clone())
+                    app.picker_lines.push(s.line)
+                    app.picker_cols.push(s.col)
+                }
+            }
+        }
+        .WorkspaceSymbols => {
+            let syms = app.ws_index.find_symbols(q, 32u64)
+            for i in 0..syms.len() {
+                let s = syms[i]
+                app.picker_items.push(moss.PopupItemView {
+                    label: s.name.clone()
+                    detail: moss.buf_basename(s.path)
+                    selected: i == 0u64
+                })
+                app.picker_paths.push(s.path.clone())
+                app.picker_lines.push(s.line)
+                app.picker_cols.push(s.col)
+            }
+        }
+        .Todos => {
+            app.ensure_ws_todos()
+            if app.active_buf < app.buffers.len() { app.ensure_cache(app.active_buf) }
+            let (cur_items, ws_items, _) = merged_todos_for_app(app)
+            let all_tags: Vec<moss.CommentTag> = []
+            for i in 0u64..cur_items.len() { all_tags.push(cur_items[i].clone()) }
+            for i in 0u64..ws_items.len() { all_tags.push(ws_items[i].clone()) }
+
+            let tag_filter = ""
+            let text_q = q_low.trim()
+            let prefixes: [str; 7] = ["fixme:", "bug:", "todo:", "hack:", "warn:", "note:", "info:"]
+            let mapped: [str; 7] = ["fixme", "fixme", "todo", "hack", "hack", "note", "note"]
+            for pi in 0u64..7u64 {
+                if text_q.starts_with(prefixes[pi]) {
+                    tag_filter = mapped[pi]
+                    text_q = std.text.trim(moss.str_slice(text_q, prefixes[pi].len(), text_q.len()))
+                    break
+                }
+            }
+            for i in 0u64..all_tags.len() {
+                let tg = all_tags[i].clone()
+                let tkey = tg.kind.key()
+                if tag_filter.len() > 0u64 && tkey != tag_filter { continue }
+                let msg = if tg.message.len() > 0u64 { tg.message.clone() } else { "(no description)" }
+                if text_q.len() > 0u64 {
+                    let ml = std.text.lower(msg)
+                    let ll = std.text.lower(tg.label)
+                    let bl = std.text.lower(moss.buf_basename(tg.path))
+                    if !ml.contains(text_q) && !ll.contains(text_q) && !bl.contains(text_q) { continue }
+                }
+                let idx_sel = app.picker_items.len() == 0u64
+                app.picker_items.push(moss.PopupItemView {
+                    label: msg
+                    detail: "${moss.buf_basename(tg.path)}:${tg.line + 1u64}"
+                    badge: "tag:${tkey}:${tg.label}"
+                    selected: idx_sel
+                })
+                app.picker_paths.push(tg.path.clone())
+                app.picker_lines.push(tg.line)
+                app.picker_cols.push(tg.start)
+                if app.picker_items.len() >= 64u64 { break }
+            }
+        }
+        .Commands => {
+            let cmds: [str] = [
+                "Switch Project", "Open Settings", "Save File", "Save Without Formatting", "Save All",
+                "Close Other Tabs", "Close Tabs to the Right", "Close All Tabs",
+                "Toggle Explorer", "Toggle Terminal",
+                "Toggle Agent Chat", "Expand / Dock Agent Chat", "Focus Agent Chat", "New Agent Thread", "Close Agent Thread",
+                "Restart Terminal", "Color Theme Picker", "Change Language Mode",
+                "Change Indentation", "Convert Indentation to Spaces", "Convert Indentation to Tabs",
+                "Change End of Line Sequence", "Find Files", "Grep Project",
+                "Document Symbols", "Workspace Symbols", "Todos (Comment Tags)", "Toggle Relative Numbers",
+                "Format Document", "Lint Document", "Code Action / Quick Fix", "Toggle Inlay Hints", "Restart Language Servers", "Install Missing Language Tools", "Restart Blood LSP", "Install CLI (moss)", "Check for Updates",
+                "Manage Plugins", "Reload Plugins", "Trust Workspace", "Revoke Workspace Trust",
+            ]
+            for i in 0..cmds.len() {
+                let c = cmds[i].clone()
+                if q_low.len() > 0u64 && !std.text.lower(c).contains(q_low) { continue }
+                app.picker_items.push(moss.PopupItemView { label: c.clone(), detail: "command", selected: app.picker_items.len() == 0u64 })
+                app.picker_paths.push(c)
+                app.picker_lines.push(0u64)
+                app.picker_cols.push(0u64)
+            }
+            for c in app.plugin_mgr.commands {
+                let label = if c.title.is_empty() { c.full_id.clone() } else { c.title.clone() }
+                if q_low.len() > 0u64 && !std.text.lower(label).contains(q_low) && !std.text.lower(c.full_id).contains(q_low) { continue }
+                app.picker_items.push(moss.PopupItemView {
+                    label
+                    detail: c.full_id.clone()
+                    badge: "plugin"
+                    selected: app.picker_items.len() == 0u64
+                })
+                app.picker_paths.push("plugin:${c.full_id}")
+                app.picker_lines.push(0u64)
+                app.picker_cols.push(0u64)
+            }
+        }
+        .Languages => {
+            let langs = moss.all_langs()
+            let cur_path = if app.active_buf < app.buffers.len() { app.buffers[app.active_buf].path.clone() } else { "" }
+            let auto_lang = moss.detect_lang(cur_path)
+            let cur_lang = if app.active_buf < app.buffers.len() {
+                moss.lang_from_name(app.buffers[app.active_buf].lang_hint) ?? auto_lang
+            } else {
+                moss.Lang.Plain
+            }
+            if cur_lang != auto_lang && q_low.len() == 0u64 {
+                let ak = moss.lang_name(auto_lang)
+                app.picker_items.push(moss.PopupItemView {
+                    label: "Reset to auto (${lang_label(auto_lang)})"
+                    detail: "auto-detected"
+                    selected: true
+                })
+                app.picker_paths.push(ak)
+                app.picker_lines.push(0u64)
+                app.picker_cols.push(0u64)
+            }
+            for i in 0..langs.len() {
+                let l = langs[i]
+                let key = moss.lang_name(l)
+                let lbl = lang_label(l)
+                if q_low.len() > 0u64 && !std.text.lower(lbl).contains(q_low) && !key.contains(q_low) { continue }
+                let is_cur = l == cur_lang
+                let lsp_badge = ""
+                if moss.lsp_server_spec_for_lang(key, app.cfg) is .Some(sp) {
+                    lsp_badge = sp.server_id.clone()
+                }
+                let det = if is_cur {
+                    if l == auto_lang { "Active · Auto-detected" } else { "Active · Override" }
+                } else if l == auto_lang {
+                    "Auto-detected"
+                } else {
+                    key.clone()
+                }
+                app.picker_items.push(moss.PopupItemView {
+                    label: lbl
+                    detail: det
+                    badge: lsp_badge
+                    selected: app.picker_items.len() == 0u64
+                    active: is_cur
+                })
+                app.picker_paths.push(key)
+                app.picker_lines.push(0u64)
+                app.picker_cols.push(0u64)
+            }
+        }
+        .Indent => {
+            let (cur_tw, cur_exp) = if app.active_buf < app.buffers.len() {
+                app.buffers[app.active_buf].effective_indent(app.cfg.tab_width, app.cfg.blood_tab_width, app.cfg.expand_tab)
+            } else {
+                (app.cfg.tab_width, app.cfg.expand_tab)
+            }
+            let ids: [str] = ["spaces", "tabs", "to-spaces", "to-tabs", "w:2", "w:4", "w:8"]
+            let labels: [str] = [
+                "Indent Using Spaces",
+                "Indent Using Tabs",
+                "Convert Indentation to Spaces",
+                "Convert Indentation to Tabs",
+                "Tab Width: 2",
+                "Tab Width: 4",
+                "Tab Width: 8",
+            ]
+            let details: [str] = ["mode", "mode", "retab", "retab!", "width", "width", "width"]
+            let actives: [bool] = [cur_exp, !cur_exp, false, false, cur_tw == 2u64, cur_tw == 4u64, cur_tw == 8u64]
+            for i in 0..ids.len() {
+                let lbl = labels[i].clone()
+                if q_low.len() > 0u64 && !std.text.lower(lbl).contains(q_low) { continue }
+                app.picker_items.push(moss.PopupItemView {
+                    label: lbl
+                    detail: details[i].clone()
+                    selected: app.picker_items.len() == 0u64
+                    active: actives[i]
+                })
+                app.picker_paths.push(ids[i].clone())
+                app.picker_lines.push(0u64)
+                app.picker_cols.push(0u64)
+            }
+        }
+        .LineEndings => {
+            let is_crlf = app.active_buf < app.buffers.len() && app.buffers[app.active_buf].line_ending == "\r\n"
+            let ids: [str] = ["lf", "crlf"]
+            let labels: [str] = ["LF", "CRLF"]
+            let details: [str] = ["Unix (\\n)", "Windows (\\r\\n)"]
+            let actives: [bool] = [!is_crlf, is_crlf]
+            for i in 0..ids.len() {
+                let lbl = labels[i].clone()
+                if q_low.len() > 0u64 && !std.text.lower(lbl).contains(q_low) && !std.text.lower(details[i]).contains(q_low) { continue }
+                app.picker_items.push(moss.PopupItemView {
+                    label: lbl
+                    detail: details[i].clone()
+                    selected: app.picker_items.len() == 0u64
+                    active: actives[i]
+                })
+                app.picker_paths.push(ids[i].clone())
+                app.picker_lines.push(0u64)
+                app.picker_cols.push(0u64)
+            }
+        }
+        .Projects => {
+            // ONLY show explicit projects (current + ~/.config/moss/projects.json), never auto-listed ~/Work siblings.
+            let shown_names: Vec<str> = []
+            let cur_proj = moss.ProjectDef { name: app.active_project_name.clone(), roots: app.project_roots.clone() }
+            let list: Vec<moss.ProjectDef> = [cur_proj]
+            for i in 0u64..app.projects.len() {
+                list.push(app.projects[i].clone())
+            }
+            for i in 0u64..list.len() {
+                let p = list[i]
+                let key = std.text.ascii_lower_str(p.name)
+                if p.name.is_empty() || shown_names.contains(key) { continue }
+                shown_names.push(key)
+                let primary = if p.roots.len() > 0u64 { p.roots[0u64] } else { "" }
+                let disp = shorten_home_path(primary)
+                if q_low.len() > 0u64 && !std.text.lower(p.name).contains(q_low) && !std.text.lower(disp).contains(q_low) { continue }
+                let is_cur = i == 0u64
+                let fcount = p.roots.len()
+                let f_lbl = if fcount == 1u64 { "1 folder" } else { "$fcount folders" }
+                app.picker_items.push(moss.PopupItemView {
+                    label: p.name.clone()
+                    detail: if is_cur { "Current · $f_lbl" } else { "$f_lbl · $disp" }
+                    badge: "dir"
+                    selected: app.picker_items.len() == 0u64
+                    active: is_cur
+                })
+                app.picker_paths.push("proj:${p.name}")
+                app.picker_lines.push(0u64)
+                app.picker_cols.push(0u64)
+            }
+            if q_low.is_empty() || "add project".contains(q_low) {
+                app.picker_items.push(moss.PopupItemView {
+                    label: "Add Project…"
+                    detail: "Browse folders"
+                    badge: "action"
+                    selected: app.picker_items.len() == 0u64
+                })
+                app.picker_paths.push("__add_project__")
+                app.picker_lines.push(0u64)
+                app.picker_cols.push(0u64)
+            }
+            if q_low.is_empty() || "add folder to project".contains(q_low) {
+                app.picker_items.push(moss.PopupItemView {
+                    label: "Add Folder to Project…"
+                    detail: "Browse folders"
+                    badge: "action"
+                    selected: app.picker_items.len() == 0u64
+                })
+                app.picker_paths.push("__add_folder__")
+                app.picker_lines.push(0u64)
+                app.picker_cols.push(0u64)
+            }
+            if app.project_roots.len() > 1u64 {
+                for i in 0u64..app.project_roots.len() {
+                    let r = app.project_roots[i]
+                    let rname = moss.buf_basename(r)
+                    if q_low.len() > 0u64 && !std.text.lower(rname).contains(q_low) && !"remove".contains(q_low) { continue }
+                    app.picker_items.push(moss.PopupItemView {
+                        label: "Remove Folder: $rname"
+                        detail: shorten_home_path(r)
+                        badge: "rm"
+                        selected: app.picker_items.len() == 0u64
+                    })
+                    app.picker_paths.push("rmroot:$r")
+                    app.picker_lines.push(0u64)
+                    app.picker_cols.push(0u64)
+                }
+            }
+        }
+        .AddProject | .AddFolder => {
+            let (browse_dir, flt) = split_browse_query(app.picker_query)
+            let flt_low = std.text.lower(flt)
+            let show_hidden = flt.starts_with(".")
+            let cur_valid = moss.is_dir(browse_dir)
+            if cur_valid && flt.is_empty() {
+                let dname = moss.buf_basename(browse_dir)
+                let verb = if app.picker_kind == moss.PickerKind.AddFolder { "Add this folder" } else { "Open as project" }
+                app.picker_items.push(moss.PopupItemView {
+                    label: "$verb: $dname"
+                    detail: shorten_home_path(browse_dir)
+                    badge: "action"
+                    selected: app.picker_items.len() == 0u64
+                })
+                app.picker_paths.push("pick:$browse_dir")
+                app.picker_lines.push(0u64)
+                app.picker_cols.push(0u64)
+            }
+            let parent_opt: Option<str> = try { .Some(std.path.parent(browse_dir)?) } catch { NotFound { .. } => .None }
+            if parent_opt is .Some(parent) {
+                if !parent.is_empty() && parent != browse_dir && flt.is_empty() {
+                    app.picker_items.push(moss.PopupItemView {
+                        label: ".."
+                        detail: shorten_home_path(parent)
+                        badge: "dir"
+                        selected: app.picker_items.len() == 0u64
+                    })
+                    app.picker_paths.push("nav:$parent")
+                    app.picker_lines.push(0u64)
+                    app.picker_cols.push(0u64)
+                }
+            }
+            if cur_valid {
+                let subdirs = list_dirs_in(browse_dir, flt_low, show_hidden, 40u64)
+                for i in 0u64..subdirs.len() {
+                    let sd = subdirs[i]
+                    let sname = moss.buf_basename(sd)
+                    let already = app.picker_kind == moss.PickerKind.AddFolder && app.project_roots.contains(sd)
+                    app.picker_items.push(moss.PopupItemView {
+                        label: sname
+                        detail: if already { "In project" } else { shorten_home_path(sd) }
+                        badge: "dir"
+                        selected: app.picker_items.len() == 0u64
+                        active: already
+                    })
+                    app.picker_paths.push("pick:$sd")
+                    app.picker_lines.push(0u64)
+                    app.picker_cols.push(0u64)
+                }
+            }
+        }
+        .EditorFonts | .TerminalFonts => {
+            let is_term = app.picker_kind == moss.PickerKind.TerminalFonts
+            let cur_font = if is_term { app.cfg.terminal_font_family.trim() } else { app.cfg.font_family.trim() }
+            if is_term && (q_low.is_empty() || "same as editor".contains(q_low)) {
+                app.picker_items.push(moss.PopupItemView {
+                    label: "Same as editor (${app.cfg.font_family})"
+                    detail: "inherit"
+                    selected: app.picker_items.len() == 0u64
+                    active: cur_font.is_empty()
+                })
+                app.picker_paths.push("")
+                app.picker_lines.push(0u64)
+                app.picker_cols.push(0u64)
+            }
+            let fonts: [str] = [
+                "JetBrains Mono", "SF Mono", "Menlo", "Fira Code",
+                "Geist Mono", "Hack", "Iosevka", "Monaco",
+                "Source Code Pro", "Cascadia Code",
+            ]
+            for i in 0u64..fonts.len() {
+                let f = fonts[i].clone()
+                if q_low.len() > 0u64 && !std.text.lower(f).contains(q_low) { continue }
+                let is_cur = cur_font == f
+                app.picker_items.push(moss.PopupItemView {
+                    label: f.clone()
+                    detail: if is_cur { "Active" } else { "monospace" }
+                    selected: app.picker_items.len() == 0u64
+                    active: is_cur
+                })
+                app.picker_paths.push(f)
+                app.picker_lines.push(0u64)
+                app.picker_cols.push(0u64)
+            }
+        }
+        .PluginPick => {
+            for i in 0u64..app.plugin_pick_items.len() {
+                let it = app.plugin_pick_items[i]
+                let det = if i < app.plugin_pick_details.len() && !app.plugin_pick_details[i].is_empty() {
+                    app.plugin_pick_details[i].clone()
+                } else {
+                    app.plugin_pick_id.clone()
+                }
+                let pay = if i < app.plugin_pick_payloads.len() {
+                    app.plugin_pick_payloads[i].clone()
+                } else {
+                    app_json_str(it)
+                }
+                if q_low.len() > 0u64 && !std.text.lower(it).contains(q_low) && !std.text.lower(det).contains(q_low) { continue }
+                app.picker_items.push(moss.PopupItemView {
+                    label: it.clone()
+                    detail: det
+                    selected: app.picker_items.len() == 0u64
+                })
+                app.picker_paths.push(pay)
+                app.picker_lines.push(0u64)
+                app.picker_cols.push(0u64)
+            }
+        }
+        .CodeActions => {
+            for i in 0u64..app.plugin_pick_items.len() {
+                let it = app.plugin_pick_items[i]
+                let det = if i < app.plugin_pick_details.len() { app.plugin_pick_details[i].clone() } else { "" }
+                let pay = if i < app.plugin_pick_payloads.len() { app.plugin_pick_payloads[i].clone() } else { "fix" }
+                if q_low.len() > 0u64 && !std.text.lower(it).contains(q_low) && !std.text.lower(det).contains(q_low) { continue }
+                app.picker_items.push(moss.PopupItemView {
+                    label: it.clone()
+                    detail: det
+                    badge: pay.clone()
+                    selected: app.picker_items.len() == 0u64
+                })
+                app.picker_paths.push("$i")
+                app.picker_lines.push(0u64)
+                app.picker_cols.push(0u64)
+            }
+        }
+    }
+    if app.picker_selected >= app.picker_items.len() {
+        app.picker_selected = 0u64
+    }
+    for i in 0..app.picker_items.len() {
+        app.picker_items[i].selected = i == app.picker_selected
+    }
+}
+
+pub fn App.accept_picker(mut app: moss.App) needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    if !app.picker_active || app.picker_paths.len() == 0u64 {
+        app.close_picker()
+        return
+    }
+    let idx = if app.picker_selected < app.picker_paths.len() { app.picker_selected } else { 0u64 }
+    let kind = app.picker_kind
+    let val = app.picker_paths[idx].clone()
+    let line = app.picker_lines[idx]
+    let col = app.picker_cols[idx]
+    app.close_picker()
+
+    match kind {
+        .Files | .Grep | .DocSymbols | .WorkspaceSymbols | .Todos => {
+            app.open_file_at(val, line, col)
+        }
+        .Buffers => {
+            let bi = std.num.parse_u64(val) ?? 0u64
+            if bi < app.buffers.len() {
+                app.switch_buffer(bi)
+            }
+        }
+        .Themes => {
+            app.apply_theme_name(val)
+        }
+        .Commands => {
+            if val == "Switch Project" { app.open_picker(.Projects) }
+            else if val == "Open Settings" { app.open_settings() }
+            else if val == "Save File" { let _ = app.save_active() }
+            else if val == "Save Without Formatting" { let _ = app.save_active_without_format() }
+            else if val == "Save All" { let _ = app.apply_action(.SaveAll) }
+            else if val == "Close Other Tabs" { app.request_close_others(app.active_buf) }
+            else if val == "Close Tabs to the Right" { app.request_close_right(app.active_buf) }
+            else if val == "Close All Tabs" { app.request_close_all() }
+            else if val == "Toggle Explorer" { app.show_sidebar = !app.show_sidebar }
+            else if val == "Toggle Terminal" { let _ = app.apply_action(.ToggleTerminal) }
+            else if val == "Toggle Agent Chat" { app.toggle_acp() }
+            else if val == "Expand / Dock Agent Chat" { app.toggle_acp_popout() }
+            else if val == "Focus Agent Chat" { app.focus_acp_toggle() }
+            else if val == "New Agent Thread" { let _ = app.apply_action(.NewAcpThread) }
+            else if val == "Close Agent Thread" { let _ = app.apply_action(.CloseAcpThread) }
+            else if val == "Restart Terminal" {
+                app.settings_active = false
+                app.show_term = true
+                app.term_focused = true
+                app.sidebar_focused = false
+                app.term_want_respawn = true
+            }
+            else if val == "Color Theme Picker" { app.open_picker(.Themes) }
+            else if val == "Change Language Mode" { app.open_picker(.Languages) }
+            else if val == "Change Indentation" { app.open_picker(.Indent) }
+            else if val == "Convert Indentation to Spaces" { let _ = app.apply_action(.Retab(true)) }
+            else if val == "Convert Indentation to Tabs" { let _ = app.apply_action(.Retab(false)) }
+            else if val == "Change End of Line Sequence" { app.open_picker(.LineEndings) }
+            else if val == "Find Files" { app.open_picker(.Files) }
+            else if val == "Grep Project" { app.open_picker(.Grep) }
+            else if val == "Document Symbols" { app.open_picker(.DocSymbols) }
+            else if val == "Workspace Symbols" { app.open_picker(.WorkspaceSymbols) }
+            else if val == "Todos (Comment Tags)" { app.open_picker(.Todos) }
+            else if val == "Toggle Relative Numbers" { app.cfg.relative_numbers = !app.cfg.relative_numbers }
+            else if val == "Format Document" { let _ = app.apply_action(.Format) }
+            else if val == "Lint Document" {
+                app.want_lint = true
+                app.status_msg = "Linting…"
+                app.status_is_err = false
+            }
+            else if val == "Code Action / Quick Fix" {
+                app.lsp_want_code_action = true
+            }
+            else if val == "Toggle Inlay Hints" {
+                app.cfg.inlay_hints = !app.cfg.inlay_hints
+                app.lsp_want_cfg_push = true
+                app.persist_config()
+            }
+            else if val == "Restart Language Servers" || val == "Restart Blood LSP" { let _ = app.apply_action(.RestartLsp) }
+            else if val == "Install Missing Language Tools" { app.open_install_sheet_for_active() }
+            else if val == "Install CLI (moss)" { app.cli_want_install = true }
+            else if val == "Check for Updates" { let _ = app.apply_action(.CheckForUpdates) }
+            else if val == "Trust Workspace" { app.trust_current_workspace() }
+            else if val == "Revoke Workspace Trust" { app.revoke_current_workspace_trust() }
+            else if val == "Manage Plugins" {
+                app.open_settings()
+                app.settings_cat = 2u64
+                app.settings_lang_subtab = 1u64
+                app.settings_scroll_y = 0.0
+            }
+            else if val == "Reload Plugins" {
+                app.plugins_want_reload = true
+                app.status_msg = "Reloading plugins…"
+                app.status_is_err = false
+            }
+            else if val.starts_with("plugin:") {
+                let full_id = moss.str_slice(val, 7u64, val.len())
+                app.run_plugin_command_from_ui(full_id, "null")
+            }
+            app.dirty_frame = true
+        }
+        .Languages => {
+            let _ = app.apply_action(.SetLang(val))
+        }
+        .Indent => {
+            if val == "spaces" { let _ = app.apply_action(.SetExpandTab(true)) }
+            else if val == "tabs" { let _ = app.apply_action(.SetExpandTab(false)) }
+            else if val == "to-spaces" { let _ = app.apply_action(.Retab(true)) }
+            else if val == "to-tabs" { let _ = app.apply_action(.Retab(false)) }
+            else if val == "w:2" { let _ = app.apply_action(.SetTabWidth(2u64)) }
+            else if val == "w:4" { let _ = app.apply_action(.SetTabWidth(4u64)) }
+            else if val == "w:8" { let _ = app.apply_action(.SetTabWidth(8u64)) }
+        }
+        .LineEndings => {
+            let _ = app.apply_action(.SetEol(val))
+        }
+        .Projects => {
+            if val == "__add_project__" {
+                app.open_picker(.AddProject)
+            } else if val == "__add_folder__" {
+                app.open_picker(.AddFolder)
+            } else if val.starts_with("rmroot:") {
+                let target = moss.str_slice(val, 7u64, val.len())
+                app.remove_folder_from_project(target)
+            } else if val.starts_with("proj:") {
+                let pname = moss.str_slice(val, 5u64, val.len())
+                let low = std.text.ascii_lower_str(pname)
+                for i in 0u64..app.projects.len() {
+                    if std.text.ascii_lower_str(app.projects[i].name) == low {
+                        app.activate_project_def(app.projects[i].clone())
+                        break
+                    }
+                }
+            } else {
+                app.switch_project(val)
+            }
+        }
+        .AddProject | .AddFolder => {
+            if val.starts_with("nav:") {
+                let next_dir = moss.str_slice(val, 4u64, val.len())
+                let disp = shorten_home_path(next_dir)
+                app.picker_active = true
+                app.picker_kind = kind
+                app.picker_query = if disp.ends_with("/") { disp } else { "${disp}/" }
+                app.picker_selected = 0u64
+                app.refresh_picker_items()
+                app.dirty_frame = true
+            } else if val.starts_with("pick:") {
+                let chosen = moss.str_slice(val, 5u64, val.len())
+                if kind == moss.PickerKind.AddFolder {
+                    app.add_folder_to_project(chosen)
+                } else {
+                    app.add_project_dir(chosen)
+                }
+            }
+        }
+        .EditorFonts => {
+            app.cfg.font_family = val
+            app.persist_config()
+            app.status_msg = "Editor font: ${app.cfg.font_family}"
+            app.status_is_err = false
+        }
+        .TerminalFonts => {
+            app.cfg.terminal_font_family = val
+            app.persist_config()
+            let disp = if app.cfg.terminal_font_family.trim().is_empty() {
+                "Same as editor (${app.cfg.font_family})"
+            } else {
+                app.cfg.terminal_font_family.clone()
+            }
+            app.status_msg = "Terminal font: $disp"
+            app.status_is_err = false
+        }
+        .PluginPick => {
+            let pid = app.plugin_pick_id.clone()
+            let cb = app.plugin_pick_cb
+            app.plugin_pick_id = ""
+            app.plugin_pick_cb = 0u64
+            app.plugin_pick_items = []
+            app.plugin_pick_details = []
+            app.plugin_pick_payloads = []
+            app.plugin_pick_title = ""
+            let payload_json = if val.starts_with("{") || val.starts_with("[") || val.starts_with("\"") {
+                val
+            } else {
+                app_json_str(val)
+            }
+            let _ = app.plugin_mgr.dispatch_callback(pid, cb, payload_json, app.plugin_host_ctx())
+            app.drain_plugin_effects()
+        }
+        .CodeActions => {
+            let ci = std.num.parse_u64(val) ?? 0u64
+            let badge = if ci < app.plugin_pick_payloads.len() { app.plugin_pick_payloads[ci].clone() } else { "" }
+            let detail = if ci < app.plugin_pick_details.len() { app.plugin_pick_details[ci].clone() } else { "" }
+            let title = if ci < app.plugin_pick_items.len() { app.plugin_pick_items[ci].clone() } else { "" }
+            if badge == "agent" {
+                app.open_fix_with_agent_for_cursor()
+            } else if badge == "lsp" {
+                let _ = moss.lsp_apply_popover_code_action_by_title(mut app, title)
+            } else if ci < app.plugin_code_actions.len() && app.active_buf < app.buffers.len() {
+                let act = app.plugin_code_actions[ci]
+                let bi = app.active_buf
+                if !act.edits.is_empty() {
+                    if moss.app_apply_lsp_edits_to_buf(mut app, bi, act.edits.view_of()) {
+                        app.status_msg = "Applied: ${act.title}"
+                        app.status_is_err = false
+                    }
+                }
+            } else if badge == "plugin" && !detail.is_empty() {
+                app.status_msg = "Code action: $detail"
+                app.status_is_err = false
+            }
+            app.dirty_frame = true
+        }
+    }
+}
+
+pub fn picker_title(kind: moss.PickerKind) -> str {
+    match kind {
+        .Files => "Files"
+        .Grep => "Grep"
+        .Buffers => "Buffers"
+        .Themes => "Theme"
+        .DocSymbols => "Symbols"
+        .WorkspaceSymbols => "Workspace Symbols"
+        .Todos => "Filter by tag (fixme:, todo:) or text"
+        .Commands => "Command"
+        .Languages => "Select Language Mode"
+        .Indent => "Indentation"
+        .LineEndings => "End of Line Sequence"
+        .Projects => "Switch Project"
+        .AddProject => "Add Project Folder"
+        .AddFolder => "Add Folder to Project"
+        .EditorFonts => "Editor Font Family"
+        .TerminalFonts => "Terminal Font Family"
+        .PluginPick => "Select"
+        .CodeActions => "Code Actions"
+    }
+}
+
+pub fn picker_has_tabs(kind: moss.PickerKind) -> bool {
+    match kind {
+        .Files | .Commands | .DocSymbols | .WorkspaceSymbols | .Todos | .Themes => true
+        _ => false
+    }
+}
+
+pub fn picker_tab_idx(kind: moss.PickerKind) -> u64 {
+    match kind {
+        .Files => 0u64
+        .Commands => 1u64
+        .DocSymbols | .WorkspaceSymbols => 2u64
+        .Todos => 3u64
+        .Themes => 4u64
+        _ => 0u64
+    }
+}
+
+pub fn picker_kind_for_tab(idx: u64) -> moss.PickerKind {
+    match idx {
+        0u64 => .Files
+        1u64 => .Commands
+        2u64 => .DocSymbols
+        3u64 => .Todos
+        _ => .Themes
+    }
+}
+
+/// Handles a `KeyEvent` while the centered fuzzy picker is open.
+pub fn App.handle_picker_key(mut app: moss.App, ev: moss.KeyEvent) needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    if ev.code == moss.VIM_KEY_ESCAPE || (ev.mods.ctrl && ev.text == "c") {
+        app.close_picker()
+        return
+    }
+    if (ev.code == moss.VIM_KEY_TAB || ev.code == moss.VIM_KEY_RIGHT)
+        && (app.picker_kind == moss.PickerKind.AddProject || app.picker_kind == moss.PickerKind.AddFolder) {
+        if app.picker_selected < app.picker_paths.len() {
+            let sel = app.picker_paths[app.picker_selected].clone()
+            let next_dir = if sel.starts_with("pick:") {
+                moss.str_slice(sel, 5u64, sel.len())
+            } else if sel.starts_with("nav:") {
+                moss.str_slice(sel, 4u64, sel.len())
+            } else {
+                ""
+            }
+            if next_dir.len() > 0u64 && moss.is_dir(next_dir) {
+                let disp = shorten_home_path(next_dir)
+                app.picker_query = if disp.ends_with("/") { disp } else { "${disp}/" }
+                app.picker_selected = 0u64
+                app.refresh_picker_items()
+                app.dirty_frame = true
+            }
+        }
+        return
+    }
+    if ev.code == moss.VIM_KEY_TAB && picker_has_tabs(app.picker_kind) {
+        let cur = picker_tab_idx(app.picker_kind)
+        let next = if ev.mods.shift {
+            if cur == 0u64 { 4u64 } else { cur - 1u64 }
+        } else {
+            (cur + 1u64) % 5u64
+        }
+        app.picker_kind = picker_kind_for_tab(next)
+        app.picker_selected = 0u64
+        app.refresh_picker_items()
+        if app.picker_kind == moss.PickerKind.DocSymbols && active_buffer_lang_key(app) != "blood" {
+            app.lsp_want_doc_symbols = true
+        }
+        app.dirty_frame = true
+        return
+    }
+    if ev.code == moss.VIM_KEY_ENTER {
+        app.accept_picker()
+        return
+    }
+    if ev.code == moss.VIM_KEY_DOWN || (ev.mods.ctrl && (ev.text == "n" || ev.text == "j")) {
+        if app.picker_items.len() > 0u64 {
+            app.picker_selected = (app.picker_selected + 1u64) % app.picker_items.len()
+            for i in 0..app.picker_items.len() {
+                app.picker_items[i].selected = i == app.picker_selected
+            }
+            app.dirty_frame = true
+        }
+        return
+    }
+    if ev.code == moss.VIM_KEY_UP || (ev.mods.ctrl && (ev.text == "p" || ev.text == "k")) {
+        if app.picker_items.len() > 0u64 {
+            app.picker_selected = if app.picker_selected == 0u64 { app.picker_items.len() - 1u64 } else { app.picker_selected - 1u64 }
+            for i in 0..app.picker_items.len() {
+                app.picker_items[i].selected = i == app.picker_selected
+            }
+            app.dirty_frame = true
+        }
+        return
+    }
+    let prev_q = app.picker_query.clone()
+    if moss.moss_edit_line_end(mut app.picker_query, ev) {
+        if app.picker_query != prev_q {
+            if app.picker_kind == moss.PickerKind.WorkspaceSymbols && active_buffer_lang_key(app) != "blood" {
+                app.lsp_want_ws_symbols = true
+            } else if app.picker_kind == moss.PickerKind.DocSymbols && active_buffer_lang_key(app) != "blood" {
+                app.lsp_want_doc_symbols = true
+            } else {
+                app.refresh_picker_items()
+            }
+            app.dirty_frame = true
+        }
+        return
+    }
+}
+
