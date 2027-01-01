@@ -197,19 +197,28 @@ priv fn ec_expand_braces(pat: str) -> Vec<str> {
     move out
 }
 
+priv const EC_MAX_GLOB_CELLS: u64 = 65536u64
+priv const EC_MAX_SECTIONS_PER_FILE: u64 = 128u64
+priv const EC_MAX_TOTAL_WORK: u64 = 65536u64
+priv const EC_MAX_RANGE_DIGITS: u64 = 20u64
+
 /// Iteratively matches a single EditorConfig glob `pat` (supporting `*`, `**`, `?`, `[...]`,
 /// and `{n1..n2}`) against `text` in strictly bounded O(pn * tn) time and zero call-stack recursion
-/// via an explicit `(pi, ti)` memoized state stack (eliminating exponential backtracking and stack overflow).
-priv fn ec_match_glob(pat: str, text: str) -> bool {
+/// via an explicit `(pi, ti)` memoized state stack and shared cumulative work budget.
+priv fn ec_match_glob_budgeted(pat: str, text: str, mut budget: u64) -> bool {
     let pn = pat.len()
     let tn = text.len()
-    if pn > moss.EC_MAX_PATTERN_LEN || tn > moss.EC_MAX_TEXT_LEN { return false }
+    if budget == 0u64 || pn > moss.EC_MAX_PATTERN_LEN || tn > moss.EC_MAX_TEXT_LEN { return false }
     let stride = tn + 1u64
-    let visited: Vec<bool> = Vec.filled<bool>((pn + 1u64) * stride, false)
+    let cells = (pn + 1u64) * stride
+    if cells > moss.EC_MAX_GLOB_CELLS { return false }
+    let visited: Vec<bool> = Vec.filled<bool>(cells, false)
     let stack: Vec<(u64, u64)> = [(0u64, 0u64)]
     visited[0u64] = true
 
     while !stack.is_empty() {
+        if budget == 0u64 { return false }
+        budget -= 1u64
         let (pi, ti) = stack.pop() ?? (0u64, 0u64)
         if pi >= pn {
             if ti >= tn { return true }
@@ -246,7 +255,8 @@ priv fn ec_match_glob(pat: str, text: str) -> bool {
                     }
                     if num_start >= tn { continue }
                     let end = num_start
-                    while end < tn && text.byte(end) >= 48u8 && text.byte(end) <= 57u8 {
+                    let digits_limit = if tn < num_start + moss.EC_MAX_RANGE_DIGITS { tn } else { num_start + moss.EC_MAX_RANGE_DIGITS }
+                    while end < digits_limit && text.byte(end) >= 48u8 && text.byte(end) <= 57u8 {
                         end += 1u64
                         let slice = moss.str_slice(text, ti, end)
                         if ec_parse_strict_i64(slice) is .Some(val) {
@@ -359,7 +369,8 @@ priv fn ec_match_glob(pat: str, text: str) -> bool {
     false
 }
 
-pub fn ec_section_matches(section: str, rel_path: str) -> bool {
+priv fn ec_section_matches_budgeted(section: str, rel_path: str, mut budget: u64) -> bool {
+    if budget == 0u64 { return false }
     let norm_rel = ec_strip_leading_slash(ec_normalize_slashes(rel_path))
     let base = ec_basename(norm_rel)
     let raw_pat = ec_trim(ec_normalize_slashes(section))
@@ -369,9 +380,15 @@ pub fn ec_section_matches(section: str, rel_path: str) -> bool {
     let target = if has_slash { norm_rel } else { base }
     let alts = ec_expand_braces(pat)
     for i in 0u64..alts.len() {
-        if ec_match_glob(alts[i], target) { return true }
+        if budget == 0u64 { return false }
+        if ec_match_glob_budgeted(alts[i], target, mut budget) { return true }
     }
     false
+}
+
+pub fn ec_section_matches(section: str, rel_path: str) -> bool {
+    let budget = moss.EC_MAX_TOTAL_WORK
+    ec_section_matches_budgeted(section, rel_path, mut budget)
 }
 
 priv fn ec_parse_bool(val: str) -> Option<bool> {
@@ -405,6 +422,8 @@ pub fn parse_editorconfig(text: str, rel_path: str) -> (bool, moss.EditorConfigP
     let in_section = false
     let matched = false
     let sec_indent_size_tab = false
+    let sections_seen: u64 = 0u64
+    let work_budget: u64 = moss.EC_MAX_TOTAL_WORK
     let lines = moss.split_lines_preserve_empty(text)
 
     for i in 0u64..lines.len() {
@@ -413,8 +432,13 @@ pub fn parse_editorconfig(text: str, rel_path: str) -> (bool, moss.EditorConfigP
         if line.starts_with("[") && line.ends_with("]") && line.len() >= 2u64 {
             let sec = moss.str_slice(line, 1u64, line.len() - 1u64)
             in_section = true
-            matched = moss.ec_section_matches(sec, rel_path)
             sec_indent_size_tab = false
+            if sections_seen >= moss.EC_MAX_SECTIONS_PER_FILE || work_budget == 0u64 {
+                matched = false
+                continue
+            }
+            sections_seen += 1u64
+            matched = ec_section_matches_budgeted(sec, rel_path, mut work_budget)
             continue
         }
         let eq_opt: Option<u64> = try { .Some(line.find("=")?) } catch { NotFound { .. } => .None }
