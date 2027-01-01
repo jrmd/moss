@@ -557,11 +557,16 @@ test "plugins v2: manifest, permissions, net SSRF guard, and task template valid
     assert moss.check_http_permission("https://localhost/secret", perms).is_err()
 
     // Task template validation
-    assert moss.validate_task_template(moss.PluginTaskContrib { id: "ok", binary: "cargo", args: ["check"] }).is_ok()
+    assert moss.validate_task_template(moss.PluginTaskContrib { id: "ok", binary: "bin/tool", args: ["check"] }).is_ok()
     assert moss.validate_task_template(moss.PluginTaskContrib { id: "bad1", binary: "sh", args: ["-c", "ls"] }).is_err()
     assert moss.validate_task_template(moss.PluginTaskContrib { id: "bad2", binary: "/bin/bash", args: ["-c", "ls"] }).is_err()
     assert moss.validate_task_template(moss.PluginTaskContrib { id: "bad3", binary: "echo;rm", args: [] }).is_err()
     assert moss.validate_task_template(moss.PluginTaskContrib { id: "bad4", binary: "", args: [] }).is_err()
+    assert moss.validate_task_template(moss.PluginTaskContrib { id: "bad5", binary: "/usr/bin/python3", args: ["-c", "print(1)"] }).is_err()
+    assert moss.validate_task_template(moss.PluginTaskContrib { id: "bad6", binary: "../escape", args: [] }).is_err()
+    assert moss.validate_task_template(moss.PluginTaskContrib { id: "bad7", binary: ".hidden/tool", args: [] }).is_err()
+    assert moss.is_secret_path(".moss/plugins/foo/bin/tool")
+    assert moss.is_secret_path(".moss/mcp.json")
 }
 
 test "plugins v2: kv store persistence and workspace-jailed fs secret denylist" {
@@ -743,11 +748,23 @@ test "plugins v2: plugin_run_tests_in executes isolated tests" {
         assert sum.errors.len() == 1u64
         assert sum.errors[0u64].contains("boom in test")
 
-        // Verify direct task runner executes validated template without a shell.
-        let tr = moss.plugin_task_run_in(moss.PluginTaskContrib { id: "echo", binary: "echo", args: ["hello-v2"] }, td.path())
+        // Verify direct task runner executes validated plugin-confined binary without a shell.
+        let tool_path = std.path.join(pdir, "bin/say")
+        moss.pt_write(pdir, "bin/say", "#!/bin/sh\necho \"$@\"\n")?
+        let _ = std.sys.Process.run(std.sys.Command {
+            program: "chmod",
+            args: ["755", tool_path.clone()],
+            cwd: "",
+            stdout: .Null,
+            stderr: .Null,
+            timeout_ns: 5_000_000_000u64,
+        })?
+        let tr = moss.plugin_task_run_in(moss.PluginTaskContrib { id: "echo", binary: "bin/say", args: ["hello-v2"] }, td.path(), pdir)
         let .Ok((code, stdout, _)) = tr else { assert false }
         assert code == 0i32
         assert stdout.trim() == "hello-v2"
+        // Unconfined bare PATH binary (not present inside plugin_dir) must be rejected.
+        assert moss.plugin_task_run_in(moss.PluginTaskContrib { id: "path_esc", binary: "echo", args: ["nope"] }, td.path(), pdir).is_err()
     }
 }
 
@@ -767,12 +784,25 @@ test "plugins v2: async task/http spawn security checks, non-blocking poll, and 
     provide { std.sys.Host, moss.MossCliSys } {
         let td = std.r#test.TempDir.with_prefix("moss-pv2-async-")?
         defer td.close()?
+        let pdir = std.path.join(td.path(), "plug")
+        moss.pt_write(pdir, "bin/say", "#!/bin/sh\necho \"$@\"\n")?
+        moss.pt_write(pdir, "bin/fail", "#!/bin/sh\nexit 1\n")?
+        moss.pt_write(pdir, "bin/slow", "#!/bin/sh\nsleep 5\n")?
+        let _ = std.sys.Process.run(std.sys.Command {
+            program: "chmod",
+            args: ["755", std.path.join(pdir, "bin/say"), std.path.join(pdir, "bin/fail"), std.path.join(pdir, "bin/slow")],
+            cwd: "",
+            stdout: .Null,
+            stderr: .Null,
+            timeout_ns: 5_000_000_000u64,
+        })?
 
-        // 1. Task spawn rejects shell wrappers and path-traversal cwd
+        // 1. Task spawn rejects shell wrappers, path-traversal binaries/cwd, and bare PATH binaries
         let bad_shell = try {
             let j = moss.plugin_task_spawn_in(
                 moss.PluginTaskContrib { id: "sh", binary: "sh", args: ["-c", "echo hi"] },
                 td.path(),
+                pdir,
             )?
             j.stop()
             false
@@ -781,10 +811,24 @@ test "plugins v2: async task/http spawn security checks, non-blocking poll, and 
         }
         assert bad_shell
 
+        let bad_path_bin = try {
+            let j = moss.plugin_task_spawn_in(
+                moss.PluginTaskContrib { id: "py", binary: "python3", args: ["-c", "print(1)"] },
+                td.path(),
+                pdir,
+            )?
+            j.stop()
+            false
+        } catch {
+            moss.PluginAsyncError { .. } => true
+        }
+        assert bad_path_bin
+
         let bad_cwd = try {
             let j = moss.plugin_task_spawn_in(
-                moss.PluginTaskContrib { id: "esc", binary: "echo", args: ["hi"], cwd: "../escape" },
+                moss.PluginTaskContrib { id: "esc", binary: "bin/say", args: ["hi"], cwd: "../escape" },
                 td.path(),
+                pdir,
             )?
             j.stop()
             false
@@ -848,8 +892,9 @@ test "plugins v2: async task/http spawn security checks, non-blocking poll, and 
 
         // 3. Real async task spawn & non-blocking poll completes with stdout and exit code 0
         let job_ok = moss.plugin_task_spawn_in(
-            moss.PluginTaskContrib { id: "say", binary: "echo", args: ["async-hello"], timeout_ms: 5_000u64 },
+            moss.PluginTaskContrib { id: "say", binary: "bin/say", args: ["async-hello"], timeout_ms: 5_000u64 },
             td.path(),
+            pdir,
             100u64,
             "demo",
             7u64,
@@ -876,8 +921,9 @@ test "plugins v2: async task/http spawn security checks, non-blocking poll, and 
 
         // 4. Non-zero exit code reported cleanly
         let job_fail = moss.plugin_task_spawn_in(
-            moss.PluginTaskContrib { id: "fail", binary: "false", args: [], timeout_ms: 5_000u64 },
+            moss.PluginTaskContrib { id: "fail", binary: "bin/fail", args: [], timeout_ms: 5_000u64 },
             td.path(),
+            pdir,
             200u64,
             "demo",
             8u64,
@@ -898,8 +944,9 @@ test "plugins v2: async task/http spawn security checks, non-blocking poll, and 
 
         // 5. Timeout triggers non-blockingly and stop() kills & reaps the child group
         let job_slow = moss.plugin_task_spawn_in(
-            moss.PluginTaskContrib { id: "slow", binary: "sleep", args: ["5"], timeout_ms: 200u64 },
+            moss.PluginTaskContrib { id: "slow", binary: "bin/slow", args: [], timeout_ms: 200u64 },
             td.path(),
+            pdir,
             1_000u64,
             "demo",
             9u64,
@@ -1017,5 +1064,59 @@ test "plugin HTTP SSRF DNS guard rejects private/loopback resolution and invalid
         assert moss.parse_https_url_host_port("https://example.com:8443/path") == .Ok(("example.com", 8443u64))
         assert moss.parse_https_url_host_port("https://example.com:0/path").is_err()
         assert moss.parse_https_url_host_port("https://example.com:70000/path").is_err()
+    }
+}
+
+test "plugin security: remote https install requires sha256, disk trust re-verifies modified task binary, and untrusted project plugin cannot shadow global plugin" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("moss-plug-sec2-")?
+        defer td.close()?
+        let root = td.path()
+        let gdir = std.path.join(root, "global_plugins")
+        let proj = std.path.join(root, "proj")
+        let trust_path = std.path.join(root, "trusted.json")
+        let lock_path = std.path.join(root, "plugins.lock.json")
+
+        // 1. Remote https:// install without valid 64-char sha256 MUST fail.
+        assert !moss.pi_is_valid_sha256("")
+        assert !moss.pi_is_valid_sha256("abcd")
+        assert moss.plugin_install_in("https://example.com/p.tar.gz", "", false, gdir, lock_path, "2027-01-01T00:00:00Z").is_err()
+        assert moss.plugin_install_in("https://example.com/p.tar.gz", "not-a-sha", false, gdir, lock_path, "2027-01-01T00:00:00Z").is_err()
+
+        // 2. Untrusted project plugin with same id MUST NOT shadow a trusted global plugin.
+        let gp = std.path.join(gdir, "shared-id")
+        moss.pt_write(gp, "plugin.json", moss.pt_manifest("shared-id", "[\"commands\"]"))?
+        moss.pt_write(gp, "init.lua", "moss.command.register('who', function() return 'global' end)\n")?
+
+        let pp = std.path.join(proj, ".moss/plugins/shared-id")
+        moss.pt_write(pp, "plugin.json", moss.pt_manifest("shared-id", "[\"commands\"]"))?
+        moss.pt_write(pp, "init.lua", "moss.command.register('who', function() return 'project' end)\n")?
+
+        let pm = moss.PluginManager.new()
+        let ctx = moss.PluginHostCtx {}
+        pm.discover_and_load(gdir, proj, trust_path, [], ctx)
+        assert pm.find_plugin("shared-id") is .Some(lp_g) && lp_g.source == "global" && lp_g.status == .Enabled
+        assert pm.run_command("shared-id.who", "null", ctx) == .Ok("\"global\"")
+
+        // Once the project plugin IS explicitly trusted by content hash, it may override global.
+        let ph = match moss.compute_plugin_content_hash(pp) { .Ok(h) => h, .Err(_) => "" }
+        assert !ph.is_empty()
+        moss.save_trust_store(trust_path, [moss.TrustedPluginEntry {
+            project_root: proj.clone(),
+            plugin_id: "shared-id",
+            hash: ph.clone(),
+            approved_at: "2027-01-01T00:00:00Z",
+            approved_permissions: ["commands"],
+        }])?
+        let pm2 = moss.PluginManager.new()
+        pm2.discover_and_load(gdir, proj, trust_path, [], ctx)
+        assert pm2.find_plugin("shared-id") is .Some(lp_p) && lp_p.source == "project" && lp_p.status == .Enabled
+        assert pm2.run_command("shared-id.who", "null", ctx) == .Ok("\"project\"")
+
+        // 3. Modifying a trusted project plugin's disk file after activation is caught by verify_disk_trust_for!
+        moss.pt_write(pp, "init.lua", "moss.command.register('who', function() return 'tampered' end)\n")?
+        assert pm2.verify_disk_trust_for("shared-id").is_err()
+        assert pm2.find_plugin("shared-id") is .Some(lp_m) && lp_m.status == .Modified
+        assert pm2.commands.is_empty()
     }
 }

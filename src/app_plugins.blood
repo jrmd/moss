@@ -855,16 +855,28 @@ pub fn App.service_plugins_tick_async(
     if !app.plugin_task_queue.is_empty() {
         let tasks = std.mem.replace(mut app.plugin_task_queue, [])
         for (pid, tid, cb_id) in tasks {
-            if app.plugin_mgr.trust_for(pid) != "trusted" { continue }
+            if app.plugin_mgr.verify_disk_trust_for(pid) is .Err(trust_err) {
+                app.plugins_note = "[$pid] task blocked: $trust_err"
+                if cb_id > 0u64 {
+                    let reply = "{\"ok\":false,\"error\":${app_json_str(trust_err)}}"
+                    let ctx = app.plugin_host_ctx()
+                    let _ = app.plugin_mgr.dispatch_callback(pid, cb_id, reply, ctx)
+                    app.drain_plugin_effects()
+                }
+                app.dirty_frame = true
+                continue
+            }
             let spec_opt: Option<moss.PluginTaskContrib> = .None
+            let plugin_dir = ""
             if app.plugin_mgr.find_plugin(pid) is .Some(lp) {
+                plugin_dir = lp.dir.clone()
                 for tk in lp.manifest.tasks {
                     if tk.id == tid { spec_opt = .Some(tk.clone()); break }
                 }
             }
             if spec_opt is .Some(spec) {
                 let err_msg = try {
-                    let job = moss.plugin_task_spawn_in(spec, app.project_root, now_ms, pid, cb_id)?
+                    let job = moss.plugin_task_spawn_in(spec, app.project_root, plugin_dir, now_ms, pid, cb_id)?
                     async_jobs.push_linear(move job)
                     ""
                 } catch {
@@ -883,7 +895,11 @@ pub fn App.service_plugins_tick_async(
     if !app.plugin_http_queue.is_empty() {
         let reqs = std.mem.replace(mut app.plugin_http_queue, [])
         for (pid, method, url, body, cb_id) in reqs {
-            if app.plugin_mgr.trust_for(pid) != "trusted" { continue }
+            if app.plugin_mgr.verify_disk_trust_for(pid) is .Err(trust_err) {
+                app.plugins_note = "[$pid] http blocked: $trust_err"
+                app.dirty_frame = true
+                continue
+            }
             let perms: Vec<str> = if app.plugin_mgr.find_plugin(pid) is .Some(lp) {
                 lp.manifest.permissions.clone()
             } else { [] }
@@ -1010,8 +1026,11 @@ priv fn App.service_plugins_core(mut app: moss.App) needs { std.sys.Env, std.sys
                 .Err(e) => { app.plugins_note = e }
             }
         } else if act.starts_with("install:") {
-            let src = moss.str_slice(act, 8u64, act.len())
-            match moss.plugin_install(src, "", false) {
+            let rest = moss.str_slice(act, 8u64, act.len()).trim()
+            let parts = rest.split("|")
+            let src = if parts.len() > 0u64 { parts[0u64].trim() } else { "" }
+            let sha = if parts.len() > 1u64 { parts[1u64].trim() } else { "" }
+            match moss.plugin_install(src, sha, false) {
                 .Ok(entry) => {
                     app.plugins_note = "Installed ${entry.id} ${entry.version}"
                     app.reload_all_plugins()
@@ -1021,14 +1040,24 @@ priv fn App.service_plugins_core(mut app: moss.App) needs { std.sys.Env, std.sys
         } else if act.starts_with("install_rec:") {
             let rest = moss.str_slice(act, 12u64, act.len())
             let parts = rest.split("|")
-            let src = if parts.len() > 0u64 { parts[0u64].clone() } else { "" }
-            let sha = if parts.len() > 1u64 { parts[1u64].clone() } else { "" }
-            match moss.plugin_install(src, sha, false) {
-                .Ok(entry) => {
-                    app.plugins_note = "Installed ${entry.id} ${entry.version}"
-                    app.reload_all_plugins()
+            let src = if parts.len() > 0u64 { parts[0u64].trim() } else { "" }
+            let sha = if parts.len() > 1u64 { parts[1u64].trim() } else { "" }
+            if !src.starts_with("https://") || !moss.pi_is_valid_sha256(sha) {
+                app.plugins_note = "Install blocked: workspace recommendations require https:// + 64-char sha256"
+            } else {
+                match moss.plugin_install(src, sha, false) {
+                    .Ok(entry) => {
+                        // Install workspace-recommended plugins disabled by default so untrusted repos
+                        // cannot auto-execute plugin Lua/tasks/fs_write without reviewing permissions first.
+                        if !app.cfg.disabled_plugins.contains(entry.id) {
+                            app.cfg.disabled_plugins.push(entry.id.clone())
+                            app.persist_config()
+                        }
+                        app.plugins_note = "Installed ${entry.id} ${entry.version} (disabled — review permissions and enable in Settings)"
+                        app.reload_all_plugins()
+                    }
+                    .Err(e) => { app.plugins_note = "Install failed: $e" }
                 }
-                .Err(e) => { app.plugins_note = "Install failed: $e" }
             }
         }
         app.dirty_frame = true
@@ -1055,7 +1084,11 @@ priv fn App.service_plugins_core(mut app: moss.App) needs { std.sys.Env, std.sys
     if !app.plugin_fs_write_queue.is_empty() {
         let writes = std.mem.replace(mut app.plugin_fs_write_queue, [])
         for (pid, rel, content) in writes {
-            if app.plugin_mgr.trust_for(pid) != "trusted" { continue }
+            if app.plugin_mgr.verify_disk_trust_for(pid) is .Err(trust_err) {
+                app.plugins_note = "[$pid] fs.write blocked: $trust_err"
+                app.dirty_frame = true
+                continue
+            }
             if moss.plugin_fs_write_in(app.project_root, rel, content) is .Err(e) {
                 app.plugins_note = "[$pid] fs.write denied: $e"
             }

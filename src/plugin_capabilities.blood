@@ -262,7 +262,7 @@ pub fn is_secret_path(rel_path: str) -> bool {
     let parts = norm.split("/")
     for i in 0u64..parts.len() {
         let seg = parts[i]
-        if seg == ".ssh" || seg == ".git" { return true }
+        if seg == ".ssh" || seg == ".git" || seg == ".moss" { return true }
     }
     let base = if parts.len() > 0u64 { parts[parts.len() - 1u64].clone() } else { norm.clone() }
     if base == ".env" || base.starts_with(".env.") { return true }
@@ -435,6 +435,11 @@ pub fn validate_task_template(spec: moss.PluginTaskContrib) -> Result<(), str> {
     if bin.is_empty() {
         return .Err("task binary must not be empty")
     }
+    // Task executables MUST be safe plugin-relative paths (no absolute paths, `..`, dot-prefixed segments, or NUL/backslashes)
+    // so they are confined to the plugin directory and covered by the plugin's approval content hash.
+    if !moss.is_safe_relative_path(bin) {
+        return .Err("task binary '$bin' must be a safe plugin-relative path")
+    }
     // Reject shell meta characters inside binary path.
     for i in 0u64..bin.len() {
         let b = bin.byte(i)
@@ -462,12 +467,44 @@ pub fn validate_task_template(spec: moss.PluginTaskContrib) -> Result<(), str> {
     .Ok(())
 }
 
-/// Executes a validated manifest task template with `std.sys.Process` arg arrays (no shell).
+/// Resolves a validated plugin task binary strictly inside `plugin_dir` (rejecting PATH lookups,
+/// symlink escapes, and non-regular files) so only content-hash-approved plugin binaries execute.
+pub fn resolve_plugin_task_binary(plugin_dir: str, rel_bin: str) -> Result<str, str> needs { std.sys.Fs } {
+    if plugin_dir.trim().is_empty() {
+        return .Err("plugin directory is required for task execution")
+    }
+    let bin = rel_bin.trim()
+    if !moss.is_safe_relative_path(bin) {
+        return .Err("task binary '$bin' must be a safe plugin-relative path")
+    }
+    let root_real = std.sys.Fs.resolve(plugin_dir) catch {
+        std.sys.IoError { .. } => { return .Err("plugin directory not found") }
+    }
+    let joined = std.path.join(root_real, bin)
+    let resolved = std.sys.Fs.resolve(joined) catch {
+        std.sys.IoError { .. } => { return .Err("task binary '$bin' not found inside plugin directory") }
+    }
+    if !moss.pc_path_inside_root(root_real, resolved) {
+        return .Err("task binary '$bin' escapes plugin directory")
+    }
+    let st = std.sys.Fs.lstat(resolved) catch {
+        std.sys.IoError { .. } => { return .Err("task binary '$bin' cannot be stat'd") }
+    }
+    if st.kind != .File {
+        return .Err("task binary '$bin' must be a regular file inside plugin directory")
+    }
+    .Ok(resolved)
+}
+
+/// Executes a validated manifest task template with `std.sys.Process` arg arrays (no shell),
+/// strictly confining the executable inside `plugin_dir`.
 pub fn plugin_task_run_in(
     spec: moss.PluginTaskContrib,
     workspace_root: str,
+    plugin_dir: str,
 ) -> Result<(i32, str, str), str> needs { std.sys.Fs, std.sys.Process } {
     moss.validate_task_template(spec)?
+    let prog = moss.resolve_plugin_task_binary(plugin_dir, spec.binary)?
     let cwd = if spec.cwd.trim().is_empty() {
         workspace_root.clone()
     } else {
@@ -476,7 +513,7 @@ pub fn plugin_task_run_in(
     let raw_ms = if spec.timeout_ms == 0u64 { moss.PLUGIN_TASK_DEFAULT_TIMEOUT_MS } else { spec.timeout_ms }
     let clamped_ms = if raw_ms > moss.PLUGIN_TASK_MAX_TIMEOUT_MS { moss.PLUGIN_TASK_MAX_TIMEOUT_MS } else { raw_ms }
     let cmd = std.sys.Command {
-        program: spec.binary.trim(),
+        program: prog,
         args: spec.args.clone(),
         cwd,
         stdout: .Capture,
@@ -820,16 +857,22 @@ pub fn validate_http_header(header: str) -> Result<(), str> {
 }
 
 /// Spawns a validated manifest task template non-blockingly via `std.sys.spawn_io`
-/// (arg arrays only, zero shell interpolation, `own_group: true`).
+/// (arg arrays only, zero shell interpolation, `own_group: true`), strictly confining
+/// the executable inside `plugin_dir`.
 pub fn plugin_task_spawn_in(
     spec: moss.PluginTaskContrib,
     workspace_root: str,
+    plugin_dir: str,
     started_ms: u64 = 0u64,
     plugin_id: str = "",
     callback_id: u64 = 0u64,
 ) -> moss.PluginAsyncJob needs { std.sys.Fs, std.sys.Process } fails { moss.PluginAsyncError } {
     if moss.validate_task_template(spec) is .Err(msg) {
         fail moss.PluginAsyncError { message: msg }
+    }
+    let prog = match moss.resolve_plugin_task_binary(plugin_dir, spec.binary) {
+        .Ok(p) => p
+        .Err(msg) => { fail moss.PluginAsyncError { message: msg } }
     }
     let cwd = if spec.cwd.trim().is_empty() {
         workspace_root.clone()
@@ -842,7 +885,7 @@ pub fn plugin_task_spawn_in(
     let raw_ms = if spec.timeout_ms == 0u64 { moss.PLUGIN_TASK_DEFAULT_TIMEOUT_MS } else { spec.timeout_ms }
     let clamped_ms = if raw_ms > moss.PLUGIN_TASK_MAX_TIMEOUT_MS { moss.PLUGIN_TASK_MAX_TIMEOUT_MS } else { raw_ms }
     let cmd = std.sys.Command {
-        program: spec.binary.trim(),
+        program: prog,
         args: spec.args.clone(),
         cwd,
         stdout: std.sys.Stream.Capture,

@@ -3315,61 +3315,158 @@ priv fn pm_verify_disk_trust(
     .Ok(())
 }
 
+priv fn pl_read_and_hash_plugin_snapshot(
+    plugin_dir: str,
+    entry: str,
+) -> Result<(str, str, Vec<moss.PluginLuaModule>), str> needs { std.sys.Fs } {
+    let root_real = std.sys.Fs.resolve(plugin_dir) catch {
+        std.sys.IoError { .. } => { return .Err("plugin directory not found: '$plugin_dir'") }
+    }
+    let manifest_path = std.path.join(root_real, "plugin.json")
+    let manifest_resolved = std.sys.Fs.resolve(manifest_path) catch {
+        std.sys.IoError { .. } => { return .Err("missing plugin.json in '$plugin_dir'") }
+    }
+    if !moss.pl_path_inside_root(root_real, manifest_resolved) {
+        return .Err("plugin.json escapes plugin root")
+    }
+    let manifest_bytes = std.sys.Fs.read_regular_bounded(manifest_resolved, moss.PLUGIN_MAX_FILE_BYTES) catch {
+        std.sys.IoError { .. } => { return .Err("failed to read plugin.json") }
+    }
+    let entry_path = std.path.join(root_real, entry)
+    let entry_real = std.sys.Fs.resolve(entry_path) catch {
+        std.sys.IoError { .. } => { return .Err("entry script '$entry' missing") }
+    }
+    if !moss.pl_path_inside_root(root_real, entry_real) {
+        return .Err("entry script escapes plugin root")
+    }
+    let entry_rel = moss.pl_strip_root_prefix(root_real, entry_real)
+
+    let rels: Vec<str> = []
+    moss.pl_collect_all_files(root_real, root_real, 0u64, mut rels)?
+    let manifest_text = manifest_bytes.to_str() catch { std.Malformed { .. } => "" }
+    if moss.parse_plugin_manifest(manifest_text) is .Ok(m) {
+        if !moss.pl_has_str(rels.view_of(), m.entry) {
+            moss.pl_push_unique(mut rels, m.entry)
+        }
+        for tk in m.tasks {
+            let b = tk.binary.trim()
+            if !b.is_empty() && moss.is_safe_relative_path(b) {
+                let bfull = std.path.join(root_real, b)
+                if (try { std.sys.Fs.exists(bfull)? } catch { _ => false }) {
+                    let breal = try { std.sys.Fs.resolve(bfull)? } catch { _ => "" }
+                    if !breal.is_empty() && moss.pl_path_inside_root(root_real, breal) {
+                        let brel = moss.pl_strip_root_prefix(root_real, breal)
+                        if brel != "plugin.json" {
+                            moss.pl_push_unique(mut rels, brel)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if !moss.pl_has_str(rels.view_of(), entry_rel) {
+        moss.pl_push_unique(mut rels, entry_rel.clone())
+    }
+    rels.sort()
+
+    let h = std.crypto.Sha256.new()
+    let header = std.bytes.Bytes.new()
+    header.push_str("FILE")
+    header.push_byte(0u8)
+    header.push_str("plugin.json")
+    header.push_byte(0u8)
+    header.push_u64(manifest_bytes.len())
+    header.push_byte(0u8)
+    h.update(header.view_of())
+    h.update(manifest_bytes.view_of())
+
+    let entry_src_opt: Option<str> = .None
+    let mods: Vec<moss.PluginLuaModule> = []
+    for rel in rels {
+        let full = std.path.join(root_real, rel)
+        let resolved = std.sys.Fs.resolve(full) catch {
+            std.sys.IoError { .. } => { return .Err("failed to resolve '$rel' for hashing") }
+        }
+        if !moss.pl_path_inside_root(root_real, resolved) {
+            return .Err("path escape detected while hashing '$rel'")
+        }
+        let content = std.sys.Fs.read_regular_bounded(resolved, moss.PLUGIN_MAX_FILE_BYTES) catch {
+            std.sys.IoError { .. } => { return .Err("failed to read '$rel' for hashing") }
+        }
+        let fh = std.bytes.Bytes.new()
+        fh.push_str("FILE")
+        fh.push_byte(0u8)
+        fh.push_str(rel)
+        fh.push_byte(0u8)
+        fh.push_u64(content.len())
+        fh.push_byte(0u8)
+        h.update(fh.view_of())
+        h.update(content.view_of())
+
+        let is_entry = rel == entry_rel || resolved == entry_real
+        let is_lua_mod = rel.ends_with(".lua") && moss.is_safe_relative_path(rel)
+        if is_entry || is_lua_mod {
+            let src = content.to_str() catch {
+                std.Malformed { .. } => { return .Err("lua file '$rel' is not valid UTF-8") }
+            }
+            if is_entry {
+                entry_src_opt = .Some(src.clone())
+            }
+            if is_lua_mod {
+                let names = moss.pl_rel_to_modnames(rel)
+                for nm in names {
+                    mods.push(moss.PluginLuaModule { name: nm.clone(), rel_path: rel.clone(), source: src.clone() })
+                }
+            }
+        }
+    }
+    let .Some(entry_src) = entry_src_opt else {
+        return .Err("entry script '$entry' missing")
+    }
+    let digest = h.finish()
+    .Ok((std.enc.hex_32(digest), entry_src, mods))
+}
+
 priv fn pm_activate_idx(
     mut pm: moss.PluginManager,
     idx: u64,
     host_ctx: moss.PluginHostCtx,
 ) -> Result<(), str> needs { std.sys.Fs, std.sys.Random } {
-    moss.pm_verify_disk_trust(mut pm, idx)?
     let pid = pm.plugins[idx].manifest.id.clone()
     let dir = pm.plugins[idx].dir.clone()
     let entry = pm.plugins[idx].manifest.entry.clone()
-    if moss.pm_deps_ready(pm, pm.plugins[idx].manifest) is .Err(reason) {
-        pm.plugins[idx].status = .Suspended
-        pm.plugins[idx].error = reason.clone()
-        return .Err(reason)
-    }
-    let root_real = std.sys.Fs.resolve(dir) catch {
-        std.sys.IoError { .. } => {
-            pm.plugins[idx].status = .Error
-            pm.plugins[idx].error = "plugin directory missing"
-            return .Err("plugin directory missing")
-        }
-    }
-    let entry_path = std.path.join(root_real, entry)
-    let entry_real = std.sys.Fs.resolve(entry_path) catch {
-        std.sys.IoError { .. } => {
-            pm.plugins[idx].status = .Error
-            pm.plugins[idx].error = "entry script '$entry' missing"
-            return .Err("entry script '$entry' missing")
-        }
-    }
-    if !moss.pl_path_inside_root(root_real, entry_real) {
-        pm.plugins[idx].status = .Error
-        pm.plugins[idx].error = "entry script escapes plugin root"
-        return .Err("entry script escapes plugin root")
-    }
-    let entry_bytes = std.sys.Fs.read_regular_bounded(entry_real, moss.PLUGIN_MAX_FILE_BYTES) catch {
-        std.sys.IoError { .. } => {
-            pm.plugins[idx].status = .Error
-            pm.plugins[idx].error = "failed to read entry script '$entry'"
-            return .Err("failed to read entry script '$entry'")
-        }
-    }
-    let entry_src = entry_bytes.to_str() catch {
-        std.Malformed { .. } => {
-            pm.plugins[idx].status = .Error
-            pm.plugins[idx].error = "entry script '$entry' is not valid UTF-8"
-            return .Err("entry script '$entry' is not valid UTF-8")
-        }
-    }
-    let mods = match moss.scan_plugin_lua_modules(root_real) {
-        .Ok(m) => m,
+    // Single-read snapshot: read, hash, and extract Lua entry/modules from the exact same in-memory
+    // bytes so disk mutations between trust verification and VM execution cannot bypass the hash gate.
+    let (fresh_hash, entry_src, mods) = match moss.pl_read_and_hash_plugin_snapshot(dir, entry) {
+        .Ok(snap) => snap
         .Err(e) => {
             pm.plugins[idx].status = .Error
             pm.plugins[idx].error = e.clone()
             return .Err(e)
-        },
+        }
+    }
+    pm.plugins[idx].content_hash = fresh_hash.clone()
+    let ts = moss.plugin_trust_status(
+        pm.trust_store.view_of(),
+        pm.plugins[idx].source,
+        pm.plugins[idx].project_root,
+        pid,
+        fresh_hash,
+    )
+    if ts == "modified" {
+        pm.plugins[idx].status = .Modified
+        pm.plugins[idx].error = "plugin '$pid' was modified on disk and requires re-approval"
+        return .Err("plugin '$pid' was modified on disk and requires re-approval")
+    }
+    if ts == "untrusted" {
+        pm.plugins[idx].status = .Untrusted
+        pm.plugins[idx].error = "plugin '$pid' is untrusted and requires approval"
+        return .Err("plugin '$pid' is untrusted and requires approval")
+    }
+    if moss.pm_deps_ready(pm, pm.plugins[idx].manifest) is .Err(reason) {
+        pm.plugins[idx].status = .Suspended
+        pm.plugins[idx].error = reason.clone()
+        return .Err(reason)
     }
     let vm = match moss.pl_new_vm(pid, pm.limits) {
         .Ok(v) => v,
@@ -3450,6 +3547,10 @@ priv fn pm_register_manifest_entry(
         content_hash: content_hash.clone(),
     }
     if moss.pm_find_idx(pm, entry.manifest.id) is .Some(existing) {
+        // Never allow an untrusted or modified project plugin to shadow a trusted global plugin.
+        if pm.plugins[existing].source == "global" && entry.source == "project" && entry.status != .Lazy {
+            return existing
+        }
         moss.pm_clear_plugin_registrations(mut pm, entry.manifest.id.clone())
         pm.plugins[existing] = entry
         return existing
@@ -3487,6 +3588,7 @@ priv fn pm_scan_plugin_root(
     root_dir: str,
     source: str,
     project_root: str,
+    trust_store: [moss.TrustedPluginEntry],
     mut manifests: Vec<moss.PluginManifest>,
     mut dirs: Vec<str>,
     mut sources: Vec<str>,
@@ -3509,10 +3611,17 @@ priv fn pm_scan_plugin_root(
         }
         let .Ok(m) = moss.parse_plugin_manifest(raw) else { continue }
         let .Ok(h) = moss.compute_plugin_content_hash(pdir) else { continue }
-        // Deduplicate by id (project plugins override global plugins with the same id).
+        // Deduplicate by id: ONLY a trusted project plugin may override a global plugin with the same id.
         let replaced: bool = false
         for i in 0u64..manifests.len() {
             if manifests[i].id == m.id {
+                if sources[i] == "global" && source == "project" {
+                    let ts = moss.plugin_trust_status(trust_store, source, project_root, m.id, h)
+                    if ts != "trusted" {
+                        replaced = true
+                        break
+                    }
+                }
                 manifests[i] = m.clone()
                 dirs[i] = pdir.clone()
                 sources[i] = source.clone()
@@ -3554,10 +3663,10 @@ pub fn PluginManager.discover_and_load(
     let proj_roots: Vec<str> = []
     let hashes: Vec<str> = []
 
-    moss.pm_scan_plugin_root(global_dir, "global", "", mut manifests, mut dirs, mut sources, mut proj_roots, mut hashes)
+    moss.pm_scan_plugin_root(global_dir, "global", "", pm.trust_store.view_of(), mut manifests, mut dirs, mut sources, mut proj_roots, mut hashes)
     if !project_root.is_empty() {
         let pdir = std.path.join(project_root, ".moss/plugins")
-        moss.pm_scan_plugin_root(pdir, "project", project_root, mut manifests, mut dirs, mut sources, mut proj_roots, mut hashes)
+        moss.pm_scan_plugin_root(pdir, "project", project_root, pm.trust_store.view_of(), mut manifests, mut dirs, mut sources, mut proj_roots, mut hashes)
     }
 
     let topo = moss.topo_sort_plugins(manifests.view_of())
@@ -3967,6 +4076,23 @@ pub fn PluginManager.trust_for(pm: moss.PluginManager, id: str) -> str {
         id,
         pm.plugins[idx].content_hash,
     )
+}
+
+/// Re-hashes plugin `id` directly from disk and verifies trust before sensitive execution
+/// (task spawns, HTTP requests, FS writes). If a project plugin was modified after approval,
+/// marks it `.Modified`, clears its registrations, and suspends its dependents.
+pub fn PluginManager.verify_disk_trust_for(mut pm: moss.PluginManager, id: str) -> Result<(), str> needs { std.sys.Fs } {
+    let .Some(idx) = moss.pm_find_idx(pm, id) else {
+        return .Err("plugin '$id' not loaded")
+    }
+    if moss.pm_verify_disk_trust(mut pm, idx) is .Err(err) {
+        pm.plugins[idx].vm = .None
+        pm.plugins[idx].activated = false
+        moss.pm_clear_plugin_registrations(mut pm, id.clone())
+        moss.pm_suspend_dependents(mut pm, id)
+        return .Err(err)
+    }
+    .Ok(())
 }
 
 /// Returns registered LSP server specs filtered by source (`from_project = true` only includes trusted/enabled).

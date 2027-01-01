@@ -138,39 +138,30 @@ static int moss_is_disallowed_ipv4_host_order(uint32_t ip) {
 }
 
 static int moss_is_disallowed_ipv6(const uint8_t s[16]) {
-    int all_zero = 1;
-    for (int i = 0; i < 15; i++) {
-        if (s[i] != 0u) { all_zero = 0; break; }
-    }
-    if (all_zero && (s[15] == 0u || s[15] == 1u)) return 1; /* :: and ::1 */
-
-    /* IPv4-mapped ::ffff:0:0/96 or IPv4-compatible ::/96 */
-    int mapped = 1;
-    for (int i = 0; i < 10; i++) {
-        if (s[i] != 0u) { mapped = 0; break; }
-    }
-    if (mapped && ((s[10] == 0xFFu && s[11] == 0xFFu) || (s[10] == 0u && s[11] == 0u))) {
-        uint32_t v4 = ((uint32_t)s[12] << 24) | ((uint32_t)s[13] << 16) |
-                      ((uint32_t)s[14] << 8) | (uint32_t)s[15];
-        if (moss_is_disallowed_ipv4_host_order(v4)) return 1;
-    }
-
-    /* NAT64 well-known prefix 64:ff9b::/96 */
+    /* NAT64 well-known prefix 64:ff9b::/96 (RFC 6052): allowed ONLY if embedded IPv4 is globally routable. */
     if (s[0] == 0x00u && s[1] == 0x64u && s[2] == 0xFFu && s[3] == 0x9Bu &&
         s[4] == 0u && s[5] == 0u && s[6] == 0u && s[7] == 0u &&
         s[8] == 0u && s[9] == 0u && s[10] == 0u && s[11] == 0u) {
         uint32_t v4 = ((uint32_t)s[12] << 24) | ((uint32_t)s[13] << 16) |
                       ((uint32_t)s[14] << 8) | (uint32_t)s[15];
-        if (moss_is_disallowed_ipv4_host_order(v4)) return 1;
+        return moss_is_disallowed_ipv4_host_order(v4);
     }
 
-    if ((s[0] & 0xFEu) == 0xFCu) return 1;                      /* fc00::/7 unique local */
-    if (s[0] == 0xFEu && (s[1] & 0xC0u) == 0x80u) return 1;     /* fe80::/10 link-local */
-    if (s[0] == 0xFEu && (s[1] & 0xC0u) == 0xC0u) return 1;     /* fec0::/10 site-local */
-    if (s[0] == 0xFFu) return 1;                                /* ff00::/8 multicast */
-    if (s[0] == 0x01u && s[1] == 0x00u && s[2] == 0u && s[3] == 0u &&
-        s[4] == 0u && s[5] == 0u && s[6] == 0u && s[7] == 0u) return 1; /* 100::/64 discard */
-    if (s[0] == 0x20u && s[1] == 0x01u && s[2] == 0x0Du && s[3] == 0xB8u) return 1; /* 2001:db8::/32 */
+    /* Fail closed: only IANA Global Unicast (2000::/3) is globally routable.
+     * This automatically blocks ::, ::1, ::/96, ::ffff:0:0/96, ::ffff:0:0:0/96 (SIIT),
+     * 64:ff9b:1::/48 (NAT64 local-use), 100::/64 (discard), fc00::/7 (ULA),
+     * fe80::/10 (link-local), fec0::/10 (site-local), ff00::/8 (multicast), and reserved space. */
+    if ((s[0] & 0xE0u) != 0x20u) return 1;
+
+    /* Block special-purpose & transition prefixes inside 2000::/3: */
+    if (s[0] == 0x20u && s[1] == 0x01u && s[2] == 0x00u && s[3] == 0x00u) return 1; /* 2001::/32 Teredo (RFC 4380) */
+    if (s[0] == 0x20u && s[1] == 0x01u && s[2] == 0x00u && s[3] == 0x02u &&
+        s[4] == 0x00u && s[5] == 0x00u) return 1;                                   /* 2001:2::/48 benchmarking (RFC 5180) */
+    if (s[0] == 0x20u && s[1] == 0x01u && s[2] == 0x00u && (s[3] & 0xF0u) == 0x10u) return 1; /* 2001:10::/28 ORCHID */
+    if (s[0] == 0x20u && s[1] == 0x01u && s[2] == 0x00u && (s[3] & 0xF0u) == 0x20u) return 1; /* 2001:20::/28 ORCHIDv2 */
+    if (s[0] == 0x20u && s[1] == 0x01u && s[2] == 0x0Du && s[3] == 0xB8u) return 1; /* 2001:db8::/32 documentation */
+    if (s[0] == 0x20u && s[1] == 0x02u) return 1;                                   /* 2002::/16 6to4 (RFC 7526 deprecated) */
+
     return 0;
 }
 
