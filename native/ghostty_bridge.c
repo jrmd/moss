@@ -3,12 +3,14 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <signal.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -208,18 +210,111 @@ static void on_title_changed(GhosttyTerminal terminal, void *userdata) {
     }
 }
 
+static int bled_hex_val(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+/*
+ * Validates and canonicalizes an untrusted OSC 7/9/1337 working directory string:
+ *  - Decodes `file://[host]/path` URIs only when host is empty, `localhost`, or local hostname.
+ *  - Rejects relative paths, NUL/control bytes, invalid percent-escapes, and non-directories.
+ *  - Canonicalizes via realpath() and confirms S_ISDIR().
+ * Returns true and writes NUL-terminated path into `out` (size `out_cap`) on success.
+ */
+static bool bled_sanitize_cwd_path(const char *raw, size_t raw_len, char *out, size_t out_cap) {
+    if (raw == NULL || raw_len == 0 || raw_len >= PATH_MAX || out == NULL || out_cap < PATH_MAX) {
+        return false;
+    }
+    for (size_t i = 0; i < raw_len; i++) {
+        unsigned char ch = (unsigned char)raw[i];
+        if (ch < 0x20u || ch == 0x7Fu) return false;
+    }
+
+    char decoded[PATH_MAX];
+    size_t dlen = 0;
+
+    if (raw_len > 7 &&
+        (raw[0] == 'f' || raw[0] == 'F') &&
+        (raw[1] == 'i' || raw[1] == 'I') &&
+        (raw[2] == 'l' || raw[2] == 'L') &&
+        (raw[3] == 'e' || raw[3] == 'E') &&
+        raw[4] == ':' && raw[5] == '/' && raw[6] == '/') {
+        const char *rest = raw + 7;
+        size_t rest_len = raw_len - 7;
+        size_t slash = 0;
+        while (slash < rest_len && rest[slash] != '/') slash++;
+        if (slash >= rest_len) return false;
+
+        if (slash > 0) {
+            char host[256];
+            if (slash >= sizeof(host)) return false;
+            memcpy(host, rest, slash);
+            host[slash] = '\0';
+            bool host_ok = (strcasecmp(host, "localhost") == 0);
+            if (!host_ok) {
+                char local_host[256];
+                if (gethostname(local_host, sizeof(local_host)) == 0) {
+                    local_host[sizeof(local_host) - 1] = '\0';
+                    if (strcasecmp(host, local_host) == 0) host_ok = true;
+                }
+            }
+            if (!host_ok) return false;
+        }
+
+        const char *p = rest + slash;
+        size_t plen = rest_len - slash;
+        for (size_t i = 0; i < plen; i++) {
+            unsigned char byte = (unsigned char)p[i];
+            if (byte == '%') {
+                if (i + 2 >= plen) return false;
+                int hi = bled_hex_val(p[i + 1]);
+                int lo = bled_hex_val(p[i + 2]);
+                if (hi < 0 || lo < 0) return false;
+                byte = (unsigned char)((hi << 4) | lo);
+                if (byte < 0x20u || byte == 0x7Fu) return false;
+                i += 2;
+            }
+            if (dlen + 1 >= sizeof(decoded)) return false;
+            decoded[dlen++] = (char)byte;
+        }
+        decoded[dlen] = '\0';
+    } else {
+        if (raw[0] != '/') return false;
+        memcpy(decoded, raw, raw_len);
+        decoded[raw_len] = '\0';
+        dlen = raw_len;
+    }
+
+    if (dlen == 0 || decoded[0] != '/') return false;
+    char resolved[PATH_MAX];
+    if (realpath(decoded, resolved) == NULL) return false;
+    struct stat st;
+    if (stat(resolved, &st) != 0 || !S_ISDIR(st.st_mode)) return false;
+    size_t rlen = strlen(resolved);
+    if (rlen == 0 || rlen >= out_cap) return false;
+    memcpy(out, resolved, rlen + 1);
+    return true;
+}
+
 static void on_pwd_changed(GhosttyTerminal terminal, void *userdata) {
     BledTerm *t = (BledTerm *)userdata;
     if (t == NULL) return;
     GhosttyString s = {0};
     if (ghostty_terminal_get(terminal, GHOSTTY_TERMINAL_DATA_PWD, &s) == GHOSTTY_SUCCESS) {
-        char *copy = (char *)malloc(s.len + 1);
+        char safe_pwd[PATH_MAX];
+        if (!bled_sanitize_cwd_path((const char *)s.ptr, s.len, safe_pwd, sizeof(safe_pwd))) {
+            return;
+        }
+        size_t safe_len = strlen(safe_pwd);
+        char *copy = (char *)malloc(safe_len + 1);
         if (copy != NULL) {
-            if (s.len > 0 && s.ptr != NULL) memcpy(copy, s.ptr, s.len);
-            copy[s.len] = '\0';
+            memcpy(copy, safe_pwd, safe_len + 1);
             free(t->pwd);
             t->pwd = copy;
-            t->pwd_len = s.len;
+            t->pwd_len = safe_len;
         }
     }
 }
@@ -418,6 +513,10 @@ uint64_t bled_term_new_cmd(
         }
     }
 
+    char safe_cwd[PATH_MAX];
+    bool has_safe_cwd = (cwd != NULL && cwd[0] != '\0' &&
+                         bled_sanitize_cwd_path(cwd, strlen(cwd), safe_cwd, sizeof(safe_cwd)));
+
     pid_t pid = fork();
     if (pid < 0) {
         for (size_t i = 0; i < argc; i++) free(child_argv[i]);
@@ -445,8 +544,11 @@ uint64_t bled_term_new_cmd(
         signal(SIGTERM, SIG_DFL);
         signal(SIGCHLD, SIG_DFL);
 
-        if (cwd != NULL && cwd[0] != '\0') {
-            (void)chdir(cwd);
+        if (has_safe_cwd) {
+            if (chdir(safe_cwd) != 0) {
+                const char *home = getenv("HOME");
+                if (home != NULL && home[0] == '/') (void)chdir(home);
+            }
         }
 
         setenv("TERM", "xterm-256color", 1);
