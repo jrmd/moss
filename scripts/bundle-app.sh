@@ -55,7 +55,7 @@ MACOS="$CONTENTS/MacOS"
 FRAMEWORKS="$CONTENTS/Frameworks"
 RESOURCES="$CONTENTS/Resources"
 
-# Preserve explicit env overrides before sourcing VERSION
+# Preserve explicit env overrides before reading VERSION
 ENV_MOSS_VERSION="${MOSS_VERSION-}"
 ENV_MOSS_BUILD="${MOSS_BUILD-}"
 VERSION_OVERRIDDEN=0
@@ -63,13 +63,31 @@ if [[ -n "$ENV_MOSS_VERSION" ]]; then
   VERSION_OVERRIDDEN=1
 fi
 
+FILE_MOSS_VERSION=""
+FILE_MOSS_BUILD=""
 if [[ -f "$ROOT/VERSION" ]]; then
-  # shellcheck disable=SC1091
-  source "$ROOT/VERSION"
+  while IFS= read -r _ver_line || [[ -n "$_ver_line" ]]; do
+    _ver_line="${_ver_line%$'\r'}"
+    [[ -z "$_ver_line" || "$_ver_line" =~ ^[[:space:]]*# ]] && continue
+    if [[ "$_ver_line" =~ ^(MOSS_VERSION|MOSS_BUILD)=([A-Za-z0-9._-]+)$ ]]; then
+      case "${BASH_REMATCH[1]}" in
+        MOSS_VERSION) FILE_MOSS_VERSION="${BASH_REMATCH[2]}" ;;
+        MOSS_BUILD)   FILE_MOSS_BUILD="${BASH_REMATCH[2]}" ;;
+      esac
+    else
+      echo "error: invalid line in $ROOT/VERSION: $_ver_line" >&2
+      exit 1
+    fi
+  done < "$ROOT/VERSION"
 fi
 
-MOSS_VERSION="${ENV_MOSS_VERSION:-${MOSS_VERSION:-0.1.0}}"
-MOSS_BUILD="${ENV_MOSS_BUILD:-${MOSS_BUILD:-1}}"
+MOSS_VERSION="${ENV_MOSS_VERSION:-${FILE_MOSS_VERSION:-0.1.0}}"
+MOSS_BUILD="${ENV_MOSS_BUILD:-${FILE_MOSS_BUILD:-1}}"
+
+if [[ ! "$MOSS_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+([.-][A-Za-z0-9._-]+)?$ ]]; then
+  echo "error: invalid MOSS_VERSION format: $MOSS_VERSION" >&2
+  exit 1
+fi
 
 CODESIGN_IDENTITY="${CODESIGN_IDENTITY:--}"
 ENTITLEMENTS="${ENTITLEMENTS:-}"
@@ -131,8 +149,16 @@ if [[ ! -f "$ICON" ]]; then
   echo "error: icon not found: $ICON" >&2
   exit 1
 fi
-if [[ ! -f "$SPARKLE_ARCHIVE" && ! -d "$SPARKLE_SRC" ]]; then
-  echo "error: Sparkle archive not found: $SPARKLE_ARCHIVE" >&2
+EXPECTED_SPARKLE_ARCHIVE_SHA256="979d792c3d25d2813b1954f0eed7a5e9a428e3946e8d40deda61986b8d61b6c4"
+if [[ ! -f "$SPARKLE_ARCHIVE" || -L "$SPARKLE_ARCHIVE" ]]; then
+  echo "error: Sparkle archive not found or is a symlink: $SPARKLE_ARCHIVE" >&2
+  exit 1
+fi
+ACTUAL_SPARKLE_ARCHIVE_SHA256="$(shasum -a 256 "$SPARKLE_ARCHIVE" | awk '{print $1}')"
+if [[ "$ACTUAL_SPARKLE_ARCHIVE_SHA256" != "$EXPECTED_SPARKLE_ARCHIVE_SHA256" ]]; then
+  echo "error: Sparkle archive SHA-256 mismatch!" >&2
+  echo "  expected: $EXPECTED_SPARKLE_ARCHIVE_SHA256" >&2
+  echo "  actual:   $ACTUAL_SPARKLE_ARCHIVE_SHA256" >&2
   exit 1
 fi
 if [[ -n "$ENTITLEMENTS" && ! -f "$ENTITLEMENTS" ]]; then
@@ -159,11 +185,7 @@ if [[ -d "$ROOT/design/icons" ]]; then
 fi
 
 # Preserve Sparkle.framework internal symlinks (stored archived so Blood load sees no symlinks)
-if [[ -f "$SPARKLE_ARCHIVE" ]]; then
-  tar -xzf "$SPARKLE_ARCHIVE" -C "$FRAMEWORKS"
-else
-  ditto "$SPARKLE_SRC" "$FRAMEWORKS/Sparkle.framework"
-fi
+tar -xzf "$SPARKLE_ARCHIVE" -C "$FRAMEWORKS"
 
 python3 - \
   "$CONTENTS/Info.plist" \

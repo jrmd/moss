@@ -80,7 +80,7 @@ case "$CHANNEL" in
     ;;
 esac
 
-# Preserve explicit env overrides before sourcing VERSION
+# Preserve explicit env overrides before reading VERSION
 ENV_MOSS_VERSION="${MOSS_VERSION-}"
 ENV_MOSS_BUILD="${MOSS_BUILD-}"
 VERSION_OVERRIDDEN=0
@@ -88,13 +88,26 @@ if [[ -n "$ENV_MOSS_VERSION" ]]; then
   VERSION_OVERRIDDEN=1
 fi
 
+FILE_MOSS_VERSION=""
+FILE_MOSS_BUILD=""
 if [[ -f "$ROOT/VERSION" ]]; then
-  # shellcheck disable=SC1091
-  source "$ROOT/VERSION"
+  while IFS= read -r _ver_line || [[ -n "$_ver_line" ]]; do
+    _ver_line="${_ver_line%$'\r'}"
+    [[ -z "$_ver_line" || "$_ver_line" =~ ^[[:space:]]*# ]] && continue
+    if [[ "$_ver_line" =~ ^(MOSS_VERSION|MOSS_BUILD)=([A-Za-z0-9._-]+)$ ]]; then
+      case "${BASH_REMATCH[1]}" in
+        MOSS_VERSION) FILE_MOSS_VERSION="${BASH_REMATCH[2]}" ;;
+        MOSS_BUILD)   FILE_MOSS_BUILD="${BASH_REMATCH[2]}" ;;
+      esac
+    else
+      echo "error: invalid line in $ROOT/VERSION: $_ver_line" >&2
+      exit 1
+    fi
+  done < "$ROOT/VERSION"
 fi
 
-MOSS_VERSION="${ENV_MOSS_VERSION:-${MOSS_VERSION:-}}"
-MOSS_BUILD="${ENV_MOSS_BUILD:-${MOSS_BUILD:-}}"
+MOSS_VERSION="${ENV_MOSS_VERSION:-${FILE_MOSS_VERSION:-}}"
+MOSS_BUILD="${ENV_MOSS_BUILD:-${FILE_MOSS_BUILD:-}}"
 
 DEVELOPMENT_TEAM="${DEVELOPMENT_TEAM:-DQG6RVCCWV}"
 DEVELOPER_ID="${DEVELOPER_ID:-Developer ID Application: Jerome Duncan (${DEVELOPMENT_TEAM})}"
@@ -174,8 +187,16 @@ for cmd in "${REQUIRED_CMDS[@]}"; do
     exit 1
   fi
 done
-if [[ ! -x "$SIGN_UPDATE" ]]; then
-  echo "error: Sparkle sign_update not found or not executable: $SIGN_UPDATE" >&2
+EXPECTED_SIGN_UPDATE_SHA256="43c249771bafc3aa581228abae00731a012d324691b8292860896635050be76b"
+if [[ ! -f "$SIGN_UPDATE" || -L "$SIGN_UPDATE" || ! -x "$SIGN_UPDATE" ]]; then
+  echo "error: Sparkle sign_update not found, symlinked, or not executable: $SIGN_UPDATE" >&2
+  exit 1
+fi
+ACTUAL_SIGN_UPDATE_SHA256="$(shasum -a 256 "$SIGN_UPDATE" | awk '{print $1}')"
+if [[ "$ACTUAL_SIGN_UPDATE_SHA256" != "$EXPECTED_SIGN_UPDATE_SHA256" ]]; then
+  echo "error: Sparkle sign_update SHA-256 mismatch!" >&2
+  echo "  expected: $EXPECTED_SIGN_UPDATE_SHA256" >&2
+  echo "  actual:   $ACTUAL_SIGN_UPDATE_SHA256" >&2
   exit 1
 fi
 if [[ ! -f "$ENTITLEMENTS" ]]; then
