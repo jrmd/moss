@@ -363,7 +363,7 @@ static NSString *moss_wv_inspector_enable_script(NSString *token) {
         WKUserContentController *ucc = _webView.configuration.userContentController;
         [ucc removeScriptMessageHandlerForName:kMossHandlerConsole];
         [ucc removeScriptMessageHandlerForName:kMossHandlerBridge];
-        [ucc removeScriptMessageHandlerForName:kMossHandlerInspect];
+        [ucc removeScriptMessageHandlerForName:kMossHandlerInspect contentWorld:[WKContentWorld defaultClientWorld]];
         _webView.navigationDelegate = nil;
         _webView.UIDelegate = nil;
     }
@@ -374,7 +374,7 @@ static NSString *moss_wv_inspector_enable_script(NSString *token) {
         WKUserContentController *ucc = self.webView.configuration.userContentController;
         [ucc removeScriptMessageHandlerForName:kMossHandlerConsole];
         [ucc removeScriptMessageHandlerForName:kMossHandlerBridge];
-        [ucc removeScriptMessageHandlerForName:kMossHandlerInspect];
+        [ucc removeScriptMessageHandlerForName:kMossHandlerInspect contentWorld:[WKContentWorld defaultClientWorld]];
         [self.webView stopLoading];
         self.webView.navigationDelegate = nil;
         self.webView.UIDelegate = nil;
@@ -480,7 +480,11 @@ static BOOL moss_wv_is_navigation_allowed(MossWebViewHost *host, NSURL *url) {
         NSString *payload = moss_wv_stringify_body_capped(message.body, kMossBridgeMaxItemChars);
         moss_wv_push_capped(self.bridgeBuffer, payload, kMossBridgeBufferCap);
     } else if ([message.name isEqualToString:kMossHandlerInspect]) {
-        // Require active inspector mode, main-frame local/file origin, and valid per-activation nonce.
+        // Require isolated client content world (unreachable by page JS), active inspector mode,
+        // main-frame inspect origin, and valid per-activation nonce.
+        if (message.world != [WKContentWorld defaultClientWorld]) {
+            return;
+        }
         if (!self.inspectActive || self.inspectToken == nil || self.inspectToken.length == 0) {
             return;
         }
@@ -630,7 +634,7 @@ static MossWebViewHost *moss_wv_ensure_host(BOOL createIfMissing) {
     MossWebViewScriptHandler *handler = [[MossWebViewScriptHandler alloc] initWithHost:host];
     [ucc addScriptMessageHandler:handler name:kMossHandlerConsole];
     [ucc addScriptMessageHandler:handler name:kMossHandlerBridge];
-    [ucc addScriptMessageHandler:handler name:kMossHandlerInspect];
+    [ucc addScriptMessageHandler:handler contentWorld:[WKContentWorld defaultClientWorld] name:kMossHandlerInspect];
 
     WKUserScript *bootstrapScript = [[WKUserScript alloc] initWithSource:moss_wv_bootstrap_script_source()
                                                            injectionTime:WKUserScriptInjectionTimeAtDocumentStart
@@ -777,37 +781,45 @@ int moss_webview_load_html(const char *html, const char *base_dir, const char *t
                 host.themeCss = cssStr;
             }
             NSString *effectiveCss = host.themeCss ?: @"";
-            NSString *cspTag = @"<meta http-equiv=\"Content-Security-Policy\" content=\"connect-src 'none'; form-action 'none'; frame-src 'none'; object-src 'none';\">";
+            NSString *cspTag =
+                @"<meta http-equiv=\"Content-Security-Policy\" content=\""
+                 "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; "
+                 "img-src data:; font-src data:; connect-src 'none'; form-action 'none'; "
+                 "frame-src 'none'; object-src 'none'; base-uri 'none';\">";
             NSString *styleTag = [NSString stringWithFormat:
-                @"%@<style id=\"__moss_theme_vars\">%@\n"
+                @"<style id=\"__moss_theme_vars\">%@\n"
                  "html,body{margin:0;padding:0;background:var(--background,#0f1210);color:var(--foreground,#e6ece7);"
                  "font-family:-apple-system,BlinkMacSystemFont,'SF Pro Text',system-ui,sans-serif;-webkit-font-smoothing:antialiased;}\n"
                  "</style>",
-                cspTag,
                 effectiveCss];
 
-            NSString *doc = rawHtml;
-            NSRange htmlTag = [rawHtml rangeOfString:@"<html" options:NSCaseInsensitiveSearch];
-            NSRange doctypeTag = [rawHtml rangeOfString:@"<!doctype" options:NSCaseInsensitiveSearch];
-            if (htmlTag.location != NSNotFound || doctypeTag.location != NSNotFound) {
-                NSRange headRange = [rawHtml rangeOfString:@"<head>" options:NSCaseInsensitiveSearch];
-                if (headRange.location != NSNotFound) {
-                    NSUInteger ins = headRange.location + headRange.length;
-                    doc = [NSString stringWithFormat:@"%@%@%@",
-                        [rawHtml substringToIndex:ins],
-                        styleTag,
-                        [rawHtml substringFromIndex:ins]];
-                } else {
-                    doc = [styleTag stringByAppendingString:rawHtml];
+            // Strip any leading whitespace / UTF-8 BOM and an optional leading `<!doctype ...>` token
+            // strictly at offset 0, then ALWAYS prepend `<!DOCTYPE html>` + CSP meta BEFORE any caller
+            // HTML bytes so comments (e.g. `<!-- <head> -->`) or leading `<script>` tags can never bypass CSP.
+            NSString *trimmed = [rawHtml stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+            if ([trimmed hasPrefix:@"\uFEFF"]) {
+                trimmed = [[trimmed substringFromIndex:1] stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+            }
+            NSString *bodySource = trimmed;
+            if ([trimmed.lowercaseString hasPrefix:@"<!doctype"]) {
+                NSRange gt = [trimmed rangeOfString:@">"];
+                if (gt.location != NSNotFound) {
+                    bodySource = [trimmed substringFromIndex:(gt.location + 1)];
                 }
+            }
+            NSString *doc = nil;
+            NSRange htmlTag = [bodySource rangeOfString:@"<html" options:NSCaseInsensitiveSearch];
+            if (htmlTag.location != NSNotFound) {
+                doc = [NSString stringWithFormat:@"<!DOCTYPE html>%@%@%@", cspTag, styleTag, bodySource];
             } else {
                 doc = [NSString stringWithFormat:
-                    @"<!DOCTYPE html><html class=\"%@\"><head><meta charset=\"utf-8\">"
+                    @"<!DOCTYPE html><html class=\"%@\"><head><meta charset=\"utf-8\">%@"
                      "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">%@</head>"
                      "<body style=\"padding:16px;\">%@</body></html>",
                     host.isLight ? @"light" : @"dark",
+                    cspTag,
                     styleTag,
-                    rawHtml];
+                    bodySource];
             }
             // Never pass a filesystem baseURL for inline HTML so scripts cannot reference workspace files.
             [host.webView loadHTMLString:doc baseURL:nil];
@@ -1095,12 +1107,12 @@ void moss_webview_set_inspector(int enabled) {
                 host.inspectToken = tok;
                 host.inspectActive = YES;
                 NSString *js = moss_wv_inspector_enable_script(tok);
-                [host.webView evaluateJavaScript:js completionHandler:nil];
+                [host.webView evaluateJavaScript:js inFrame:nil inContentWorld:[WKContentWorld defaultClientWorld] completionHandler:nil];
             } else {
                 host.inspectActive = NO;
                 host.inspectToken = nil;
                 NSString *js = @"(function(){if(window.__mossInspector&&typeof window.__mossInspector.disable==='function'){window.__mossInspector.disable();}})();";
-                [host.webView evaluateJavaScript:js completionHandler:nil];
+                [host.webView evaluateJavaScript:js inFrame:nil inContentWorld:[WKContentWorld defaultClientWorld] completionHandler:nil];
             }
         });
     }
