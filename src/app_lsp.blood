@@ -90,35 +90,37 @@ priv fn alsp_find_buf_by_path(app: moss.App, raw_path: str) -> Option<u64> {
     .None
 }
 
-priv fn alsp_path_strictly_inside_root(root: str, candidate: str) -> bool {
+priv const ALSP_MAX_CLOSED_FILE_BYTES: u64 = 4194304u64
+
+priv fn alsp_resolve_strictly_inside_root(root: str, candidate: str) -> Option<str> needs { std.sys.Fs } {
     let r_raw = root.trim()
     let c_raw = candidate.trim()
-    if r_raw.is_empty() || c_raw.is_empty() { return false }
-    if !c_raw.starts_with("/") { return false }
-    let norm_root = std.path.normalize(r_raw)
-    let norm_cand = std.path.normalize(c_raw)
-    if norm_root.is_empty() || norm_root == "/" || norm_cand.is_empty() { return false }
-    let clean_root = if norm_root.len() > 1u64 && norm_root.ends_with("/") {
-        norm_root[0u64..(norm_root.len() - 1u64)].clone()
-    } else {
-        norm_root
+    if r_raw.is_empty() || c_raw.is_empty() { return .None }
+    if !c_raw.starts_with("/") { return .None }
+    // Reject direct symlink/non-regular target before canonical resolution.
+    let st = std.sys.Fs.lstat(c_raw) catch { std.sys.IoError { .. } => return .None }
+    if st.kind != .File { return .None }
+    let root_real = std.sys.Fs.resolve(r_raw) catch { std.sys.IoError { .. } => return .None }
+    let cand_real = std.sys.Fs.resolve(c_raw) catch { std.sys.IoError { .. } => return .None }
+    if root_real.is_empty() || root_real == "/" || cand_real.is_empty() || cand_real == root_real {
+        return .None
     }
-    if norm_cand == clean_root { return false }
-    let prefix = clean_root.clone()
-    prefix.push("/")
-    norm_cand.starts_with(prefix)
+    if !moss.acp_path_inside_root(root_real, cand_real) {
+        return .None
+    }
+    .Some(cand_real)
 }
 
-priv fn alsp_path_in_workspace(app: moss.App, candidate: str) -> bool {
-    if alsp_path_strictly_inside_root(app.project_root, candidate) {
-        return true
+priv fn alsp_resolve_confined_workspace_file(app: moss.App, candidate: str) -> Option<str> needs { std.sys.Fs } {
+    if alsp_resolve_strictly_inside_root(app.project_root, candidate) is .Some(real_p) {
+        return .Some(real_p)
     }
     for i in 0u64..app.project_roots.len() {
-        if alsp_path_strictly_inside_root(app.project_roots[i], candidate) {
-            return true
+        if alsp_resolve_strictly_inside_root(app.project_roots[i], candidate) is .Some(real_p) {
+            return .Some(real_p)
         }
     }
-    false
+    .None
 }
 
 priv fn alsp_edits_utf16_to_utf8(edits: [moss.TextEdit], lines: [str]) -> Vec<moss.TextEdit> {
@@ -407,11 +409,17 @@ pub fn app_apply_workspace_edit(mut app: moss.App, file_edits: [moss.LspFileEdit
             }
             continue
         }
-        // Closed file: enforce strict workspace jail with trailing-`/` boundary check.
-        if !alsp_path_in_workspace(app, norm_path) {
+        // Closed file: enforce canonical symlink-resolved workspace jail and bounded O_NOFOLLOW read.
+        let .Some(real_path) = alsp_resolve_confined_workspace_file(app, norm_path) else {
             continue
         }
-        let orig_opt: Option<str> = try { .Some(moss.read_file_text(norm_path)?) } catch { _ => .None }
+        let orig_opt: Option<str> = try {
+            let raw = std.sys.Fs.read_regular_bounded_nofollow(real_path, moss.ALSP_MAX_CLOSED_FILE_BYTES)?
+            .Some(std.text.from_utf8_slice(raw.view_of())?)
+        } catch {
+            std.sys.IoError { .. } => .None
+            std.Malformed { .. } => .None
+        }
         let .Some(orig_text) = orig_opt else { continue }
         let eol = if orig_text.contains("\r\n") { "\r\n" } else { "\n" }
         let old_lines = moss.split_lines_preserve_empty(orig_text)
@@ -420,7 +428,7 @@ pub fn app_apply_workspace_edit(mut app: moss.App, file_edits: [moss.LspFileEdit
         let new_text = if new_lines.is_empty() { "" } else { std.text.join(new_lines, eol) }
         if new_text != orig_text {
             let wrote = try {
-                moss.write_file_text_atomic(norm_path, new_text)?
+                moss.write_file_text_atomic(real_path, new_text)?
                 true
             } catch {
                 _ => false
