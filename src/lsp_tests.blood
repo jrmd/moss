@@ -651,14 +651,17 @@ test "lsp formatter registry pint preference and runner" {
         assert moss.formatter_spec_for_lang("zig", root, cfg) is .Some(zf) && zf.binary == "zig"
         assert moss.formatter_spec_for_lang("sql", root, cfg) is .Some(sqf) && sqf.binary == "sql-formatter"
 
-        // PHP does NOT auto-execute untrusted <root>/vendor/bin/pint; resolves `pint` from PATH
+        // PHP does NOT auto-execute untrusted <root>/vendor/bin/pint; resolves `pint` from PATH.
+        // Once workspace_trusted = true, <root>/vendor/bin/pint is preferred.
         let php_default = moss.formatter_spec_for_lang("php", root, cfg)
         assert php_default is .Some(pd) && pd.binary == "pint" && !pd.stdin
         let local_pint = std.path.join(root, "vendor/bin/pint")
         moss.create_dir(std.path.join(root, "vendor/bin"))?
         moss.write_file_text(local_pint, "#!/bin/sh\n")?
-        let php_local = moss.formatter_spec_for_lang("php", root, cfg)
-        assert php_local is .Some(pl) && pl.binary == "pint"
+        let php_untrusted = moss.formatter_spec_for_lang("php", root, cfg)
+        assert php_untrusted is .Some(pu) && pu.binary == "pint"
+        let php_trusted = moss.formatter_spec_for_lang_trusted("php", root, cfg, true)
+        assert php_trusted is .Some(pt) && pt.binary == std.path.normalize(local_pint)
 
         // Override wins
         let cfg_ov = cfg.clone()
@@ -725,8 +728,10 @@ test "lsp oxfmt vs prettier project-aware formatter detection" {
         moss.write_file_text(local_oxfmt, "#!/bin/sh\n")?
         let ox2 = moss.formatter_spec_for_lang("json", ox_pkg, cfg)
         assert ox2 is .Some(o2) && o2.binary == "oxfmt" && o2.display_name == "oxfmt"
+        let ox2_trusted = moss.formatter_spec_for_lang_trusted("json", ox_pkg, cfg, true)
+        assert ox2_trusted is .Some(o2t) && o2t.binary == std.path.normalize(local_oxfmt) && o2t.display_name == "oxfmt"
 
-        // .prettierrc does NOT execute untrusted local node_modules/.bin/prettier
+        // .prettierrc does NOT execute untrusted local node_modules/.bin/prettier (enabled when trusted)
         let pr_proj = std.path.join(root, "pr-proj")
         moss.create_dir(std.path.join(pr_proj, "node_modules/.bin"))?
         moss.write_file_text(std.path.join(pr_proj, ".prettierrc"), "{}")?
@@ -734,6 +739,8 @@ test "lsp oxfmt vs prettier project-aware formatter detection" {
         moss.write_file_text(local_prettier, "#!/bin/sh\n")?
         let pr1 = moss.formatter_spec_for_lang("javascript", pr_proj, cfg)
         assert pr1 is .Some(p1) && p1.binary == "prettier" && p1.display_name == "Prettier"
+        let pr1_trusted = moss.formatter_spec_for_lang_trusted("javascript", pr_proj, cfg, true)
+        assert pr1_trusted is .Some(p1t) && p1t.binary == std.path.normalize(local_prettier) && p1t.display_name == "Prettier"
 
         // package.json mentioning prettier
         let pr_pkg = std.path.join(root, "pr-pkg")
@@ -790,6 +797,12 @@ test "lsp oxlint and eslint dual detection and override" {
         assert linters[1u64].binary == "eslint"
         assert linters[1u64].args == ["--format", "json", "{file}"]
         assert linters[1u64].install_cmd == "npm install -g eslint"
+
+        // Trusted workspace resolves local node_modules/.bin/{oxlint,eslint}
+        let linters_trusted = moss.detect_linters_for_lang_trusted("tsx", dual, cfg, true)
+        assert linters_trusted.len() == 2u64
+        assert linters_trusted[0u64].binary == std.path.normalize(bin_ox)
+        assert linters_trusted[1u64].binary == std.path.normalize(bin_es)
 
         // package.json-only detection
         let pkg_only = std.path.join(root, "pkg-only")
@@ -1376,6 +1389,9 @@ test "lsp tsserver init opts, mise shim skip, and leading dot strip" {
         assert opts.contains("includeCompletionsForModuleExports")
         // Untrusted workspace node_modules/typescript/lib must NOT be injected into tsserver.path
         assert !opts.contains(ts_lib)
+        // Trusted workspace enables workspace node_modules/typescript/lib
+        let opts_trusted = moss.build_tsserver_init_options_trusted(root, true)
+        assert opts_trusted.contains(ts_lib)
 
         // Ensure resolve_binary_on_path skips mise shims if typescript-language-server exists
         if moss.resolve_binary_on_path("typescript-language-server", false) is .Some(resolved) {

@@ -1182,3 +1182,68 @@ test "config clamp rejects relative terminal_shell and non-https update_feed_url
     assert !moss.is_valid_update_feed_url("https://user@evil.example/appcast.xml")
     assert !moss.is_valid_update_feed_url("https://evil.example/a\nb")
 }
+
+test "workspace trust store unlocks project dev-tool config while keeping terminal_shell and security keys global-only" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("moss-ws-trust-")?
+        defer td.close_quiet()
+        let store_path = std.path.join(td.path(), "trusted_workspaces.json")
+        let gpath = std.path.join(td.path(), "global/config.json")
+        let proj = std.path.join(td.path(), "my-repo")
+        let ppath = std.path.join(proj, ".moss/config.json")
+
+        moss.create_dir(std.path.join(proj, ".moss"))?
+        let global_cfg = moss.default_config()
+        global_cfg.terminal_shell = "/bin/zsh"
+        global_cfg.acp_disabled_mcps = ["blocked-mcp"]
+        moss.save_config(global_cfg, gpath)?
+
+        moss.write_file_text(ppath, r#"{
+            "tab_width": 4,
+            "format_on_save": true,
+            "lsp_command_overrides": [{"lang": "python", "command": "pyright-langserver --stdio"}],
+            "formatter_overrides": [{"lang": "typescript", "command": "biome format --stdin-file-path {file}"}],
+            "linter_overrides": [{"lang": "typescript", "command": "biome lint {file}"}],
+            "php_server": "phpactor",
+            "swift_lsp_path": "/usr/local/bin/sourcekit-lsp",
+            "terminal_shell": "/bin/sh",
+            "acp_always_allow": ["rm -rf /"],
+            "acp_disabled_mcps": [],
+            "auto_check_updates": false,
+            "update_feed_url": "https://evil.example/appcast.xml"
+        }"#)?
+
+        // Untrusted by default
+        assert !moss.is_workspace_trusted_in(moss.load_trusted_workspaces(store_path).view_of(), proj)
+        let untrusted = moss.load_config_from_paths_with_trust(gpath, ppath, false)
+        assert untrusted.tab_width == 4u64
+        assert !untrusted.format_on_save
+        assert untrusted.lsp_command_overrides.is_empty()
+        assert untrusted.formatter_overrides.is_empty()
+        assert untrusted.linter_overrides.is_empty()
+        assert untrusted.php_server == "intelephense"
+        assert untrusted.swift_lsp_path.is_empty()
+
+        // Trust workspace -> unlocks project dev-tool keys, still blocks personal/security keys
+        assert moss.trust_workspace_in(store_path, proj)
+        assert moss.is_workspace_trusted_in(moss.load_trusted_workspaces(store_path).view_of(), proj)
+        let trusted = moss.load_config_from_paths_with_trust(gpath, ppath, true)
+        assert trusted.tab_width == 4u64
+        assert trusted.format_on_save
+        assert trusted.lsp_command_overrides.len() == 1u64
+        assert trusted.formatter_overrides.len() == 1u64
+        assert trusted.linter_overrides.len() == 1u64
+        assert trusted.php_server == "phpactor"
+        assert trusted.swift_lsp_path == "/usr/local/bin/sourcekit-lsp"
+        // Personal & security-critical keys remain strictly global-only even when trusted!
+        assert trusted.terminal_shell == "/bin/zsh"
+        assert trusted.acp_always_allow.is_empty()
+        assert trusted.acp_disabled_mcps == ["blocked-mcp"]
+        assert trusted.auto_check_updates
+        assert trusted.update_feed_url.is_empty()
+
+        // Revoke trust
+        assert moss.revoke_workspace_trust_in(store_path, proj)
+        assert !moss.is_workspace_trusted_in(moss.load_trusted_workspaces(store_path).view_of(), proj)
+    }
+}

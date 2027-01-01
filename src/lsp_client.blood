@@ -1240,8 +1240,13 @@ fn is_prettier_lang(key: str) -> bool {
 
 /// Resolves the effective `FormatterSpec` for `lang`, honoring `cfg.formatter_overrides`
 /// first and auto-detecting `oxfmt` vs `prettier` for JS/TS/web files.
-/// Never auto-executes untrusted project-local `node_modules/.bin/*` or `vendor/bin/*` binaries.
-pub fn formatter_spec_for_lang(lang: str, root: str, cfg: moss.Config) -> Option<moss.FormatterSpec> needs { std.sys.Fs } {
+/// Only uses project-local `node_modules/.bin/*` and `vendor/bin/pint` when `workspace_trusted` is `true`.
+pub fn formatter_spec_for_lang_trusted(
+    lang: str,
+    root: str,
+    cfg: moss.Config,
+    workspace_trusted: bool,
+) -> Option<moss.FormatterSpec> needs { std.sys.Fs } {
     let key = lsp_registry_lang(lang)
     let ov_opt = formatter_override_for(lang, cfg)
     if is_prettier_lang(key) {
@@ -1263,12 +1268,14 @@ pub fn formatter_spec_for_lang(lang: str, root: str, cfg: moss.Config) -> Option
             ".oxfmtrc.json", ".oxfmtrc.jsonc",
             "oxfmt.config.ts", "oxfmt.config.js", "oxfmt.config.mjs",
         ]
+        let local_oxfmt: Option<str> = if workspace_trusted { resolve_local_node_bin(root, "oxfmt") } else { .None }
         let use_oxfmt = has_any_file(root, oxfmt_configs) ||
-            package_json_mentions(root, "oxfmt")
+            package_json_mentions(root, "oxfmt") ||
+            local_oxfmt.is_some()
         if use_oxfmt {
             return .Some(moss.FormatterSpec {
                 lang: key.clone(),
-                binary: "oxfmt",
+                binary: local_oxfmt ?? "oxfmt",
                 args: ["--stdin-filepath", "{file}"],
                 stdin: true,
                 display_name: "oxfmt",
@@ -1276,9 +1283,10 @@ pub fn formatter_spec_for_lang(lang: str, root: str, cfg: moss.Config) -> Option
                 install_label: "Install via npm",
             })
         }
+        let local_prettier: Option<str> = if workspace_trusted { resolve_local_node_bin(root, "prettier") } else { .None }
         return .Some(moss.FormatterSpec {
             lang: key.clone(),
-            binary: "prettier",
+            binary: local_prettier ?? "prettier",
             args: ["--stdin-filepath", "{file}"],
             stdin: true,
             display_name: "Prettier",
@@ -1287,9 +1295,16 @@ pub fn formatter_spec_for_lang(lang: str, root: str, cfg: moss.Config) -> Option
         })
     }
     let spec_opt: Option<moss.FormatterSpec> = if key == "php" {
+        let pint_bin = "pint"
+        if workspace_trusted && !root.trim().is_empty() {
+            let local_pint = std.path.join(std.path.normalize(root), "vendor/bin/pint")
+            if try { std.sys.Fs.exists(local_pint)? } catch { _ => false } {
+                pint_bin = local_pint
+            }
+        }
         .Some(moss.FormatterSpec {
             lang: "php",
-            binary: "pint",
+            binary: pint_bin,
             args: ["--quiet", "{file}"],
             stdin: false,
             display_name: "Laravel Pint",
@@ -1371,6 +1386,11 @@ pub fn formatter_spec_for_lang(lang: str, root: str, cfg: moss.Config) -> Option
     .Some(out)
 }
 
+/// Safe default wrapper (`workspace_trusted = false`) for `formatter_spec_for_lang_trusted`.
+pub fn formatter_spec_for_lang(lang: str, root: str, cfg: moss.Config) -> Option<moss.FormatterSpec> needs { std.sys.Fs } {
+    moss.formatter_spec_for_lang_trusted(lang, root, cfg, false)
+}
+
 fn find_formatter_spec_in_slice(lang: str, specs: [moss.FormatterSpec]) -> Option<moss.FormatterSpec> {
     let raw = lsp_ascii_lower(lang.trim())
     let key = lsp_registry_lang(lang)
@@ -1388,15 +1408,16 @@ fn find_formatter_spec_in_slice(lang: str, specs: [moss.FormatterSpec]) -> Optio
     fallback
 }
 
-/// Resolves the effective `FormatterSpec` for `lang` with plugin formatter support.
+/// Resolves the effective `FormatterSpec` for `lang` with plugin formatter support and workspace trust gating.
 /// Precedence: `cfg.formatter_overrides` -> `project_plugin_specs` (caller trust-gated) ->
 /// `plugin_specs` -> built-in default.
-pub fn formatter_spec_for_lang_with_plugins(
+pub fn formatter_spec_for_lang_with_plugins_trusted(
     lang: str,
     root: str,
     cfg: moss.Config,
     plugin_specs: [moss.FormatterSpec],
     project_plugin_specs: [moss.FormatterSpec],
+    workspace_trusted: bool,
 ) -> Option<moss.FormatterSpec> needs { std.sys.Fs } {
     let key = lsp_registry_lang(lang)
     let base_opt: Option<moss.FormatterSpec> =
@@ -1405,7 +1426,7 @@ pub fn formatter_spec_for_lang_with_plugins(
         } else if find_formatter_spec_in_slice(lang, plugin_specs) is .Some(gs) {
             .Some(gs)
         } else {
-            formatter_spec_for_lang(lang, root, cfg)
+            formatter_spec_for_lang_trusted(lang, root, cfg, workspace_trusted)
         }
     if formatter_override_for(lang, cfg) is .Some(ov_cmd) {
         let (bin, args) = split_command_line(ov_cmd)
@@ -1429,6 +1450,17 @@ pub fn formatter_spec_for_lang_with_plugins(
         }
     }
     base_opt
+}
+
+/// Safe default wrapper (`workspace_trusted = false`) for `formatter_spec_for_lang_with_plugins_trusted`.
+pub fn formatter_spec_for_lang_with_plugins(
+    lang: str,
+    root: str,
+    cfg: moss.Config,
+    plugin_specs: [moss.FormatterSpec],
+    project_plugin_specs: [moss.FormatterSpec],
+) -> Option<moss.FormatterSpec> needs { std.sys.Fs } {
+    moss.formatter_spec_for_lang_with_plugins_trusted(lang, root, cfg, plugin_specs, project_plugin_specs, false)
 }
 
 /// Resolves a formatter binary and effective args (with `xcrun swift format` fallback for Swift).
@@ -1621,8 +1653,13 @@ pub fn linter_override_for(lang: str, cfg: moss.Config) -> Option<str> {
 }
 
 /// Detects applicable external linters for `lang` in `root`, honoring `cfg.linter_overrides`.
-/// For JS/TS projects using both `oxlint` and `eslint`, returns both specs.
-pub fn detect_linters_for_lang(lang: str, root: str, cfg: moss.Config) -> Vec<moss.LinterSpec> needs { std.sys.Fs } {
+/// Only uses project-local `node_modules/.bin/*` when `workspace_trusted` is `true`.
+pub fn detect_linters_for_lang_trusted(
+    lang: str,
+    root: str,
+    cfg: moss.Config,
+    workspace_trusted: bool,
+) -> Vec<moss.LinterSpec> needs { std.sys.Fs } {
     let key = lsp_registry_lang(lang)
     if linter_override_for(lang, cfg) is .Some(ov_cmd) {
         let (bin, args) = split_command_line(ov_cmd)
@@ -1646,13 +1683,15 @@ pub fn detect_linters_for_lang(lang: str, root: str, cfg: moss.Config) -> Vec<mo
             ".oxlintrc.json", ".oxlintrc.jsonc",
             "oxlint.config.ts", "oxlint.config.js", "oxlint.config.mjs",
         ]
+        let local_oxlint: Option<str> = if workspace_trusted { resolve_local_node_bin(root, "oxlint") } else { .None }
         let use_oxlint = has_any_file(root, oxlint_configs) ||
-            package_json_mentions(root, "oxlint")
+            package_json_mentions(root, "oxlint") ||
+            local_oxlint.is_some()
         if use_oxlint {
             out.push(moss.LinterSpec {
                 lang: key.clone(),
                 linter_id: "oxlint",
-                binary: "oxlint",
+                binary: local_oxlint ?? "oxlint",
                 args: ["--format", "json", "{file}"],
                 display_name: "oxlint",
                 install_cmd: "npm install -g oxlint",
@@ -1666,13 +1705,15 @@ pub fn detect_linters_for_lang(lang: str, root: str, cfg: moss.Config) -> Vec<mo
             ".eslintrc", ".eslintrc.js", ".eslintrc.cjs",
             ".eslintrc.json", ".eslintrc.yml", ".eslintrc.yaml",
         ]
+        let local_eslint: Option<str> = if workspace_trusted { resolve_local_node_bin(root, "eslint") } else { .None }
         let use_eslint = has_any_file(root, eslint_configs) ||
-            package_json_mentions(root, "eslint")
+            package_json_mentions(root, "eslint") ||
+            local_eslint.is_some()
         if use_eslint {
             out.push(moss.LinterSpec {
                 lang: key.clone(),
                 linter_id: "eslint",
-                binary: "eslint",
+                binary: local_eslint ?? "eslint",
                 args: ["--format", "json", "{file}"],
                 display_name: "ESLint",
                 install_cmd: "npm install -g eslint",
@@ -1693,6 +1734,11 @@ pub fn detect_linters_for_lang(lang: str, root: str, cfg: moss.Config) -> Vec<mo
         })
     }
     out
+}
+
+/// Safe default wrapper (`workspace_trusted = false`) for `detect_linters_for_lang_trusted`.
+pub fn detect_linters_for_lang(lang: str, root: str, cfg: moss.Config) -> Vec<moss.LinterSpec> needs { std.sys.Fs } {
+    moss.detect_linters_for_lang_trusted(lang, root, cfg, false)
 }
 
 fn byte_offset_to_pos(doc_lines: [str], offset: u64) -> moss.Pos {
@@ -2556,9 +2602,23 @@ pub fn build_initialize_req(id: u64, root_path: str) -> str {
     build_initialize_req_with_opts(id, root_path, "blood", "")
 }
 
-/// Resolves a valid `typescript/lib` directory containing `tsserver.js` from trusted global
-/// Node installs (never from untrusted workspace `node_modules/`).
-pub fn find_tsserver_lib(_root: str) -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+/// Resolves a valid `typescript/lib` directory containing `tsserver.js`.
+/// Only checks workspace `node_modules/` when `workspace_trusted` is `true`; otherwise resolves
+/// strictly from trusted global Node installations.
+pub fn find_tsserver_lib_trusted(root: str, workspace_trusted: bool) -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+    if workspace_trusted && !root.trim().is_empty() {
+        let nr = std.path.normalize(root)
+        let candidates: [str; 3] = [
+            std.path.join(nr, "node_modules/typescript/lib"),
+            std.path.join(nr, "web/node_modules/typescript/lib"),
+            std.path.join(nr, "frontend/node_modules/typescript/lib"),
+        ]
+        for i in 0..3 {
+            if lsp_is_existing_file(std.path.join(candidates[i], "tsserver.js")) {
+                return .Some(candidates[i].clone())
+            }
+        }
+    }
     let sys_candidates: [str; 3] = [
         "/opt/homebrew/lib/node_modules/typescript/lib",
         "/usr/local/lib/node_modules/typescript/lib",
@@ -2595,11 +2655,14 @@ pub fn find_tsserver_lib(_root: str) -> Option<str> needs { std.sys.Fs, std.sys.
     .None
 }
 
-/// Builds `initializationOptions` for `typescript-language-server`, enabling auto-import
-/// completions, JSX prop snippets, and pointing `tsserver.path` at a valid `typescript/lib`
-/// containing `tsserver.js` (avoids TypeScript 7 global installs lacking `tsserver.js`).
-pub fn build_tsserver_init_options(root: str) -> str needs { std.sys.Fs, std.sys.Env } {
-    let ts_lib = find_tsserver_lib(root) ?? ""
+/// Safe default wrapper (`workspace_trusted = false`) for `find_tsserver_lib_trusted`.
+pub fn find_tsserver_lib(root: str) -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+    moss.find_tsserver_lib_trusted(root, false)
+}
+
+/// Builds `initializationOptions` for `typescript-language-server`, respecting `workspace_trusted`.
+pub fn build_tsserver_init_options_trusted(root: str, workspace_trusted: bool) -> str needs { std.sys.Fs, std.sys.Env } {
+    let ts_lib = find_tsserver_lib_trusted(root, workspace_trusted) ?? ""
     let w = std.json.Writer.new()
     w.begin_object()
     if !ts_lib.is_empty() {
@@ -2617,6 +2680,11 @@ pub fn build_tsserver_init_options(root: str) -> str needs { std.sys.Fs, std.sys
     w.end_object()
     w.end_object()
     w.finish()
+}
+
+/// Safe default wrapper (`workspace_trusted = false`) for `build_tsserver_init_options_trusted`.
+pub fn build_tsserver_init_options(root: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    moss.build_tsserver_init_options_trusted(root, false)
 }
 
 fn find_matching_snippet_brace(raw: str, start: u64, end: u64) -> Option<u64> {

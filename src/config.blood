@@ -412,7 +412,8 @@ priv fn merge_config_field(mut cfg: moss.Config, key: str, val: std.json.Cursor)
 
 /// Returns `true` when `key` is safe to merge from an untrusted project-local `.moss/config.json`.
 /// Command execution paths, LSP/formatter/linter overrides, permission allow-lists, global deny-list
-/// overrides, keymap overrides, and updater settings are strictly global-only.
+/// overrides, keymap overrides, and updater settings are excluded until the workspace is trusted
+/// (or remain strictly global-only).
 pub fn is_project_safe_config_key(key: str) -> bool {
     key == "font_family"
         || key == "font_size"
@@ -444,7 +445,143 @@ pub fn is_project_safe_config_key(key: str) -> bool {
         || key == "acp_font_size"
 }
 
-priv fn merge_config_json_scoped(base: moss.Config, json_text: str, project_scope: bool) -> moss.Config {
+/// Returns `true` when `key` is allowed in `.moss/config.json` for a **manually trusted** workspace.
+/// Unlocks project dev-tool settings (LSP, formatters, linters, format/lint on save) while keeping
+/// personal/security-critical settings (`terminal_shell`, `acp_always_allow`, updater settings,
+/// global deny-lists, `theme_path`, `keymap_overrides`) strictly global-only.
+pub fn is_trusted_project_config_key(key: str) -> bool {
+    moss.is_project_safe_config_key(key)
+        || key == "format_on_save"
+        || key == "lint_on_save"
+        || key == "lsp_enabled"
+        || key == "lsp_command_overrides"
+        || key == "lsp_settings_json"
+        || key == "formatter_overrides"
+        || key == "linter_overrides"
+        || key == "php_server"
+        || key == "php_stubs_path"
+        || key == "swift_lsp_path"
+}
+
+/// Resolves `~/.config/moss/trusted_workspaces.json` (respecting `$XDG_CONFIG_HOME`).
+pub fn trusted_workspaces_path() -> str needs { std.sys.Env } {
+    std.path.join(moss.moss_config_dir(), "trusted_workspaces.json")
+}
+
+priv fn canonical_workspace_root(root: str) -> str needs { std.sys.Fs } {
+    let trimmed = root.trim()
+    if trimmed.is_empty() { return "" }
+    let resolved = std.sys.Fs.resolve(trimmed) catch { std.sys.IoError { .. } => std.path.normalize(trimmed) }
+    let norm = std.path.normalize(resolved)
+    let end = norm.len()
+    while end > 1u64 && norm.byte(end - 1u64) == '/' {
+        end -= 1u64
+    }
+    norm[0u64..end].clone()
+}
+
+/// Loads persisted trusted workspace root paths from `path` (empty list if missing/invalid).
+pub fn load_trusted_workspaces(path: str) -> Vec<str> needs { std.sys.Fs } {
+    if path.is_empty() { return [] }
+    let exists = std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false }
+    if !exists { return [] }
+    let txt_opt: Option<str> = try {
+        .Some(std.sys.Fs.read_text(path)?)
+    } catch {
+        std.sys.IoError { .. } => .None
+        std.Malformed { .. } => .None
+    }
+    let .Some(txt) = txt_opt else { return [] }
+    try {
+        std.json.decode<Vec<str>>(txt)?
+    } catch {
+        std.json.Bad { .. } => []
+    }
+}
+
+/// Atomically persists trusted workspace root paths to `path`.
+pub fn save_trusted_workspaces(path: str, roots: [str]) needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad } {
+    let items: Vec<str> = []
+    for i in 0u64..roots.len() {
+        let r = roots[i].trim()
+        if !r.is_empty() && !items.contains(r) {
+            items.push(r)
+        }
+    }
+    let compact = std.json.encode(items)
+    let pretty = std.json.format_pretty(compact)?
+    let out = pretty
+    out.push("\n")
+    moss.write_file_text_atomic(path, out)?
+}
+
+/// Returns `true` iff `project_root` matches an entry in `store` (comparing canonical paths).
+pub fn is_workspace_trusted_in(store: [str], project_root: str) -> bool needs { std.sys.Fs } {
+    let want = canonical_workspace_root(project_root)
+    if want.is_empty() || want == "/" { return false }
+    for i in 0u64..store.len() {
+        if canonical_workspace_root(store[i]) == want {
+            return true
+        }
+    }
+    false
+}
+
+/// Returns `true` iff `project_root` is recorded in `~/.config/moss/trusted_workspaces.json`.
+pub fn is_workspace_trusted(project_root: str) -> bool needs { std.sys.Env, std.sys.Fs } {
+    if project_root.trim().is_empty() { return false }
+    let store = moss.load_trusted_workspaces(moss.trusted_workspaces_path())
+    moss.is_workspace_trusted_in(store.view_of(), project_root)
+}
+
+/// Records `project_root` as trusted in `store_path`. Returns `true` on success.
+pub fn trust_workspace_in(store_path: str, project_root: str) -> bool needs { std.sys.Fs } {
+    let canon = canonical_workspace_root(project_root)
+    if canon.is_empty() || canon == "/" { return false }
+    let store = moss.load_trusted_workspaces(store_path)
+    if !moss.is_workspace_trusted_in(store.view_of(), canon) {
+        store.push(canon)
+    }
+    try {
+        moss.save_trusted_workspaces(store_path, store.view_of())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+        std.json.Bad { .. } => false
+    }
+}
+
+/// Removes `project_root` from `store_path`. Returns `true` on success.
+pub fn revoke_workspace_trust_in(store_path: str, project_root: str) -> bool needs { std.sys.Fs } {
+    let canon = canonical_workspace_root(project_root)
+    if canon.is_empty() { return false }
+    let store = moss.load_trusted_workspaces(store_path)
+    let next: Vec<str> = []
+    for i in 0u64..store.len() {
+        if canonical_workspace_root(store[i]) != canon {
+            next.push(store[i].clone())
+        }
+    }
+    try {
+        moss.save_trusted_workspaces(store_path, next.view_of())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+        std.json.Bad { .. } => false
+    }
+}
+
+/// Records `project_root` in `~/.config/moss/trusted_workspaces.json`.
+pub fn trust_workspace(project_root: str) -> bool needs { std.sys.Env, std.sys.Fs } {
+    moss.trust_workspace_in(moss.trusted_workspaces_path(), project_root)
+}
+
+/// Removes `project_root` from `~/.config/moss/trusted_workspaces.json`.
+pub fn revoke_workspace_trust(project_root: str) -> bool needs { std.sys.Env, std.sys.Fs } {
+    moss.revoke_workspace_trust_in(moss.trusted_workspaces_path(), project_root)
+}
+
+priv fn merge_config_json_scoped(base: moss.Config, json_text: str, project_scope: bool, workspace_trusted: bool) -> moss.Config {
     let trimmed = json_text.trim()
     if trimmed.is_empty() { return moss.clamp_config(base) }
     let raw = std.bytes.of_str(trimmed)
@@ -473,7 +610,14 @@ priv fn merge_config_json_scoped(base: moss.Config, json_text: str, project_scop
             std.Malformed { .. } => .None
         }
         if key_opt is .Some(key) {
-            if !project_scope || moss.is_project_safe_config_key(key) {
+            let allowed = if !project_scope {
+                true
+            } else if workspace_trusted {
+                moss.is_trusted_project_config_key(key)
+            } else {
+                moss.is_project_safe_config_key(key)
+            }
+            if allowed {
                 merge_config_field(mut out, key, field.value)
             }
         }
@@ -483,13 +627,18 @@ priv fn merge_config_json_scoped(base: moss.Config, json_text: str, project_scop
 
 /// Partially merges a JSON object string onto `base`, ignoring missing/unknown keys and invalid JSON.
 pub fn merge_config_json(base: moss.Config, json_text: str) -> moss.Config {
-    merge_config_json_scoped(base, json_text, false)
+    merge_config_json_scoped(base, json_text, false, false)
+}
+
+/// Partially merges a project-local `.moss/config.json` onto `base`, gated by `workspace_trusted`.
+pub fn merge_project_config_json_with_trust(base: moss.Config, json_text: str, workspace_trusted: bool) -> moss.Config {
+    merge_config_json_scoped(base, json_text, true, workspace_trusted)
 }
 
 /// Partially merges an untrusted project-local `.moss/config.json` onto `base`,
 /// applying only keys allowed by `is_project_safe_config_key`.
 pub fn merge_project_config_json(base: moss.Config, json_text: str) -> moss.Config {
-    merge_config_json_scoped(base, json_text, true)
+    merge_config_json_scoped(base, json_text, true, false)
 }
 
 priv fn try_read_config_file(path: str) -> Option<str> needs { std.sys.Fs } {
@@ -505,23 +654,39 @@ priv fn try_read_config_file(path: str) -> Option<str> needs { std.sys.Fs } {
 }
 
 /// Loads global config from `global_path` and merges optional project config from `project_path`
-/// using the project-safe key allowlist (`merge_project_config_json`).
-pub fn load_config_from_paths(global_path: str, project_path: str) -> moss.Config needs { std.sys.Fs } {
+/// using the tiered allowlist determined by `workspace_trusted`.
+pub fn load_config_from_paths_with_trust(
+    global_path: str,
+    project_path: str,
+    workspace_trusted: bool,
+) -> moss.Config needs { std.sys.Fs } {
     let cfg = moss.default_config()
     if try_read_config_file(global_path) is .Some(gtext) {
         cfg = moss.merge_config_json(cfg, gtext)
     }
     if try_read_config_file(project_path) is .Some(ptext) {
-        cfg = moss.merge_project_config_json(cfg, ptext)
+        cfg = moss.merge_project_config_json_with_trust(cfg, ptext, workspace_trusted)
     }
     moss.clamp_config(cfg)
 }
 
-/// Loads `~/.config/moss/config.json` (respecting `$XDG_CONFIG_HOME`) and merges `<project_root>/.moss/config.json`.
-pub fn load_config(project_root: str) -> moss.Config needs { std.sys.Env, std.sys.Fs } {
+/// Loads global config from `global_path` and merges optional untrusted project config from `project_path`.
+pub fn load_config_from_paths(global_path: str, project_path: str) -> moss.Config needs { std.sys.Fs } {
+    moss.load_config_from_paths_with_trust(global_path, project_path, false)
+}
+
+/// Loads `~/.config/moss/config.json` and merges `<project_root>/.moss/config.json` with explicit `workspace_trusted`.
+pub fn load_config_with_trust(project_root: str, workspace_trusted: bool) -> moss.Config needs { std.sys.Env, std.sys.Fs } {
     let gpath = moss.config_path()
     let ppath = if project_root.trim().is_empty() { "" } else { moss.project_config_path(project_root) }
-    moss.load_config_from_paths(gpath, ppath)
+    moss.load_config_from_paths_with_trust(gpath, ppath, workspace_trusted)
+}
+
+/// Loads `~/.config/moss/config.json` (respecting `$XDG_CONFIG_HOME`) and merges `<project_root>/.moss/config.json`
+/// according to `~/.config/moss/trusted_workspaces.json`.
+pub fn load_config(project_root: str) -> moss.Config needs { std.sys.Env, std.sys.Fs } {
+    let trusted = moss.is_workspace_trusted(project_root)
+    moss.load_config_with_trust(project_root, trusted)
 }
 
 /// Encodes only the keys in `target` whose clamped values differ from `base`.

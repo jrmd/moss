@@ -246,6 +246,7 @@ pub struct App {
     settings_scroll_y: f32 = 0.0
     settings_project_scope: bool = false
     settings_note: str = ""
+    workspace_trusted: bool = false
     keybind_capture_id: str = ""
     keybind_note: str = ""
     kb_width_labels: Vec<str> = []
@@ -3833,7 +3834,8 @@ pub fn App.restore_session(mut app: moss.App, sess: moss.SessionState) -> bool n
         app.term_h = sess.term_h
     }
 
-    let reloaded = moss.load_config(app.project_root)
+    app.workspace_trusted = moss.is_workspace_trusted(app.project_root)
+    let reloaded = moss.load_config_with_trust(app.project_root, app.workspace_trusted)
     app.cfg = reloaded
     app.theme = resolve_cfg_theme(app.cfg)
     sync_vim_from_config(mut app.vim, app.cfg)
@@ -3947,7 +3949,7 @@ priv fn cmd_suggestions_for(query: str) -> Vec<moss.PopupItemView> {
         "project", "project add ", "project rm ", "folder add ", "folder rm ",
         "theme", "config", "update", "todos", "setf ", "eol ", "retab", "retab!",
         "set et", "set noet", "set ts=4", "relnum", "wrap", "noh", "lsp restart",
-        "plugins", "plugin reload",
+        "plugins", "plugin reload", "trust", "untrust",
     ]
     let descs: Vec<str> = [
         "Save active file", "Save active file without formatting", "Save active file without formatting", "Save all modified files", "Quit", "Force quit", "Quit all",
@@ -3962,6 +3964,8 @@ priv fn cmd_suggestions_for(query: str) -> Vec<moss.PopupItemView> {
         "Use tabs for indent", "Set tab width to 4", "Toggle relative line numbers",
         "Toggle soft line wrap", "Clear search highlight", "Restart LSP server",
         "Open Plugins settings", "Reload all Lua plugins",
+        "Trust current workspace (enable project-local binaries & dev config)",
+        "Revoke trust for current workspace (return to restricted mode)",
     ]
     let out: Vec<moss.PopupItemView> = []
     for i in 0u64..names.len() {
@@ -4034,7 +4038,8 @@ priv fn App.finish_switch_project(mut app: moss.App, proj: moss.ProjectDef) need
         app.plugin_pending_events.push(("project.switch", "{\"root\":${app_json_str(app.project_root)}}"))
         app.sync_acp_for_project_switch()
     }
-    let reloaded = moss.load_config(app.project_root)
+    app.workspace_trusted = moss.is_workspace_trusted(app.project_root)
+    let reloaded = moss.load_config_with_trust(app.project_root, app.workspace_trusted)
     app.cfg = reloaded
     app.theme = resolve_cfg_theme(app.cfg)
     sync_vim_from_config(mut app.vim, app.cfg)
@@ -6802,6 +6807,54 @@ pub fn App.persist_config(mut app: moss.App) needs { std.sys.Fs, std.sys.Env } {
     app.dirty_frame = true
 }
 
+/// Persists manual trust for the active workspace, reloads project dev-tool config, and restarts LSPs.
+pub fn App.trust_current_workspace(mut app: moss.App) needs { std.sys.Env, std.sys.Fs } {
+    if app.project_root.trim().is_empty() {
+        app.status_msg = "No active workspace folder to trust"
+        app.status_is_err = true
+        app.dirty_frame = true
+        return
+    }
+    if moss.trust_workspace(app.project_root) {
+        app.workspace_trusted = true
+        app.cfg = moss.load_config_with_trust(app.project_root, true)
+        app.theme = resolve_cfg_theme(app.cfg)
+        sync_vim_from_config(mut app.vim, app.cfg)
+        app.lsp_want_restart = true
+        refresh_js_tool_summaries(mut app)
+        app.status_msg = "Trusted workspace: ${moss.buf_basename(app.project_root)} (project tools & dev config enabled)"
+        app.status_is_err = false
+    } else {
+        app.status_msg = "Failed to save workspace trust"
+        app.status_is_err = true
+    }
+    app.dirty_frame = true
+}
+
+/// Revokes manual trust for the active workspace, returning to restricted mode and restarting LSPs.
+pub fn App.revoke_current_workspace_trust(mut app: moss.App) needs { std.sys.Env, std.sys.Fs } {
+    if app.project_root.trim().is_empty() {
+        app.status_msg = "No active workspace folder"
+        app.status_is_err = true
+        app.dirty_frame = true
+        return
+    }
+    if moss.revoke_workspace_trust(app.project_root) {
+        app.workspace_trusted = false
+        app.cfg = moss.load_config_with_trust(app.project_root, false)
+        app.theme = resolve_cfg_theme(app.cfg)
+        sync_vim_from_config(mut app.vim, app.cfg)
+        app.lsp_want_restart = true
+        refresh_js_tool_summaries(mut app)
+        app.status_msg = "Revoked workspace trust: ${moss.buf_basename(app.project_root)} (restricted mode)"
+        app.status_is_err = false
+    } else {
+        app.status_msg = "Failed to revoke workspace trust"
+        app.status_is_err = true
+    }
+    app.dirty_frame = true
+}
+
 pub fn App.reload_config_if_changed(mut app: moss.App) needs { std.sys.Fs, std.sys.Env } {
     let gp = moss.config_path()
     let pp = if app.project_root.trim().len() > 0u64 { moss.project_config_path(app.project_root) } else { "" }
@@ -6823,7 +6876,8 @@ pub fn App.reload_config_if_changed(mut app: moss.App) needs { std.sys.Fs, std.s
     let prev_swift_path = app.cfg.swift_lsp_path.clone()
     let prev_pl_en = app.cfg.plugins_enabled
     let prev_pl_dis = app.cfg.disabled_plugins.clone()
-    let reloaded = moss.load_config(app.project_root)
+    app.workspace_trusted = moss.is_workspace_trusted(app.project_root)
+    let reloaded = moss.load_config_with_trust(app.project_root, app.workspace_trusted)
     app.cfg = reloaded
     app.theme = resolve_cfg_theme(app.cfg)
     sync_vim_from_config(mut app.vim, app.cfg)
@@ -7229,6 +7283,12 @@ pub fn App.handle_settings_click(mut app: moss.App, px: f32, py: f32) -> bool ne
                 app.persist_config()
             } else if row == 10u64 {
                 app.open_install_sheet_for_active()
+            } else if row == 11u64 {
+                if app.workspace_trusted {
+                    app.revoke_current_workspace_trust()
+                } else {
+                    app.trust_current_workspace()
+                }
             }
             return true
         }
@@ -7974,7 +8034,7 @@ pub fn App.refresh_picker_items(mut app: moss.App) needs { std.sys.Fs, std.sys.E
                 "Change End of Line Sequence", "Find Files", "Grep Project",
                 "Document Symbols", "Workspace Symbols", "Todos (Comment Tags)", "Toggle Relative Numbers",
                 "Format Document", "Lint Document", "Code Action / Quick Fix", "Toggle Inlay Hints", "Restart Language Servers", "Install Missing Language Tools", "Restart Blood LSP", "Install CLI (moss)", "Check for Updates",
-                "Manage Plugins", "Reload Plugins",
+                "Manage Plugins", "Reload Plugins", "Trust Workspace", "Revoke Workspace Trust",
             ]
             for i in 0..cmds.len() {
                 let c = cmds[i].clone()
@@ -8381,6 +8441,8 @@ pub fn App.accept_picker(mut app: moss.App) needs { std.sys.Fs, std.sys.Env, std
             else if val == "Install Missing Language Tools" { app.open_install_sheet_for_active() }
             else if val == "Install CLI (moss)" { app.cli_want_install = true }
             else if val == "Check for Updates" { let _ = app.apply_action(.CheckForUpdates) }
+            else if val == "Trust Workspace" { app.trust_current_workspace() }
+            else if val == "Revoke Workspace Trust" { app.revoke_current_workspace_trust() }
             else if val == "Manage Plugins" {
                 app.open_settings()
                 app.settings_cat = 2u64
@@ -9964,6 +10026,7 @@ pub fn render_app_frame_into(mut app: moss.App, win_w: f32, win_h: f32, mut dl: 
             kb_width_labels: app.kb_width_labels.clone()
             kb_width_vals: app.kb_width_vals.clone()
             lang_subtab: app.settings_lang_subtab
+            workspace_trusted: app.workspace_trusted
             plugins: app.build_plugin_list_rows()
             plugin_recs: app.plugin_recs.clone()
             plugins_note: app.plugins_note.clone()
@@ -10565,7 +10628,7 @@ pub fn App.open_install_sheet_for_active(mut app: moss.App) needs { std.sys.Fs }
         app.dirty_frame = true
         return
     }
-    if moss.formatter_spec_for_lang_with_plugins(lk, app.project_root, app.cfg, app.plugin_formatter_specs_for_source(false).view_of(), app.plugin_formatter_specs_for_source(true).view_of()) is .Some(fsp) {
+    if moss.formatter_spec_for_lang_with_plugins_trusted(lk, app.project_root, app.cfg, app.plugin_formatter_specs_for_source(false).view_of(), app.plugin_formatter_specs_for_source(true).view_of(), app.workspace_trusted) is .Some(fsp) {
         app.install_sheet = .Some(moss.install_sheet_for_tool(fsp.binary, false))
         app.dirty_frame = true
         return
@@ -10577,7 +10640,7 @@ pub fn App.open_install_sheet_for_active(mut app: moss.App) needs { std.sys.Fs }
 /// Refreshes JS/TS linter & formatter summaries shown in Settings → Languages & Plugins.
 priv fn refresh_js_tool_summaries(mut app: moss.App) needs { std.sys.Fs } {
     let root = if app.project_root.len() > 0u64 { app.project_root.clone() } else { "." }
-    let linters = moss.detect_linters_for_lang("typescript", root, app.cfg)
+    let linters = moss.detect_linters_for_lang_trusted("typescript", root, app.cfg, app.workspace_trusted)
     if linters.len() == 0u64 {
         app.js_linters_summary = "none detected"
     } else {
@@ -10588,7 +10651,7 @@ priv fn refresh_js_tool_summaries(mut app: moss.App) needs { std.sys.Fs } {
         }
         app.js_linters_summary = ls
     }
-    if moss.formatter_spec_for_lang_with_plugins("typescript", root, app.cfg, app.plugin_formatter_specs_for_source(false).view_of(), app.plugin_formatter_specs_for_source(true).view_of()) is .Some(fsp) {
+    if moss.formatter_spec_for_lang_with_plugins_trusted("typescript", root, app.cfg, app.plugin_formatter_specs_for_source(false).view_of(), app.plugin_formatter_specs_for_source(true).view_of(), app.workspace_trusted) is .Some(fsp) {
         app.js_formatter_summary = fsp.display_name.clone()
     } else {
         app.js_formatter_summary = "none"
@@ -10603,7 +10666,7 @@ priv fn run_linters_for_active(mut app: moss.App, is_on_save: bool) needs { std.
     let file_path = app.buffers[bi].path.clone()
     if file_path.is_empty() { return }
     let cwd = if app.project_root.len() > 0u64 { app.project_root.clone() } else { "." }
-    let linters = moss.detect_linters_for_lang(lk, cwd, app.cfg)
+    let linters = moss.detect_linters_for_lang_trusted(lk, cwd, app.cfg, app.workspace_trusted)
     if linters.len() == 0u64 {
         if !is_on_save {
             app.status_msg = "No linter detected for $lk"
@@ -10653,7 +10716,7 @@ pub fn App.queue_missing_tool_install(mut app: moss.App) needs { std.sys.Fs } {
             return
         }
     }
-    if moss.formatter_spec_for_lang_with_plugins(lk, app.project_root, app.cfg, app.plugin_formatter_specs_for_source(false).view_of(), app.plugin_formatter_specs_for_source(true).view_of()) is .Some(fsp) {
+    if moss.formatter_spec_for_lang_with_plugins_trusted(lk, app.project_root, app.cfg, app.plugin_formatter_specs_for_source(false).view_of(), app.plugin_formatter_specs_for_source(true).view_of(), app.workspace_trusted) is .Some(fsp) {
         if fsp.install_cmd.len() > 0u64 {
             app.lsp_want_install_cmd = fsp.install_cmd.clone()
             app.dirty_frame = true
@@ -10685,7 +10748,7 @@ priv fn run_formatter_for_active(mut app: moss.App, is_on_save: bool) needs { st
     let cwd = if app.project_root.len() > 0u64 { app.project_root.clone() } else { "." }
     let orig_text = app.buffers[bi].to_text()
 
-    if moss.formatter_spec_for_lang_with_plugins(lk, cwd, app.cfg, app.plugin_formatter_specs_for_source(false).view_of(), app.plugin_formatter_specs_for_source(true).view_of()) is .Some(fsp) {
+    if moss.formatter_spec_for_lang_with_plugins_trusted(lk, cwd, app.cfg, app.plugin_formatter_specs_for_source(false).view_of(), app.plugin_formatter_specs_for_source(true).view_of(), app.workspace_trusted) is .Some(fsp) {
         let inv = moss.resolve_formatter_invocation(fsp)
         if inv is .Some((bin_path, _args)) {
             let formatted = moss.run_external_formatter(fsp, bin_path, file_path, cwd, orig_text, 2_000_000_000u64)
@@ -11061,7 +11124,7 @@ priv fn try_start_lsp(
     let slot_k = moss.lsp_slot_key_for(lang_key, root)
     bridge.server_key = slot_k.clone()
     let allow_xcrun = lang_key == "swift"
-    if (lang_key == "typescript" || lang_key == "javascript") && moss.find_tsserver_lib(root).is_none() {
+    if (lang_key == "typescript" || lang_key == "javascript") && moss.find_tsserver_lib_trusted(root, app.workspace_trusted).is_none() {
         bridge.failed = true
         bridge.lang = lang_key.clone()
         bridge.server_id = spec.server_id.clone()
@@ -11073,13 +11136,21 @@ priv fn try_start_lsp(
             command: spec.binary.clone()
             root
             state: moss.LspStatus.Missing
-            message: "needs typescript@5 (tsserver.js)"
+            message: if app.workspace_trusted { "needs typescript@5 (tsserver.js)" } else { "needs typescript@5 (or Trust Workspace for local node_modules)" }
             install_cmd: "npm install -g typescript@5"
         })
         app.dirty_frame = true
         return .None
     }
-    let resolved_opt: Option<str> = moss.resolve_binary_on_path(spec.binary, allow_xcrun)
+    let local_bin_opt: Option<str> = if app.workspace_trusted && (lang_key == "typescript" || lang_key == "javascript") {
+        moss.resolve_local_node_bin(root, spec.binary)
+    } else {
+        .None
+    }
+    let resolved_opt: Option<str> = match local_bin_opt {
+        .Some(lb) => .Some(lb)
+        .None => moss.resolve_binary_on_path(spec.binary, allow_xcrun)
+    }
     let .Some(resolved_bin) = resolved_opt else {
         bridge.failed = true
         bridge.lang = lang_key.clone()
@@ -11121,7 +11192,7 @@ priv fn try_start_lsp(
         let _ = try { std.sys.Fs.make_dir_all(cache_dir)?; true } catch { _ => false }
         moss.build_intelephense_init_options(cache_dir, wp, extra.view_of())
     } else if lang_key == "typescript" || lang_key == "javascript" {
-        moss.build_tsserver_init_options(root)
+        moss.build_tsserver_init_options_trusted(root, app.workspace_trusted)
     } else {
         "{}"
     }
@@ -13679,11 +13750,13 @@ pub fn run_gui(args: moss.CliArgs) -> u8 needs { std.sys.Host, std.os.Libc, ui.W
         picked
     }
 
-    let base_cfg = if root.len() > 0u64 { moss.load_config(root) } else { moss.load_config("") }
+    let initial_trusted = if root.len() > 0u64 { moss.is_workspace_trusted(root) } else { false }
+    let base_cfg = if root.len() > 0u64 { moss.load_config_with_trust(root, initial_trusted) } else { moss.load_config_with_trust("", false) }
     let cfg = moss.apply_cli_overrides(base_cfg, args)
     let theme = resolve_cfg_theme(cfg)
 
     let app = moss.App.new(cfg, theme, root)
+    app.workspace_trusted = initial_trusted
     app.ws_index.hydrate_std()
     let hydrated_pkg_roots: Vec<str> = []
     if !app.project_root.is_empty() {
@@ -22477,8 +22550,16 @@ priv fn App.run_plugin_command_from_ui(mut app: moss.App, full_id: str, args_jso
     }
 }
 
-priv fn App.try_handle_plugin_ex_command(mut app: moss.App, raw_cmd: str) -> bool {
+priv fn App.try_handle_plugin_ex_command(mut app: moss.App, raw_cmd: str) -> bool needs { std.sys.Env, std.sys.Fs } {
     let cmd = raw_cmd.trim()
+    if cmd == "trust" || cmd == "trust-workspace" {
+        app.trust_current_workspace()
+        return true
+    }
+    if cmd == "untrust" || cmd == "revoke-trust" {
+        app.revoke_current_workspace_trust()
+        return true
+    }
     if cmd == "rename" || cmd.starts_with("rename ") {
         let new_name = if cmd.len() > 7u64 { moss.str_slice(cmd, 7u64, cmd.len()).trim() } else { "" }
         if !new_name.is_empty() && app.active_buf < app.buffers.len() {
