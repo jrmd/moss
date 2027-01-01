@@ -483,10 +483,16 @@ wrangler r2 object put "$R2_BUCKET/$LATEST_ZIP" \
   --cache-control 'no-cache, max-age=0, must-revalidate'
 
 echo "==> Registering release with $RELEASE_BASE_URL/v1/releases..."
+if [[ "$MOSS_PUBLISH_TOKEN" == *$'\n'* || "$MOSS_PUBLISH_TOKEN" == *$'\r'* || "$MOSS_PUBLISH_TOKEN" == *'"'* || "$MOSS_PUBLISH_TOKEN" == *'\'* ]]; then
+  echo "error: MOSS_PUBLISH_TOKEN contains disallowed characters" >&2
+  exit 1
+fi
 RESP_TMP="$(mktemp)"
-POST_CODE="$(curl -sS -o "$RESP_TMP" -w '%{http_code}' \
+POST_CODE="$(printf 'header = "Authorization: Bearer %s"\n' "$MOSS_PUBLISH_TOKEN" | curl -sS \
+  --proto =https --proto-redir =https \
+  -K - \
+  -o "$RESP_TMP" -w '%{http_code}' \
   -X POST \
-  -H "Authorization: Bearer $MOSS_PUBLISH_TOKEN" \
   -H "Content-Type: application/json" \
   --data-binary "@$OUT/release-metadata.json" \
   "$RELEASE_BASE_URL/v1/releases")"
