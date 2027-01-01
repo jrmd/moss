@@ -496,8 +496,40 @@ pub fn resolve_plugin_task_binary(plugin_dir: str, rel_bin: str) -> Result<str, 
     .Ok(resolved)
 }
 
+/// Stages verified task executable bytes into a private `0700` temp directory + `0700` exclusive file
+/// outside the mutable plugin directory so execution cannot be raced by local writers (eliminates TOCTOU).
+priv fn pc_stage_task_binary_bytes(binary_bytes: [u8]) -> Result<(str, str), str> needs { std.sys.Fs } {
+    if binary_bytes.len() == 0u64 || binary_bytes.len() > moss.PLUGIN_MAX_FILE_BYTES {
+        return .Err("task binary is empty or exceeds size cap")
+    }
+    let (pid, nonce) = std.sys.Fs.temp_seed("moss-ptask")
+    let stage_dir = "/tmp/moss-ptask-${pid}-${nonce}"
+    std.sys.Fs.create_dir_mode(stage_dir, 448u32) catch {
+        std.sys.IoError { .. } => { return .Err("failed to create private task staging dir") }
+    }
+    let stage_bin = std.path.join(stage_dir, "task")
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(stage_bin), std.sys.OpenHow.ReadWriteCreateNew, 448u32) catch {
+        std.sys.IoError { .. } => {
+            let _ = std.sys.Fs.remove_tree(stage_dir) catch { std.sys.IoError { .. } => () }
+            return .Err("failed to create private task executable")
+        }
+    }
+    let w_ok = try {
+        std.sys.Fs.write_all(fd, binary_bytes)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    std.sys.Fs.close_quiet(move fd)
+    if !w_ok {
+        let _ = std.sys.Fs.remove_tree(stage_dir) catch { std.sys.IoError { .. } => () }
+        return .Err("failed to write staged task executable")
+    }
+    .Ok((stage_dir, stage_bin))
+}
+
 /// Executes a validated manifest task template with `std.sys.Process` arg arrays (no shell),
-/// strictly confining the executable inside `plugin_dir`.
+/// strictly confining the executable inside `plugin_dir` and executing a private `0700` staged snapshot.
 pub fn plugin_task_run_in(
     spec: moss.PluginTaskContrib,
     workspace_root: str,
@@ -505,15 +537,22 @@ pub fn plugin_task_run_in(
 ) -> Result<(i32, str, str), str> needs { std.sys.Fs, std.sys.Process } {
     moss.validate_task_template(spec)?
     let prog = moss.resolve_plugin_task_binary(plugin_dir, spec.binary)?
+    let bin_bytes = std.sys.Fs.read_regular_bounded_nofollow(prog, moss.PLUGIN_MAX_FILE_BYTES) catch {
+        std.sys.IoError { .. } => { return .Err("failed to read task binary '${spec.binary}'") }
+    }
     let cwd = if spec.cwd.trim().is_empty() {
         workspace_root.clone()
     } else {
         moss.resolve_jailed_path(workspace_root, spec.cwd)?
     }
+    let (stage_dir, stage_bin) = pc_stage_task_binary_bytes(bin_bytes.view_of())?
+    defer {
+        let _ = std.sys.Fs.remove_tree(stage_dir) catch { std.sys.IoError { .. } => () }
+    }
     let raw_ms = if spec.timeout_ms == 0u64 { moss.PLUGIN_TASK_DEFAULT_TIMEOUT_MS } else { spec.timeout_ms }
     let clamped_ms = if raw_ms > moss.PLUGIN_TASK_MAX_TIMEOUT_MS { moss.PLUGIN_TASK_MAX_TIMEOUT_MS } else { raw_ms }
     let cmd = std.sys.Command {
-        program: prog,
+        program: stage_bin,
         args: spec.args.clone(),
         cwd,
         stdout: .Capture,
@@ -807,6 +846,7 @@ pub linear struct PluginAsyncJob {
     stdout_buf: std.bytes.Bytes
     stderr_buf: std.bytes.Bytes
     finished: bool
+    staged_dir: str
 }
 
 priv fn pc_is_header_name_char(b: u8) -> bool {
@@ -856,23 +896,18 @@ pub fn validate_http_header(header: str) -> Result<(), str> {
     .Ok(())
 }
 
-/// Spawns a validated manifest task template non-blockingly via `std.sys.spawn_io`
-/// (arg arrays only, zero shell interpolation, `own_group: true`), strictly confining
-/// the executable inside `plugin_dir`.
-pub fn plugin_task_spawn_in(
+/// Spawns already hash-verified task binary bytes non-blockingly from a private `0700` staging
+/// file (zero TOCTOU between trust hash verification and `execve`).
+pub fn plugin_task_spawn_verified_bytes_in(
     spec: moss.PluginTaskContrib,
+    binary_bytes: [u8],
     workspace_root: str,
-    plugin_dir: str,
     started_ms: u64 = 0u64,
     plugin_id: str = "",
     callback_id: u64 = 0u64,
 ) -> moss.PluginAsyncJob needs { std.sys.Fs, std.sys.Process } fails { moss.PluginAsyncError } {
     if moss.validate_task_template(spec) is .Err(msg) {
         fail moss.PluginAsyncError { message: msg }
-    }
-    let prog = match moss.resolve_plugin_task_binary(plugin_dir, spec.binary) {
-        .Ok(p) => p
-        .Err(msg) => { fail moss.PluginAsyncError { message: msg } }
     }
     let cwd = if spec.cwd.trim().is_empty() {
         workspace_root.clone()
@@ -882,10 +917,14 @@ pub fn plugin_task_spawn_in(
             .Err(msg) => { fail moss.PluginAsyncError { message: msg } }
         }
     }
+    let (stage_dir, stage_bin) = match pc_stage_task_binary_bytes(binary_bytes) {
+        .Ok(pair) => pair
+        .Err(msg) => { fail moss.PluginAsyncError { message: msg } }
+    }
     let raw_ms = if spec.timeout_ms == 0u64 { moss.PLUGIN_TASK_DEFAULT_TIMEOUT_MS } else { spec.timeout_ms }
     let clamped_ms = if raw_ms > moss.PLUGIN_TASK_MAX_TIMEOUT_MS { moss.PLUGIN_TASK_MAX_TIMEOUT_MS } else { raw_ms }
     let cmd = std.sys.Command {
-        program: prog,
+        program: stage_bin,
         args: spec.args.clone(),
         cwd,
         stdout: std.sys.Stream.Capture,
@@ -902,6 +941,7 @@ pub fn plugin_task_spawn_in(
     }
     let child = std.sys.spawn_io(cmd, opts) catch {
         std.sys.IoError { kind, path } => {
+            let _ = std.sys.Fs.remove_tree(stage_dir) catch { std.sys.IoError { .. } => () }
             fail moss.PluginAsyncError { message: "task failed to start '$path' ($kind)" }
         }
     }
@@ -916,7 +956,34 @@ pub fn plugin_task_spawn_in(
         stdout_buf: std.bytes.Bytes.new()
         stderr_buf: std.bytes.Bytes.new()
         finished: false
+        staged_dir: stage_dir
     }
+}
+
+/// Spawns a validated manifest task template non-blockingly via `std.sys.spawn_io`
+/// (arg arrays only, zero shell interpolation, `own_group: true`), strictly confining
+/// the executable inside `plugin_dir` and executing a private `0700` staged copy.
+pub fn plugin_task_spawn_in(
+    spec: moss.PluginTaskContrib,
+    workspace_root: str,
+    plugin_dir: str,
+    started_ms: u64 = 0u64,
+    plugin_id: str = "",
+    callback_id: u64 = 0u64,
+) -> moss.PluginAsyncJob needs { std.sys.Fs, std.sys.Process } fails { moss.PluginAsyncError } {
+    if moss.validate_task_template(spec) is .Err(msg) {
+        fail moss.PluginAsyncError { message: msg }
+    }
+    let prog = match moss.resolve_plugin_task_binary(plugin_dir, spec.binary) {
+        .Ok(p) => p
+        .Err(msg) => { fail moss.PluginAsyncError { message: msg } }
+    }
+    let bin_bytes = std.sys.Fs.read_regular_bounded_nofollow(prog, moss.PLUGIN_MAX_FILE_BYTES) catch {
+        std.sys.IoError { .. } => {
+            fail moss.PluginAsyncError { message: "failed to read task binary '${spec.binary}'" }
+        }
+    }
+    moss.plugin_task_spawn_verified_bytes_in(spec, bin_bytes.view_of(), workspace_root, started_ms, plugin_id, callback_id)?
 }
 
 /// Spawns an allowlisted HTTPS `curl` request non-blockingly via `std.sys.spawn_io`
@@ -1008,6 +1075,7 @@ pub fn plugin_http_spawn_in(
         stdout_buf: std.bytes.Bytes.new()
         stderr_buf: std.bytes.Bytes.new()
         finished: false
+        staged_dir: ""
     }
 }
 
@@ -1132,8 +1200,8 @@ pub fn PluginAsyncJob.poll(mut job: moss.PluginAsyncJob, now_ms: u64) -> Option<
     moss.plugin_async_job_poll(mut job, now_ms)
 }
 
-/// Kills (if still running) and reaps the child process group for `job`.
-pub fn PluginAsyncJob.stop(move job: moss.PluginAsyncJob) needs { std.sys.Process } {
+/// Kills (if still running), reaps the child process group, and removes any private staged binary for `job`.
+pub fn PluginAsyncJob.stop(move job: moss.PluginAsyncJob) needs { std.sys.Process, std.sys.Fs } {
     let moss.PluginAsyncJob {
         kind: _,
         plugin_id: _,
@@ -1145,13 +1213,17 @@ pub fn PluginAsyncJob.stop(move job: moss.PluginAsyncJob) needs { std.sys.Proces
         stdout_buf: _,
         stderr_buf: _,
         finished: _,
+        staged_dir,
     } = move job
     child.close_stdin()
     child.abort()
+    if !staged_dir.is_empty() {
+        let _ = std.sys.Fs.remove_tree(staged_dir) catch { std.sys.IoError { .. } => () }
+    }
 }
 
 /// Free-function alias for `PluginAsyncJob.stop`.
-pub fn plugin_async_job_stop(move job: moss.PluginAsyncJob) needs { std.sys.Process } {
+pub fn plugin_async_job_stop(move job: moss.PluginAsyncJob) needs { std.sys.Process, std.sys.Fs } {
     job.stop()
 }
 

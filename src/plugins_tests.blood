@@ -1118,5 +1118,38 @@ test "plugin security: remote https install requires sha256, disk trust re-verif
         assert pm2.verify_disk_trust_for("shared-id").is_err()
         assert pm2.find_plugin("shared-id") is .Some(lp_m) && lp_m.status == .Modified
         assert pm2.commands.is_empty()
+
+        // 4. Oversized plugin.json (> PLUGIN_MAX_FILE_BYTES) is rejected by pl_read_manifest_bounded before parsing.
+        let big_dir = std.path.join(root, "big-plug")
+        std.sys.Fs.make_dir_all(big_dir)?
+        let big_buf = std.bytes.Bytes.with_capacity(moss.PLUGIN_MAX_FILE_BYTES + 64u64)
+        for _ in 0u64..(moss.PLUGIN_MAX_FILE_BYTES + 16u64) {
+            big_buf.push_byte(32u8)
+        }
+        std.sys.Fs.write_atomic(std.path.join(big_dir, "plugin.json"), big_buf.view_of())?
+        assert moss.pl_read_manifest_bounded(big_dir).is_err()
+
+        // 5. Single-pass verify_disk_trust_and_read_task_binary returns exact hashed bytes and detects tampering.
+        let tb_proj = std.path.join(root, "tb-proj")
+        let tb_dir = std.path.join(tb_proj, ".moss/plugins/tb")
+        moss.pt_write(tb_dir, "plugin.json", r#"{"id":"tb","name":"TB","version":"1.0.0","moss_api_version":1,"entry":"init.lua","tasks":[{"id":"run","binary":"bin/go"}]}"#)?
+        moss.pt_write(tb_dir, "init.lua", "return true\n")?
+        moss.pt_write(tb_dir, "bin/go", "#!/bin/sh\necho verified-bin\n")?
+        let tb_hash = match moss.compute_plugin_content_hash(tb_dir) { .Ok(h) => h, .Err(_) => "" }
+        let tb_trust = std.path.join(root, "tb_trust.json")
+        moss.save_trust_store(tb_trust, [moss.TrustedPluginEntry {
+            project_root: tb_proj.clone(),
+            plugin_id: "tb",
+            hash: tb_hash,
+            approved_at: "2027-01-01T00:00:00Z",
+            approved_permissions: [],
+        }])?
+        let pm3 = moss.PluginManager.new()
+        pm3.discover_and_load(std.path.join(root, "empty_g"), tb_proj, tb_trust, [], ctx)
+        let .Ok(tb_bytes) = pm3.verify_disk_trust_and_read_task_binary("tb", "bin/go") else { assert false }
+        assert std.text.from_utf8_slice(tb_bytes.view_of())?.contains("verified-bin")
+        moss.pt_write(tb_dir, "bin/go", "#!/bin/sh\necho tampered-bin\n")?
+        assert pm3.verify_disk_trust_and_read_task_binary("tb", "bin/go").is_err()
+        assert pm3.find_plugin("tb") is .Some(lp_tb) && lp_tb.status == .Modified
     }
 }

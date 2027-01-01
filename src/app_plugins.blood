@@ -855,40 +855,42 @@ pub fn App.service_plugins_tick_async(
     if !app.plugin_task_queue.is_empty() {
         let tasks = std.mem.replace(mut app.plugin_task_queue, [])
         for (pid, tid, cb_id) in tasks {
-            if app.plugin_mgr.verify_disk_trust_for(pid) is .Err(trust_err) {
-                app.plugins_note = "[$pid] task blocked: $trust_err"
-                if cb_id > 0u64 {
-                    let reply = "{\"ok\":false,\"error\":${app_json_str(trust_err)}}"
-                    let ctx = app.plugin_host_ctx()
-                    let _ = app.plugin_mgr.dispatch_callback(pid, cb_id, reply, ctx)
-                    app.drain_plugin_effects()
-                }
-                app.dirty_frame = true
-                continue
-            }
             let spec_opt: Option<moss.PluginTaskContrib> = .None
-            let plugin_dir = ""
             if app.plugin_mgr.find_plugin(pid) is .Some(lp) {
-                plugin_dir = lp.dir.clone()
                 for tk in lp.manifest.tasks {
                     if tk.id == tid { spec_opt = .Some(tk.clone()); break }
                 }
             }
-            if spec_opt is .Some(spec) {
-                let err_msg = try {
-                    let job = moss.plugin_task_spawn_in(spec, app.project_root, plugin_dir, now_ms, pid, cb_id)?
-                    async_jobs.push_linear(move job)
-                    ""
-                } catch {
-                    moss.PluginAsyncError { message } => message
-                }
-                if !err_msg.is_empty() && cb_id > 0u64 {
-                    let reply = "{\"ok\":false,\"error\":${app_json_str(err_msg)}}"
-                    let ctx = app.plugin_host_ctx()
-                    let _ = app.plugin_mgr.dispatch_callback(pid, cb_id, reply, ctx)
-                    app.drain_plugin_effects()
+            let .Some(spec) = spec_opt else { continue }
+            // Single-pass disk trust re-verification + task binary read, then execute the exact
+            // hashed bytes from a private 0700 staged copy (zero TOCTOU between hash and exec).
+            let bin_bytes = match app.plugin_mgr.verify_disk_trust_and_read_task_binary(pid, spec.binary) {
+                .Ok(b) => b
+                .Err(trust_err) => {
+                    app.plugins_note = "[$pid] task blocked: $trust_err"
+                    if cb_id > 0u64 {
+                        let reply = "{\"ok\":false,\"error\":${app_json_str(trust_err)}}"
+                        let ctx = app.plugin_host_ctx()
+                        let _ = app.plugin_mgr.dispatch_callback(pid, cb_id, reply, ctx)
+                        app.drain_plugin_effects()
+                    }
                     app.dirty_frame = true
+                    continue
                 }
+            }
+            let err_msg = try {
+                let job = moss.plugin_task_spawn_verified_bytes_in(spec, bin_bytes.view_of(), app.project_root, now_ms, pid, cb_id)?
+                async_jobs.push_linear(move job)
+                ""
+            } catch {
+                moss.PluginAsyncError { message } => message
+            }
+            if !err_msg.is_empty() && cb_id > 0u64 {
+                let reply = "{\"ok\":false,\"error\":${app_json_str(err_msg)}}"
+                let ctx = app.plugin_host_ctx()
+                let _ = app.plugin_mgr.dispatch_callback(pid, cb_id, reply, ctx)
+                app.drain_plugin_effects()
+                app.dirty_frame = true
             }
         }
     }

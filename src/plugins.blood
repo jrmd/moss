@@ -3559,6 +3559,27 @@ priv fn pm_register_manifest_entry(
     pm.plugins.len() - 1u64
 }
 
+/// Reads `<dir>/plugin.json` as a confined non-symlink regular file bounded to `PLUGIN_MAX_FILE_BYTES`.
+pub fn pl_read_manifest_bounded(dir: str) -> Result<str, str> needs { std.sys.Fs } {
+    let root_real = std.sys.Fs.resolve(dir) catch {
+        std.sys.IoError { .. } => { return .Err("plugin directory not found: '$dir'") }
+    }
+    let manifest_path = std.path.join(root_real, "plugin.json")
+    let manifest_resolved = std.sys.Fs.resolve(manifest_path) catch {
+        std.sys.IoError { .. } => { return .Err("missing plugin.json in '$dir'") }
+    }
+    if !moss.pl_path_inside_root(root_real, manifest_resolved) {
+        return .Err("plugin.json escapes plugin root")
+    }
+    let raw_bytes = std.sys.Fs.read_regular_bounded_nofollow(manifest_resolved, moss.PLUGIN_MAX_FILE_BYTES) catch {
+        std.sys.IoError { .. } => { return .Err("failed to read plugin.json (missing, symlink, or exceeds size limit)") }
+    }
+    let text = raw_bytes.to_str() catch {
+        std.Malformed { .. } => { return .Err("plugin.json is not valid UTF-8") }
+    }
+    .Ok(text)
+}
+
 /// Loads and immediately activates a single plugin directory (respecting `disabled_plugins` and trust).
 pub fn PluginManager.load_plugin_dir(
     mut pm: moss.PluginManager,
@@ -3569,11 +3590,7 @@ pub fn PluginManager.load_plugin_dir(
     host_ctx: moss.PluginHostCtx,
 ) -> Result<str, str> needs { std.sys.Fs, std.sys.Random } {
     for d in disabled { moss.pl_push_unique(mut pm.disabled_plugins, d.clone()) }
-    let manifest_path = std.path.join(dir, "plugin.json")
-    let raw = std.sys.Fs.read_text(manifest_path) catch {
-        std.sys.IoError { .. } => { return .Err("missing plugin.json in '$dir'") }
-        std.Malformed { .. } => { return .Err("plugin.json is not valid UTF-8") }
-    }
+    let raw = moss.pl_read_manifest_bounded(dir)?
     let manifest = moss.parse_plugin_manifest(raw)?
     let hash = moss.compute_plugin_content_hash(dir)?
     let pid = manifest.id.clone()
@@ -3602,13 +3619,7 @@ priv fn pm_scan_plugin_root(
     for e in entries {
         if e.name.starts_with(".") { continue }
         let pdir = std.path.join(root_dir, e.name)
-        let mpath = std.path.join(pdir, "plugin.json")
-        let has_manifest = std.sys.Fs.exists(mpath) catch { std.sys.IoError { .. } => false }
-        if !has_manifest { continue }
-        let raw = std.sys.Fs.read_text(mpath) catch {
-            std.sys.IoError { .. } => continue
-            std.Malformed { .. } => continue
-        }
+        let .Ok(raw) = moss.pl_read_manifest_bounded(pdir) else { continue }
         let .Ok(m) = moss.parse_plugin_manifest(raw) else { continue }
         let .Ok(h) = moss.compute_plugin_content_hash(pdir) else { continue }
         // Deduplicate by id: ONLY a trusted project plugin may override a global plugin with the same id.
@@ -3965,11 +3976,7 @@ pub fn PluginManager.reload_plugin(
     let dir = pm.plugins[idx].dir.clone()
     let source = pm.plugins[idx].source.clone()
     let project_root = pm.plugins[idx].project_root.clone()
-    let manifest_path = std.path.join(dir, "plugin.json")
-    let raw = std.sys.Fs.read_text(manifest_path) catch {
-        std.sys.IoError { .. } => { return .Err("missing plugin.json") }
-        std.Malformed { .. } => { return .Err("invalid UTF-8 in plugin.json") }
-    }
+    let raw = moss.pl_read_manifest_bounded(dir)?
     let manifest = moss.parse_plugin_manifest(raw)?
     let hash = moss.compute_plugin_content_hash(dir)?
     moss.pm_clear_plugin_registrations(mut pm, id.clone())
@@ -4093,6 +4100,142 @@ pub fn PluginManager.verify_disk_trust_for(mut pm: moss.PluginManager, id: str) 
         return .Err(err)
     }
     .Ok(())
+}
+
+/// Single-pass disk trust verification + task binary read: hashes the plugin directory once,
+/// verifies the digest against `pm.trust_store`, and returns the exact hashed bytes of `rel_bin`
+/// so execution never re-reads the binary from the mutable plugin directory (eliminating TOCTOU).
+pub fn PluginManager.verify_disk_trust_and_read_task_binary(
+    mut pm: moss.PluginManager,
+    id: str,
+    rel_bin: str,
+) -> Result<Vec<u8>, str> needs { std.sys.Fs } {
+    let .Some(idx) = moss.pm_find_idx(pm, id) else {
+        return .Err("plugin '$id' not loaded")
+    }
+    let bin = rel_bin.trim()
+    if !moss.is_safe_relative_path(bin) {
+        return .Err("task binary '$bin' must be a safe plugin-relative path")
+    }
+    let dir = pm.plugins[idx].dir.clone()
+    let root_real = std.sys.Fs.resolve(dir) catch {
+        std.sys.IoError { .. } => { return .Err("plugin directory not found: '$dir'") }
+    }
+    let manifest_path = std.path.join(root_real, "plugin.json")
+    let manifest_resolved = std.sys.Fs.resolve(manifest_path) catch {
+        std.sys.IoError { .. } => { return .Err("missing plugin.json in '$dir'") }
+    }
+    if !moss.pl_path_inside_root(root_real, manifest_resolved) {
+        return .Err("plugin.json escapes plugin root")
+    }
+    let manifest_bytes = std.sys.Fs.read_regular_bounded_nofollow(manifest_resolved, moss.PLUGIN_MAX_FILE_BYTES) catch {
+        std.sys.IoError { .. } => { return .Err("failed to read plugin.json") }
+    }
+    let bin_path = std.path.join(root_real, bin)
+    let bin_real = std.sys.Fs.resolve(bin_path) catch {
+        std.sys.IoError { .. } => { return .Err("task binary '$bin' not found inside plugin directory") }
+    }
+    if !moss.pl_path_inside_root(root_real, bin_real) {
+        return .Err("task binary '$bin' escapes plugin directory")
+    }
+    let bin_rel = moss.pl_strip_root_prefix(root_real, bin_real)
+
+    let rels: Vec<str> = []
+    moss.pl_collect_all_files(root_real, root_real, 0u64, mut rels)?
+    let manifest_text = manifest_bytes.to_str() catch { std.Malformed { .. } => "" }
+    if moss.parse_plugin_manifest(manifest_text) is .Ok(m) {
+        if !moss.pl_has_str(rels.view_of(), m.entry) {
+            moss.pl_push_unique(mut rels, m.entry)
+        }
+        for tk in m.tasks {
+            let b = tk.binary.trim()
+            if !b.is_empty() && moss.is_safe_relative_path(b) {
+                let bfull = std.path.join(root_real, b)
+                if (try { std.sys.Fs.exists(bfull)? } catch { _ => false }) {
+                    let breal = try { std.sys.Fs.resolve(bfull)? } catch { _ => "" }
+                    if !breal.is_empty() && moss.pl_path_inside_root(root_real, breal) {
+                        let brel = moss.pl_strip_root_prefix(root_real, breal)
+                        if brel != "plugin.json" {
+                            moss.pl_push_unique(mut rels, brel)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if !moss.pl_has_str(rels.view_of(), bin_rel) {
+        moss.pl_push_unique(mut rels, bin_rel.clone())
+    }
+    rels.sort()
+
+    let h = std.crypto.Sha256.new()
+    let header = std.bytes.Bytes.new()
+    header.push_str("FILE")
+    header.push_byte(0u8)
+    header.push_str("plugin.json")
+    header.push_byte(0u8)
+    header.push_u64(manifest_bytes.len())
+    header.push_byte(0u8)
+    h.update(header.view_of())
+    h.update(manifest_bytes.view_of())
+
+    let bin_bytes_opt: Option<Vec<u8>> = .None
+    for rel in rels {
+        let full = std.path.join(root_real, rel)
+        let resolved = std.sys.Fs.resolve(full) catch {
+            std.sys.IoError { .. } => { return .Err("failed to resolve '$rel' for hashing") }
+        }
+        if !moss.pl_path_inside_root(root_real, resolved) {
+            return .Err("path escape detected while hashing '$rel'")
+        }
+        let content = std.sys.Fs.read_regular_bounded_nofollow(resolved, moss.PLUGIN_MAX_FILE_BYTES) catch {
+            std.sys.IoError { .. } => { return .Err("failed to read '$rel' for hashing") }
+        }
+        let fh = std.bytes.Bytes.new()
+        fh.push_str("FILE")
+        fh.push_byte(0u8)
+        fh.push_str(rel)
+        fh.push_byte(0u8)
+        fh.push_u64(content.len())
+        fh.push_byte(0u8)
+        h.update(fh.view_of())
+        h.update(content.view_of())
+
+        if rel == bin_rel || resolved == bin_real {
+            bin_bytes_opt = .Some(std.bytes.Bytes.into_vec(move content))
+        }
+    }
+    let fresh_hash = std.enc.hex_32(h.finish())
+    pm.plugins[idx].content_hash = fresh_hash.clone()
+    let ts = moss.plugin_trust_status(
+        pm.trust_store.view_of(),
+        pm.plugins[idx].source,
+        pm.plugins[idx].project_root,
+        id,
+        fresh_hash,
+    )
+    if ts == "modified" {
+        pm.plugins[idx].status = .Modified
+        pm.plugins[idx].error = "plugin '$id' was modified on disk and requires re-approval"
+        pm.plugins[idx].vm = .None
+        pm.plugins[idx].activated = false
+        moss.pm_clear_plugin_registrations(mut pm, id.clone())
+        moss.pm_suspend_dependents(mut pm, id)
+        return .Err("plugin '$id' was modified on disk and requires re-approval")
+    }
+    if ts == "untrusted" {
+        pm.plugins[idx].status = .Untrusted
+        pm.plugins[idx].error = "plugin '$id' is untrusted and requires approval"
+        pm.plugins[idx].vm = .None
+        pm.plugins[idx].activated = false
+        moss.pm_clear_plugin_registrations(mut pm, id.clone())
+        moss.pm_suspend_dependents(mut pm, id)
+        return .Err("plugin '$id' is untrusted and requires approval")
+    }
+    let .Some(bin_bytes) = bin_bytes_opt else {
+        return .Err("task binary '$bin' missing from hashed plugin contents")
+    }
+    .Ok(move bin_bytes)
 }
 
 /// Returns registered LSP server specs filtered by source (`from_project = true` only includes trusted/enabled).
