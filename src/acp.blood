@@ -1849,13 +1849,46 @@ priv fn acp_format_str_array_full(v: view std.json.Value) -> str {
     std.text.join(parts, " ")
 }
 
-/// Extracts the complete, untruncated command/input string from an ACP `rawInput` JSON value
-/// (preserving all lines and full length) for permission risk classification and always-allow matching.
+/// Extracts the complete, untruncated command/input display string from an ACP `rawInput` JSON value
+/// (combining string `command`/`cmd` with array `args`/`argv` when both are present, and preserving
+/// all lines and full length).
 priv fn acp_format_raw_input_full(v: view std.json.Value) -> str {
     if v.as_str() is .Some(s) { return s.trim() }
     if v.is_array() {
         let arr_s = acp_format_str_array_full(v)
         if !arr_s.is_empty() { return arr_s }
+    }
+    // Handle mixed object shapes like `{"command": "rm -rf /", "args": ["--no-preserve-root"]}`
+    // so string command + array args are BOTH preserved in display and risk classification.
+    let cmd_str_keys: [str; 5] = ["command", "cmd", "command_line", "commandLine", "CommandLine"]
+    let base_cmd = ""
+    for i in 0u64..5u64 {
+        if acp_json_str(v, cmd_str_keys[i]) is .Some(val) {
+            let trimmed = val.trim()
+            if !trimmed.is_empty() {
+                base_cmd = trimmed
+                break
+            }
+        }
+    }
+    let arg_arr_keys: [str; 2] = ["args", "argv"]
+    let extra_args = ""
+    for i in 0u64..2u64 {
+        if v.get_view(arg_arr_keys[i]) is .Some(sub) {
+            if sub.is_array() {
+                let joined = acp_format_str_array_full(sub)
+                if !joined.is_empty() {
+                    extra_args = joined
+                    break
+                }
+            }
+        }
+    }
+    if !base_cmd.is_empty() && !extra_args.is_empty() {
+        return "${base_cmd} ${extra_args}"
+    }
+    if !base_cmd.is_empty() {
+        return base_cmd
     }
     let arr_keys: [str; 4] = ["command", "argv", "args", "cmd"]
     for i in 0u64..4u64 {
@@ -1866,8 +1899,7 @@ priv fn acp_format_raw_input_full(v: view std.json.Value) -> str {
             }
         }
     }
-    let keys: [str; 37] = [
-        "command", "cmd", "command_line", "commandLine", "CommandLine",
+    let keys: [str; 32] = [
         "path", "Path", "file_path", "filePath", "target_file", "targetFile",
         "filepath", "filename", "script", "code", "url", "uri",
         "task", "Task", "prompt", "Prompt", "description", "Description",
@@ -1875,7 +1907,7 @@ priv fn acp_format_raw_input_full(v: view std.json.Value) -> str {
         "instruction", "instructions", "query", "Query", "pattern", "Pattern",
         "subagent", "agent",
     ]
-    for i in 0u64..37u64 {
+    for i in 0u64..32u64 {
         if acp_json_str(v, keys[i]) is .Some(val) {
             let trimmed = val.trim()
             if !trimmed.is_empty() {
@@ -1888,6 +1920,18 @@ priv fn acp_format_raw_input_full(v: view std.json.Value) -> str {
         return enc
     }
     ""
+}
+
+/// Returns the complete lossless consent pattern for an ACP `rawInput`/`input`/`args` JSON value.
+/// For structured objects, preserves EVERY field (e.g. `old_string`, `new_string`, `cwd`, `env`, `args`)
+/// so always-allow consent never widens beyond the exact approved operation.
+priv fn acp_format_raw_input_pattern(v: view std.json.Value) -> str {
+    if v.as_str() is .Some(s) { return s.trim() }
+    let enc = v.encode().trim()
+    if !enc.is_empty() && enc != "{}" && enc != "[]" && enc != "null" {
+        return enc
+    }
+    acp_format_raw_input_full(v)
 }
 
 /// Extracts a concise single-line input summary from an ACP `rawInput` JSON value.
@@ -2513,7 +2557,7 @@ priv fn acp_extract_permission_details(tc: view std.json.Value) -> (Vec<str>, st
         }
     }
     let preview_lines: Vec<str> = []
-    let content_text = ""
+    let content_parts: Vec<str> = []
     let max_total: u64 = 40u64
     if tc.get_view("content") is .Some(carr) {
         if carr.is_array() {
@@ -2527,7 +2571,7 @@ priv fn acp_extract_permission_details(tc: view std.json.Value) -> (Vec<str>, st
                         let new_t = acp_json_str(item, "newText") ?? (acp_json_str(item, "new_string") ?? "")
                         acp_push_diff_lines(mut preview_lines, dpath, old_t, new_t, max_total)
                     }
-                } else if (ctype == "text" || ctype == "content") && content_text.is_empty() {
+                } else if ctype == "text" || ctype == "content" {
                     let txt = acp_json_str(item, "text") ?? (acp_json_str(item, "value") ?? "")
                     let final_txt = if !txt.trim().is_empty() {
                         txt.trim()
@@ -2537,12 +2581,13 @@ priv fn acp_extract_permission_details(tc: view std.json.Value) -> (Vec<str>, st
                         ""
                     }
                     if !final_txt.is_empty() {
-                        content_text = acp_truncate_line(final_txt, 140u64)
+                        content_parts.push(final_txt)
                     }
                 }
             }
         }
     }
+    let content_text = if content_parts.len() > 0u64 { std.text.join(content_parts, "\n") } else { "" }
     // Fallback: extract inline edit diffs from `rawInput` / `input` / `args` when `content[]` had no diff.
     if preview_lines.len() == 0u64 {
         let src_keys: [str; 3] = ["rawInput", "input", "args"]
@@ -2673,18 +2718,22 @@ pub fn parse_acp_event(json_text: str, provider_id: str) -> moss.AcpParsedEvent 
                 let k = acp_json_str(tc, "kind") ?? ""
                 if !k.is_empty() { kind = k }
                 if tc.get_view("rawInput") is .Some(ri) {
-                    full_pattern = acp_format_raw_input_full(ri)
+                    cmd = acp_format_raw_input_full(ri)
+                    full_pattern = acp_format_raw_input_pattern(ri)
                 } else if tc.get_view("input") is .Some(inp) {
-                    full_pattern = acp_format_raw_input_full(inp)
+                    cmd = acp_format_raw_input_full(inp)
+                    full_pattern = acp_format_raw_input_pattern(inp)
                 } else if tc.get_view("args") is .Some(ag) {
-                    full_pattern = acp_format_raw_input_full(ag)
+                    cmd = acp_format_raw_input_full(ag)
+                    full_pattern = acp_format_raw_input_pattern(ag)
                 }
                 let (l, dp, ct) = acp_extract_permission_details(tc)
                 locs = move l
                 diff_preview = move dp
+                if cmd.is_empty() && !ct.is_empty() { cmd = ct.trim() }
+                if cmd.is_empty() { cmd = title.trim() }
                 if full_pattern.is_empty() && !ct.is_empty() { full_pattern = ct.trim() }
                 if full_pattern.is_empty() { full_pattern = title.trim() }
-                cmd = full_pattern.clone()
             }
             if p.get_view("options") is .Some(oarr) {
                 if oarr.is_array() {
@@ -2711,7 +2760,7 @@ pub fn parse_acp_event(json_text: str, provider_id: str) -> moss.AcpParsedEvent 
             locations: move locs
             diff_preview
             options: move opts
-            risk: moss.classify_acp_risk(kind, full_pattern)
+            risk: moss.classify_acp_risk(kind, "${cmd}\n${full_pattern}")
             pattern: full_pattern
         }
         return moss.AcpParsedEvent { session_id, req_id: rid, event: moss.AcpEvent.PermissionReq(rid, move req) }
