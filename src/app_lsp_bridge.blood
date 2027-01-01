@@ -625,6 +625,28 @@ pub fn process_lsp_message(mut app: moss.App, mut bridge: moss.LspBridge, msg: s
     }
 }
 
+/// Returns `true` iff `root` is trusted for executing workspace-local LSP tooling
+/// (e.g., `node_modules/.bin/*` or `node_modules/typescript/lib/tsserver.js`).
+/// - If `root` is canonically equal to or inside `app.project_root`, defers to `app.workspace_trusted`.
+/// - If `root` lies outside `app.project_root` (e.g., a file opened from another repo),
+///   `app.workspace_trusted` does NOT apply — `root` itself must be explicitly trusted.
+pub fn lsp_root_is_trusted(app: moss.App, root: str) -> bool needs { std.sys.Fs, std.sys.Env } {
+    let r = root.trim()
+    if r.is_empty() || r == "/" { return false }
+    let root_real = std.sys.Fs.resolve(r) catch { std.sys.IoError { .. } => return false }
+    if root_real.is_empty() || root_real == "/" { return false }
+    let proj_raw = app.project_root.trim()
+    if !proj_raw.is_empty() {
+        let proj_real = std.sys.Fs.resolve(proj_raw) catch { std.sys.IoError { .. } => "" }
+        if !proj_real.is_empty() && proj_real != "/" {
+            if root_real == proj_real || moss.acp_path_inside_root(proj_real, root_real) {
+                return app.workspace_trusted
+            }
+        }
+    }
+    moss.is_workspace_trusted(root_real)
+}
+
 pub fn try_start_lsp(
     mut app: moss.App,
     mut bridge: moss.LspBridge,
@@ -650,8 +672,9 @@ pub fn try_start_lsp(
     }
     let slot_k = moss.lsp_slot_key_for(lang_key, root)
     bridge.server_key = slot_k.clone()
+    let root_trusted = moss.lsp_root_is_trusted(app, root)
     let allow_xcrun = lang_key == "swift"
-    if (lang_key == "typescript" || lang_key == "javascript") && moss.find_tsserver_lib_trusted(root, app.workspace_trusted).is_none() {
+    if (lang_key == "typescript" || lang_key == "javascript") && moss.find_tsserver_lib_trusted(root, root_trusted).is_none() {
         bridge.failed = true
         bridge.lang = lang_key.clone()
         bridge.server_id = spec.server_id.clone()
@@ -663,13 +686,13 @@ pub fn try_start_lsp(
             command: spec.binary.clone()
             root
             state: moss.LspStatus.Missing
-            message: if app.workspace_trusted { "needs typescript@5 (tsserver.js)" } else { "needs typescript@5 (or Trust Workspace for local node_modules)" }
+            message: if root_trusted { "needs typescript@5 (tsserver.js)" } else { "needs typescript@5 (or Trust Workspace for local node_modules)" }
             install_cmd: "npm install -g typescript@5"
         })
         app.dirty_frame = true
         return .None
     }
-    let local_bin_opt: Option<str> = if app.workspace_trusted && (lang_key == "typescript" || lang_key == "javascript") {
+    let local_bin_opt: Option<str> = if root_trusted && (lang_key == "typescript" || lang_key == "javascript") {
         moss.resolve_local_node_bin(root, spec.binary)
     } else {
         .None
@@ -719,7 +742,7 @@ pub fn try_start_lsp(
         let _ = try { std.sys.Fs.make_dir_all(cache_dir)?; true } catch { _ => false }
         moss.build_intelephense_init_options(cache_dir, wp, extra.view_of())
     } else if lang_key == "typescript" || lang_key == "javascript" {
-        moss.build_tsserver_init_options_trusted(root, app.workspace_trusted)
+        moss.build_tsserver_init_options_trusted(root, root_trusted)
     } else {
         "{}"
     }
