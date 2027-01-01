@@ -1301,3 +1301,94 @@ test "acp_read_context_file_content bounds disk reads to prevent OOM on oversize
         assert moss.acp_read_context_file_content(app, "huge.txt").is_none()
     }
 }
+
+test "acp approval security: title-only backfill blocks always-allow, truncated always-allow forces expand, and reset/switch clears stale approvals" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("moss_acp_sec_")?
+        defer td.close_quiet()
+        let app = moss.App.new(moss.default_config(), moss.theme_moss_dark(), td.path())
+        app.acp_history_file = std.path.join(td.path(), "global.json")
+        app.ensure_acp_initialized()
+        let pid = app.acp_tabs[0u64].provider_id.clone()
+        app.acp_tabs[0u64].session_id = "sess-sec-1"
+        app.acp_tabs[0u64].turns = [moss.AcpTurn {
+            id: 1u64
+            parts: [moss.AcpPromptPart { kind: moss.AcpPromptPartKind.Text, text: "Test" }]
+            tools: [moss.AcpToolCall { id: "tc-title-only", kind: "Run command", title: "Run ls", args: "", status: moss.AcpTaskStatus.Running }]
+        }]
+
+        // F8: Title-only permission request matching tc-title-only MUST keep empty pattern and High risk.
+        let req_title = moss.AcpApprovalReq {
+            id: "perm-1"
+            rpc_id: 11u64
+            tool_call_id: "tc-title-only"
+            kind: "Run command"
+            title: "Run ls"
+            command: "Run ls"
+            pattern: ""
+            risk: moss.AcpRisk.High
+            options: [
+                moss.AcpPermissionOption { option_id: "allow_once", name: "Allow", kind: "allow_once" },
+                moss.AcpPermissionOption { option_id: "allow_always", name: "Always", kind: "allow_always" },
+                moss.AcpPermissionOption { option_id: "reject", name: "Deny", kind: "reject_once" },
+            ]
+        }
+        app.apply_acp_parsed_event(pid.clone(), "sess-sec-1", 0u64, moss.AcpEvent.PermissionReq(11u64, req_title))
+        let .Some(stored) = app.acp_tabs[0u64].turns[0u64].approval.clone() else { assert false }
+        assert stored.pattern.is_empty()
+        assert stored.risk == moss.AcpRisk.High
+        // Choosing Always on a title-only request MUST NOT persist to acp_always_allow.
+        app.resolve_acp_approval(0u64, 1u64)
+        assert app.cfg.acp_always_allow.is_empty()
+
+        // F13: Choosing Always on a truncated multi-line approval expands first instead of silently consenting.
+        let long_cmd = "line1\nline2\nline3\nline4\nline5\nline6 --hidden-flag"
+        let req_long = moss.AcpApprovalReq {
+            id: "perm-2"
+            rpc_id: 12u64
+            kind: "Run command"
+            title: "Run shell"
+            command: long_cmd.clone()
+            pattern: long_cmd.clone()
+            risk: moss.AcpRisk.Medium
+            options: [
+                moss.AcpPermissionOption { option_id: "allow_once", name: "Allow", kind: "allow_once" },
+                moss.AcpPermissionOption { option_id: "allow_always", name: "Always", kind: "allow_always" },
+                moss.AcpPermissionOption { option_id: "reject", name: "Deny", kind: "reject_once" },
+            ]
+        }
+        app.acp_approval_diff_expanded = false
+        app.acp_tabs[0u64].turns[0u64].approval = .Some(req_long)
+        assert moss.acp_approval_is_truncated(app.acp_tabs[0u64].turns[0u64].approval.clone().unwrap_or(moss.AcpApprovalReq {}), false)
+        assert !moss.acp_approval_is_truncated(app.acp_tabs[0u64].turns[0u64].approval.clone().unwrap_or(moss.AcpApprovalReq {}), true)
+        app.resolve_acp_approval(0u64, 1u64)
+        // First click expands instead of persisting/resolving.
+        assert app.acp_approval_diff_expanded
+        assert app.acp_tabs[0u64].turns[0u64].approval.is_some()
+        assert app.cfg.acp_always_allow.is_empty()
+        // Second click after full view is shown resolves and persists scoped key.
+        app.resolve_acp_approval(0u64, 1u64)
+        assert !app.acp_approval_diff_expanded
+        assert app.acp_tabs[0u64].turns[0u64].approval.is_none()
+        assert app.cfg.acp_always_allow.len() == 1u64
+
+        // F14: Provider reset and tab provider switch MUST clear pending approvals and queues.
+        let stale_req = moss.AcpApprovalReq { id: "perm-3", rpc_id: 13u64, command: "ls", pattern: "ls" }
+        app.acp_tabs[0u64].status = moss.AcpThreadStatus.WaitingApproval
+        app.acp_tabs[0u64].turns[0u64].approval = .Some(stale_req.clone())
+        app.acp_tabs[0u64].turns[0u64].approval_queue = [stale_req.clone()]
+        moss.acp_reset_provider_state(mut app, pid.clone())
+        assert app.acp_tabs[0u64].turns[0u64].approval.is_none()
+        assert app.acp_tabs[0u64].turns[0u64].approval_queue.is_empty()
+        assert app.acp_tabs[0u64].status == moss.AcpThreadStatus.Idle
+
+        app.acp_tabs[0u64].status = moss.AcpThreadStatus.WaitingApproval
+        app.acp_tabs[0u64].turns[0u64].approval = .Some(stale_req.clone())
+        app.acp_tabs[0u64].turns[0u64].approval_queue = [stale_req]
+        let other_pid = if pid == "claude" { "codex" } else { "claude" }
+        moss.acp_switch_tab_provider_safe(mut app, 0u64, other_pid, "")
+        assert app.acp_tabs[0u64].turns[0u64].approval.is_none()
+        assert app.acp_tabs[0u64].turns[0u64].approval_queue.is_empty()
+        assert app.acp_tabs[0u64].status == moss.AcpThreadStatus.Idle
+    }
+}

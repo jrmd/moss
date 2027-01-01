@@ -2347,6 +2347,20 @@ pub fn App.resolve_acp_approval(mut app: moss.App, turn_idx: u64, option_idx: u6
             is_always = !is_reject && !is_session && chosen_kind == "allow_always"
         }
         sent_cancel_outcome = chosen_id == "cancel"
+        let truncated = moss.acp_approval_is_truncated(ap.clone(), app.acp_approval_diff_expanded)
+        if is_always && truncated {
+            if !app.acp_approval_diff_expanded {
+                app.acp_approval_diff_expanded = true
+                app.status_msg = "Expanded full approval details — review before Always Allow"
+                app.status_is_err = false
+                app.dirty_frame = true
+                return
+            }
+            // Still truncated even when fully expanded: do not persist consent for hidden content.
+            is_always = false
+            app.status_msg = "Operation too long to display in full — allowed once without saving Always Allow"
+            app.status_is_err = false
+        }
         if is_always && !ap.pattern.is_empty() {
             let scoped_key = moss.acp_always_allow_key(app.acp_thread_root(idx), app.acp_tabs[idx].provider_id, ap.pattern)
             if !scoped_key.is_empty() && !app.cfg.acp_always_allow.contains(scoped_key) {
@@ -2364,6 +2378,7 @@ pub fn App.resolve_acp_approval(mut app: moss.App, turn_idx: u64, option_idx: u6
             }
         }
     }
+    app.acp_approval_diff_expanded = false
     app.acp_tabs[idx].turns[turn_idx].approval = .None
     if is_deny && sent_cancel_outcome {
         // Explicit fallback cancel (no reject option available): cancel queued RPCs and turn.
@@ -2828,6 +2843,11 @@ priv fn App.handle_acp_transcript_hit(mut app: moss.App, thit: moss.AcpTranscrip
                     }
                 }
             }
+            true
+        }
+        .ApprovalToggleExpand(_) => {
+            app.acp_approval_diff_expanded = !app.acp_approval_diff_expanded
+            app.dirty_frame = true
             true
         }
         .ErrorRetry(ti) => {
@@ -4407,10 +4427,16 @@ pub fn App.apply_acp_parsed_event(mut app: moss.App, provider_id: str, session_i
                         req.command = tc.title.clone()
                     }
                 }
-                if req.pattern.is_empty() && !req.command.is_empty() {
-                    req.pattern = req.command.clone()
+                // Never derive `req.pattern` from agent-controlled `title`/`req.command`;
+                // only structured `tc.args` may backfill `req.pattern` for persistent consent.
+                if req.pattern.is_empty() && !tc.args.is_empty() {
+                    req.pattern = tc.args.clone()
                 }
-                req.risk = moss.classify_acp_risk(req.kind, req.pattern)
+                if !req.pattern.is_empty() {
+                    req.risk = moss.classify_acp_risk(req.kind, req.pattern)
+                } else {
+                    req.risk = moss.AcpRisk.High
+                }
             } else if req.command.is_empty() && req.pattern.is_empty() {
                 if req.title.is_empty() {
                     req.title = "Unspecified agent operation"
