@@ -40,6 +40,7 @@ static NSString * const kMossHandlerInspect = @"mossInspect";
 @property (nonatomic, assign) NSRect lastFrame;
 @property (nonatomic, assign) BOOL inspectActive;
 @property (nonatomic, copy) NSString *inspectToken;
+@property (nonatomic, strong) NSURL *allowedFileURL;
 @property (nonatomic, strong) NSMutableArray<NSString *> *consoleBuffer;
 @property (nonatomic, strong) NSMutableArray<NSString *> *bridgeBuffer;
 @property (nonatomic, strong) NSMutableArray<NSString *> *inspectBuffer;
@@ -393,16 +394,20 @@ static NSString *moss_wv_inspector_enable_script(NSString *token) {
     [self.inspectBuffer removeAllObjects];
     self.inspectActive = NO;
     self.inspectToken = nil;
+    self.allowedFileURL = nil;
     self.lastVisible = NO;
     self.lastFrame = NSZeroRect;
+}
+
+static BOOL moss_wv_is_about_blank(NSURL *url) {
+    if (url == nil) return NO;
+    NSString *abs = url.absoluteString.lowercaseString;
+    return [abs isEqualToString:@"about:blank"] || [abs isEqualToString:@"about:srcdoc"];
 }
 
 static BOOL moss_wv_is_local_origin(NSURL *url) {
     if (url == nil) return NO;
     NSString *scheme = url.scheme.lowercaseString;
-    if ([scheme isEqualToString:@"about"]) {
-        return YES;
-    }
     if ([scheme isEqualToString:@"http"] || [scheme isEqualToString:@"https"]) {
         NSString *host = url.host.lowercaseString;
         if ([host isEqualToString:@"localhost"]
@@ -417,9 +422,23 @@ static BOOL moss_wv_is_local_origin(NSURL *url) {
 
 static BOOL moss_wv_is_inspect_origin(NSURL *url) {
     if (url == nil) return NO;
-    if (moss_wv_is_local_origin(url)) return YES;
+    if (moss_wv_is_local_origin(url) || moss_wv_is_about_blank(url)) return YES;
     NSString *scheme = url.scheme.lowercaseString;
     return [scheme isEqualToString:@"file"];
+}
+
+static BOOL moss_wv_is_navigation_allowed(MossWebViewHost *host, NSURL *url) {
+    if (url == nil) return NO;
+    if (moss_wv_is_about_blank(url)) return YES;
+    if (moss_wv_is_local_origin(url)) return YES;
+    if (url.isFileURL && host != nil && host.allowedFileURL != nil) {
+        NSString *want = host.allowedFileURL.URLByStandardizingPath.path;
+        NSString *got = url.URLByStandardizingPath.path;
+        if (want != nil && got != nil && [want isEqualToString:got]) {
+            return YES;
+        }
+    }
+    return NO;
 }
 
 - (void)handleScriptMessage:(WKScriptMessage *)message {
@@ -540,14 +559,26 @@ static BOOL moss_wv_is_inspect_origin(NSURL *url) {
     [self applyThemeCssNow];
 }
 
+- (void)webView:(WKWebView *)webView
+    decidePolicyForNavigationAction:(WKNavigationAction *)navigationAction
+                    decisionHandler:(void (^)(WKNavigationActionPolicy))decisionHandler {
+    (void)webView;
+    NSURL *url = navigationAction.request.URL;
+    if (moss_wv_is_navigation_allowed(self, url)) {
+        decisionHandler(WKNavigationActionPolicyAllow);
+    } else {
+        decisionHandler(WKNavigationActionPolicyCancel);
+    }
+}
+
 - (WKWebView *)webView:(WKWebView *)webView
     createWebViewWithConfiguration:(WKWebViewConfiguration *)configuration
                forNavigationAction:(WKNavigationAction *)navigationAction
                     windowFeatures:(WKWindowFeatures *)windowFeatures {
     (void)configuration;
     (void)windowFeatures;
-    // Open target="_blank" links in the same preview pane so prototyping flows stay inside Moss.
-    if (navigationAction.targetFrame == nil && navigationAction.request.URL != nil) {
+    // Only allow target="_blank" / window.open navigations that satisfy the same local confinement policy.
+    if (navigationAction.targetFrame == nil && moss_wv_is_navigation_allowed(self, navigationAction.request.URL)) {
         [webView loadRequest:navigationAction.request];
     }
     return nil;
@@ -690,34 +721,36 @@ int moss_webview_load_url(const char *url) {
 
             NSString *norm = raw;
             if ([norm hasPrefix:@"/"]) {
-                NSURL *fileUrl = [NSURL fileURLWithPath:norm];
-                NSURL *readDir = [fileUrl URLByDeletingLastPathComponent];
-                if (fileUrl != nil) {
-                    [host.webView loadFileURL:fileUrl allowingReadAccessToURL:(readDir ?: fileUrl)];
+                NSURL *fileUrl = [NSURL fileURLWithPath:norm].URLByStandardizingPath;
+                if (fileUrl != nil && fileUrl.isFileURL) {
+                    host.allowedFileURL = fileUrl;
+                    // Grant read access ONLY to the validated file itself — never its parent directory,
+                    // preventing previewed workspace HTML scripts from reading sibling secret files (.env, .git, keys).
+                    [host.webView loadFileURL:fileUrl allowingReadAccessToURL:fileUrl];
                     ok = 1;
                 }
                 return;
             }
-            if ([norm hasPrefix:@"file://"]) {
+            if ([norm.lowercaseString hasPrefix:@"file://"]) {
                 NSURL *fileUrl = [NSURL URLWithString:norm];
                 if (fileUrl == nil) {
                     NSString *stripped = [norm substringFromIndex:7];
                     fileUrl = [NSURL fileURLWithPath:stripped];
                 }
+                fileUrl = fileUrl.URLByStandardizingPath;
                 if (fileUrl != nil && fileUrl.isFileURL) {
-                    NSURL *readDir = [fileUrl URLByDeletingLastPathComponent];
-                    [host.webView loadFileURL:fileUrl allowingReadAccessToURL:(readDir ?: fileUrl)];
+                    host.allowedFileURL = fileUrl;
+                    [host.webView loadFileURL:fileUrl allowingReadAccessToURL:fileUrl];
                     ok = 1;
                 }
                 return;
             }
-            if (![norm hasPrefix:@"http://"] && ![norm hasPrefix:@"https://"]) {
+            if (![norm.lowercaseString hasPrefix:@"http://"] && ![norm.lowercaseString hasPrefix:@"https://"]) {
                 norm = [@"http://" stringByAppendingString:norm];
             }
             NSURL *nsUrl = [NSURL URLWithString:norm];
-            if (nsUrl == nil) return;
-            NSString *scheme = nsUrl.scheme.lowercaseString;
-            if (![scheme isEqualToString:@"http"] && ![scheme isEqualToString:@"https"]) return;
+            if (nsUrl == nil || !moss_wv_is_local_origin(nsUrl)) return;
+            host.allowedFileURL = nil;
             NSURLRequest *req = [NSURLRequest requestWithURL:nsUrl];
             [host.webView loadRequest:req];
             ok = 1;
@@ -727,27 +760,30 @@ int moss_webview_load_url(const char *url) {
 }
 
 int moss_webview_load_html(const char *html, const char *base_dir, const char *theme_css) {
+    (void)base_dir;
     if (html == NULL) return 0;
     @autoreleasepool {
         if (NSApp == nil) return 0;
         NSString *rawHtml = [NSString stringWithUTF8String:html];
         if (rawHtml == nil) return 0;
         NSString *cssStr = (theme_css != NULL) ? [NSString stringWithUTF8String:theme_css] : nil;
-        NSString *baseDirStr = (base_dir != NULL && base_dir[0] != '\0') ? [NSString stringWithUTF8String:base_dir] : nil;
 
         __block int ok = 0;
         moss_wv_run_main(^{
             MossWebViewHost *host = moss_wv_ensure_host(YES);
             if (host == nil || host.webView == nil) return;
+            host.allowedFileURL = nil;
             if (cssStr != nil && cssStr.length > 0) {
                 host.themeCss = cssStr;
             }
             NSString *effectiveCss = host.themeCss ?: @"";
+            NSString *cspTag = @"<meta http-equiv=\"Content-Security-Policy\" content=\"connect-src 'none'; form-action 'none'; frame-src 'none'; object-src 'none';\">";
             NSString *styleTag = [NSString stringWithFormat:
-                @"<style id=\"__moss_theme_vars\">%@\n"
+                @"%@<style id=\"__moss_theme_vars\">%@\n"
                  "html,body{margin:0;padding:0;background:var(--background,#0f1210);color:var(--foreground,#e6ece7);"
                  "font-family:-apple-system,BlinkMacSystemFont,'SF Pro Text',system-ui,sans-serif;-webkit-font-smoothing:antialiased;}\n"
                  "</style>",
+                cspTag,
                 effectiveCss];
 
             NSString *doc = rawHtml;
@@ -773,8 +809,8 @@ int moss_webview_load_html(const char *html, const char *base_dir, const char *t
                     styleTag,
                     rawHtml];
             }
-            NSURL *baseUrl = (baseDirStr != nil) ? [NSURL fileURLWithPath:baseDirStr isDirectory:YES] : nil;
-            [host.webView loadHTMLString:doc baseURL:baseUrl];
+            // Never pass a filesystem baseURL for inline HTML so scripts cannot reference workspace files.
+            [host.webView loadHTMLString:doc baseURL:nil];
             ok = 1;
         });
         return ok;
