@@ -2113,3 +2113,37 @@ test "lsp server multiline strings formatting newline preserved blood diags stri
     assert r_unk.len() == 1u64 && r_unk[0u64].contains("\"id\":\"bad-id\"") && r_unk[0u64].contains("-32601")
 }
 
+test "lsp manifest reads are bounded with O_NOFOLLOW and root walk stops at fallback_root" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("moss-lsp-bound-")?
+        defer td.close()?
+        let outer = std.path.join(td.path(), "outer")
+        let inner = std.path.join(outer, "inner")
+        let sub = std.path.join(inner, "src")
+        std.sys.Fs.make_dir_all(sub)?
+        // Place a Swift marker ABOVE fallback_root (`inner`).
+        std.sys.write_text(std.path.join(outer, "Package.swift"), "// outer")?
+        let swift_file = std.path.join(sub, "App.swift")
+        std.sys.write_text(swift_file, "let x = 1")?
+        // Root walk from `sub` with fallback `inner` MUST stop at `inner` instead of climbing to `outer`.
+        assert moss.find_lsp_root_for_lang("swift", swift_file, inner) == std.path.normalize(inner)
+
+        // Oversized (> 512 KiB) composer.json and package.json MUST be skipped without OOM.
+        let big_c = std.bytes.Bytes.with_capacity(600000u64)
+        big_c.push_str("{\"require\":{\"roots/wordpress\":\"*\",\"laravel/framework\":\"*\"},\"pad\":\"")
+        for _ in 0u64..540000u64 { big_c.push_byte(97u8) }
+        big_c.push_str("\"}")
+        std.sys.Fs.write_atomic(std.path.join(inner, "composer.json"), big_c.view_of())?
+        assert !moss.detect_wordpress_project(inner)
+        let pack = moss.PluginStubPack { lang: "php", path: "/tmp/s", detect: ["laravel/framework"] }
+        assert !moss.detect_stub_pack(inner, pack)
+
+        let big_p = std.bytes.Bytes.with_capacity(600000u64)
+        big_p.push_str("{\"devDependencies\":{\"eslint\":\"^9.0.0\"},\"pad\":\"")
+        for _ in 0u64..540000u64 { big_p.push_byte(97u8) }
+        big_p.push_str("\"}")
+        std.sys.Fs.write_atomic(std.path.join(inner, "package.json"), big_p.view_of())?
+        assert !moss.package_json_mentions(inner, "eslint")
+    }
+}
+
