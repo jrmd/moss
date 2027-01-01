@@ -1850,14 +1850,36 @@ priv fn acp_format_str_array_full(v: view std.json.Value) -> str {
 }
 
 /// Extracts the complete, untruncated command/input display string from an ACP `rawInput` JSON value
-/// (combining string `command`/`cmd` with array `args`/`argv` when both are present, and preserving
-/// all lines and full length).
+/// (combining string `command`/`cmd` with array `args`/`argv` when both are present, appending
+/// security-relevant execution fields like `cwd`/`env`, and preserving all lines and full length).
 priv fn acp_format_raw_input_full(v: view std.json.Value) -> str {
     if v.as_str() is .Some(s) { return s.trim() }
     if v.is_array() {
         let arr_s = acp_format_str_array_full(v)
         if !arr_s.is_empty() { return arr_s }
     }
+    // Extract optional execution-context fields (`cwd`, `env`) so they are NEVER hidden on the approval card.
+    let ctx_suffix = ""
+    let cwd_keys: [str; 4] = ["cwd", "workingDirectory", "working_directory", "workdir"]
+    for ci in 0u64..4u64 {
+        if acp_json_str(v, cwd_keys[ci]) is .Some(cv) {
+            if !cv.trim().is_empty() {
+                ctx_suffix.push(" (cwd: ${cv.trim()})")
+                break
+            }
+        }
+    }
+    let env_keys: [str; 2] = ["env", "environment"]
+    for ei in 0u64..2u64 {
+        if v.get_view(env_keys[ei]) is .Some(ev) {
+            let e_enc = ev.encode().trim()
+            if !e_enc.is_empty() && e_enc != "{}" && e_enc != "[]" && e_enc != "null" {
+                ctx_suffix.push(" [env: ${e_enc}]")
+                break
+            }
+        }
+    }
+
     // Handle mixed object shapes like `{"command": "rm -rf /", "args": ["--no-preserve-root"]}`
     // so string command + array args are BOTH preserved in display and risk classification.
     let cmd_str_keys: [str; 5] = ["command", "cmd", "command_line", "commandLine", "CommandLine"]
@@ -1885,17 +1907,17 @@ priv fn acp_format_raw_input_full(v: view std.json.Value) -> str {
         }
     }
     if !base_cmd.is_empty() && !extra_args.is_empty() {
-        return "${base_cmd} ${extra_args}"
+        return "${base_cmd} ${extra_args}${ctx_suffix}"
     }
     if !base_cmd.is_empty() {
-        return base_cmd
+        return "${base_cmd}${ctx_suffix}"
     }
     let arr_keys: [str; 4] = ["command", "argv", "args", "cmd"]
     for i in 0u64..4u64 {
         if v.get_view(arr_keys[i]) is .Some(sub) {
             if sub.is_array() {
                 let joined = acp_format_str_array_full(sub)
-                if !joined.is_empty() { return joined }
+                if !joined.is_empty() { return "${joined}${ctx_suffix}" }
             }
         }
     }
@@ -1911,7 +1933,7 @@ priv fn acp_format_raw_input_full(v: view std.json.Value) -> str {
         if acp_json_str(v, keys[i]) is .Some(val) {
             let trimmed = val.trim()
             if !trimmed.is_empty() {
-                return trimmed
+                return "${trimmed}${ctx_suffix}"
             }
         }
     }
@@ -1989,11 +2011,20 @@ pub fn acp_task_is_active(st: moss.AcpTaskStatus) -> bool {
     st == moss.AcpTaskStatus.Running || st == moss.AcpTaskStatus.Pending
 }
 
-/// Classifies risk severity from a command string (`High` destructive, `Medium` shell/network, `Low` read/edit).
+/// Classifies risk severity from a command string (`High` destructive/env-injection, `Medium` shell/network, `Low` read/edit).
 pub fn classify_acp_risk(kind: str, cmd: str) -> moss.AcpRisk {
     let lo = std.text.ascii_lower_str(cmd)
-    if lo.contains("rm -rf") || lo.contains("git push --force") || lo.contains("drop table") || lo.contains("sudo ") {
+    if lo.contains("rm -rf")
+        || lo.contains("git push --force")
+        || lo.contains("drop table")
+        || lo.contains("sudo ")
+        || lo.contains("dyld_")
+        || lo.contains("ld_preload")
+        || lo.contains("ld_library_path") {
         return moss.AcpRisk.High
+    }
+    if lo.contains("[env:") || lo.contains("\"env\"") || lo.contains("(cwd:") || lo.contains("\"cwd\"") {
+        return moss.AcpRisk.Medium
     }
     let klo = std.text.ascii_lower_str(kind)
     if klo.contains("read") || klo.contains("edit") || klo.contains("write") {
@@ -2732,8 +2763,10 @@ pub fn parse_acp_event(json_text: str, provider_id: str) -> moss.AcpParsedEvent 
                 diff_preview = move dp
                 if cmd.is_empty() && !ct.is_empty() { cmd = ct.trim() }
                 if cmd.is_empty() { cmd = title.trim() }
+                // NEVER fall back to agent-controlled `title` for `full_pattern`: title-only
+                // permission requests must keep an empty pattern so they cannot be saved to
+                // `acp_always_allow` or silently auto-approved later.
                 if full_pattern.is_empty() && !ct.is_empty() { full_pattern = ct.trim() }
-                if full_pattern.is_empty() { full_pattern = title.trim() }
             }
             if p.get_view("options") is .Some(oarr) {
                 if oarr.is_array() {
@@ -2748,6 +2781,11 @@ pub fn parse_acp_event(json_text: str, provider_id: str) -> moss.AcpParsedEvent 
                 }
             }
         }
+        let eff_risk = if full_pattern.is_empty() {
+            moss.AcpRisk.High
+        } else {
+            moss.classify_acp_risk(kind, "${cmd}\n${full_pattern}")
+        }
         let req = moss.AcpApprovalReq {
             id: req_id_label
             rpc_id: rid
@@ -2760,7 +2798,7 @@ pub fn parse_acp_event(json_text: str, provider_id: str) -> moss.AcpParsedEvent 
             locations: move locs
             diff_preview
             options: move opts
-            risk: moss.classify_acp_risk(kind, "${cmd}\n${full_pattern}")
+            risk: eff_risk
             pattern: full_pattern
         }
         return moss.AcpParsedEvent { session_id, req_id: rid, event: moss.AcpEvent.PermissionReq(rid, move req) }
