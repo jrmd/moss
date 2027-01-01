@@ -1589,20 +1589,61 @@ pub fn App.close_term_menu(mut app: moss.App) {
     app.dirty_frame = true
 }
 
-pub fn App.open_term_menu(mut app: moss.App) needs { std.sys.Fs } {
+/// Returns only the workspace roots that are individually trusted for executing project tasks:
+/// primary `app.project_root` requires `app.workspace_trusted`, and every secondary root in
+/// `app.project_roots` requires an explicit entry in `trusted_workspaces.json`.
+pub fn App.trusted_task_roots(app: moss.App) -> Vec<str> needs { std.sys.Env, std.sys.Fs } {
+    let candidates: Vec<str> = if app.project_roots.len() > 0u64 {
+        app.project_roots.clone()
+    } else if app.project_root.trim().len() > 0u64 && app.project_root != "/" {
+        [app.project_root.clone()]
+    } else {
+        []
+    }
+    if candidates.is_empty() { return [] }
+    let primary_norm = if !app.project_root.trim().is_empty() {
+        std.path.normalize(app.project_root.trim())
+    } else { "" }
+    let trust_store = moss.load_trusted_workspaces(moss.trusted_workspaces_path())
+    let out: Vec<str> = []
+    for ri in 0u64..candidates.len() {
+        let raw = candidates[ri].trim()
+        if raw.is_empty() || raw == "/" { continue }
+        let norm = std.path.normalize(raw)
+        let is_primary = !primary_norm.is_empty() && norm == primary_norm
+        let trusted = if is_primary {
+            app.workspace_trusted
+        } else {
+            moss.is_workspace_trusted_in(trust_store.view_of(), norm)
+        }
+        if trusted {
+            out.push(raw)
+        }
+    }
+    out
+}
+
+priv fn App.is_task_cwd_trusted(app: moss.App, task_cwd: str) -> bool needs { std.sys.Env, std.sys.Fs } {
+    let trimmed = task_cwd.trim()
+    if trimmed.is_empty() { return false }
+    let trusted_roots = app.trusted_task_roots()
+    if trusted_roots.is_empty() { return false }
+    let cwd_real = std.sys.Fs.resolve(trimmed) catch { std.sys.IoError { .. } => { return false } }
+    for ri in 0u64..trusted_roots.len() {
+        let root_real = std.sys.Fs.resolve(trusted_roots[ri]) catch { std.sys.IoError { .. } => continue }
+        if moss.acp_path_inside_root(root_real, cwd_real) {
+            return true
+        }
+    }
+    false
+}
+
+pub fn App.open_term_menu(mut app: moss.App) needs { std.sys.Env, std.sys.Fs } {
     app.ws_dropdown_open = false
     app.git_branch_dropdown_open = false
-    if app.run_tasks_dirty {
-        let roots: Vec<str> = if app.project_roots.len() > 0u64 {
-            app.project_roots.clone()
-        } else if app.project_root.trim().len() > 0u64 && app.project_root != "/" {
-            [app.project_root.clone()]
-        } else {
-            []
-        }
-        app.run_tasks = moss.detect_run_tasks_with_trust(roots.view_of(), app.workspace_trusted)
-        app.run_tasks_dirty = false
-    }
+    let trusted_roots = app.trusted_task_roots()
+    app.run_tasks = moss.detect_run_tasks_with_trust(trusted_roots.view_of(), trusted_roots.len() > 0u64)
+    app.run_tasks_dirty = false
     let items: Vec<moss.DropdownItemView> = [
         moss.DropdownItemView { id: "term:new", label: "New Terminal", icon: "plus" },
         moss.DropdownItemView { id: "term:split_cols", label: "Split Right", icon: "rectangle.split.2x1" },
@@ -1627,9 +1668,9 @@ pub fn App.open_term_menu(mut app: moss.App) needs { std.sys.Fs } {
     app.dirty_frame = true
 }
 
-pub fn App.run_task_in_term(mut app: moss.App, task: moss.RunTask) {
-    if !app.workspace_trusted && task.source == ".moss/tasks.json" {
-        app.status_msg = "Restricted Mode: trust workspace to run .moss/tasks.json tasks"
+pub fn App.run_task_in_term(mut app: moss.App, task: moss.RunTask) needs { std.sys.Env, std.sys.Fs } {
+    if !app.is_task_cwd_trusted(task.cwd) {
+        app.status_msg = "Restricted Mode: trust workspace to run project tasks"
         app.status_is_err = true
         app.prompt_workspace_trust()
         app.dirty_frame = true
@@ -1643,7 +1684,7 @@ pub fn App.run_task_in_term(mut app: moss.App, task: moss.RunTask) {
     app.dirty_frame = true
 }
 
-pub fn App.execute_term_menu_item(mut app: moss.App, idx: u64) {
+pub fn App.execute_term_menu_item(mut app: moss.App, idx: u64) needs { std.sys.Env, std.sys.Fs } {
     if idx >= app.term_menu_items.len() { app.close_term_menu(); return }
     let id = app.term_menu_items[idx].id.clone()
     app.close_term_menu()
@@ -8115,12 +8156,12 @@ pub fn App.apply_action(mut app: moss.App, action: moss.EditorAction) -> Option<
                 app.status_msg = "Running blood check…"
                 app.status_is_err = false
             } else {
-                let roots: Vec<str> = if app.project_roots.len() > 0u64 {
-                    app.project_roots.clone()
-                } else if app.project_root.trim().len() > 0u64 && app.project_root != "/" {
-                    [app.project_root.clone()]
-                } else { [] }
-                if moss.find_default_check_task_with_trust(roots.view_of(), app.workspace_trusted) is .Some(task) {
+                let trusted_roots = app.trusted_task_roots()
+                if trusted_roots.is_empty() && !app.workspace_trusted {
+                    app.status_msg = "Restricted Mode: trust workspace to run project tasks"
+                    app.status_is_err = true
+                    app.prompt_workspace_trust()
+                } else if moss.find_default_check_task_with_trust(trusted_roots.view_of(), trusted_roots.len() > 0u64) is .Some(task) {
                     app.run_task_in_term(task)
                 } else {
                     app.status_msg = "No check task detected for this project"
@@ -8129,12 +8170,12 @@ pub fn App.apply_action(mut app: moss.App, action: moss.EditorAction) -> Option<
             }
         }
         .RunTest => {
-            let roots: Vec<str> = if app.project_roots.len() > 0u64 {
-                app.project_roots.clone()
-            } else if app.project_root.trim().len() > 0u64 && app.project_root != "/" {
-                [app.project_root.clone()]
-            } else { [] }
-            if moss.find_default_test_task_with_trust(roots.view_of(), app.workspace_trusted) is .Some(task) {
+            let trusted_roots = app.trusted_task_roots()
+            if trusted_roots.is_empty() && !app.workspace_trusted {
+                app.status_msg = "Restricted Mode: trust workspace to run project tasks"
+                app.status_is_err = true
+                app.prompt_workspace_trust()
+            } else if moss.find_default_test_task_with_trust(trusted_roots.view_of(), trusted_roots.len() > 0u64) is .Some(task) {
                 app.run_task_in_term(task)
             } else {
                 app.status_msg = "No test task detected for this project"
