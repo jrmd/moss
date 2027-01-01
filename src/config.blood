@@ -410,6 +410,25 @@ priv fn merge_config_field(mut cfg: moss.Config, key: str, val: std.json.Cursor)
     }
 }
 
+/// Returns `true` when `name` is a bare theme identifier safe to accept from project-local
+/// `.moss/config.json` (never a filesystem path, traversal, or `.json`/`.jsonc` filename).
+pub fn is_safe_project_theme_name(name: str) -> bool {
+    let t = name.trim()
+    if t.is_empty() || t.len() > 128u64 { return false }
+    if t.starts_with(".") || t.contains("/") || t.contains("\\") || t.contains("..") {
+        return false
+    }
+    for i in 0u64..t.len() {
+        let b = t.byte(i)
+        if b < 32u8 || b == 127u8 { return false }
+    }
+    let lower = std.text.ascii_lower_str(t)
+    if lower.ends_with(".json") || lower.ends_with(".jsonc") {
+        return false
+    }
+    true
+}
+
 /// Returns `true` when `key` is safe to merge from an untrusted project-local `.moss/config.json`.
 /// Command execution paths, LSP/formatter/linter overrides, permission allow-lists, global deny-list
 /// overrides, keymap overrides, and updater settings are excluded until the workspace is trusted
@@ -618,7 +637,15 @@ priv fn merge_config_json_scoped(base: moss.Config, json_text: str, project_scop
                 moss.is_project_safe_config_key(key)
             }
             if allowed {
-                merge_config_field(mut out, key, field.value)
+                if project_scope && key == "theme" {
+                    if cursor_try_str(field.value) is .Some(s) {
+                        if moss.is_safe_project_theme_name(s) {
+                            out.theme = s
+                        }
+                    }
+                } else {
+                    merge_config_field(mut out, key, field.value)
+                }
             }
         }
     }
@@ -641,14 +668,21 @@ pub fn merge_project_config_json(base: moss.Config, json_text: str) -> moss.Conf
     merge_config_json_scoped(base, json_text, true, false)
 }
 
-priv fn try_read_config_file(path: str) -> Option<str> needs { std.sys.Fs } {
+priv const CONFIG_MAX_FILE_BYTES: u64 = 524288u64
+
+priv fn try_read_config_file(path: str, allow_symlink: bool) -> Option<str> needs { std.sys.Fs } {
     if path.is_empty() { return .None }
-    let exists = std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false }
-    if !exists { return .None }
+    let target = if allow_symlink {
+        std.sys.Fs.resolve(path) catch { std.sys.IoError { .. } => return .None }
+    } else {
+        path.clone()
+    }
+    let raw = std.sys.Fs.read_regular_bounded_nofollow(target, moss.CONFIG_MAX_FILE_BYTES) catch {
+        std.sys.IoError { .. } => return .None
+    }
     try {
-        .Some(std.sys.Fs.read_text(path)?)
+        .Some(std.text.from_utf8_slice(raw.view_of())?)
     } catch {
-        std.sys.IoError { .. } => .None
         std.Malformed { .. } => .None
     }
 }
@@ -661,10 +695,10 @@ pub fn load_config_from_paths_with_trust(
     workspace_trusted: bool,
 ) -> moss.Config needs { std.sys.Fs } {
     let cfg = moss.default_config()
-    if try_read_config_file(global_path) is .Some(gtext) {
+    if try_read_config_file(global_path, true) is .Some(gtext) {
         cfg = moss.merge_config_json(cfg, gtext)
     }
-    if try_read_config_file(project_path) is .Some(ptext) {
+    if try_read_config_file(project_path, false) is .Some(ptext) {
         cfg = moss.merge_project_config_json_with_trust(cfg, ptext, workspace_trusted)
     }
     moss.clamp_config(cfg)
