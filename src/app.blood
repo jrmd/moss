@@ -111,6 +111,7 @@ pub enum ConfirmAction {
     DeleteFile(str, bool)
     Quit
     PluginConfirm { plugin_id: str, cb_id: u64 }
+    TrustWorkspace(str)
 }
 
 pub struct BufferCache {
@@ -247,6 +248,8 @@ pub struct App {
     settings_project_scope: bool = false
     settings_note: str = ""
     workspace_trusted: bool = false
+    trusted_workspaces_file: str = ""
+    workspace_trust_prompted_roots: Vec<str> = []
     keybind_capture_id: str = ""
     keybind_note: str = ""
     kb_width_labels: Vec<str> = []
@@ -4047,6 +4050,7 @@ priv fn App.finish_switch_project(mut app: moss.App, proj: moss.ProjectDef) need
     app.status_msg = "Switched to project ${app.active_project_name}"
     app.status_is_err = false
     app.dirty_frame = true
+    app.maybe_prompt_workspace_trust()
 }
 
 pub fn App.activate_project_def(mut app: moss.App, proj: moss.ProjectDef) needs { std.sys.Fs, std.sys.Env } {
@@ -4267,6 +4271,23 @@ priv fn App.close_buffers_under_path(mut app: moss.App, path: str, is_dir: bool)
     }
 }
 
+/// Opens the Workspace Trust confirmation modal once per untrusted directory in the current session.
+pub fn App.maybe_prompt_workspace_trust(mut app: moss.App) {
+    let raw = app.project_root.trim()
+    if raw.is_empty() || raw == "/" { return }
+    if app.workspace_trusted || app.confirm_action.is_some() { return }
+    let norm = std.path.normalize(raw)
+    if norm.is_empty() || norm == "/" { return }
+    if app.workspace_trust_prompted_roots.contains(norm) { return }
+    app.workspace_trust_prompted_roots.push(norm.clone())
+    app.clear_all_drags()
+    let name = moss.buf_basename(norm)
+    app.confirm_title = "Trust workspace \"${name}\"?"
+    app.confirm_msg = "Allow project-local linters, formatters, TS/JS tools,\nand dev settings from .moss/config.json in this folder?"
+    app.confirm_action = .Some(moss.ConfirmAction.TrustWorkspace(norm))
+    app.dirty_frame = true
+}
+
 /// Resolves the active confirmation modal (`0` = Cancel, `1` = Don't Save, `2` = Save / Primary).
 pub fn App.resolve_confirm(mut app: moss.App, choice: u64) needs { std.sys.Fs, std.sys.Env } {
     let act_opt = app.confirm_action.clone()
@@ -4275,7 +4296,13 @@ pub fn App.resolve_confirm(mut app: moss.App, choice: u64) needs { std.sys.Fs, s
     app.confirm_msg = ""
     app.dirty_frame = true
     let .Some(act) = act_opt else { return }
-    if choice == 0u64 { return }
+    if choice == 0u64 {
+        if act is .TrustWorkspace(_) {
+            app.status_msg = "Opened in Restricted Mode (use Settings or :trust anytime)"
+            app.status_is_err = false
+        }
+        return
+    }
 
     let should_save = choice == 2u64
     match act {
@@ -4317,6 +4344,11 @@ pub fn App.resolve_confirm(mut app: moss.App, choice: u64) needs { std.sys.Fs, s
             let ctx = app.plugin_host_ctx()
             let _ = app.plugin_mgr.dispatch_callback(plugin_id, cb_id, reply, ctx)
             app.drain_plugin_effects()
+        }
+        .TrustWorkspace(_) => {
+            if choice == 2u64 {
+                app.trust_current_workspace()
+            }
         }
     }
 }
@@ -5633,12 +5665,18 @@ pub fn App.open_file_at(mut app: moss.App, raw_path: str, goto_line: u64, goto_c
         app.show_sidebar = true
         app.record_recent_dir(path)
         if prev_root != path {
+            app.workspace_trusted = if !app.trusted_workspaces_file.is_empty() {
+                moss.is_workspace_trusted_in(moss.load_trusted_workspaces(app.trusted_workspaces_file).view_of(), path)
+            } else {
+                false
+            }
             app.reset_terminals_for_project()
             app.lsp_want_restart = true
         }
         app.status_msg = "Opened folder ${moss.buf_basename(path)}"
         app.status_is_err = false
         app.dirty_frame = true
+        app.maybe_prompt_workspace_trust()
         return
     }
     // Check if already open.
@@ -9349,10 +9387,10 @@ pub fn App.handle_editor_key(mut app: moss.App, ev: moss.KeyEvent) -> Option<str
         return .None
     }
     if app.confirm_action is .Some(act) {
-        let is_del = act is .DeleteFile(_, _)
+        let two_btn = (act is .DeleteFile(_, _)) || (act is .PluginConfirm { .. }) || (act is .TrustWorkspace(_))
         if ev.code == moss.VIM_KEY_ESCAPE { app.resolve_confirm(0u64) }
         else if ev.code == moss.VIM_KEY_ENTER { app.resolve_confirm(2u64) }
-        else if !is_del && (ev.text == "d" || ev.text == "D") { app.resolve_confirm(1u64) }
+        else if !two_btn && (ev.text == "d" || ev.text == "D") { app.resolve_confirm(1u64) }
         return .None
     }
     if app.handle_dropdown_key(ev) {
@@ -10132,6 +10170,13 @@ pub fn render_app_frame_into(mut app: moss.App, win_w: f32, win_h: f32, mut dl: 
                 primary_label: "OK"
                 discard_label: ""
                 cancel_label: "Cancel"
+            })
+            .TrustWorkspace(_) => .Some(moss.ConfirmModalView {
+                title: app.confirm_title.clone()
+                message: app.confirm_msg.clone()
+                primary_label: "Trust Workspace"
+                discard_label: ""
+                cancel_label: "Stay Restricted"
             })
             _ => .Some(moss.ConfirmModalView {
                 title: app.confirm_title.clone()
@@ -13757,6 +13802,7 @@ pub fn run_gui(args: moss.CliArgs) -> u8 needs { std.sys.Host, std.os.Libc, ui.W
 
     let app = moss.App.new(cfg, theme, root)
     app.workspace_trusted = initial_trusted
+    app.trusted_workspaces_file = moss.trusted_workspaces_path()
     app.ws_index.hydrate_std()
     let hydrated_pkg_roots: Vec<str> = []
     if !app.project_root.is_empty() {
@@ -13816,6 +13862,9 @@ pub fn run_gui(args: moss.CliArgs) -> u8 needs { std.sys.Host, std.os.Libc, ui.W
             app.status_msg = "Restored $restored_bk unsaved buffer(s) from backup"
             app.status_is_err = false
         }
+    }
+    if args.headless_render.is_none() {
+        app.maybe_prompt_workspace_trust()
     }
 
     let ui_theme = if app.theme.is_light { ui.tokens.Theme.Light } else { ui.tokens.Theme.Dark }
@@ -14706,6 +14755,13 @@ pub fn run_gui(args: moss.CliArgs) -> u8 needs { std.sys.Host, std.os.Libc, ui.W
                             discard_label: ""
                             cancel_label: "Cancel"
                         }
+                        .TrustWorkspace(_) => moss.ConfirmModalView {
+                            title: app.confirm_title.clone()
+                            message: app.confirm_msg.clone()
+                            primary_label: "Trust Workspace"
+                            discard_label: ""
+                            cancel_label: "Stay Restricted"
+                        }
                         _ => moss.ConfirmModalView {
                             title: app.confirm_title.clone()
                             message: app.confirm_msg.clone()
@@ -15425,10 +15481,10 @@ pub fn run_gui(args: moss.CliArgs) -> u8 needs { std.sys.Host, std.os.Libc, ui.W
                     app.lsp_popover_open = false
                     app.dirty_frame = true
                 } else if app.confirm_action is .Some(cact) {
-                    let is_del = cact is .DeleteFile(_, _)
+                    let two_btn = (cact is .DeleteFile(_, _)) || (cact is .PluginConfirm { .. }) || (cact is .TrustWorkspace(_))
                     if kev.code == moss.VIM_KEY_ESCAPE { app.resolve_confirm(0u64) }
                     else if kev.code == moss.VIM_KEY_ENTER { app.resolve_confirm(2u64) }
-                    else if !is_del && (kev.text == "d" || kev.text == "D") { app.resolve_confirm(1u64) }
+                    else if !two_btn && (kev.text == "d" || kev.text == "D") { app.resolve_confirm(1u64) }
                 } else if app.handle_dropdown_key(kev) {
                 } else if app.hunk_peek is .Some(_) && kev.code == moss.VIM_KEY_ESCAPE {
                     app.close_hunk_peek()
