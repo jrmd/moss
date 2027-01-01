@@ -187,12 +187,20 @@ if [[ "$PUBLISH" -eq 1 && -z "$MOSS_PUBLISH_TOKEN" ]]; then
   exit 1
 fi
 
-# Branch guard: stable releases require main unless ALLOW_ANY_BRANCH=1
+# Branch guard: stable releases require main (or a detached tag/commit contained in main) unless ALLOW_ANY_BRANCH=1
 if [[ "$CHANNEL" == "stable" && "$ALLOW_ANY_BRANCH" != "1" ]]; then
   CURRENT_BRANCH="$(git -C "$ROOT" rev-parse --abbrev-ref HEAD)"
   if [[ "$CURRENT_BRANCH" != "main" ]]; then
-    echo "error: stable releases must be built from 'main' (current: '$CURRENT_BRANCH'; set ALLOW_ANY_BRANCH=1 to override)" >&2
-    exit 1
+    MAIN_REF=""
+    if git -C "$ROOT" rev-parse --verify --quiet refs/remotes/origin/main >/dev/null; then
+      MAIN_REF="refs/remotes/origin/main"
+    elif git -C "$ROOT" rev-parse --verify --quiet refs/heads/main >/dev/null; then
+      MAIN_REF="refs/heads/main"
+    fi
+    if [[ "$CURRENT_BRANCH" != "HEAD" || -z "$MAIN_REF" ]] || ! git -C "$ROOT" merge-base --is-ancestor HEAD "$MAIN_REF"; then
+      echo "error: stable releases must be built from 'main' (current: '$CURRENT_BRANCH'; set ALLOW_ANY_BRANCH=1 to override)" >&2
+      exit 1
+    fi
   fi
 fi
 
