@@ -17,6 +17,10 @@ static const NSUInteger kMossConsoleBufferCap = 100;
 static const NSUInteger kMossBridgeBufferCap = 32;
 static const NSUInteger kMossInspectBufferCap = 16;
 
+static const NSUInteger kMossConsoleMaxItemChars = 4608;
+static const NSUInteger kMossBridgeMaxItemChars = 32768;
+static const NSUInteger kMossInspectMaxItemChars = 16384;
+
 static NSString * const kMossHandlerConsole = @"mossConsole";
 static NSString * const kMossHandlerBridge = @"mossBridge";
 static NSString * const kMossHandlerInspect = @"mossInspect";
@@ -62,21 +66,29 @@ static NSString * const kMossHandlerInspect = @"mossInspect";
 
 @end
 
-static NSString *moss_wv_stringify_body(id body) {
+static NSString *moss_wv_cap_string(NSString *s, NSUInteger maxChars) {
+    if (s == nil) return @"";
+    if (maxChars > 0 && s.length > maxChars) {
+        return [s substringToIndex:maxChars];
+    }
+    return s;
+}
+
+static NSString *moss_wv_stringify_body_capped(id body, NSUInteger maxChars) {
     if (body == nil || [body isKindOfClass:[NSNull class]]) {
         return @"";
     }
     if ([body isKindOfClass:[NSString class]]) {
-        return (NSString *)body;
+        return moss_wv_cap_string((NSString *)body, maxChars);
     }
     if ([NSJSONSerialization isValidJSONObject:body]) {
         NSData *data = [NSJSONSerialization dataWithJSONObject:body options:0 error:nil];
         if (data != nil) {
             NSString *json = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
-            if (json != nil) return json;
+            if (json != nil) return moss_wv_cap_string(json, maxChars);
         }
     }
-    return [body description] ?: @"";
+    return moss_wv_cap_string([body description] ?: @"", maxChars);
 }
 
 static void moss_wv_push_capped(NSMutableArray<NSString *> *buf, NSString *item, NSUInteger cap) {
@@ -412,15 +424,41 @@ static BOOL moss_wv_is_inspect_origin(NSURL *url) {
 
 - (void)handleScriptMessage:(WKScriptMessage *)message {
     if (message == nil || message.name == nil) return;
-    NSString *payload = moss_wv_stringify_body(message.body);
     if ([message.name isEqualToString:kMossHandlerConsole]) {
-        moss_wv_push_capped(self.consoleBuffer, payload, kMossConsoleBufferCap);
+        // Restrict console capture to main-frame trusted local loopback/about origins only,
+        // and bound each retained entry to prevent memory exhaustion and iframe/untrusted spoofing.
+        if (message.frameInfo == nil || !message.frameInfo.isMainFrame || !moss_wv_is_local_origin(message.frameInfo.request.URL)) {
+            return;
+        }
+        if ([message.body isKindOfClass:[NSString class]] && ((NSString *)message.body).length > kMossConsoleMaxItemChars) {
+            return;
+        }
+        NSString *payload = moss_wv_stringify_body_capped(message.body, kMossConsoleMaxItemChars);
+        NSData *rawData = [payload dataUsingEncoding:NSUTF8StringEncoding];
+        if (rawData == nil || rawData.length == 0) return;
+        id parsed = [NSJSONSerialization JSONObjectWithData:rawData options:0 error:nil];
+        if (![parsed isKindOfClass:[NSDictionary class]]) return;
+        NSDictionary *dict = (NSDictionary *)parsed;
+        id levelObj = dict[@"level"];
+        id msgObj = dict[@"message"];
+        if (![levelObj isKindOfClass:[NSString class]] || ![msgObj isKindOfClass:[NSString class]]) return;
+        NSString *level = (NSString *)levelObj;
+        if (![level isEqualToString:@"log"] && ![level isEqualToString:@"warn"] && ![level isEqualToString:@"error"]) {
+            return;
+        }
+        NSString *msgText = moss_wv_cap_string((NSString *)msgObj, 4096);
+        NSData *cleanData = [NSJSONSerialization dataWithJSONObject:@{@"level": level, @"message": msgText} options:0 error:nil];
+        if (cleanData == nil) return;
+        NSString *cleanJson = [[NSString alloc] initWithData:cleanData encoding:NSUTF8StringEncoding];
+        if (cleanJson == nil) return;
+        moss_wv_push_capped(self.consoleBuffer, moss_wv_cap_string(cleanJson, kMossConsoleMaxItemChars), kMossConsoleBufferCap);
     } else if ([message.name isEqualToString:kMossHandlerBridge]) {
         // Restrict two-way `window.moss` bridge to trusted local loopback/about main-frame origins only.
         // Untrusted `file://` pages in opened repositories are excluded.
         if (message.frameInfo == nil || !message.frameInfo.isMainFrame || !moss_wv_is_local_origin(message.frameInfo.request.URL)) {
             return;
         }
+        NSString *payload = moss_wv_stringify_body_capped(message.body, kMossBridgeMaxItemChars);
         moss_wv_push_capped(self.bridgeBuffer, payload, kMossBridgeBufferCap);
     } else if ([message.name isEqualToString:kMossHandlerInspect]) {
         // Require active inspector mode, main-frame local/file origin, and valid per-activation nonce.
@@ -430,6 +468,7 @@ static BOOL moss_wv_is_inspect_origin(NSURL *url) {
         if (message.frameInfo == nil || !message.frameInfo.isMainFrame || !moss_wv_is_inspect_origin(message.frameInfo.request.URL)) {
             return;
         }
+        NSString *payload = moss_wv_stringify_body_capped(message.body, kMossInspectMaxItemChars);
         NSData *rawData = [payload dataUsingEncoding:NSUTF8StringEncoding];
         if (rawData == nil) return;
         id parsed = [NSJSONSerialization JSONObjectWithData:rawData options:0 error:nil];
@@ -450,7 +489,7 @@ static BOOL moss_wv_is_inspect_origin(NSURL *url) {
         // Consume single-shot inspect activation so pages cannot push further forged captures.
         self.inspectActive = NO;
         self.inspectToken = nil;
-        moss_wv_push_capped(self.inspectBuffer, innerJson, kMossInspectBufferCap);
+        moss_wv_push_capped(self.inspectBuffer, moss_wv_cap_string(innerJson, kMossInspectMaxItemChars), kMossInspectBufferCap);
     }
 }
 
@@ -487,6 +526,7 @@ static BOOL moss_wv_is_inspect_origin(NSURL *url) {
     (void)navigation;
     self.inspectActive = NO;
     self.inspectToken = nil;
+    [self.consoleBuffer removeAllObjects];
     [self.inspectBuffer removeAllObjects];
     [self.bridgeBuffer removeAllObjects];
 }

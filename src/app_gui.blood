@@ -1635,7 +1635,7 @@ priv fn drain_fs_watcher(mut app: moss.App, mut watches: Vec<watch.Watch>) needs
     }
 }
 
-priv fn sync_native_webview_core(mut app: moss.App) needs { moss.MossWebViewSys } {
+priv fn sync_native_webview_core(mut app: moss.App) needs { std.sys.Fs, moss.MossWebViewSys } {
     if app.acp_preview_theme_synced != app.theme.name {
         app.acp_preview_theme_synced = app.theme.name.clone()
         let (css, is_light) = moss.acp_theme_css_vars(app.theme)
@@ -1667,17 +1667,27 @@ priv fn sync_native_webview_core(mut app: moss.App) needs { moss.MossWebViewSys 
     }
     if !app.acp_preview_pending_url.is_empty() {
         let url = std.mem.replace(mut app.acp_preview_pending_url, "")
-        let ok = provide { std.mem.Arena } {
-            try {
-                let c_url = std.ffi.CStr.from_str(url)?
-                moss.MossWebViewSys.load_url(c_url)
-            } catch { _ => 0i32 }
-        }
-        if ok != 0i32 {
-            app.acp_preview_has_content = true
-            app.acp_preview_inspecting = false
-            app.acp_preview_inspector_synced = false
-            app.dirty_frame = true
+        let preview_roots = app.acp_preview_allowed_roots()
+        match moss.preview_url_resolve_confined(url, preview_roots.view_of()) {
+            .Ok(safe_url) => {
+                let ok = provide { std.mem.Arena } {
+                    try {
+                        let c_url = std.ffi.CStr.from_str(safe_url)?
+                        moss.MossWebViewSys.load_url(c_url)
+                    } catch { _ => 0i32 }
+                }
+                if ok != 0i32 {
+                    app.acp_preview_has_content = true
+                    app.acp_preview_inspecting = false
+                    app.acp_preview_inspector_synced = false
+                    app.dirty_frame = true
+                }
+            }
+            .Err(err) => {
+                app.status_msg = err
+                app.status_is_err = true
+                app.dirty_frame = true
+            }
         }
     }
     if !app.acp_preview_pending_nav.is_empty() {
@@ -1834,13 +1844,17 @@ priv fn handle_preview_rpc_requests(mut app: moss.App, ipc_dir: str) needs { std
             if !req.html.is_empty() {
                 app.open_acp_preview_html(req.html, req.title)
             } else if !req.url.trim().is_empty() {
-                if !moss.preview_url_allowed(req.url) {
-                    resp.ok = false
-                    resp.error = "Disallowed URL scheme; must start with http://, https://, or file://."
-                } else {
-                    app.open_acp_preview_url(req.url)
-                    if !req.title.trim().is_empty() {
-                        app.acp_preview_title = req.title.trim()
+                let preview_roots = app.acp_preview_allowed_roots()
+                match moss.preview_url_resolve_confined(req.url, preview_roots.view_of()) {
+                    .Err(err) => {
+                        resp.ok = false
+                        resp.error = err
+                    }
+                    .Ok(safe_url) => {
+                        app.open_acp_preview_url(safe_url)
+                        if !req.title.trim().is_empty() {
+                            app.acp_preview_title = req.title.trim()
+                        }
                     }
                 }
             } else {

@@ -227,6 +227,69 @@ pub fn preview_url_allowed(url: str) -> bool {
     lower.starts_with("http://") || lower.starts_with("https://") || lower.starts_with("file://")
 }
 
+/// Validates a preview URL against allowed schemes AND confines any `file://` (or bare `/`)
+/// URL strictly inside `allowed_roots` (resolving symlinks and rejecting secret paths).
+/// Returns the canonicalized URL string on success or an error message on denial.
+pub fn preview_url_resolve_confined(url: str, allowed_roots: [str]) -> Result<str, str> needs { std.sys.Fs } {
+    let trimmed = url.trim()
+    if trimmed.is_empty() || trimmed.contains("\n") || trimmed.contains("\r") {
+        return .Err("Preview URL is empty or contains disallowed control characters.")
+    }
+    for i in 0u64..trimmed.len() {
+        if trimmed.byte(i) == 0u8 {
+            return .Err("Preview URL contains NUL byte.")
+        }
+    }
+    let lower = std.text.ascii_lower_str(trimmed)
+    if lower.starts_with("http://") || lower.starts_with("https://") {
+        return .Ok(trimmed)
+    }
+    let file_path = ""
+    if lower.starts_with("file://") {
+        let norm_uri = "file://${trimmed[7u64..trimmed.len()]}"
+        let .Some(rf) = moss.acp_parse_file_uri(norm_uri) else {
+            return .Err("Invalid or disallowed file:// preview URL.")
+        }
+        file_path = rf.path
+    } else if trimmed.starts_with("/") {
+        if trimmed.contains("..") {
+            return .Err("Preview file path must not contain '..'.")
+        }
+        file_path = std.path.normalize(trimmed)
+    } else {
+        return .Err("Disallowed URL scheme; must start with http://, https://, or file://.")
+    }
+    if file_path.is_empty() || allowed_roots.len() == 0u64 {
+        return .Err("Local file preview is outside the open workspace.")
+    }
+    for i in 0u64..file_path.len() {
+        if file_path.byte(i) == 0u8 {
+            return .Err("Preview file path contains NUL byte.")
+        }
+    }
+    let real_file = std.sys.Fs.resolve(file_path) catch {
+        std.sys.IoError { .. } => { return .Err("Preview file not found or unreadable.") }
+    }
+    for ri in 0u64..allowed_roots.len() {
+        let raw_r = allowed_roots[ri].trim()
+        if raw_r.is_empty() { continue }
+        let real_r = std.sys.Fs.resolve(raw_r) catch { std.sys.IoError { .. } => continue }
+        if moss.acp_path_inside_root(real_r, real_file) {
+            let prefix = if real_r.ends_with("/") { real_r.clone() } else { "${real_r}/" }
+            let rel = if real_file.starts_with(prefix) {
+                real_file[prefix.len()..real_file.len()].clone()
+            } else {
+                ""
+            }
+            if !rel.is_empty() && moss.is_secret_path(rel) {
+                return .Err("Preview access denied: secret file path is protected.")
+            }
+            return .Ok("file://${real_file}")
+        }
+    }
+    .Err("Local file preview is outside the open workspace.")
+}
+
 /// Builds a self-contained JS snippet that locates, scrolls to, focuses, and clicks `selector`.
 /// Returns a JSON string: `{ok:true, tag, text}` or `{ok:false, error:"Element not found: ..."}`.
 pub fn preview_js_click(selector: str) -> str {
