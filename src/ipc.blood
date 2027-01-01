@@ -64,8 +64,122 @@ pub fn default_socket_path(uid_or_user: str) -> str needs { std.sys.Env } {
     std.path.join(base, "moss-$tag.sock")
 }
 
+/// Maximum bytes accepted for an IPC request or lock file (1 MiB).
+pub const IPC_MAX_FILE_BYTES: u64 = 1048576u64
+
+/// Verifies that `dir` exists as a real non-symlink directory owned by the current effective UID
+/// with zero group/world permissions (`(mode & 0o077) == 0`, i.e., `0700` or stricter).
+pub fn ipc_verify_private_dir(dir: str) -> bool needs { std.sys.Fs, std.os.Libc } {
+    if dir.trim().is_empty() { return false }
+    let st_opt: Option<std.sys.Stat> = try {
+        .Some(std.sys.Fs.lstat(dir)?)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+    let .Some(st) = st_opt else { return false }
+    if st.kind != .Dir { return false }
+    // On real POSIX filesystems `st.mode` is non-zero; require no group/world access bits (0o077 = 63)
+    // and verify the directory is owned by the current effective UID.
+    if st.mode != 0u16 {
+        if (st.mode & 63u16) != 0u16 { return false }
+        if std.os.current_euid() is .Some(my_uid) {
+            let owner_ok = try {
+                let cst = std.os.lstat(dir)?
+                std.sys.stat_uid(cst) == my_uid
+            } catch {
+                std.os.Errno { .. } => false
+            }
+            if !owner_ok { return false }
+        }
+    }
+    true
+}
+
+/// Ensures `dir` exists as a private `0700` directory owned by the current user (never falling
+/// back to world-readable `make_dir_all` for the target directory).
+pub fn ipc_ensure_private_dir(dir: str) needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+    if dir.trim().is_empty() {
+        fail std.sys.IoError { kind: .Denied, path: dir.clone() }
+    }
+    let existed = std.sys.Fs.exists(dir) catch { std.sys.IoError { .. } => false }
+    if !existed {
+        let parent = std.path.parent(dir) catch { NotFound { .. } => "" }
+        if !parent.is_empty() && !(std.sys.Fs.exists(parent) catch { std.sys.IoError { .. } => false }) {
+            std.sys.Fs.make_dir_all(parent)?
+        }
+        let _ = try {
+            std.sys.Fs.create_dir_mode(dir, 448u32)?
+            true
+        } catch {
+            std.sys.IoError { kind: .Exists, .. } => true
+            e => { fail e }
+        }
+    }
+    if !moss.ipc_verify_private_dir(dir) {
+        fail std.sys.IoError { kind: .Denied, path: dir.clone() }
+    }
+}
+
+/// Atomically writes `bytes` to `target` with strict `0600` POSIX permissions via a private
+/// sibling temp file + atomic rename.
+pub fn ipc_write_private_atomic(target: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let (pid, nonce) = std.sys.Fs.temp_seed(target)
+    let tmp = "${target}.tmp.${pid}.${nonce}"
+    let tmp_os = std.path.OsPath.from_str(tmp)
+    let fd = std.sys.Fs.open_mode_os(tmp_os, std.sys.OpenHow.ReadWriteCreateNew, 384u32)?
+    let write_res: Result<(), std.sys.IoError> = try {
+        std.sys.Fs.write_all(fd, bytes)?
+        .Ok(())
+    } catch {
+        e => .Err(e)
+    }
+    std.sys.Fs.close_quiet(move fd)
+    if write_res is .Err(e) {
+        let _ = try { std.sys.Fs.remove(tmp)?; true } catch { std.sys.IoError { .. } => false }
+        fail e
+    }
+    let ren_res: Result<(), std.sys.IoError> = try {
+        std.sys.Fs.rename(tmp, target)?
+        .Ok(())
+    } catch {
+        e => .Err(e)
+    }
+    if ren_res is .Err(e) {
+        let _ = try { std.sys.Fs.remove(tmp)?; true } catch { std.sys.IoError { .. } => false }
+        fail e
+    }
+}
+
+priv fn ipc_read_regular_text_bounded(path: str, max_bytes: u64) -> Option<str> needs { std.sys.Fs, std.os.Libc } {
+    let st_opt: Option<std.sys.Stat> = try {
+        .Some(std.sys.Fs.lstat(path)?)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+    let .Some(st) = st_opt else { return .None }
+    if st.kind != .File || st.len > max_bytes { return .None }
+    if st.mode != 0u16 {
+        if std.os.current_euid() is .Some(my_uid) {
+            let owner_ok = try {
+                let cst = std.os.lstat(path)?
+                std.sys.stat_uid(cst) == my_uid
+            } catch {
+                std.os.Errno { .. } => false
+            }
+            if !owner_ok { return .None }
+        }
+    }
+    try {
+        let raw = std.sys.Fs.read_regular_bounded_nofollow(path, max_bytes)?
+        .Some(std.text.from_utf8_slice(raw.view_of())?)
+    } catch {
+        std.sys.IoError { .. } => .None
+        std.Malformed { .. } => .None
+    }
+}
+
 /// Returns the pure-Blood atomic IPC inbox directory (`$XDG_CACHE_HOME/moss/ipc-<tag>`,
-/// `~/.cache/moss/ipc-<tag>`, or `$TMPDIR/moss-ipc-<tag>`).
+/// `~/.cache/moss/ipc-<tag>`, or `$TMPDIR/moss-ipc-uid-<euid>-<tag>`).
 pub fn default_ipc_dir(uid_or_user: str) -> str needs { std.sys.Env } {
     let tag = if uid_or_user.trim().is_empty() { "default" } else { uid_or_user.trim() }
     if std.sys.Env.var("XDG_CACHE_HOME") is .Some(xdg) {
@@ -78,12 +192,17 @@ pub fn default_ipc_dir(uid_or_user: str) -> str needs { std.sys.Env } {
             return std.path.join(home, ".cache/moss/ipc-$tag")
         }
     }
+    let tmp_leaf = if std.os.current_euid() is .Some(uid) {
+        "moss-ipc-uid-${uid}-${tag}"
+    } else {
+        "moss-ipc-${tag}"
+    }
     if std.sys.Env.var("TMPDIR") is .Some(tmp) {
         if !tmp.trim().is_empty() {
-            return std.path.join(tmp, "moss-ipc-$tag")
+            return std.path.join(tmp, tmp_leaf)
         }
     }
-    std.path.join("/tmp", "moss-ipc-$tag")
+    std.path.join("/tmp", tmp_leaf)
 }
 
 /// Returns the instance lock-marker file path inside an IPC inbox directory.
@@ -127,19 +246,17 @@ priv fn ipc_pid_alive(pid: u64) -> bool needs { std.sys.Process } {
 }
 
 /// Checks whether a live primary instance currently holds `instance.lock` in `dir`.
-/// Unparseable (e.g. legacy `"gui"`) or dead-PID lock files are removed automatically.
-pub fn ipc_has_active_instance(dir: str) -> bool needs { std.sys.Fs, std.sys.Process } {
+/// Refuses to trust directories that fail private ownership/mode checks; unparseable
+/// (e.g. legacy `"gui"`) or dead-PID lock files are removed automatically.
+pub fn ipc_has_active_instance(dir: str) -> bool needs { std.sys.Fs, std.sys.Process, std.os.Libc } {
+    if !moss.ipc_verify_private_dir(dir) {
+        return false
+    }
     let path = moss.ipc_lock_path(dir)
     if !(std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false }) {
         return false
     }
-    let raw_opt: Option<str> = try {
-        .Some(std.sys.Fs.read_text(path)?)
-    } catch {
-        std.sys.IoError { .. } => .None
-        std.Malformed { .. } => .None
-    }
-    let .Some(raw) = raw_opt else {
+    let .Some(raw) = ipc_read_regular_text_bounded(path, 256u64) else {
         moss.ipc_release_instance(dir)
         return false
     }
@@ -154,9 +271,9 @@ pub fn ipc_has_active_instance(dir: str) -> bool needs { std.sys.Fs, std.sys.Pro
     false
 }
 
-/// Creates `dir` and atomically writes the active instance lock marker (`pid:<n>` when `owner_id` is empty or `"gui"`).
-pub fn ipc_claim_instance(dir: str, owner_id: str) needs { std.sys.Fs } fails { std.sys.IoError } {
-    std.sys.Fs.make_dir_all(dir)?
+/// Creates `dir` (`0700`, verified private) and atomically writes the `0600` active instance lock marker.
+pub fn ipc_claim_instance(dir: str, owner_id: str) needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+    moss.ipc_ensure_private_dir(dir)?
     let trimmed = owner_id.trim()
     let payload = if trimmed.is_empty() || trimmed == "gui" {
         "pid:${std.os.current_pid()}"
@@ -165,11 +282,12 @@ pub fn ipc_claim_instance(dir: str, owner_id: str) needs { std.sys.Fs } fails { 
     }
     let b = std.bytes.Bytes.with_capacity(payload.len())
     b.push_str(payload)
-    std.sys.Fs.write_atomic(moss.ipc_lock_path(dir), b.view_of())?
+    moss.ipc_write_private_atomic(moss.ipc_lock_path(dir), b.view_of())?
 }
 
-/// Removes the active instance lock marker if present.
-pub fn ipc_release_instance(dir: str) needs { std.sys.Fs } {
+/// Removes the active instance lock marker if present inside a verified private IPC directory.
+pub fn ipc_release_instance(dir: str) needs { std.sys.Fs, std.os.Libc } {
+    if !moss.ipc_verify_private_dir(dir) { return }
     let path = moss.ipc_lock_path(dir)
     if std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false } {
         let removed = try {
@@ -182,9 +300,9 @@ pub fn ipc_release_instance(dir: str) needs { std.sys.Fs } {
     }
 }
 
-/// Atomically enqueues `req` as `req-<id>.json` in `dir` so readers never observe partial writes.
-pub fn ipc_enqueue_request(dir: str, id: str, req: moss.IpcRequest) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
-    std.sys.Fs.make_dir_all(dir)?
+/// Atomically enqueues `req` as `0600` `req-<id>.json` inside a verified `0700` `dir`.
+pub fn ipc_enqueue_request(dir: str, id: str, req: moss.IpcRequest) -> str needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+    moss.ipc_ensure_private_dir(dir)?
     let raw_id = if id.trim().is_empty() { "0" } else { id.trim() }
     let safe_id = raw_id.replace("/", "_").replace("\\", "_")
     let target = std.path.join(dir, "req-$safe_id.json")
@@ -192,13 +310,16 @@ pub fn ipc_enqueue_request(dir: str, id: str, req: moss.IpcRequest) -> str needs
     let b = std.bytes.Bytes.with_capacity(payload.len() + 1u64)
     b.push_str(payload)
     b.push_byte(10u8)
-    std.sys.Fs.write_atomic(target, b.view_of())?
+    moss.ipc_write_private_atomic(target, b.view_of())?
     target
 }
 
-/// Polls and drains all pending `req-*.json` messages from `dir` in sorted filename order.
-pub fn ipc_poll_requests(dir: str) -> Vec<moss.IpcRequest> needs { std.sys.Fs } {
+/// Polls and drains all pending `req-*.json` messages from a verified private `dir` in sorted filename order.
+pub fn ipc_poll_requests(dir: str) -> Vec<moss.IpcRequest> needs { std.sys.Fs, std.os.Libc } {
     let out: Vec<moss.IpcRequest> = []
+    if !moss.ipc_verify_private_dir(dir) {
+        return out
+    }
     let listed_opt: Option<Vec<std.sys.DirEntry>> = try {
         .Some(std.sys.Fs.list(dir)?)
     } catch {
@@ -216,12 +337,7 @@ pub fn ipc_poll_requests(dir: str) -> Vec<moss.IpcRequest> needs { std.sys.Fs } 
 
     for name in names {
         let path = std.path.join(dir, name)
-        let raw_opt: Option<str> = try {
-            .Some(std.sys.Fs.read_text(path)?)
-        } catch {
-            std.sys.IoError { .. } => .None
-            std.Malformed { .. } => .None
-        }
+        let raw_opt = ipc_read_regular_text_bounded(path, moss.IPC_MAX_FILE_BYTES)
         // Always consume the queued file so corrupt payloads never stall polling.
         let removed = try {
             std.sys.Fs.remove(path)?
@@ -260,7 +376,7 @@ pub fn ipc_dir_mtime_ns(dir: str) -> u64 needs { std.sys.Fs } {
 /// Fast-path IPC poller that checks directory mtime via `Fs.stat` and skips `Fs.list`
 /// (and `Vec<DirEntry>` allocation) whenever `dir` has not changed since `last_mtime_ns`.
 /// Always scans on the first tick (`last_mtime_ns == 0`) and refreshes `last_mtime_ns` after draining.
-pub fn ipc_poll_requests_if_changed(dir: str, mut last_mtime_ns: u64) -> Vec<moss.IpcRequest> needs { std.sys.Fs } {
+pub fn ipc_poll_requests_if_changed(dir: str, mut last_mtime_ns: u64) -> Vec<moss.IpcRequest> needs { std.sys.Fs, std.os.Libc } {
     let cur_mtime = moss.ipc_dir_mtime_ns(dir)
     if cur_mtime == 0u64 {
         return []
@@ -280,7 +396,7 @@ pub fn ipc_poll_requests_with_fallback(
     mut last_mtime_ns: u64,
     mut ticks_since_scan: u64,
     fallback_ticks: u64,
-) -> Vec<moss.IpcRequest> needs { std.sys.Fs } {
+) -> Vec<moss.IpcRequest> needs { std.sys.Fs, std.os.Libc } {
     let cur_mtime = moss.ipc_dir_mtime_ns(dir)
     if cur_mtime == 0u64 {
         return []

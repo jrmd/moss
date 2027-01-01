@@ -39,20 +39,15 @@ pub fn preview_rpc_shot_path(ipc_dir: str, id: str) -> str {
     std.path.join(moss.preview_rpc_dir(ipc_dir), "shot-$id.png")
 }
 
-priv fn preview_rpc_ensure_private_dir(ipc_dir: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+priv fn preview_rpc_ensure_private_dir(ipc_dir: str) -> str needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+    moss.ipc_ensure_private_dir(ipc_dir)?
     let dir = moss.preview_rpc_dir(ipc_dir)
-    if !(std.sys.Fs.exists(ipc_dir) catch { std.sys.IoError { .. } => false }) {
-        std.sys.Fs.make_dir_all(ipc_dir)?
-    }
-    if !(std.sys.Fs.exists(dir) catch { std.sys.IoError { .. } => false }) {
-        let _ = try { std.sys.Fs.create_dir_mode(dir, 448u32)?; true } catch {
-            std.sys.IoError { .. } => {
-                std.sys.Fs.make_dir_all(dir)?
-                true
-            }
-        }
-    }
+    moss.ipc_ensure_private_dir(dir)?
     dir
+}
+
+priv fn preview_rpc_verify_private_dirs(ipc_dir: str) -> bool needs { std.sys.Fs, std.os.Libc } {
+    moss.ipc_verify_private_dir(ipc_dir) && moss.ipc_verify_private_dir(moss.preview_rpc_dir(ipc_dir))
 }
 
 /// Verifies that `candidate` is strictly the expected non-symlink regular file
@@ -104,22 +99,27 @@ pub fn preview_rpc_resp_path(ipc_dir: str, id: str) -> str {
     std.path.join(moss.preview_rpc_dir(ipc_dir), "resp-$id.json")
 }
 
-/// Validates `req.id`, ensures `preview_rpc_dir` exists, and atomically writes `req-<id>.json`.
-pub fn preview_rpc_write_req(ipc_dir: str, req: moss.PreviewRpcReq) needs { std.sys.Fs } fails { std.sys.IoError } {
+/// Validates `req.id`, ensures `preview_rpc_dir` is private `0700`, and atomically writes `0600` `req-<id>.json`.
+pub fn preview_rpc_write_req(ipc_dir: str, req: moss.PreviewRpcReq) needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
     if !moss.preview_rpc_id_valid(req.id) {
         fail std.sys.IoError { kind: .Denied, path: req.id.clone() }
     }
     let _ = preview_rpc_ensure_private_dir(ipc_dir)?
     let path = moss.preview_rpc_req_path(ipc_dir, req.id)
     let payload = std.json.encode(req)
-    payload.push("\n")
-    moss.write_file_text_atomic(path, payload)?
+    let b = std.bytes.Bytes.with_capacity(payload.len() + 1u64)
+    b.push_str(payload)
+    b.push_byte(10u8)
+    moss.ipc_write_private_atomic(path, b.view_of())?
 }
 
-/// Polls and drains all pending `req-*.json` files from `preview_rpc_dir(ipc_dir)` in sorted filename order.
-/// Returns an empty `Vec` if the directory does not exist yet.
-pub fn preview_rpc_poll_reqs(ipc_dir: str) -> Vec<moss.PreviewRpcReq> needs { std.sys.Fs } {
+/// Polls and drains all pending `req-*.json` files from a verified private `preview_rpc_dir(ipc_dir)`
+/// in sorted filename order. Returns an empty `Vec` if the directory is missing or fails private checks.
+pub fn preview_rpc_poll_reqs(ipc_dir: str) -> Vec<moss.PreviewRpcReq> needs { std.sys.Fs, std.os.Libc } {
     let out: Vec<moss.PreviewRpcReq> = []
+    if !preview_rpc_verify_private_dirs(ipc_dir) {
+        return out
+    }
     let dir = moss.preview_rpc_dir(ipc_dir)
     let listed_opt: Option<Vec<std.sys.DirEntry>> = try {
         .Some(std.sys.Fs.list(dir)?)
@@ -139,7 +139,8 @@ pub fn preview_rpc_poll_reqs(ipc_dir: str) -> Vec<moss.PreviewRpcReq> needs { st
     for name in names {
         let path = std.path.join(dir, name)
         let raw_opt: Option<str> = try {
-            .Some(std.sys.Fs.read_text(path)?)
+            let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, 1048576u64)?
+            .Some(std.text.from_utf8_slice(bytes.view_of())?)
         } catch {
             std.sys.IoError { .. } => .None
             std.Malformed { .. } => .None
@@ -165,21 +166,24 @@ pub fn preview_rpc_poll_reqs(ipc_dir: str) -> Vec<moss.PreviewRpcReq> needs { st
     out
 }
 
-/// Validates `resp.id`, ensures `preview_rpc_dir` exists, and atomically writes `resp-<id>.json`.
-pub fn preview_rpc_write_resp(ipc_dir: str, resp: moss.PreviewRpcResp) needs { std.sys.Fs } fails { std.sys.IoError } {
+/// Validates `resp.id`, ensures `preview_rpc_dir` is private `0700`, and atomically writes `0600` `resp-<id>.json`.
+pub fn preview_rpc_write_resp(ipc_dir: str, resp: moss.PreviewRpcResp) needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
     if !moss.preview_rpc_id_valid(resp.id) {
         fail std.sys.IoError { kind: .Denied, path: resp.id.clone() }
     }
     let _ = preview_rpc_ensure_private_dir(ipc_dir)?
     let path = moss.preview_rpc_resp_path(ipc_dir, resp.id)
     let payload = std.json.encode(resp)
-    payload.push("\n")
-    moss.write_file_text_atomic(path, payload)?
+    let b = std.bytes.Bytes.with_capacity(payload.len() + 1u64)
+    b.push_str(payload)
+    b.push_byte(10u8)
+    moss.ipc_write_private_atomic(path, b.view_of())?
 }
 
-/// Consumes `resp-<id>.json` if present (reads, removes, decodes, and verifies `resp.id == id`).
-pub fn preview_rpc_take_resp(ipc_dir: str, id: str) -> Option<moss.PreviewRpcResp> needs { std.sys.Fs } {
-    if !moss.preview_rpc_id_valid(id) {
+/// Consumes `resp-<id>.json` if present inside verified private directories (reads with `O_NOFOLLOW`,
+/// removes, decodes, and verifies `resp.id == id`).
+pub fn preview_rpc_take_resp(ipc_dir: str, id: str) -> Option<moss.PreviewRpcResp> needs { std.sys.Fs, std.os.Libc } {
+    if !moss.preview_rpc_id_valid(id) || !preview_rpc_verify_private_dirs(ipc_dir) {
         return .None
     }
     let path = moss.preview_rpc_resp_path(ipc_dir, id)
@@ -189,7 +193,7 @@ pub fn preview_rpc_take_resp(ipc_dir: str, id: str) -> Option<moss.PreviewRpcRes
         return .None
     }
     let raw_opt: Option<str> = try {
-        let bytes = std.sys.Fs.read_regular_bounded(path, 1048576u64)?
+        let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, 1048576u64)?
         .Some(std.text.from_utf8_slice(bytes.view_of())?)
     } catch {
         std.sys.IoError { .. } => .None

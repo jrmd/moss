@@ -418,7 +418,7 @@ test "ipc encode decode and atomic file queue round-trip" {
     let resp_dec = moss.decode_ipc_response(moss.encode_ipc_response(resp))?
     assert resp_dec == resp
 
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc } {
         let td = std.r#test.TempDir.with_prefix("moss-ipc-")?
         defer td.close_quiet()
         let dir = std.path.join(td.path(), "ipc")
@@ -454,6 +454,31 @@ test "ipc encode decode and atomic file queue round-trip" {
         assert got[1u64] == r2
         // Second poll should be empty
         assert moss.ipc_poll_requests(dir).len() == 0u64
+
+        // Verify directory is strictly 0700 and newly enqueued file is 0600.
+        let dir_st = std.sys.Fs.lstat(dir)?
+        assert dir_st.kind == .Dir && (dir_st.mode & 63u16) == 0u16
+        let f_path = moss.ipc_enqueue_request(dir, "0009", r1)?
+        let file_st = std.sys.Fs.lstat(f_path)?
+        assert file_st.kind == .File && (file_st.mode & 63u16) == 0u16
+        let _ = moss.ipc_poll_requests(dir)
+
+        // A world/group-readable IPC dir (e.g. pre-created 0755 in /tmp) MUST be rejected!
+        let bad_dir = std.path.join(td.path(), "ipc-public")
+        std.sys.Fs.make_dir_all(bad_dir)?
+        let _ = std.sys.Process.run(std.sys.Command {
+            program: "chmod",
+            args: ["755", bad_dir.clone()],
+            cwd: "",
+            stdout: .Null,
+            stderr: .Null,
+            timeout_ns: 5_000_000_000u64,
+        })?
+        assert !moss.ipc_verify_private_dir(bad_dir)
+        moss.write_file_text(std.path.join(bad_dir, "req-evil.json"), moss.encode_ipc_request(r1))?
+        assert moss.ipc_poll_requests(bad_dir).len() == 0u64
+        let enq_bad = try { let _ = moss.ipc_enqueue_request(bad_dir, "1", r1)?; true } catch { std.sys.IoError { .. } => false }
+        assert !enq_bad
 
         moss.ipc_release_instance(dir)
         assert !moss.ipc_has_active_instance(dir)
@@ -1046,7 +1071,7 @@ test "dirty backup save, load, clear round-trip and slug uniqueness" {
 }
 
 test "ipc_dir_mtime_ns and ipc_poll_requests_if_changed fast-path and fallback" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc } {
         let td = std.r#test.TempDir.with_prefix("moss-ipc-fast-")?
         defer td.close_quiet()
         let dir = std.path.join(td.path(), "ipc")
