@@ -80,41 +80,91 @@ priv fn ec_parse_num_range(body: str) -> Option<(i64, i64)> {
     .Some((n1, n2))
 }
 
-/// Expands top-level `{a,b,c}` brace alternatives into concrete glob patterns,
-/// preserving numeric `{n1..n2}` ranges for direct matching in `ec_match_glob_rec`.
-priv fn ec_expand_braces(pat: str) -> Vec<str> {
-    let n = pat.len()
-    let scan: u64 = 0u64
-    let open_idx: u64 = n
-    let close_idx: u64 = n
+priv const EC_MAX_PATTERN_LEN: u64 = 512u64
+priv const EC_MAX_TEXT_LEN: u64 = 4096u64
+priv const EC_MAX_BRACE_ALTS: u64 = 64u64
+priv const EC_MAX_BRACE_STEPS: u64 = 128u64
+priv const EC_MAX_FILE_BYTES: u64 = 262144u64
 
-    while scan < n {
-        let depth: u64 = 0u64
-        let cur_open: u64 = n
-        let cur_close: u64 = n
-        let i: u64 = scan
-        while i < n {
-            let b = pat.byte(i)
-            if b == 92u8 && i + 1u64 < n {
-                i += 2u64
-                continue
+/// Iteratively expands top-level `{a,b,c}` brace alternatives into concrete glob patterns
+/// with strict worklist, length, and output caps (zero recursion -> no stack exhaustion),
+/// preserving numeric `{n1..n2}` ranges for direct matching in `ec_match_glob`.
+priv fn ec_expand_braces(pat: str) -> Vec<str> {
+    if pat.len() > moss.EC_MAX_PATTERN_LEN { return [] }
+    let work: Vec<str> = [pat.clone()]
+    let out: Vec<str> = []
+    let steps: u64 = 0u64
+
+    while !work.is_empty() && out.len() < moss.EC_MAX_BRACE_ALTS && steps < moss.EC_MAX_BRACE_STEPS {
+        steps += 1u64
+        let cur = work.pop() ?? ""
+        let n = cur.len()
+        if n > moss.EC_MAX_PATTERN_LEN { continue }
+        let scan: u64 = 0u64
+        let open_idx: u64 = n
+        let close_idx: u64 = n
+
+        while scan < n {
+            let depth: u64 = 0u64
+            let cur_open: u64 = n
+            let cur_close: u64 = n
+            let i: u64 = scan
+            while i < n {
+                let b = cur.byte(i)
+                if b == 92u8 && i + 1u64 < n {
+                    i += 2u64
+                    continue
+                }
+                if b == 123u8 {
+                    if depth == 0u64 { cur_open = i }
+                    depth += 1u64
+                } else if b == 125u8 && depth > 0u64 {
+                    depth -= 1u64
+                    if depth == 0u64 && cur_open < n {
+                        cur_close = i
+                        break
+                    }
+                }
+                i += 1u64
             }
-            if b == 123u8 {
-                if depth == 0u64 { cur_open = i }
-                depth += 1u64
-            } else if b == 125u8 && depth > 0u64 {
-                depth -= 1u64
-                if depth == 0u64 && cur_open < n {
-                    cur_close = i
+            if cur_open >= n || cur_close >= n { break }
+            let body = moss.str_slice(cur, cur_open + 1u64, cur_close)
+            let has_comma = false
+            let d: u64 = 0u64
+            let j: u64 = 0u64
+            while j < body.len() {
+                let b = body.byte(j)
+                if b == 92u8 && j + 1u64 < body.len() {
+                    j += 2u64
+                    continue
+                }
+                if b == 123u8 { d += 1u64 }
+                else if b == 125u8 && d > 0u64 { d -= 1u64 }
+                else if b == 44u8 && d == 0u64 {
+                    has_comma = true
                     break
                 }
+                j += 1u64
             }
-            i += 1u64
+            if !has_comma && ec_parse_num_range(body).is_some() {
+                scan = cur_close + 1u64
+                continue
+            }
+            open_idx = cur_open
+            close_idx = cur_close
+            break
         }
-        if cur_open >= n || cur_close >= n { break }
-        let body = moss.str_slice(pat, cur_open + 1u64, cur_close)
-        // Check if this brace group has any top-level comma.
-        let has_comma = false
+
+        if open_idx >= n || close_idx >= n {
+            out.push(cur)
+            continue
+        }
+        let prefix = moss.str_slice(cur, 0u64, open_idx)
+        let body = moss.str_slice(cur, open_idx + 1u64, close_idx)
+        let suffix = moss.str_slice(cur, close_idx + 1u64, n)
+
+        let alts: Vec<str> = []
+        let start: u64 = 0u64
         let d: u64 = 0u64
         let j: u64 = 0u64
         while j < body.len() {
@@ -126,172 +176,200 @@ priv fn ec_expand_braces(pat: str) -> Vec<str> {
             if b == 123u8 { d += 1u64 }
             else if b == 125u8 && d > 0u64 { d -= 1u64 }
             else if b == 44u8 && d == 0u64 {
-                has_comma = true
-                break
+                alts.push(moss.str_slice(body, start, j))
+                start = j + 1u64
             }
             j += 1u64
         }
-        if !has_comma && ec_parse_num_range(body).is_some() {
-            // Keep `{n1..n2}` intact for O(digits) matching in `ec_match_glob_rec`.
-            scan = cur_close + 1u64
-            continue
-        }
-        open_idx = cur_open
-        close_idx = cur_close
-        break
-    }
+        alts.push(moss.str_slice(body, start, body.len()))
 
-    if open_idx >= n || close_idx >= n {
-        return [pat.clone()]
-    }
-    let prefix = moss.str_slice(pat, 0u64, open_idx)
-    let body = moss.str_slice(pat, open_idx + 1u64, close_idx)
-    let suffix = moss.str_slice(pat, close_idx + 1u64, n)
-
-    // Split body on top-level commas only.
-    let alts: Vec<str> = []
-    let start: u64 = 0u64
-    let d: u64 = 0u64
-    let j: u64 = 0u64
-    while j < body.len() {
-        let b = body.byte(j)
-        if b == 92u8 && j + 1u64 < body.len() {
-            j += 2u64
-            continue
+        let k = alts.len()
+        while k > 0u64 {
+            k -= 1u64
+            let combined = prefix.clone()
+            combined.push(alts[k])
+            combined.push(suffix)
+            if combined.len() <= moss.EC_MAX_PATTERN_LEN && work.len() < moss.EC_MAX_BRACE_ALTS {
+                work.push(combined)
+            }
         }
-        if b == 123u8 { d += 1u64 }
-        else if b == 125u8 && d > 0u64 { d -= 1u64 }
-        else if b == 44u8 && d == 0u64 {
-            alts.push(moss.str_slice(body, start, j))
-            start = j + 1u64
-        }
-        j += 1u64
-    }
-    alts.push(moss.str_slice(body, start, body.len()))
-
-    let out: Vec<str> = []
-    for k in 0u64..alts.len() {
-        let combined = prefix.clone()
-        combined.push(alts[k])
-        combined.push(suffix)
-        let expanded = ec_expand_braces(combined)
-        for m in 0u64..expanded.len() {
-            out.push(expanded[m].clone())
-        }
-        if out.len() > 64u64 { break }
     }
     move out
 }
 
-/// Matches a single EditorConfig glob `pat` (supporting `*`, `**`, `?`, `[...]`, and `{n1..n2}`)
-/// against `text` (bytes).
-priv fn ec_match_glob_rec(pat: str, pi: u64, text: str, ti: u64) -> bool {
+/// Iteratively matches a single EditorConfig glob `pat` (supporting `*`, `**`, `?`, `[...]`,
+/// and `{n1..n2}`) against `text` in strictly bounded O(pn * tn) time and zero call-stack recursion
+/// via an explicit `(pi, ti)` memoized state stack (eliminating exponential backtracking and stack overflow).
+priv fn ec_match_glob(pat: str, text: str) -> bool {
     let pn = pat.len()
     let tn = text.len()
-    if pi >= pn { return ti >= tn }
+    if pn > moss.EC_MAX_PATTERN_LEN || tn > moss.EC_MAX_TEXT_LEN { return false }
+    let stride = tn + 1u64
+    let visited: Vec<bool> = Vec.filled<bool>((pn + 1u64) * stride, false)
+    let stack: Vec<(u64, u64)> = [(0u64, 0u64)]
+    visited[0u64] = true
 
-    let pb = pat.byte(pi)
-    if pb == 92u8 && pi + 1u64 < pn {
-        if ti >= tn || text.byte(ti) != pat.byte(pi + 1u8.to_u64()) { return false }
-        return ec_match_glob_rec(pat, pi + 2u64, text, ti + 1u64)
-    }
-    if pb == 123u8 {
-        let close = pi + 1u64
-        while close < pn && pat.byte(close) != 125u8 { close += 1u64 }
-        if close < pn {
-            let body = moss.str_slice(pat, pi + 1u64, close)
-            if ec_parse_num_range(body) is .Some((n1, n2)) {
-                if ti >= tn { return false }
-                let lo = if n1 <= n2 { n1 } else { n2 }
-                let hi = if n1 <= n2 { n2 } else { n1 }
-                let num_start = ti
-                let has_neg = text.byte(ti) == 45u8
-                if has_neg {
-                    if lo >= 0i64 { return false }
-                    num_start = ti + 1u64
+    while !stack.is_empty() {
+        let (pi, ti) = stack.pop() ?? (0u64, 0u64)
+        if pi >= pn {
+            if ti >= tn { return true }
+            continue
+        }
+
+        let pb = pat.byte(pi)
+        if pb == 92u8 && pi + 1u64 < pn {
+            if ti < tn && text.byte(ti) == pat.byte(pi + 1u64) {
+                let np = pi + 2u64
+                let nt = ti + 1u64
+                let vi = np * stride + nt
+                if !visited[vi] {
+                    visited[vi] = true
+                    stack.push((np, nt))
                 }
-                if num_start >= tn { return false }
-                let end = num_start
-                while end < tn && text.byte(end) >= 48u8 && text.byte(end) <= 57u8 {
-                    end += 1u64
-                    let slice = moss.str_slice(text, ti, end)
-                    if ec_parse_strict_i64(slice) is .Some(val) {
-                        if val >= lo && val <= hi {
-                            if ec_match_glob_rec(pat, close + 1u64, text, end) {
-                                return true
+            }
+            continue
+        }
+        if pb == 123u8 {
+            let close = pi + 1u64
+            while close < pn && pat.byte(close) != 125u8 { close += 1u64 }
+            if close < pn {
+                let body = moss.str_slice(pat, pi + 1u64, close)
+                if ec_parse_num_range(body) is .Some((n1, n2)) {
+                    if ti >= tn { continue }
+                    let lo = if n1 <= n2 { n1 } else { n2 }
+                    let hi = if n1 <= n2 { n2 } else { n1 }
+                    let num_start = ti
+                    let has_neg = text.byte(ti) == 45u8
+                    if has_neg {
+                        if lo >= 0i64 { continue }
+                        num_start = ti + 1u64
+                    }
+                    if num_start >= tn { continue }
+                    let end = num_start
+                    while end < tn && text.byte(end) >= 48u8 && text.byte(end) <= 57u8 {
+                        end += 1u64
+                        let slice = moss.str_slice(text, ti, end)
+                        if ec_parse_strict_i64(slice) is .Some(val) {
+                            if val >= lo && val <= hi {
+                                let np = close + 1u64
+                                let vi = np * stride + end
+                                if !visited[vi] {
+                                    visited[vi] = true
+                                    stack.push((np, end))
+                                }
                             }
                         }
                     }
+                    continue
                 }
-                return false
             }
         }
-    }
-    if pb == 42u8 {
-        if pi + 1u64 < pn && pat.byte(pi + 1u64) == 42u8 {
-            // `**` matches across path separators.
-            let next_p = pi + 2u64
-            while next_p < pn && pat.byte(next_p) == 42u8 { next_p += 1u64 }
-            if ec_match_glob_rec(pat, next_p, text, ti) { return true }
-            if ti < tn { return ec_match_glob_rec(pat, pi, text, ti + 1u64) }
-            return false
-        }
-        // Single `*` matches anything except `/`.
-        if ec_match_glob_rec(pat, pi + 1u64, text, ti) { return true }
-        if ti < tn && text.byte(ti) != 47u8 {
-            return ec_match_glob_rec(pat, pi, text, ti + 1u64)
-        }
-        return false
-    }
-    if pb == 63u8 {
-        if ti >= tn || text.byte(ti) == 47u8 { return false }
-        return ec_match_glob_rec(pat, pi + 1u64, text, ti + 1u64)
-    }
-    if pb == 91u8 {
-        let close = pi + 1u64
-        while close < pn && pat.byte(close) != 93u8 { close += 1u64 }
-        if close < pn && ti < tn {
-            let tb = text.byte(ti)
-            if tb == 47u8 { return false }
-            let k = pi + 1u64
-            let neg = false
-            if k < close && (pat.byte(k) == 33u8 || pat.byte(k) == 94u8) {
-                neg = true
-                k += 1u64
+        if pb == 42u8 {
+            if pi + 1u64 < pn && pat.byte(pi + 1u64) == 42u8 {
+                // `**` matches across path separators.
+                let next_p = pi + 2u64
+                while next_p < pn && pat.byte(next_p) == 42u8 { next_p += 1u64 }
+                let vi0 = next_p * stride + ti
+                if !visited[vi0] {
+                    visited[vi0] = true
+                    stack.push((next_p, ti))
+                }
+                if ti < tn {
+                    let vi1 = pi * stride + (ti + 1u64)
+                    if !visited[vi1] {
+                        visited[vi1] = true
+                        stack.push((pi, ti + 1u64))
+                    }
+                }
+                continue
             }
-            let matched = false
-            while k < close {
-                let c = pat.byte(k)
-                if k + 2u64 < close && pat.byte(k + 1u64) == 45u8 {
-                    let hi = pat.byte(k + 2u64)
-                    if tb >= c && tb <= hi { matched = true }
-                    k += 3u64
-                } else {
-                    if tb == c { matched = true }
+            // Single `*` matches anything except `/`.
+            let vi0 = (pi + 1u64) * stride + ti
+            if !visited[vi0] {
+                visited[vi0] = true
+                stack.push((pi + 1u64, ti))
+            }
+            if ti < tn && text.byte(ti) != 47u8 {
+                let vi1 = pi * stride + (ti + 1u64)
+                if !visited[vi1] {
+                    visited[vi1] = true
+                    stack.push((pi, ti + 1u64))
+                }
+            }
+            continue
+        }
+        if pb == 63u8 {
+            if ti < tn && text.byte(ti) != 47u8 {
+                let np = pi + 1u64
+                let nt = ti + 1u64
+                let vi = np * stride + nt
+                if !visited[vi] {
+                    visited[vi] = true
+                    stack.push((np, nt))
+                }
+            }
+            continue
+        }
+        if pb == 91u8 {
+            let close = pi + 1u64
+            while close < pn && pat.byte(close) != 93u8 { close += 1u64 }
+            if close < pn && ti < tn {
+                let tb = text.byte(ti)
+                if tb == 47u8 { continue }
+                let k = pi + 1u64
+                let neg = false
+                if k < close && (pat.byte(k) == 33u8 || pat.byte(k) == 94u8) {
+                    neg = true
                     k += 1u64
                 }
+                let matched = false
+                while k < close {
+                    let c = pat.byte(k)
+                    if k + 2u64 < close && pat.byte(k + 1u64) == 45u8 {
+                        let hi = pat.byte(k + 2u64)
+                        if tb >= c && tb <= hi { matched = true }
+                        k += 3u64
+                    } else {
+                        if tb == c { matched = true }
+                        k += 1u64
+                    }
+                }
+                if matched != neg {
+                    let np = close + 1u64
+                    let nt = ti + 1u64
+                    let vi = np * stride + nt
+                    if !visited[vi] {
+                        visited[vi] = true
+                        stack.push((np, nt))
+                    }
+                }
+                continue
             }
-            if matched != neg {
-                return ec_match_glob_rec(pat, close + 1u64, text, ti + 1u64)
+        }
+        if ti < tn && text.byte(ti) == pb {
+            let np = pi + 1u64
+            let nt = ti + 1u64
+            let vi = np * stride + nt
+            if !visited[vi] {
+                visited[vi] = true
+                stack.push((np, nt))
             }
-            return false
         }
     }
-    if ti >= tn || text.byte(ti) != pb { return false }
-    ec_match_glob_rec(pat, pi + 1u64, text, ti + 1u64)
+    false
 }
 
 pub fn ec_section_matches(section: str, rel_path: str) -> bool {
     let norm_rel = ec_strip_leading_slash(ec_normalize_slashes(rel_path))
     let base = ec_basename(norm_rel)
     let raw_pat = ec_trim(ec_normalize_slashes(section))
-    if raw_pat.is_empty() { return false }
+    if raw_pat.is_empty() || raw_pat.len() > moss.EC_MAX_PATTERN_LEN { return false }
     let has_slash = raw_pat.contains("/")
     let pat = if has_slash { ec_strip_leading_slash(raw_pat) } else { raw_pat }
     let target = if has_slash { norm_rel } else { base }
     let alts = ec_expand_braces(pat)
     for i in 0u64..alts.len() {
-        if ec_match_glob_rec(alts[i], 0u64, target, 0u64) { return true }
+        if ec_match_glob(alts[i], target) { return true }
     }
     false
 }
@@ -514,7 +592,10 @@ pub fn load_editorconfig(file_path: str) -> moss.EditorConfigProps needs { std.s
         let ec_path = std.path.join(dir, ".editorconfig")
         let exists = std.sys.Fs.exists(ec_path) catch { std.sys.IoError { .. } => false }
         if exists {
-            let txt_opt: Option<str> = try { .Some(std.sys.Fs.read_text(ec_path)?) } catch {
+            let txt_opt: Option<str> = try {
+                let raw_bytes = std.sys.Fs.read_regular_bounded_nofollow(ec_path, moss.EC_MAX_FILE_BYTES)?
+                .Some(std.text.from_utf8_slice(raw_bytes.view_of())?)
+            } catch {
                 std.sys.IoError { .. } => .None
                 std.Malformed { .. } => .None
             }

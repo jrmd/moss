@@ -681,3 +681,36 @@ test "editorconfig honors unset across sections and parent directories, plus num
         assert loaded.insert_final_newline == .Some(true)
     }
 }
+
+test "editorconfig resists ReDoS glob backtracking, deep brace/star patterns, and oversized files" {
+    // 1. Exponential ** backtracking pattern completes instantaneously (O(pn * tn)).
+    assert !moss.ec_section_matches("**a**a**a**a**a**a**a**a**b", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+    assert moss.ec_section_matches("**a**a**a**b", "xxaayyaazzaab")
+
+    // 2. Deeply repeated braces and star runs do not stack-overflow.
+    let braces = std.bytes.Bytes.new()
+    for _ in 0u64..150u64 { braces.push_str("{a}") }
+    assert !moss.ec_section_matches(braces.to_str()?, "a")
+
+    let stars = std.bytes.Bytes.new()
+    for _ in 0u64..400u64 { stars.push_str("*") }
+    assert moss.ec_section_matches(stars.to_str()?, "foo.txt")
+
+    let over_stars = std.bytes.Bytes.new()
+    for _ in 0u64..600u64 { over_stars.push_str("*") }
+    assert !moss.ec_section_matches(over_stars.to_str()?, "foo.txt")
+
+    // 3. Oversized .editorconfig (> 256 KiB) is safely skipped without unbounded allocation.
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("moss-ec-big-")?
+        defer td.close_quiet()
+        let big = std.bytes.Bytes.with_capacity(262200u64)
+        big.push_str("root = true\n[*]\nindent_size = 2\n# ")
+        for _ in 0u64..262160u64 { big.push_byte(65u8) }
+        std.sys.Fs.write_atomic(std.path.join(td.path(), ".editorconfig"), big.view_of())?
+        let target = std.path.join(td.path(), "main.blood")
+        moss.write_file_text(target, "fn main() {}\n")?
+        let loaded = moss.load_editorconfig(target)
+        assert loaded.indent_size.is_none()
+    }
+}
