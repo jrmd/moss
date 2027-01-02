@@ -1358,3 +1358,75 @@ test "vim utf8 find-char long di-brace marks jumplist scroll case and inc-dec" {
     let _ = moss.handle_key(mut vim, mut bm, moss.k_ctrl("u"))
     assert bm.cursor.line == 0u64
 }
+
+test "non-vim multi-cursor delete shifting, cmd+delete, pgup/pgdn, visual-col vertical nav, autopairs & eol dirty" {
+    let vim = moss.VimState.new()
+    vim.vim_mode = false
+    vim.mode = moss.EditorMode.Insert
+    vim.viewport_lines = 2u64
+
+    // 1. Multi-cursor forward Delete on same line must shift right-side cursor left.
+    let b = moss.Buffer.from_text("t.txt", "axbxc")
+    b.cursor = moss.Pos.new(0u64, 1u64)
+    b.toggle_extra_cursor(moss.Pos.new(0u64, 3u64))
+    let _ = moss.handle_key(mut vim, mut b, moss.KeyEvent { code: moss.VIM_KEY_DELETE })
+    assert b.line(0u64) == "abc"
+    assert b.cursor == moss.Pos.new(0u64, 1u64)
+    assert b.extra_cursors.len() == 1u64
+    assert b.extra_cursors[0u64].pos == moss.Pos.new(0u64, 2u64)
+
+    // 2. Cmd+Delete deletes to end of line.
+    let b2 = moss.Buffer.from_text("t.txt", "hello world")
+    b2.cursor = moss.Pos.new(0u64, 5u64)
+    let _ = moss.handle_key(mut vim, mut b2, moss.KeyEvent { code: moss.VIM_KEY_DELETE, mods: moss.KeyMod { super: true } })
+    assert b2.line(0u64) == "hello"
+
+    // 3. PageDown / Shift+PageUp work in non-vim mode.
+    let b3 = moss.Buffer.from_text("t.txt", "l0\nl1\nl2\nl3\nl4")
+    b3.cursor = moss.Pos.new(0u64, 1u64)
+    let _ = moss.handle_key(mut vim, mut b3, moss.KeyEvent { code: moss.VIM_KEY_PAGE_DOWN })
+    assert b3.cursor.line == 2u64
+    let _ = moss.handle_key(mut vim, mut b3, moss.KeyEvent { code: moss.VIM_KEY_PAGE_UP, mods: moss.KeyMod { shift: true } })
+    assert b3.cursor.line == 0u64
+    assert b3.selection_anchor == .Some(moss.Pos.new(2u64, 1u64))
+
+    // 4. Visual-column vertical navigation across tabs preserves display column.
+    let b4 = moss.Buffer.from_text("t.txt", "\tfoo\na\n01234567")
+    vim.tab_width = 4u64
+    b4.cursor = moss.Pos.new(0u64, 2u64) // '\t' (4 cols) + 'f' (1 col) = visual col 5
+    let _ = moss.handle_key(mut vim, mut b4, moss.KeyEvent { code: moss.VIM_KEY_DOWN })
+    assert b4.cursor == moss.Pos.new(1u64, 1u64)
+    let _ = moss.handle_key(mut vim, mut b4, moss.KeyEvent { code: moss.VIM_KEY_DOWN })
+    assert b4.cursor == moss.Pos.new(2u64, 5u64)
+
+    // 5. move_lines (Alt+j) preserves original cursor column & records accurate redo cursor.
+    let b5 = moss.Buffer.from_text("t.txt", "abcdef\n123456")
+    b5.cursor = moss.Pos.new(0u64, 4u64)
+    let _ = moss.handle_key(mut vim, mut b5, moss.KeyEvent { code: 106u32, text: "j", mods: moss.KeyMod { alt: true } })
+    assert b5.to_text() == "123456\nabcdef"
+    assert b5.cursor == moss.Pos.new(1u64, 4u64)
+    let _ = b5.undo()
+    assert b5.cursor == moss.Pos.new(0u64, 4u64)
+    let _ = b5.redo()
+    assert b5.cursor == moss.Pos.new(1u64, 4u64)
+
+    // 6. Autopairs replacing a selection with `)` inserts `)` rather than skipping over next `)`.
+    let b6 = moss.Buffer.from_text("t.txt", "foo(bar)")
+    b6.selection_anchor = .Some(moss.Pos.new(0u64, 4u64))
+    b6.cursor = moss.Pos.new(0u64, 7u64)
+    let _ = moss.handle_key(mut vim, mut b6, moss.KeyEvent { code: 41u32, text: ")" })
+    assert b6.line(0u64) == "foo())"
+
+    // 7. set_line_ending keeps dirty == true even after undoing prior text edit.
+    let b7 = moss.Buffer.from_text("t.txt", "hello\nworld")
+    b7.mark_saved()
+    let _ = b7.insert_text(moss.Pos.new(0u64, 5u64), "!")
+    assert b7.set_line_ending("crlf")
+    assert b7.dirty
+    let _ = b7.undo()
+    assert b7.dirty
+
+    // 8. Python `//` floor division does not break matching_pair.
+    let b8 = moss.Buffer.from_text("t.py", "x = (a // b)")
+    assert b8.matching_pair(moss.Pos.new(0u64, 4u64)) == .Some(moss.Pos.new(0u64, 11u64))
+}

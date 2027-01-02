@@ -889,6 +889,7 @@ pub struct Buffer {
     pub title: str = "[No Name]"
     pub dirty: bool = false
     pub line_ending: str = "\n"
+    pub saved_line_ending: str = "\n"
     pub lang_hint: str = "text"
     pub indent_width: Option<u64> = .None
     pub expand_tab: Option<bool> = .None
@@ -905,6 +906,9 @@ pub struct Buffer {
     pub cursor: moss.Pos = moss.Pos {}
     pub extra_cursors: Vec<moss.ExtraCursor> = []
     pub preferred_col: u64 = 0u64
+    pub preferred_vis_col: u64 = 0u64
+    pub preferred_vis_cursor: Option<moss.Pos> = .None
+    pub preferred_vis_ver: u64 = 0u64
     pub selection_anchor: Option<moss.Pos> = .None
     pub undo_group_depth: u64 = 0u64
     pub undo_group_saved: bool = false
@@ -921,6 +925,7 @@ pub struct Buffer {
 /// Marks the buffer's current edit state as saved on disk, updating `saved_edit_id` and `dirty`.
 pub fn Buffer.mark_saved(mut b: moss.Buffer) {
     b.saved_edit_id = b.current_edit_id
+    b.saved_line_ending = b.line_ending.clone()
     b.dirty = false
 }
 
@@ -958,7 +963,8 @@ pub fn Buffer.from_text(path: str, text: str) -> moss.Buffer {
         path: path.clone()
         title
         dirty: false
-        line_ending
+        line_ending: line_ending.clone()
+        saved_line_ending: line_ending
         lang_hint
         indent_width: .None
         expand_tab: .None
@@ -991,11 +997,38 @@ pub fn Buffer.set_line_ending(mut b: moss.Buffer, raw: str) -> bool {
     let target = if k == "crlf" || k == "dos" || raw == "\r\n" { "\r\n" } else { "\n" }
     if b.line_ending == target { return false }
     b.line_ending = target
-    b.next_edit_id += 1u64
-    b.current_edit_id = b.next_edit_id
-    b.dirty = true
+    b.dirty = b.current_edit_id != b.saved_edit_id || b.line_ending != b.saved_line_ending
     b.edit_version += 1u64
     true
+}
+
+/// Resolves the sticky visual column for vertical movement from `b.cursor`.
+pub fn Buffer.resolve_vertical_vis_col(b: moss.Buffer, tab_width: u64) -> u64 {
+    let tw = if tab_width == 0u64 { 2u64 } else { tab_width }
+    if b.preferred_vis_cursor == .Some(b.cursor) && b.preferred_vis_ver == b.edit_version {
+        return b.preferred_vis_col
+    }
+    moss.visual_col_for_byte_with_tab(b.line(b.cursor.line), b.cursor.col, tw)
+}
+
+/// Maps a visual column onto `target_line`, clamped for Insert or Normal mode.
+pub fn Buffer.vertical_pos_for_vis(b: moss.Buffer, target_line: u64, vis_col: u64, tab_width: u64, normal_clamp: bool) -> moss.Pos {
+    let lc = b.line_count()
+    let ln = if lc == 0u64 { 0u64 } else if target_line >= lc { lc - 1u64 } else { target_line }
+    let tw = if tab_width == 0u64 { 2u64 } else { tab_width }
+    let byte_col = moss.byte_col_for_visual_with_tab(b.line(ln), vis_col, tw)
+    let raw = moss.Pos.new(ln, byte_col)
+    if normal_clamp { b.clamp_normal_pos(raw) } else { b.clamp_pos(raw) }
+}
+
+/// Moves `b.cursor` vertically onto `target_line` preserving visual display column across tabs and UTF-8.
+pub fn Buffer.step_vertical_pos(mut b: moss.Buffer, target_line: u64, tab_width: u64, normal_clamp: bool) -> moss.Pos {
+    let vis = b.resolve_vertical_vis_col(tab_width)
+    let np = b.vertical_pos_for_vis(target_line, vis, tab_width, normal_clamp)
+    b.preferred_vis_col = vis
+    b.preferred_vis_cursor = .Some(np)
+    b.preferred_vis_ver = b.edit_version
+    np
 }
 
 /// Overrides the buffer's indentation mode and width without rewriting existing lines.
@@ -1057,6 +1090,10 @@ pub fn Buffer.convert_indent_to_spaces(mut b: moss.Buffer, width: u64) -> u64 {
     b.begin_undo_group()
     b.apply_line_splice(first_ch, last_ch + 1u64, move slice_out)
     b.cursor = b.clamp_pos(b.cursor)
+    if b.selection_anchor is .Some(anc) {
+        b.selection_anchor = .Some(b.clamp_pos(anc))
+    }
+    b.extra_cursors = moss.clamp_extra_cursors(b, b.extra_cursors)
     b.preferred_col = b.cursor.col
     b.end_undo_group()
     changed
@@ -1111,6 +1148,10 @@ pub fn Buffer.convert_indent_to_tabs(mut b: moss.Buffer, width: u64) -> u64 {
     b.begin_undo_group()
     b.apply_line_splice(first_ch, last_ch + 1u64, move slice_out)
     b.cursor = b.clamp_pos(b.cursor)
+    if b.selection_anchor is .Some(anc) {
+        b.selection_anchor = .Some(b.clamp_pos(anc))
+    }
+    b.extra_cursors = moss.clamp_extra_cursors(b, b.extra_cursors)
     b.preferred_col = b.cursor.col
     b.end_undo_group()
     changed
@@ -1298,7 +1339,7 @@ priv fn Buffer.has_selection_at(b: moss.Buffer, rng: moss.Range) -> bool {
 
 /// Adds a new extra cursor directly above (`down == false`) or below (`down == true`)
 /// the topmost/bottommost active cursor, preserving column when possible.
-pub fn Buffer.add_cursor_vertical(mut b: moss.Buffer, down: bool) -> bool {
+pub fn Buffer.add_cursor_vertical(mut b: moss.Buffer, down: bool, tab_width: u64 = 4u64) -> bool {
     let lc = b.line_count()
     if lc <= 1u64 { return false }
     let ref_pos = b.cursor
@@ -1317,7 +1358,9 @@ pub fn Buffer.add_cursor_vertical(mut b: moss.Buffer, down: bool) -> bool {
         if ref_pos.line == 0u64 { return false }
         ref_pos.line - 1u64
     }
-    let col = b.preferred_col
+    let tw = if tab_width == 0u64 { 2u64 } else { tab_width }
+    let vis = moss.visual_col_for_byte_with_tab(b.line(b.cursor.line), b.cursor.col, tw)
+    let col = moss.byte_col_for_visual_with_tab(b.line(next_line), vis, tw)
     let target = b.clamp_pos(moss.Pos.new(next_line, col))
     if target == b.cursor { return false }
     for i in 0u64..b.extra_cursors.len() {
@@ -1666,12 +1709,17 @@ pub fn Buffer.replace_text_preserving_cursor_undoable(mut b: moss.Buffer, new_te
     let saved_cursor = b.cursor
     let saved_pref = b.preferred_col
     let saved_extras = moss.clone_extra_cursors(b.extra_cursors)
+    let in_group = b.undo_group_depth > 0u64
+    let before_undo_len = b.undo_stack.len()
     let changed = b.replace_all_text(new_text)
     if changed {
         b.cursor = b.clamp_pos(saved_cursor)
         b.preferred_col = saved_pref
+        if b.selection_anchor is .Some(anc) {
+            b.selection_anchor = .Some(b.clamp_pos(anc))
+        }
         b.extra_cursors = moss.clamp_extra_cursors(b, saved_extras)
-        if b.undo_stack.len() > 0u64 {
+        if !in_group && b.undo_stack.len() > before_undo_len && b.undo_stack.len() > 0u64 {
             let last = b.undo_stack.len() - 1u64
             b.undo_stack[last].after_cursor = b.cursor
             b.undo_stack[last].after_extra_cursors = moss.clone_extra_cursors(b.extra_cursors)
@@ -1694,6 +1742,9 @@ pub fn Buffer.apply_line_edits_undoable(mut b: moss.Buffer, edits: Vec<moss.Line
     }
     b.ensure_non_empty()
     b.cursor = b.clamp_pos(b.cursor)
+    if b.selection_anchor is .Some(anc) {
+        b.selection_anchor = .Some(b.clamp_pos(anc))
+    }
     b.extra_cursors = moss.clamp_extra_cursors(b, b.extra_cursors)
     b.preferred_col = b.cursor.col
     b.end_undo_group()
@@ -1722,10 +1773,11 @@ pub fn Buffer.undo(mut b: moss.Buffer) -> Option<moss.Pos> {
     }
     b.ensure_non_empty()
     b.cursor = b.clamp_pos(entry.before_cursor)
+    b.selection_anchor = .None
     b.extra_cursors = moss.clamp_extra_cursors(b, entry.before_extra_cursors)
     b.preferred_col = b.cursor.col
     b.current_edit_id = entry.before_edit_id
-    b.dirty = b.current_edit_id != b.saved_edit_id
+    b.dirty = b.current_edit_id != b.saved_edit_id || b.line_ending != b.saved_line_ending
     b.last_edit_line = if undo_min_line < b.lines.len() { undo_min_line } else { 0u64 }
     b.edit_version += 1u64
     b.redo_stack.push(move entry)
@@ -1749,10 +1801,11 @@ pub fn Buffer.redo(mut b: moss.Buffer) -> Option<moss.Pos> {
     }
     b.ensure_non_empty()
     b.cursor = b.clamp_pos(entry.after_cursor)
+    b.selection_anchor = .None
     b.extra_cursors = moss.clamp_extra_cursors(b, entry.after_extra_cursors)
     b.preferred_col = b.cursor.col
     b.current_edit_id = entry.after_edit_id
-    b.dirty = b.current_edit_id != b.saved_edit_id
+    b.dirty = b.current_edit_id != b.saved_edit_id || b.line_ending != b.saved_line_ending
     b.last_edit_line = if redo_min_line < b.lines.len() { redo_min_line } else { 0u64 }
     b.edit_version += 1u64
     b.push_undo_entry(move entry)
@@ -2058,13 +2111,14 @@ pub fn line_code_mask(line: str, lang_hint: str) -> Vec<bool> {
     let mask = Vec.filled<bool>(n, false)
     let is_blood = lang_hint == "blood"
     let is_rust_like = is_blood || lang_hint == "rust"
-    let has_hash_comment = lang_hint == "python" || lang_hint == "shell" || lang_hint == "toml" || lang_hint == "yaml"
+    let has_hash_comment = lang_hint == "python" || lang_hint == "shell" || lang_hint == "toml" || lang_hint == "yaml" || lang_hint == "ruby" || lang_hint == "makefile" || lang_hint == "dockerfile"
     let has_dash_comment = lang_hint == "lua" || lang_hint == "sql"
+    let has_slash_comment = !has_hash_comment && !has_dash_comment && lang_hint != "html" && lang_hint != "css" && lang_hint != "markdown"
     let i: u64 = 0u64
     while i < n {
         let b = line.byte(i)
-        // Line comment `// ...`
-        if b == 47u8 && i + 1u64 < n && line.byte(i + 1u64) == 47u8 {
+        // Line comment `// ...` (C-family / JS / TS / Go / Rust / Blood / Swift / Java / PHP)
+        if has_slash_comment && b == 47u8 && i + 1u64 < n && line.byte(i + 1u64) == 47u8 {
             break
         }
         // Inline block comment `/* ... */` (languages other than Blood)
@@ -2342,5 +2396,11 @@ pub fn Buffer.toggle_comment_lines(mut b: moss.Buffer, start_line: u64, end_line
     }
     b.begin_undo_group()
     b.apply_line_splice(a, z + 1u64, move updated_slice)
+    b.cursor = b.clamp_pos(b.cursor)
+    if b.selection_anchor is .Some(anc) {
+        b.selection_anchor = .Some(b.clamp_pos(anc))
+    }
+    b.extra_cursors = moss.clamp_extra_cursors(b, b.extra_cursors)
+    b.preferred_col = b.cursor.col
     b.end_undo_group()
 }

@@ -1583,6 +1583,7 @@ pub fn app_replace_current(mut app: moss.App) -> bool {
     let target = app.vim.search_matches[idx]
     let bi = app.active_buf
     let repl = app.find_replace.replace_text.clone()
+    app.vim.break_coalesce_undo(mut app.buffers[bi])
 
     app.buffers[bi].begin_undo_group()
     let after = app.buffers[bi].replace_range(target, repl)
@@ -1615,6 +1616,7 @@ pub fn app_replace_all(mut app: moss.App) -> u64 {
     let repl = app.find_replace.replace_text.clone()
     let matches = app.vim.search_matches.clone()
     let min_line = matches[0u64].start.line
+    app.vim.break_coalesce_undo(mut app.buffers[bi])
 
     app.buffers[bi].begin_undo_group()
     let i = count
@@ -1912,24 +1914,30 @@ pub fn app_handle_editor_multi_click(mut app: moss.App, bi: u64, pos: moss.Pos, 
     }
 
     if within_time && app.editor_click_count == 2u64 && p.line == app.editor_last_click_pos.line {
-        // Triple-click: select whole line in VisualLine
+        // Triple-click: select whole line (VisualLine in Vim mode; full line range in non-Vim mode)
         app.editor_click_count = 3u64
         app.editor_last_click_ms = now_ms
         app.editor_last_click_pos = p
 
         let line_s = app.buffers[bi].line(p.line)
         let n = line_s.len()
-        app.vim.mode = moss.EditorMode.VisualLine
-        app.buffers[bi].selection_anchor = .Some(moss.Pos.new(p.line, 0u64))
-        let end_col = if n == 0u64 {
-            0u64
-        } else if app.cfg.vim_mode {
-            moss.prev_char_col(line_s, n)
+        if app.cfg.vim_mode {
+            app.vim.mode = moss.EditorMode.VisualLine
+            app.buffers[bi].selection_anchor = .Some(moss.Pos.new(p.line, 0u64))
+            let end_col = if n == 0u64 { 0u64 } else { moss.prev_char_col(line_s, n) }
+            app.buffers[bi].cursor = moss.Pos.new(p.line, end_col)
+            app.buffers[bi].preferred_col = end_col
         } else {
-            n
+            app.vim.mode = moss.EditorMode.Insert
+            app.buffers[bi].selection_anchor = .Some(moss.Pos.new(p.line, 0u64))
+            let end_pos = if p.line + 1u64 < app.buffers[bi].line_count() {
+                moss.Pos.new(p.line + 1u64, 0u64)
+            } else {
+                moss.Pos.new(p.line, n)
+            }
+            app.buffers[bi].cursor = end_pos
+            app.buffers[bi].preferred_col = end_pos.col
         }
-        app.buffers[bi].cursor = moss.Pos.new(p.line, end_col)
-        app.buffers[bi].preferred_col = end_col
         app.dirty_frame = true
         return true
     }
@@ -1970,13 +1978,19 @@ pub fn app_multi_cursor_copy(app: moss.App) -> Option<str> {
     }
     ranges.sort_by { a, b =>
         let c = moss.pos_cmp(a.start, b.start)
-        if c < 0i64 { .Less } else if c > 0i64 { .Greater } else { .Equal }
+        if c < 0i64 { .Less } else if c > 0i64 { .Greater } else {
+            let c2 = moss.pos_cmp(a.end, b.end)
+            if c2 < 0i64 { .Less } else if c2 > 0i64 { .Greater } else { .Equal }
+        }
     }
 
     let out = ""
+    let emitted: u64 = 0u64
     for i in 0u64..ranges.len() {
-        if i > 0u64 { out.push("\n") }
+        if i > 0u64 && ranges[i] == ranges[i - 1u64] { continue }
+        if emitted > 0u64 { out.push("\n") }
         out.push(app.buffers[bi].slice_range(ranges[i]))
+        emitted += 1u64
     }
     .Some(out)
 }
@@ -2012,12 +2026,25 @@ pub fn app_multi_cursor_cut(mut app: moss.App) -> Option<str> {
     }
 
     let min_line = entries[entries.len() - 1u64].2.start.line
+    let last_cut_start: Option<moss.Pos> = .None
     app.buffers[bi].begin_undo_group()
     for i in 0u64..entries.len() {
-        let (is_prim, idx, rng) = entries[i]
-        let same_as_prev = i > 0u64 && rng == entries[i - 1u64].2
-        if !same_as_prev && !moss.Range.is_empty(rng) {
+        let (is_prim, idx, raw_rng) = entries[i]
+        let rng = match last_cut_start {
+            .Some(prev_s) => if moss.pos_cmp(raw_rng.end, prev_s) > 0i64 {
+                if moss.pos_cmp(raw_rng.start, prev_s) >= 0i64 {
+                    moss.Range.empty(prev_s)
+                } else {
+                    moss.Range.new(raw_rng.start, prev_s)
+                }
+            } else {
+                raw_rng
+            }
+            .None => raw_rng
+        }
+        if !moss.Range.is_empty(rng) {
             let _ = app.buffers[bi].delete_range(rng)
+            last_cut_start = .Some(rng.start)
             let line_delta = rng.start.line.to_i64() - rng.end.line.to_i64()
             let col_delta = rng.start.col.to_i64() - rng.end.col.to_i64()
             for j in 0u64..i {

@@ -1290,8 +1290,8 @@ pub fn copy_active_selection_or_line(app: moss.App) -> str {
 
 priv fn line_delete_range(b: moss.Buffer, start_line: u64, end_line: u64) -> moss.Range {
     let lc = b.line_count()
-    if start_line == 0u64 && end_line + 1u64 < lc {
-        moss.Range.new(moss.Pos.new(0u64, 0u64), moss.Pos.new(end_line + 1u64, 0u64))
+    if end_line + 1u64 < lc {
+        moss.Range.new(moss.Pos.new(start_line, 0u64), moss.Pos.new(end_line + 1u64, 0u64))
     } else if start_line > 0u64 {
         let prev_len = b.line(start_line - 1u64).len()
         moss.Range.new(moss.Pos.new(start_line - 1u64, prev_len), moss.Pos.new(end_line, b.line(end_line).len()))
@@ -1303,6 +1303,7 @@ priv fn line_delete_range(b: moss.Buffer, start_line: u64, end_line: u64) -> mos
 pub fn cut_active_selection_or_line(mut app: moss.App) -> str {
     if app.active_buf >= app.buffers.len() { return "" }
     let bi = app.active_buf
+    app.vim.break_coalesce_undo(mut app.buffers[bi])
     if moss.app_multi_cursor_cut(mut app) is .Some(mc_txt) {
         app.vim.register_unnamed = mc_txt.clone()
         app.vim.register_linewise = false
@@ -1313,6 +1314,9 @@ pub fn cut_active_selection_or_line(mut app: moss.App) -> str {
         return mc_txt
     }
     let txt = copy_active_selection_or_line(app)
+    let was_visual = app.vim.mode == moss.EditorMode.Visual
+        || app.vim.mode == moss.EditorMode.VisualLine
+        || app.vim.mode == moss.EditorMode.VisualBlock
     let rest_mode = if app.cfg.vim_mode { moss.EditorMode.Normal } else { moss.EditorMode.Insert }
     if selection_byte_range(app.buffers[bi], app.vim.mode) is .Some(rng) {
         let was_linewise = app.vim.mode == moss.EditorMode.VisualLine
@@ -1321,27 +1325,36 @@ pub fn cut_active_selection_or_line(mut app: moss.App) -> str {
         } else {
             rng
         }
+        app.buffers[bi].begin_undo_group()
         let _ = app.buffers[bi].delete_range(del_rng)
         app.buffers[bi].selection_anchor = .None
-        app.vim.mode = rest_mode
+        if was_visual {
+            app.vim.mode = rest_mode
+        }
         app.vim.register_unnamed = txt.clone()
         app.vim.register_linewise = was_linewise
-        app.buffers[bi].cursor = if app.cfg.vim_mode {
+        app.buffers[bi].cursor = if app.cfg.vim_mode && app.vim.mode != moss.EditorMode.Insert {
             app.buffers[bi].clamp_normal_pos(app.buffers[bi].cursor)
         } else {
             app.buffers[bi].clamp_pos(app.buffers[bi].cursor)
         }
+        app.buffers[bi].preferred_col = app.buffers[bi].cursor.col
+        app.buffers[bi].end_undo_group()
     } else {
         let cur_ln = app.buffers[bi].cursor.line
         let del_rng = line_delete_range(app.buffers[bi], cur_ln, cur_ln)
+        app.buffers[bi].begin_undo_group()
         let _ = app.buffers[bi].delete_range(del_rng)
         app.vim.register_unnamed = txt.clone()
         app.vim.register_linewise = true
-        app.buffers[bi].cursor = if app.cfg.vim_mode {
-            app.buffers[bi].clamp_normal_pos(moss.Pos.new(cur_ln, 0u64))
+        let target_ln = if cur_ln < app.buffers[bi].line_count() { cur_ln } else if app.buffers[bi].line_count() > 0u64 { app.buffers[bi].line_count() - 1u64 } else { 0u64 }
+        app.buffers[bi].cursor = if app.cfg.vim_mode && app.vim.mode != moss.EditorMode.Insert {
+            app.buffers[bi].clamp_normal_pos(moss.Pos.new(target_ln, 0u64))
         } else {
-            app.buffers[bi].clamp_pos(moss.Pos.new(cur_ln, 0u64))
+            app.buffers[bi].clamp_pos(moss.Pos.new(target_ln, 0u64))
         }
+        app.buffers[bi].preferred_col = app.buffers[bi].cursor.col
+        app.buffers[bi].end_undo_group()
     }
     app.hover_active = false
     app.ensure_cache(bi)
@@ -1353,6 +1366,7 @@ pub fn cut_active_selection_or_line(mut app: moss.App) -> str {
 priv fn undo_or_redo_active(mut app: moss.App, is_redo: bool) {
     if app.active_buf >= app.buffers.len() { return }
     let bi = app.active_buf
+    app.vim.end_insert_undo(mut app.buffers[bi])
     let res = if is_redo { app.buffers[bi].redo() } else { app.buffers[bi].undo() }
     app.buffers[bi].selection_anchor = .None
     if app.vim.mode == moss.EditorMode.Visual
@@ -1361,7 +1375,12 @@ priv fn undo_or_redo_active(mut app: moss.App, is_redo: bool) {
         app.vim.mode = if app.cfg.vim_mode { moss.EditorMode.Normal } else { moss.EditorMode.Insert }
     }
     if res is .Some(pos) {
-        app.buffers[bi].cursor = pos
+        app.buffers[bi].cursor = if app.cfg.vim_mode && app.vim.mode != moss.EditorMode.Insert {
+            app.buffers[bi].clamp_normal_pos(pos)
+        } else {
+            app.buffers[bi].clamp_pos(pos)
+        }
+        app.buffers[bi].preferred_col = app.buffers[bi].cursor.col
         app.ensure_cache(bi)
         app.ensure_scroll_visible()
     }
@@ -1371,11 +1390,20 @@ priv fn undo_or_redo_active(mut app: moss.App, is_redo: bool) {
 
 pub fn select_all_active(mut app: moss.App) {
     if app.active_buf >= app.buffers.len() { return }
-    let lc = app.buffers[app.active_buf].line_count()
+    let bi = app.active_buf
+    app.vim.break_coalesce_undo(mut app.buffers[bi])
+    app.buffers[bi].clear_extra_cursors()
+    let lc = app.buffers[bi].line_count()
     let last_ln = if lc > 0u64 { lc - 1u64 } else { 0u64 }
-    let last_col = app.buffers[app.active_buf].line(last_ln).len()
-    app.buffers[app.active_buf].selection_anchor = .Some(moss.Pos.zero())
-    app.buffers[app.active_buf].cursor = moss.Pos.new(last_ln, last_col)
+    let last_line = app.buffers[bi].line(last_ln)
+    let last_col = if app.cfg.vim_mode && last_line.len() > 0u64 {
+        moss.prev_char_col(last_line, last_line.len())
+    } else {
+        last_line.len()
+    }
+    app.buffers[bi].selection_anchor = .Some(moss.Pos.zero())
+    app.buffers[bi].cursor = moss.Pos.new(last_ln, last_col)
+    app.buffers[bi].preferred_col = last_col
     if app.cfg.vim_mode {
         app.vim.mode = moss.EditorMode.Visual
     }
@@ -1410,6 +1438,7 @@ priv fn handle_paste_text(mut app: moss.App, clip: str) needs { std.sys.Fs, std.
         app.dirty_frame = true
     } else if app.active_buf < app.buffers.len() {
         let bi = app.active_buf
+        app.vim.break_coalesce_undo(mut app.buffers[bi])
         if moss.app_multi_cursor_paste(mut app, clip) {
             app.ensure_cache(bi)
             app.ensure_scroll_visible()
@@ -1432,9 +1461,29 @@ priv fn handle_paste_text(mut app: moss.App, clip: str) needs { std.sys.Fs, std.
                 app.buffers[bi].cursor = end_pos
             }
             app.buffers[bi].preferred_col = app.buffers[bi].cursor.col
+        } else if app.vim.register_linewise && clip == app.vim.register_unnamed {
+            let cur = app.buffers[bi].cursor
+            let ins = clip.clone()
+            ins.push("\n")
+            app.buffers[bi].begin_undo_group()
+            let _ = app.buffers[bi].insert_text(moss.Pos.new(cur.line, 0u64), ins)
+            let target = moss.Pos.new(cur.line + 1u64, cur.col)
+            app.buffers[bi].cursor = if app.cfg.vim_mode && app.vim.mode == moss.EditorMode.Normal {
+                app.buffers[bi].clamp_normal_pos(target)
+            } else {
+                app.buffers[bi].clamp_pos(target)
+            }
+            app.buffers[bi].preferred_col = app.buffers[bi].cursor.col
+            app.buffers[bi].end_undo_group()
         } else {
             let cur = app.buffers[bi].cursor
-            app.buffers[bi].cursor = app.buffers[bi].insert_text(cur, clip)
+            let end_pos = app.buffers[bi].insert_text(cur, clip)
+            if app.cfg.vim_mode && app.vim.mode == moss.EditorMode.Normal {
+                let prev_c = moss.prev_char_col(app.buffers[bi].line(end_pos.line), end_pos.col)
+                app.buffers[bi].cursor = app.buffers[bi].clamp_normal_pos(moss.Pos.new(end_pos.line, prev_c))
+            } else {
+                app.buffers[bi].cursor = end_pos
+            }
             app.buffers[bi].preferred_col = app.buffers[bi].cursor.col
         }
         app.ensure_cache(bi)
@@ -4104,6 +4153,7 @@ pub fn run_gui(args: moss.CliArgs) -> u8 needs { std.sys.Host, std.os.Libc, ui.W
                             } else if aid == "toggle_comment" && editor_input_ok {
                                 if app.active_buf < app.buffers.len() {
                                     let bi = app.active_buf
+                                    app.vim.break_coalesce_undo(mut app.buffers[bi])
                                     moss.toggle_comment_selection_or_line(mut app.vim, mut app.buffers[bi])
                                     app.hover_active = false
                                     app.ensure_cache(bi)
@@ -4114,11 +4164,21 @@ pub fn run_gui(args: moss.CliArgs) -> u8 needs { std.sys.Host, std.os.Libc, ui.W
                             }
                         }
                         if consumed_global {
+                        } else if (editor_input_ok || app.find_replace.open) && kev.mods.super && !kev.mods.ctrl && !kev.mods.alt && (kev.text == "g" || kev.text == "G" || kev.code == 103u32 || kev.code == 71u32) {
+                            if !app.find_replace.query.is_empty() {
+                                moss.app_find_step(mut app, !kev.mods.shift)
+                            } else if !app.vim.last_search.is_empty() {
+                                app.find_replace.query = app.vim.last_search.clone()
+                                moss.app_recompute_find_matches(mut app)
+                                moss.app_find_step(mut app, !kev.mods.shift)
+                            }
                         } else if app.find_replace.open && !app.settings_active && !app.picker_active && !app.term_focused {
                             let _ = moss.app_handle_find_replace_key(mut app, kev)
                         } else if editor_input_ok && kev.mods.super && kev.mods.alt && !kev.mods.shift && (kev.code == moss.VIM_KEY_UP || kev.code == moss.VIM_KEY_DOWN) {
                             if app.active_buf < app.buffers.len() {
-                                if app.buffers[app.active_buf].add_cursor_vertical(kev.code == moss.VIM_KEY_DOWN) {
+                                let bi = app.active_buf
+                                let tw = app.vim.active_tab_width(app.buffers[bi])
+                                if app.buffers[bi].add_cursor_vertical(kev.code == moss.VIM_KEY_DOWN, tw) {
                                     app.vim.mode = moss.EditorMode.Insert
                                     app.status_msg = ""
                                 }
