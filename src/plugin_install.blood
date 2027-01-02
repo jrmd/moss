@@ -366,38 +366,59 @@ priv fn pi_escape_lua_str(s: str) -> str {
     out.to_str() catch { std.Malformed { .. } => "\"\"" }
 }
 
-/// Validates verbose listing output (from `tar -tvzf`), permitting only regular files (`-`)
-/// and directories (`d`) and pre-checking declared uncompressed size against `PLUGIN_EXTRACTED_MAX_BYTES`.
+/// Validates verbose listing output (from `tar --numeric-owner -tvzf`), permitting only regular
+/// files (`-`) and directories (`d`), failing closed if any entry's declared uncompressed size
+/// cannot be parsed, and enforcing `PLUGIN_EXTRACTED_MAX_BYTES` and `PLUGIN_EXTRACTED_MAX_FILES`.
 pub fn validate_tar_verbose_modes(verbose_listing: str) -> Result<(), str> {
     let total_size: u64 = 0u64
+    let entry_count: u64 = 0u64
     let lines = verbose_listing.split("\n")
     for raw_line in lines {
         let line = raw_line.trim()
         if line.is_empty() { continue }
+        entry_count += 1u64
+        if entry_count > moss.PLUGIN_EXTRACTED_MAX_FILES {
+            return .Err("archive exceeds maximum file count (${moss.PLUGIN_EXTRACTED_MAX_FILES})")
+        }
         let kind = line.byte(0u64)
         if kind != 45u8 && kind != 100u8 {
             return .Err("archive contains disallowed entry type (only regular files and directories allowed): '$line'")
         }
-        // Extract numeric size field from bsdtar (`mode nlink user group size ...`) or GNU tar (`mode user/group size ...`).
+        // Parse declared uncompressed size strictly (fail closed on unexpected column layouts):
+        // - GNU tar: `mode user/group size YYYY-MM-DD HH:MM name` (`non_empty[1]` contains `/`, size at `[2]`)
+        // - bsdtar:  `mode nlink user group size Mon DD HH:MM name` (`non_empty[1]` is numeric nlink, size at `[4]`)
         let toks = line.split(" ")
         let non_empty: Vec<str> = []
         for t in toks {
             if !t.is_empty() { non_empty.push(t.clone()) }
         }
-        let sz_opt: Option<u64> = if non_empty.len() >= 5u64 {
-            try { .Some(std.num.parse_u64(non_empty[4u64])?) } catch { _ => .None }
+        let sz_opt: Option<u64> = if non_empty.len() >= 4u64 && non_empty[1u64].contains("/") {
+            try { .Some(std.num.parse_u64(non_empty[2u64])?) } catch { _ => .None }
+        } else if non_empty.len() >= 6u64 {
+            let nlink_ok = try {
+                let _ = std.num.parse_u64(non_empty[1u64])?
+                true
+            } catch {
+                _ => false
+            }
+            if nlink_ok {
+                try { .Some(std.num.parse_u64(non_empty[4u64])?) } catch { _ => .None }
+            } else {
+                .None
+            }
         } else {
             .None
         }
-        if sz_opt is .None && non_empty.len() >= 3u64 {
-            sz_opt = try { .Some(std.num.parse_u64(non_empty[2u64])?) } catch { _ => .None }
+        let .Some(sz) = sz_opt else {
+            return .Err("archive entry has unparseable size in verbose listing: '$line'")
         }
-        if sz_opt is .Some(sz) {
-            if sz > moss.PLUGIN_EXTRACTED_MAX_BYTES || total_size > moss.PLUGIN_EXTRACTED_MAX_BYTES - sz {
-                return .Err("archive exceeds maximum extracted size cap (${moss.PLUGIN_EXTRACTED_MAX_BYTES} bytes)")
-            }
-            total_size += sz
+        if sz > moss.PLUGIN_EXTRACTED_MAX_BYTES || total_size > moss.PLUGIN_EXTRACTED_MAX_BYTES - sz {
+            return .Err("archive exceeds maximum extracted size cap (${moss.PLUGIN_EXTRACTED_MAX_BYTES} bytes)")
         }
+        total_size += sz
+    }
+    if entry_count == 0u64 {
+        return .Err("archive verbose listing is empty")
     }
     .Ok(())
 }
@@ -724,9 +745,10 @@ pub fn plugin_install_from_tarball_in(
     }
 
     // 1. Inspect archive member names and entry types BEFORE extraction.
+    // Use `--numeric-owner` so user/group names with spaces cannot shift size columns.
     let list_out = moss.pi_run_cmd("tar", ["-tzf", tarball_path.clone()], "")?
     let _ = moss.validate_tar_listing(list_out.stdout)?
-    let verbose_out = moss.pi_run_cmd("tar", ["-tvzf", tarball_path.clone()], "")?
+    let verbose_out = moss.pi_run_cmd("tar", ["--numeric-owner", "-tvzf", tarball_path.clone()], "")?
     moss.validate_tar_verbose_modes(verbose_out.stdout)?
 
     // 2. Extract into isolated temp staging directory inside plugins_dir.
