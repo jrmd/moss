@@ -420,18 +420,29 @@ static BOOL moss_wv_is_local_origin(NSURL *url) {
     return NO;
 }
 
+static BOOL moss_wv_is_local_file_url(NSURL *url) {
+    if (url == nil || !url.isFileURL) return NO;
+    NSString *scheme = url.scheme.lowercaseString;
+    if (![scheme isEqualToString:@"file"]) return NO;
+    // Reject any host component (e.g. file://attacker.example/...) and authority credentials/port
+    // so remote NetFS/SMB resolution cannot be triggered on macOS.
+    NSString *host = url.host;
+    if (host != nil && host.length > 0) return NO;
+    if (url.port != nil || url.user != nil || url.password != nil) return NO;
+    return YES;
+}
+
 static BOOL moss_wv_is_inspect_origin(NSURL *url) {
     if (url == nil) return NO;
     if (moss_wv_is_local_origin(url) || moss_wv_is_about_blank(url)) return YES;
-    NSString *scheme = url.scheme.lowercaseString;
-    return [scheme isEqualToString:@"file"];
+    return moss_wv_is_local_file_url(url);
 }
 
 static BOOL moss_wv_is_navigation_allowed(MossWebViewHost *host, NSURL *url) {
     if (url == nil) return NO;
     if (moss_wv_is_about_blank(url)) return YES;
     if (moss_wv_is_local_origin(url)) return YES;
-    if (url.isFileURL && host != nil && host.allowedFileURL != nil) {
+    if (moss_wv_is_local_file_url(url) && host != nil && moss_wv_is_local_file_url(host.allowedFileURL)) {
         NSString *want = host.allowedFileURL.URLByStandardizingPath.path;
         NSString *got = url.URLByStandardizingPath.path;
         if (want != nil && got != nil && [want isEqualToString:got]) {
@@ -622,11 +633,13 @@ static MossWebViewHost *moss_wv_ensure_host(BOOL createIfMissing) {
 
     WKWebViewConfiguration *cfg = [[WKWebViewConfiguration alloc] init];
     cfg.preferences.javaScriptCanOpenWindowsAutomatically = NO;
+#ifdef MOSS_WEBVIEW_DEV_EXTRAS
     @try {
         [cfg.preferences setValue:@YES forKey:@"developerExtrasEnabled"];
     } @catch (NSException *ex) {
         (void)ex;
     }
+#endif
 
     WKUserContentController *ucc = cfg.userContentController ?: [[WKUserContentController alloc] init];
     cfg.userContentController = ucc;
@@ -737,15 +750,17 @@ int moss_webview_load_url(const char *url) {
             }
             if ([norm.lowercaseString hasPrefix:@"file://"]) {
                 NSURL *fileUrl = [NSURL URLWithString:norm];
-                if (fileUrl == nil) {
+                if (fileUrl == nil && [norm.lowercaseString hasPrefix:@"file:///"]) {
                     NSString *stripped = [norm substringFromIndex:7];
                     fileUrl = [NSURL fileURLWithPath:stripped];
                 }
-                fileUrl = fileUrl.URLByStandardizingPath;
-                if (fileUrl != nil && fileUrl.isFileURL) {
-                    host.allowedFileURL = fileUrl;
-                    [host.webView loadFileURL:fileUrl allowingReadAccessToURL:fileUrl];
-                    ok = 1;
+                if (moss_wv_is_local_file_url(fileUrl)) {
+                    fileUrl = fileUrl.URLByStandardizingPath;
+                    if (moss_wv_is_local_file_url(fileUrl)) {
+                        host.allowedFileURL = fileUrl;
+                        [host.webView loadFileURL:fileUrl allowingReadAccessToURL:fileUrl];
+                        ok = 1;
+                    }
                 }
                 return;
             }
