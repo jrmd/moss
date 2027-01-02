@@ -2258,3 +2258,74 @@ pub fn acp_open_prose_ref(mut app: moss.App, r: moss.AcpFileLineRef) -> bool nee
     app.dirty_frame = true
     true
 }
+
+priv fn acp_is_macos_bundle_path(path: str) -> bool {
+    let lo = std.text.ascii_lower_str(path)
+    lo.ends_with(".app") || lo.ends_with(".workflow") || lo.ends_with(".prefpane")
+        || lo.ends_with(".pkg") || lo.ends_with(".mpkg") || lo.ends_with(".action")
+        || lo.ends_with(".plugin") || lo.ends_with(".bundle")
+}
+
+/// Resolves an agent-supplied diff or permission-location file reference (`path` or `path:line`),
+/// strictly confining it to the active workspace roots and refusing directories and macOS bundles
+/// so a single click can never open out-of-workspace files or silently switch `app.project_root`.
+pub fn acp_open_confined_file_ref(mut app: moss.App, raw_ref: str) -> bool needs { std.sys.Fs } {
+    let .Some((p, ln)) = moss.acp_parse_file_line_ref(raw_ref) else {
+        return false
+    }
+    if acp_ref_has_parent_traversal(p) {
+        app.status_msg = "Refused to open unsafe agent file reference"
+        app.status_is_err = true
+        app.dirty_frame = true
+        return false
+    }
+    let roots: Vec<str> = []
+    if app.acp_active_tab < app.acp_tabs.len() {
+        let trs = app.acp_thread_roots(app.acp_active_tab)
+        for i in 0u64..trs.len() {
+            if !trs[i].is_empty() && !roots.contains(trs[i]) {
+                roots.push(trs[i].clone())
+            }
+        }
+    }
+    for i in 0u64..app.project_roots.len() {
+        if !app.project_roots[i].is_empty() && !roots.contains(app.project_roots[i]) {
+            roots.push(app.project_roots[i].clone())
+        }
+    }
+    if !app.project_root.is_empty() && !roots.contains(app.project_root) {
+        roots.push(app.project_root.clone())
+    }
+    let .Ok(full) = acp_resolve_confined_fs_path_multi(roots.view_of(), p, false) else {
+        app.status_msg = "Refused to open file outside active workspace"
+        app.status_is_err = true
+        app.dirty_frame = true
+        return false
+    }
+    let exists = std.sys.Fs.exists(full) catch { std.sys.IoError { .. } => false }
+    if !exists {
+        app.status_msg = "File not found: ${moss.buf_basename(full)}"
+        app.status_is_err = true
+        app.dirty_frame = true
+        return false
+    }
+    if acp_is_macos_bundle_path(full) {
+        app.status_msg = "Refused to open macOS bundle from agent reference: ${moss.buf_basename(full)}"
+        app.status_is_err = true
+        app.dirty_frame = true
+        return false
+    }
+    if moss.is_dir(full) {
+        app.status_msg = "Refused to open directory from agent reference: ${moss.buf_basename(full)}"
+        app.status_is_err = true
+        app.dirty_frame = true
+        return false
+    }
+    if app.acp_mode == moss.AcpViewMode.FullScreen {
+        app.acp_mode = moss.AcpViewMode.Drawer
+    }
+    app.acp_focused = false
+    app.open_file_at(full, ln, 0u64)
+    app.dirty_frame = true
+    true
+}
