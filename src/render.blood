@@ -1535,6 +1535,7 @@ pub struct StatusView {
     format_is_err: bool = false
     cmd_prefix: str = ":"
     cmd_text: str = ""
+    cmd_cursor: u64 = 0u64
     breadcrumb_meta: str = ""
     breadcrumb_symbol: str = ""
     breadcrumb_seg_widths: Vec<f32> = []
@@ -5115,8 +5116,15 @@ priv fn draw_cursor_glyph(
         .ReplaceChar => {
             dl.rect(moss.Rect.new(cx, ry + line_h - 3.5, cell_w, 2.5), theme.cursor_visual, code_clip)
         }
+        .OperatorPending => {
+            let half_h = max_f32(line_h * 0.48 - 2.0, 3.0)
+            dl.quad(moss.Rect.new(cx, ry + line_h - half_h - 2.0, cell_w, half_h), color_with_alpha(theme.cursor, 72u8), theme.cursor, 1.0, 1.5, code_clip)
+        }
+        .Command | .SearchFwd | .SearchBwd => {
+            dl.quad(moss.Rect.new(cx, ry + 2.0, cell_w, max_f32(line_h - 4.0, 1.0)), color_with_alpha(theme.cursor, 28u8), color_with_alpha(theme.cursor, 110u8), 1.0, 2.0, code_clip)
+        }
         .Visual | .VisualLine | .VisualBlock => {
-            dl.quad(moss.Rect.new(cx, ry + 2.0, cell_w, max_f32(line_h - 4.0, 1.0)), color_with_alpha(theme.cursor_visual, 175u8), 0u32, 0.0, 2.0, code_clip)
+            dl.quad(moss.Rect.new(cx, ry + 2.0, cell_w, max_f32(line_h - 4.0, 1.0)), color_with_alpha(theme.cursor_visual, 96u8), theme.cursor_visual, 1.0, 2.0, code_clip)
         }
         _ => {
             dl.quad(moss.Rect.new(cx, ry + 2.0, cell_w, max_f32(line_h - 4.0, 1.0)), color_with_alpha(theme.cursor, 48u8), theme.cursor, 1.0, 2.0, code_clip)
@@ -5376,6 +5384,8 @@ priv fn draw_code_region(
                     let ex = line_x_for_byte_end_with_tab(code_x0, seg_text, cb - seg_start, cell_w, line_hints, hint_cell_w, tw)
                     let sw = max_f32(ex - sx, cell_w * 0.5)
                     dl.quad(moss.Rect.new(sx, ry + 1.0, sw, max_f32(line_h - 2.0, 1.0)), theme.bg_selection, 0u32, 0.0, 3.0, code_clip)
+                } else if sa == 0u64 && sb == 0u64 && seg_start == 0u64 && seg_end == 0u64 {
+                    dl.quad(moss.Rect.new(code_x0, ry + 1.0, cell_w, max_f32(line_h - 2.0, 1.0)), theme.bg_selection, 0u32, 0.0, 3.0, code_clip)
                 }
             }
             for es in 0..lv.extra_sels.len() {
@@ -5537,6 +5547,17 @@ priv fn draw_editor(
     let ep = layout.editor_pane
     if ep.w <= 0.0 || ep.h <= 0.0 { return }
     dl.rect(ep, theme.bg, ep)
+    let acp_takes_focus = match scene.acp {
+        .Some(av) => av.focused || av.full_search_focused || av.mode == moss.AcpViewMode.FullScreen
+        .None => false
+    }
+    let editor_has_focus = !scene.term_focused
+        && !scene.sidebar_focused
+        && scene.picker.is_none()
+        && !scene.find_replace.open
+        && !scene.git_view.commit_focused
+        && scene.settings.is_none()
+        && !acp_takes_focus
     draw_code_region(
         mut dl,
         ep,
@@ -5555,7 +5576,7 @@ priv fn draw_editor(
         scene.cursor,
         scene.status.mode,
         scene.vim_mode && scene.status.vim_mode,
-        !scene.term_focused && !scene.sidebar_focused,
+        editor_has_focus,
         scene.line_numbers,
         scene.relative_numbers,
         scene.cursor_line,
@@ -5665,6 +5686,18 @@ priv fn draw_editor_pane(
     let empty_ph: Vec<moss.PluginRangeHighlight> = []
     let empty_ad: Vec<u64> = []
     let pane_tw = if pane.tab_width > 0u64 { pane.tab_width } else { scene.tab_width }
+    let acp_takes_focus = match scene.acp {
+        .Some(av) => av.focused || av.full_search_focused || av.mode == moss.AcpViewMode.FullScreen
+        .None => false
+    }
+    let pane_has_focus = pane.focused
+        && !scene.term_focused
+        && !scene.sidebar_focused
+        && scene.picker.is_none()
+        && !scene.find_replace.open
+        && !scene.git_view.commit_focused
+        && scene.settings.is_none()
+        && !acp_takes_focus
     draw_code_region(
         mut dl,
         moss.Rect.new(r.x, code_area.y, r.w, code_area.h),
@@ -5683,7 +5716,7 @@ priv fn draw_editor_pane(
         pane.cursor,
         pane.status_mode,
         scene.vim_mode && scene.status.vim_mode,
-        pane.focused && !scene.term_focused && !scene.sidebar_focused,
+        pane_has_focus,
         scene.line_numbers,
         scene.relative_numbers,
         scene.cursor_line && pane.focused,
@@ -6307,7 +6340,8 @@ priv fn draw_cmd_bar(
         let ph = if scene.cmd_title.len() > 0u64 { "name…" } else if pfx == ":" { "command…" } else { "search…" }
         dl.text_run_overlay(moss.Rect.new(tx, cb.y, tw, cb.h), cb, ph, fs, code_face, theme.fg_gutter)
     }
-    let caret_x = tx + moss.visual_col_for_byte_with_tab(txt, txt.len(), 4u64).to_f32() * (fs * 0.60)
+    let ccur = moss.clamp_char_col(txt, scene.status.cmd_cursor)
+    let caret_x = tx + moss.visual_col_for_byte_with_tab(txt, ccur, 4u64).to_f32() * (fs * 0.60)
     if caret_x < cb.right() - hint_w - match_w - 16.0 {
         rect_ov(mut dl, moss.Rect.new(caret_x, cb.y + 10.0, 1.5, max_f32(cb.h - 20.0, 10.0)), theme.accent, cb)
     }

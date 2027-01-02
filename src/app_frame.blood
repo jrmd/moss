@@ -5,6 +5,45 @@ namespace moss
 // Headless Overlay & Frame Builder (`render_app_frame`)
 // ============================================================================
 
+/// Formats the full Vim `showcmd` status text (plugin chords, register, counts, pending operator,
+/// `<C-w>` prefix, and pending keys) so every partial sequence is visible in the status bar.
+pub fn format_pending_cmd(app: moss.App) -> str {
+    if !app.plugin_key_seq.is_empty() {
+        return std.text.join(app.plugin_key_seq, " ")
+    }
+    if !app.cfg.vim_mode { return "" }
+    let out = ""
+    if app.vim.active_register.len() > 0u64 {
+        out.push("\"")
+        out.push(app.vim.active_register)
+    }
+    if app.vim.op_count > 0u64 {
+        std.text.push_u64(mut out, app.vim.op_count)
+    }
+    if app.vim.op_pending.len() > 0u64 {
+        out.push(app.vim.op_pending)
+    }
+    if app.vim.count > 0u64 {
+        std.text.push_u64(mut out, app.vim.count)
+    }
+    if app.vim.win_pending {
+        out.push("⌃W")
+    }
+    if app.vim.pending_keys.len() > 0u64 {
+        let pk = app.vim.pending_keys
+        if pk == "op_i" {
+            out.push("i")
+        } else if pk == "op_a" {
+            out.push("a")
+        } else if pk == "gsa_char" {
+            out.push("gsa…")
+        } else if pk != app.vim.op_pending {
+            out.push(pk)
+        }
+    }
+    out
+}
+
 pub fn build_completion_overlay(app: moss.App) -> Option<moss.OverlayView> {
     if !app.comp_active || app.comp_items.len() == 0u64 { return .None }
     let items: Vec<moss.PopupItemView> = []
@@ -151,12 +190,16 @@ priv fn build_code_line_views(
                 if app.vim.mode == moss.EditorMode.VisualLine {
                     sel = .Some((0u64, text.len()))
                 } else if app.vim.mode == moss.EditorMode.VisualBlock {
-                    let c0 = if anc.col <= cur_pos.col { anc.col } else { cur_pos.col }
-                    let c1_raw = if anc.col <= cur_pos.col { cur_pos.col } else { anc.col }
-                    let s0 = moss.clamp_char_col(text, c0)
-                    let s1 = moss.next_char_col(text, moss.clamp_char_col(text, c1_raw))
+                    let tw = app.vim.active_tab_width(b)
+                    let v1 = moss.visual_col_for_byte_with_tab(b.line(anc.line), anc.col, tw)
+                    let v2 = moss.visual_col_for_byte_with_tab(b.line(cur_pos.line), cur_pos.col, tw)
+                    let lv = if v1 <= v2 { v1 } else { v2 }
+                    let rv = if v1 <= v2 { v2 } else { v1 }
+                    let (s0, s1) = moss.block_line_byte_span(text, lv, rv, tw)
                     if s1 > s0 {
                         sel = .Some((s0, s1))
+                    } else if text.len() == 0u64 && lv == 0u64 {
+                        sel = .Some((0u64, 0u64))
                     }
                 } else {
                     let is_vim_visual = app.vim.mode == moss.EditorMode.Visual
@@ -168,6 +211,8 @@ priv fn build_code_line_views(
                     } else { text.len() }
                     if s1 > s0 {
                         sel = .Some((s0, s1))
+                    } else if text.len() == 0u64 && ln > nr.start.line && ln < nr.end.line {
+                        sel = .Some((0u64, 0u64))
                     }
                 }
             }
@@ -470,7 +515,7 @@ pub fn render_app_frame_into(mut app: moss.App, win_w: f32, win_h: f32, mut dl: 
         workspace_label_w: app.ws_label_w
         indent_label
         line_ending
-        pending_keys: app.vim.pending_keys.clone()
+        pending_keys: format_pending_cmd(app)
         message: app.status_msg.clone()
         is_error_msg: app.status_is_err
         message_alpha: app.status_msg_alpha
@@ -478,6 +523,7 @@ pub fn render_app_frame_into(mut app: moss.App, win_w: f32, win_h: f32, mut dl: 
         format_is_err: app.format_is_err
         cmd_prefix
         cmd_text: app.vim.cmd_buf.clone()
+        cmd_cursor: app.vim.cmd_cursor
         breadcrumb_meta: bc_meta
         breadcrumb_symbol: bc_sym
         breadcrumb_seg_widths: app.bc_seg_widths.clone()
@@ -750,19 +796,21 @@ pub fn render_app_frame_into(mut app: moss.App, win_w: f32, win_h: f32, mut dl: 
     let vis_lines = (max_f32_app(layout.code_area.h - 24.0, 0.0) / eff_lh).to_u64()
     let search_match_label = if app.vim.search_highlighted && app.vim.search_matches.len() > 0u64 {
         let count = app.vim.search_matches.len()
-        let idx = if app.find_replace.open && app.find_replace.match_index < count {
-            app.find_replace.match_index
+        if app.find_replace.open && app.find_replace.match_index < count {
+            "${app.find_replace.match_index + 1u64}/${count}"
         } else {
-            let cur_m: u64 = 0u64
+            let found_m: Option<u64> = .None
             for mi in 0u64..count {
                 if app.vim.search_matches[mi].start == cur_pos {
-                    cur_m = mi
+                    found_m = .Some(mi)
                     break
                 }
             }
-            cur_m
+            match found_m {
+                .Some(mi) => "${mi + 1u64}/${count}"
+                .None => "${count} matches"
+            }
         }
-        "${idx + 1u64}/${count}"
     } else {
         ""
     }

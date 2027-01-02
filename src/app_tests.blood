@@ -3627,3 +3627,58 @@ test "mode switching and tab switching sanitize vim state, cursor clamping, and 
         assert app.buffers[0u64].selection_anchor.is_none()
     }
 }
+
+test "rendering fidelity: showcmd formatting, VisualBlock copy/cut, empty-line selection, gsh highlight, and cmd_cursor" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("moss_render_fidelity_")?
+        defer td.close()?
+        let app = moss.App.new(moss.default_config(), moss.theme_moss_dark(), td.path())
+        app.buffers[0u64] = moss.Buffer.from_text("a.blood", "\tabcd\n    efgh\n\n(hello)")
+        app.vim.tab_width = 4u64
+        app.buffers[0u64].indent_width = .Some(4u64)
+
+        // 1. format_pending_cmd displays register + op_count + op_pending + motion count + Ctrl-W.
+        let _ = app.handle_editor_key(moss.KeyEvent { code: 34u32, text: "\"" })
+        let _ = app.handle_editor_key(moss.KeyEvent { code: 97u32, text: "a" })
+        let _ = app.handle_editor_key(moss.KeyEvent { code: 50u32, text: "2" })
+        let _ = app.handle_editor_key(moss.KeyEvent { code: 100u32, text: "d" })
+        let _ = app.handle_editor_key(moss.KeyEvent { code: 51u32, text: "3" })
+        assert moss.format_pending_cmd(app) == "\"a2d3"
+        let _ = app.handle_editor_key(moss.KeyEvent { code: moss.VIM_KEY_ESCAPE })
+        assert moss.format_pending_cmd(app) == ""
+
+        // 2. VisualBlock copy/cut uses visual columns across tabs & spaces.
+        app.buffers[0u64].cursor = moss.Pos.new(0u64, 1u64) // 'a' at visual col 4
+        let _ = app.handle_editor_key(moss.KeyEvent { code: 118u32, text: "v", mods: moss.KeyMod { ctrl: true } })
+        let _ = app.handle_editor_key(moss.KeyEvent { code: 106u32, text: "j" }) // line 1 'e' at visual col 4
+        let _ = app.handle_editor_key(moss.KeyEvent { code: 108u32, text: "l" }) // line 1 'f' at visual col 5
+        assert moss.copy_active_selection_or_line(app) == "ab\nef"
+        let cut_blk = moss.cut_active_selection_or_line(mut app)
+        assert cut_blk == "ab\nef"
+        assert app.buffers[0u64].line(0u64) == "\tcd"
+        assert app.buffers[0u64].line(1u64) == "    gh"
+
+        // 3. `gsh` surround highlight populates bracket_cols on the rendered line view.
+        app.buffers[0u64].cursor = moss.Pos.new(3u64, 2u64)
+        let _ = app.handle_editor_key(moss.KeyEvent { code: 103u32, text: "g" })
+        let _ = app.handle_editor_key(moss.KeyEvent { code: 115u32, text: "s" })
+        let _ = app.handle_editor_key(moss.KeyEvent { code: 104u32, text: "h" })
+        let _ = app.handle_editor_key(moss.KeyEvent { code: 40u32, text: "(" })
+        assert app.vim.surround_highlight.is_some()
+        let lv = moss.CodeLineView { line_num: 3u64, text: "(hello)" }
+        moss.app_populate_code_line_overlays(app, 0u64, 3u64, mut lv)
+        assert lv.bracket_cols.contains(0u64)
+        assert lv.bracket_cols.contains(6u64)
+
+        // 4. Command bar renders cleanly with mid-line cmd_cursor.
+        let _ = app.handle_editor_key(moss.KeyEvent { code: 58u32, text: ":" })
+        let _ = app.handle_editor_key(moss.KeyEvent { code: 115u32, text: "s" })
+        let _ = app.handle_editor_key(moss.KeyEvent { code: 101u32, text: "e" })
+        let _ = app.handle_editor_key(moss.KeyEvent { code: 116u32, text: "t" })
+        let _ = app.handle_editor_key(moss.KeyEvent { code: moss.VIM_KEY_LEFT })
+        assert app.vim.cmd_cursor == 2u64
+        let dl = moss.DrawList.new()
+        moss.render_app_frame_into(mut app, 1280.0, 800.0, mut dl)
+        assert dl.quads.len() > 0u64
+    }
+}

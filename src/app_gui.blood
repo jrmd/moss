@@ -84,6 +84,71 @@ priv fn decode_host_key_event(sh: ui.Window, ev: ui.engine.HostEvent) -> Option<
     }
 }
 
+priv fn compute_ime_cursor(app: moss.App) -> ui.ImeCursor {
+    // Enable macOS IME & dead-key / Option-composed text entry in text-input contexts,
+    // and disable it in Vim modal command modes (Normal/Visual/OperatorPending/Replace/Surround)
+    // and non-text panels so Vim bindings and terminal keys work without IME interference.
+    let m = app.metrics()
+    let layout = app.layout()
+    if app.install_sheet.is_some()
+        || app.confirm_action.is_some()
+        || app.lsp_popover_open
+        || app.ctx_menu_active
+        || app.ws_dropdown_open
+        || app.branch_dropdown_open
+        || app.term_menu_open {
+        return ui.ImeCursor.inactive()
+    }
+    if app.is_cmd_bar_visible() {
+        let cb = layout.cmd_bar
+        let ch = if cb.h - 12.0 > 14.0 { cb.h - 12.0 } else { 14.0 }
+        return ui.ImeCursor.at(ui.Rect { x: cb.x + 24.0, y: cb.y + 6.0, w: 2.0, h: ch }, 0u32, 0u32)
+    }
+    if app.picker_active {
+        let px = if m.win_w * 0.5 - 220.0 > 24.0 { m.win_w * 0.5 - 220.0 } else { 24.0 }
+        return ui.ImeCursor.at(ui.Rect { x: px, y: 84.0, w: 2.0, h: 18.0 }, 0u32, 0u32)
+    }
+    if app.find_replace.open && !app.settings_active && !app.term_focused {
+        let fr = moss.find_replace_bar_rect(layout.code_area, moss.FindReplaceView {
+            open: true
+            show_replace: app.find_replace.show_replace
+        })
+        return ui.ImeCursor.at(ui.Rect { x: fr.x + 24.0, y: fr.y + 8.0, w: 2.0, h: 18.0 }, 0u32, 0u32)
+    }
+    if app.acp_mode != moss.AcpViewMode.Closed && (app.acp_focused || app.acp_full_search_focused || app.acp_preview_url_focused) {
+        let ax = if m.win_w - 320.0 > 24.0 { m.win_w - 320.0 } else { 24.0 }
+        let ay = if m.win_h - 90.0 > 24.0 { m.win_h - 90.0 } else { 24.0 }
+        return ui.ImeCursor.at(ui.Rect { x: ax, y: ay, w: 2.0, h: 18.0 }, 0u32, 0u32)
+    }
+    if app.git_commit_focused {
+        let ir = moss.git_commit_input_rect(layout)
+        return ui.ImeCursor.at(ui.Rect { x: ir.x + 8.0, y: ir.y + 6.0, w: 2.0, h: 16.0 }, 0u32, 0u32)
+    }
+    if app.settings_active && app.settings_cat == 5u64 && app.settings_title_picker_open {
+        return ui.ImeCursor.at(ui.Rect { x: m.win_w * 0.5, y: m.win_h * 0.35, w: 2.0, h: 18.0 }, 0u32, 0u32)
+    }
+    if app.settings_active || app.term_focused || app.sidebar_focused || app.projects_modal_open {
+        return ui.ImeCursor.inactive()
+    }
+    if app.cfg.vim_mode && app.vim.mode != moss.EditorMode.Insert {
+        return ui.ImeCursor.inactive()
+    }
+    if app.active_buf < app.buffers.len() {
+        let (_, code_rect) = app.active_editor_pane_and_code_rects()
+        let cur = app.buffers[app.active_buf].cursor
+        let tw = app.vim.active_tab_width(app.buffers[app.active_buf])
+        let lh = if m.line_h > 8.0 { m.line_h } else { 20.0 }
+        let cw = if m.char_w > 2.0 { m.char_w } else { 8.0 }
+        let rel_ln = if cur.line >= app.scroll_line { cur.line - app.scroll_line } else { 0u64 }
+        let vis_c = moss.visual_col_for_byte_with_tab(app.buffers[app.active_buf].line(cur.line), cur.col, tw)
+        let rel_c = if vis_c >= app.scroll_col { vis_c - app.scroll_col } else { 0u64 }
+        let cx = code_rect.x + 8.0 + rel_c.to_f32() * cw
+        let cy = code_rect.y + 6.0 + rel_ln.to_f32() * lh
+        return ui.ImeCursor.at(ui.Rect { x: cx, y: cy, w: 2.0, h: lh }, 0u32, 0u32)
+    }
+    ui.ImeCursor.inactive()
+}
+
 priv fn present_draw_list(sh: ui.Window, dl: moss.DrawList) needs { ui.WindowHost } {
     let h = sh.host_handle()
     if h == 0u64 { return }
@@ -1282,6 +1347,17 @@ pub fn copy_active_selection_or_line(app: moss.App) -> str {
         return mc_txt
     }
     let b = app.buffers[app.active_buf]
+    if app.vim.mode == moss.EditorMode.VisualBlock && b.selection_anchor.is_some() {
+        let (sl, el, lv, rv) = moss.visual_block_bounds(app.vim, b)
+        let tw = app.vim.active_tab_width(b)
+        let parts: Vec<str> = []
+        for li in sl..=el {
+            let s = b.line(li)
+            let (bs, be) = moss.block_line_byte_span(s, lv, rv, tw)
+            parts.push(if be > bs { moss.str_slice(s, bs, be) } else { "" })
+        }
+        return std.text.join(parts, "\n")
+    }
     if selection_byte_range(b, app.vim.mode) is .Some(rng) {
         return b.slice_range(rng)
     }
@@ -1318,7 +1394,26 @@ pub fn cut_active_selection_or_line(mut app: moss.App) -> str {
         || app.vim.mode == moss.EditorMode.VisualLine
         || app.vim.mode == moss.EditorMode.VisualBlock
     let rest_mode = if app.cfg.vim_mode { moss.EditorMode.Normal } else { moss.EditorMode.Insert }
-    if selection_byte_range(app.buffers[bi], app.vim.mode) is .Some(rng) {
+    if app.vim.mode == moss.EditorMode.VisualBlock && app.buffers[bi].selection_anchor.is_some() {
+        let (sl, el, lv, rv) = moss.visual_block_bounds(app.vim, app.buffers[bi])
+        let tw = app.vim.active_tab_width(app.buffers[bi])
+        app.buffers[bi].begin_undo_group()
+        for li in sl..=el {
+            let s = app.buffers[bi].line(li)
+            let (bs, be) = moss.block_line_byte_span(s, lv, rv, tw)
+            if be > bs {
+                let _ = app.buffers[bi].delete_range(moss.Range.new(moss.Pos.new(li, bs), moss.Pos.new(li, be)))
+            }
+        }
+        let first_col = moss.byte_col_for_visual_with_tab(app.buffers[bi].line(sl), lv, tw)
+        app.buffers[bi].selection_anchor = .None
+        app.vim.mode = rest_mode
+        app.vim.register_unnamed = txt.clone()
+        app.vim.register_linewise = false
+        app.buffers[bi].cursor = app.buffers[bi].clamp_normal_pos(moss.Pos.new(sl, first_col))
+        app.buffers[bi].preferred_col = app.buffers[bi].cursor.col
+        app.buffers[bi].end_undo_group()
+    } else if selection_byte_range(app.buffers[bi], app.vim.mode) is .Some(rng) {
         let was_linewise = app.vim.mode == moss.EditorMode.VisualLine
         let del_rng = if was_linewise {
             line_delete_range(app.buffers[bi], rng.start.line, rng.end.line)
@@ -2263,6 +2358,7 @@ pub fn run_gui(args: moss.CliArgs) -> u8 needs { std.sys.Host, std.os.Libc, ui.W
     let fs_watched_roots: Vec<str> = app.project_roots.clone()
     let plugin_async_jobs: Vec<moss.PluginAsyncJob> = Vec.new_linear<moss.PluginAsyncJob>()
     let frame_dl = moss.DrawList.new()
+    let last_ime_cursor = ui.ImeCursor.inactive()
     let term_mouse_down_leaf: Option<u64> = .None
     let term_mouse_down_btn: u64 = 0u64
     rebuild_fs_watcher(mut fs_watches, fs_watched_roots.view_of(), home)
@@ -2654,6 +2750,11 @@ pub fn run_gui(args: moss.CliArgs) -> u8 needs { std.sys.Host, std.os.Libc, ui.W
             }
             moss.render_app_frame_into(mut app, app.win_w, app.win_h, mut frame_dl)
             present_draw_list(sh, frame_dl)
+            let want_ime = compute_ime_cursor(app)
+            if want_ime != last_ime_cursor {
+                let _ = sh.set_ime_cursor(want_ime)
+                last_ime_cursor = want_ime
+            }
             sync_native_webview(mut app, preview_ipc_dir)
             app.dirty_frame = false
             // Refresh workspace TODOs after presenting so startup shows the first frame immediately.
