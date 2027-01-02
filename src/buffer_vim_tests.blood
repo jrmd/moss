@@ -1430,3 +1430,124 @@ test "non-vim multi-cursor delete shifting, cmd+delete, pgup/pgdn, visual-col ve
     let b8 = moss.Buffer.from_text("t.py", "x = (a // b)")
     assert b8.matching_pair(moss.Pos.new(0u64, 4u64)) == .Some(moss.Pos.new(0u64, 11u64))
 }
+
+test "vim audit fixes: linewise y, op*motion counts, backward d%, dw EOL, count-1 t/;, autopairs repeat, visual & Ex" {
+    let vim = moss.VimState.new()
+
+    // 1. Linewise `yj` yanks full lines (not partial slice from cursor col).
+    let b1 = moss.Buffer.from_text("t.txt", "hello world\nfoo bar\nbaz")
+    b1.cursor = moss.Pos.new(0u64, 6u64)
+    let _ = moss.send_keys(mut vim, mut b1, ["y", "j"])
+    assert vim.register_unnamed == "hello world\nfoo bar"
+    assert vim.register_linewise
+
+    // 2. Operator + motion counts multiply (`2d2d` = 4 lines, `2d3w` = 6 words) and `2d0` executes `0`.
+    let b2 = moss.Buffer.from_text("t.txt", "l0\nl1\nl2\nl3\nl4")
+    let _ = moss.send_keys(mut vim, mut b2, ["2", "d", "2", "d"])
+    assert b2.to_text() == "l4"
+
+    let b2b = moss.Buffer.from_text("t.txt", "abcdef")
+    b2b.cursor = moss.Pos.new(0u64, 4u64)
+    let _ = moss.send_keys(mut vim, mut b2b, ["2", "d", "0"])
+    assert b2b.line(0u64) == "ef"
+
+    // 3. Backward inclusive `d%` from closing `)` deletes the entire `(abc)` including `)`.
+    let b3 = moss.Buffer.from_text("t.blood", "x(abc)y")
+    b3.cursor = moss.Pos.new(0u64, 5u64)
+    let _ = moss.send_keys(mut vim, mut b3, ["d", "%"])
+    assert b3.line(0u64) == "xy"
+
+    // 4. `dw` on last word of line does not cross newline and join next line.
+    let b4 = moss.Buffer.from_text("t.txt", "hello world\n    next")
+    b4.cursor = moss.Pos.new(0u64, 6u64)
+    let _ = moss.send_keys(mut vim, mut b4, ["d", "w"])
+    assert b4.to_text() == "hello \n    next"
+
+    // 5. Count-1 `ta` + `;` advances to the next `'a'` instead of getting stuck.
+    let b5 = moss.Buffer.from_text("t.txt", "0a2a4a")
+    b5.cursor = moss.Pos.new(0u64, 0u64)
+    let _ = moss.send_keys(mut vim, mut b5, ["t", "a"])
+    assert b5.cursor.col == 0u64
+    let _ = moss.send_keys(mut vim, mut b5, [";"])
+    assert b5.cursor.col == 2u64
+    let _ = moss.send_keys(mut vim, mut b5, [";"])
+    assert b5.cursor.col == 4u64
+
+    // 6. Autopairs dot-repeat (`i(x)<Esc>`) records `(x)` cleanly instead of `()x`.
+    let b6 = moss.Buffer.from_text("t.blood", "fn ")
+    b6.cursor = moss.Pos.new(0u64, 2u64)
+    let _ = moss.send_keys(mut vim, mut b6, ["a", "(", "x", ")", "<Esc>", "."])
+    assert b6.line(0u64) == "fn (x)(x)"
+
+    // 7. Esc in Vim Insert mode clears selection_anchor and extra_cursors.
+    let b7 = moss.Buffer.from_text("t.txt", "hello\nworld")
+    let _ = moss.send_keys(mut vim, mut b7, ["i"])
+    b7.selection_anchor = .Some(moss.Pos.new(0u64, 0u64))
+    b7.toggle_extra_cursor(moss.Pos.new(1u64, 0u64))
+    let _ = moss.send_keys(mut vim, mut b7, ["<Esc>"])
+    assert vim.mode == moss.EditorMode.Normal
+    assert b7.selection_anchor.is_none()
+    assert b7.extra_cursors.is_empty()
+
+    // 8. Normal-mode EOL clamping on `J` with empty next line and `gg` on whitespace-only line.
+    let b8 = moss.Buffer.from_text("t.txt", "abc\n")
+    let _ = moss.send_keys(mut vim, mut b8, ["J"])
+    assert b8.cursor.col == 2u64
+    let b8b = moss.Buffer.from_text("t.txt", "    \nhello")
+    b8b.cursor = moss.Pos.new(1u64, 0u64)
+    let _ = moss.send_keys(mut vim, mut b8b, ["g", "g"])
+    assert b8b.cursor == moss.Pos.new(0u64, 3u64)
+
+    // 9. Visual `>` preserves multi-line selection across repeated indents.
+    let b9 = moss.Buffer.from_text("t.txt", "a\nb\nc")
+    let _ = moss.send_keys(mut vim, mut b9, ["V", "j", ">", ">"])
+    assert b9.line(0u64) == "    a"
+    assert b9.line(1u64) == "    b"
+    assert b9.line(2u64) == "c"
+    let _ = moss.send_keys(mut vim, mut b9, ["<Esc>"])
+
+    // 10. Visual `vi"` on empty quotes doesn't delete quotes; `vi{` on multiline `{...\n}` keeps `}`.
+    let b10 = moss.Buffer.from_text("t.blood", "\"\"")
+    b10.cursor = moss.Pos.new(0u64, 0u64)
+    let _ = moss.send_keys(mut vim, mut b10, ["v", "i", "\"", "d"])
+    assert b10.line(0u64) == "\"" // only the single char at cursor was selected (no backward wrap across opening quote)
+    let b10b = moss.Buffer.from_text("t.blood", "fn f() {\n  a\n}")
+    b10b.cursor = moss.Pos.new(1u64, 2u64)
+    let _ = moss.send_keys(mut vim, mut b10b, ["v", "i", "{", "d"])
+    assert b10b.to_text().contains("}")
+
+    // 11. Visual `"ap` preserves register `"a` instead of overwriting it with replaced text.
+    let b11 = moss.Buffer.from_text("t.txt", "one two three")
+    let _ = moss.send_keys(mut vim, mut b11, ["\"", "a", "y", "i", "w"])
+    b11.cursor = moss.Pos.new(0u64, 4u64)
+    let _ = moss.send_keys(mut vim, mut b11, ["v", "i", "w", "\"", "a", "p"])
+    assert b11.line(0u64) == "one one three"
+    assert vim.get_register("a").0 == "one"
+
+    // 12. Visual Block `A` on short top line still appends at block right edge on longer lines below.
+    let b12 = moss.Buffer.from_text("t.txt", "a\n012345\n012345")
+    b12.cursor = moss.Pos.new(0u64, 0u64)
+    let _ = moss.handle_key(mut vim, mut b12, moss.k_ctrl("v"))
+    let _ = moss.send_keys(mut vim, mut b12, ["2", "j", "2", "l", "A", "X", "<Esc>"])
+    assert b12.line(0u64) == "aX"
+    assert b12.line(1u64) == "012X345"
+    assert b12.line(2u64) == "012X345"
+
+    // 13. Ex commands: idempotent `:set nowrap`/`nornu`/`novim`, `:$s/a/b/`, `:$`, `:wq!`, `:qa!`, `:bd!`, `:e!`.
+    let b13 = moss.Buffer.from_text("t.txt", "a1\na2\na3")
+    let a_nw = moss.execute_ex_command(mut vim, mut b13, "set nowrap")
+    assert a_nw.len() == 1u64 && (a_nw[0u64] is .SetWrap(false))
+    let a_nr = moss.execute_ex_command(mut vim, mut b13, "set nornu")
+    assert a_nr.len() == 1u64 && (a_nr[0u64] is .SetRelNum(false))
+    let a_nv = moss.execute_ex_command(mut vim, mut b13, "set novim")
+    assert a_nv.len() == 1u64 && (a_nv[0u64] is .SetVimMode(false))
+    assert moss.has_action_name(moss.execute_ex_command(mut vim, mut b13, "wq!"), "ForceWriteQuit")
+    assert moss.has_action_name(moss.execute_ex_command(mut vim, mut b13, "qa!"), "ForceQuitAll")
+    assert moss.has_action_name(moss.execute_ex_command(mut vim, mut b13, "bd!"), "ForceCloseBuffer")
+    assert moss.has_action_name(moss.execute_ex_command(mut vim, mut b13, "e!"), "ReloadBuffer")
+    let _ = moss.execute_ex_command(mut vim, mut b13, "$$s/a3/ZZ/")
+    assert b13.line(2u64) == "ZZ"
+    b13.cursor = moss.Pos.zero()
+    let _ = moss.execute_ex_command(mut vim, mut b13, "$")
+    assert b13.cursor.line == 2u64
+}
