@@ -13,7 +13,7 @@ description: >-
 Update all three locations together (matching the previous release-bump commit) and commit as `chore(release): bump version to <X.Y.Z> (build <N>)`:
 - `VERSION`: `MOSS_VERSION=<X.Y.Z>`, `MOSS_BUILD=<N>`
 - `src/cli.blood`: `pub const VERSION: str = "<X.Y.Z>"`
-- `src/app.blood`: `updater_build: "<N>"`
+- `src/app_frame.blood`: `updater_build: "<N>"`
 
 Verify:
 - `blood test src/project_config_tests.blood`
