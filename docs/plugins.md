@@ -1,6 +1,6 @@
 # Moss Plugin Developer Guide (`moss_api_version: "1"` & `"2"`)
 
-Moss plugins are written in **pure sandboxed Lua 5.1** and run in-process via Blood `v0.0.26`'s `pkg/lua` engine — zero C/native FFI, zero `unsafe`, zero subprocess authority inside Lua, and zero new capability `Grant`s in `package.blood`.
+Moss plugins are written in **pure sandboxed Lua 5.1** and run in-process via Blood `v0.0.30`'s `pkg/lua` engine — zero C/native FFI, zero `unsafe`, zero subprocess authority inside Lua, and zero new capability `Grant`s in `package.blood`.
 
 This guide covers everything needed to **build, test, debug, package, and share** a Moss plugin from scratch, plus the complete API v1 + v2 reference and security specification.
 
@@ -17,7 +17,7 @@ This guide covers everything needed to **build, test, debug, package, and share*
 7. [Packaging, Sharing & Team Recommendations](#7-packaging-sharing--team-recommendations)
 8. [Debugging & Troubleshooting](#8-debugging--troubleshooting)
 9. [Precedence Rules](#9-precedence-rules)
-10. [Blood `v0.0.26` `pkg/lua` Architecture Notes](#10-blood-v0026-pkglua-architecture-notes)
+10. [Blood `v0.0.30` `pkg/lua` Architecture Notes](#10-blood-v0030-pkglua-architecture-notes)
 11. [Reference Examples](#11-reference-examples)
 
 ---
@@ -706,9 +706,9 @@ cfg.*_overrides  >  trusted project plugin  >  global plugin  >  built-in defaul
 
 ---
 
-## 10. Blood `v0.0.26` `pkg/lua` Architecture Notes
+## 10. Blood `v0.0.30` `pkg/lua` Architecture Notes
 
-Moss embeds Blood `v0.0.26` `pkg/lua` (`caps: []`, zero FFI, zero `unsafe`, commit `5e39bf1df33b6f948a10ad29dc8060682bf0233d`):
+Moss embeds Blood `v0.0.30` `pkg/lua` (`caps: []`, zero FFI, zero `unsafe`, commit `c28f09053cb2fdabfd3bd6ee6aa8222ad3614309`):
 - **Omitted stdlibs:** `io`, `os`, `debug`, `package`, `dofile`, `loadfile`, `load`, `loadstring`, coroutines, `setfenv`/`getfenv`, userdata, weak tables (`__mode`), finalizers (`__gc`).
 - **Hash-flood resistance:** each isolated `lua.Vm` uses a random SipHash-1-3 key via `std.crypto.SipKey.random()`.
 - **Uncatchable quotas:** `ErrorKind.Limit` cannot be swallowed by `pcall` / `xpcall`.

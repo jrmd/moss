@@ -9,7 +9,7 @@
 ## Codebase & Plugin Invariants
 - **`SettingsView` lives in `src/render.blood`**, not `src/contracts.blood`.
 - **Tarball-first plugins (API v1):** distribute plugins as `.tar.gz` archives verified with SHA-256. No `git` CLI dependency and no central `index.json` catalog yet.
-- **Blood `pkg/lua` (`v0.0.26`) constraints:** pure-Blood `caps: []` (zero new `Grant`s); no `io`, `os`, `debug`, `package`, `require`, `loadstring`, coroutines, or `setfenv`; `lua.Value.Function` is an opaque unit variant (use the Lua callback trampoline + preloaded `__moss_modules` table); `Host.call` cannot re-enter `Vm`; `ErrorKind.Limit` is uncatchable.
+- **Blood `pkg/lua` (`v0.0.30`) constraints:** pure-Blood `caps: []` (zero new `Grant`s); no `io`, `os`, `debug`, `package`, `require`, `loadstring`, coroutines, or `setfenv`; `lua.Value.Function` is an opaque unit variant (use the Lua callback trampoline + preloaded `__moss_modules` table); `Host.call` cannot re-enter `Vm`; `ErrorKind.Limit` is uncatchable.
 - **Plugin security boundaries:**
   - `<project>/.moss/plugins/` is untrusted by default until approved via content hash in `~/.config/moss/trusted_plugins.json`.
   - Reject empty, `..`, and dot-prefixed segments in manifest paths; explicitly include resolved `manifest.entry` in content hashes.
