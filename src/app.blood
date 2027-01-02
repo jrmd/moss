@@ -1921,7 +1921,11 @@ priv fn App.load_active_pane_into_app(mut app: moss.App) {
         let bi = app.editor_panes[pi].tabs[app.editor_panes[pi].active_tab]
         if bi < app.buffers.len() {
             app.active_buf = bi
-            app.buffers[bi].cursor = app.buffers[bi].clamp_pos(app.editor_panes[pi].cursor)
+            app.buffers[bi].cursor = if app.cfg.vim_mode && app.vim.mode != moss.EditorMode.Insert {
+                app.buffers[bi].clamp_normal_pos(app.editor_panes[pi].cursor)
+            } else {
+                app.buffers[bi].clamp_pos(app.editor_panes[pi].cursor)
+            }
             app.editor_panes[pi].cursor = app.buffers[bi].cursor
             app.editor_panes[pi].tab_cursors[app.editor_panes[pi].active_tab] = app.buffers[bi].cursor
             app.ensure_cache(bi)
@@ -2031,6 +2035,7 @@ priv fn App.reset_editor_panes_single(mut app: moss.App) {
 }
 
 pub fn App.split_active_editor_pane(mut app: moss.App, axis: moss.SplitAxis) -> u64 {
+    app.prepare_buffer_switch()
     app.sync_active_pane_from_app()
     let new_id = app.next_editor_pane_id
     app.next_editor_pane_id += 1u64
@@ -2096,6 +2101,7 @@ pub fn App.focus_editor_pane(mut app: moss.App, pane_id: u64) {
         return
     }
     if !app.editor_split_tree.contains_leaf(pane_id) { return }
+    app.prepare_buffer_switch()
     app.sync_active_pane_from_app()
     app.active_pane_id = pane_id
     app.load_active_pane_into_app()
@@ -2107,7 +2113,6 @@ pub fn App.focus_editor_pane(mut app: moss.App, pane_id: u64) {
     app.comp_active = false
     app.sig_help = .None
     app.vim.reset_pending()
-    app.clear_plugin_key_seq()
     app.dirty_frame = true
 }
 
@@ -2115,6 +2120,7 @@ pub fn App.select_tab_in_pane(mut app: moss.App, pane_id: u64, tab_idx: u64) {
     let .Some(pi) = app.editor_pane_idx(pane_id) else { return }
     if tab_idx >= app.editor_panes[pi].tabs.len() { return }
     if pane_id == app.active_pane_id {
+        app.prepare_buffer_switch()
         app.sync_active_pane_from_app()
         app.editor_panes[pi].active_tab = tab_idx
         pane_load_active_tab_view(mut app.editor_panes[pi])
@@ -3457,17 +3463,82 @@ priv fn sync_vim_from_config(mut vim: moss.VimState, cfg: moss.Config) {
     vim.expand_tab = cfg.expand_tab
     vim.vim_mode = cfg.vim_mode
     vim.leader = cfg.leader.clone()
+    let in_prompt = vim.mode == moss.EditorMode.Command
+        || vim.mode == moss.EditorMode.SearchFwd
+        || vim.mode == moss.EditorMode.SearchBwd
     if !cfg.vim_mode {
-        if vim.mode != moss.EditorMode.Command
-            && vim.mode != moss.EditorMode.SearchFwd
-            && vim.mode != moss.EditorMode.SearchBwd {
+        if !in_prompt {
             vim.mode = moss.EditorMode.Insert
             vim.reset_pending()
         }
+        if was_vim {
+            vim.cancel_transient_insert()
+            vim.search_highlighted = false
+        }
     } else if !was_vim {
-        vim.mode = moss.EditorMode.Normal
-        vim.reset_pending()
+        if !in_prompt {
+            vim.mode = moss.EditorMode.Normal
+            vim.reset_pending()
+        }
+        vim.cancel_transient_insert()
     }
+}
+
+pub fn App.sync_vim_from_config(mut app: moss.App) {
+    let was_vim = app.vim.vim_mode
+    let mode_changed = was_vim != app.cfg.vim_mode
+    if mode_changed && app.active_buf < app.buffers.len() {
+        let bi = app.active_buf
+        app.vim.end_insert_undo(mut app.buffers[bi])
+        app.buffers[bi].selection_anchor = .None
+        if app.cfg.vim_mode {
+            app.buffers[bi].clear_extra_cursors()
+        }
+    }
+    sync_vim_from_config(mut app.vim, app.cfg)
+    if mode_changed && app.cfg.vim_mode && app.active_buf < app.buffers.len() {
+        let bi = app.active_buf
+        if app.vim.mode == moss.EditorMode.Normal {
+            app.buffers[bi].cursor = app.buffers[bi].clamp_normal_pos(app.buffers[bi].cursor)
+            app.buffers[bi].preferred_col = app.buffers[bi].cursor.col
+        }
+    }
+}
+
+pub fn App.prepare_buffer_switch(mut app: moss.App) {
+    if app.active_buf < app.buffers.len() {
+        let bi = app.active_buf
+        app.vim.end_insert_undo(mut app.buffers[bi])
+        if app.cfg.vim_mode && (app.vim.mode == moss.EditorMode.Visual
+            || app.vim.mode == moss.EditorMode.VisualLine
+            || app.vim.mode == moss.EditorMode.VisualBlock) {
+            app.buffers[bi].selection_anchor = .None
+        }
+    }
+    app.vim.cancel_transient_insert()
+    app.vim.reset_pending()
+    app.vim.search_highlighted = false
+    app.vim.search_matches = []
+    if app.vim.mode != moss.EditorMode.Command
+        && app.vim.mode != moss.EditorMode.SearchFwd
+        && app.vim.mode != moss.EditorMode.SearchBwd {
+        app.vim.mode = if app.cfg.vim_mode { moss.EditorMode.Normal } else { moss.EditorMode.Insert }
+    }
+}
+
+pub fn App.cancel_file_prompt(mut app: moss.App) {
+    if app.file_prompt_mode == "lsp_rename" {
+        app.lsp_rename_active = false
+    }
+    app.file_prompt_mode = ""
+    app.file_prompt_dir = ""
+    app.file_prompt_src = ""
+    app.vim.mode = if app.cfg.vim_mode { moss.EditorMode.Normal } else { moss.EditorMode.Insert }
+    app.vim.cmd_buf = ""
+    app.vim.cmd_cursor = 0u64
+    app.vim.cmd_history_idx = .None
+    app.vim.cmd_history_saved = ""
+    app.dirty_frame = true
 }
 
 pub fn roots_equal(a: [str], b: [str]) -> bool {
@@ -3898,7 +3969,7 @@ pub fn App.restore_session(mut app: moss.App, sess: moss.SessionState) -> bool n
     let reloaded = moss.load_config_with_trust(app.project_root, app.workspace_trusted)
     app.cfg = reloaded
     app.theme = resolve_cfg_theme(app.cfg)
-    sync_vim_from_config(mut app.vim, app.cfg)
+    app.sync_vim_from_config()
     app.config_mtime_project = moss.config_mtime(moss.project_config_path(app.project_root))
 
     let opened_any = false
@@ -4122,7 +4193,7 @@ priv fn App.finish_switch_project(mut app: moss.App, proj: moss.ProjectDef) need
     let reloaded = moss.load_config_with_trust(app.project_root, app.workspace_trusted)
     app.cfg = reloaded
     app.theme = resolve_cfg_theme(app.cfg)
-    sync_vim_from_config(mut app.vim, app.cfg)
+    app.sync_vim_from_config()
     app.config_mtime_project = moss.config_mtime(moss.project_config_path(app.project_root))
     app.status_msg = "Switched to project ${app.active_project_name}"
     app.status_is_err = false
@@ -4699,7 +4770,7 @@ priv fn App.refresh_trust_and_config_for_primary_root(mut app: moss.App) needs {
     let reloaded = moss.load_config_with_trust(app.project_root, app.workspace_trusted)
     app.cfg = reloaded
     app.theme = resolve_cfg_theme(app.cfg)
-    sync_vim_from_config(mut app.vim, app.cfg)
+    app.sync_vim_from_config()
     app.config_mtime_project = moss.config_mtime(moss.project_config_path(app.project_root))
     app.lsp_want_restart = true
     app.plugins_want_reload = true
@@ -5254,6 +5325,48 @@ priv fn App.submit_file_prompt(mut app: moss.App) needs { std.sys.Fs, std.sys.En
         return
     }
 
+    if mode == "goto_line" {
+        if app.active_buf < app.buffers.len() {
+            let bi = app.active_buf
+            let parts = entered.split(":")
+            let ln_raw = if parts.len() > 0u64 { parts[0u64].trim() } else { "" }
+            let col_raw = if parts.len() > 1u64 { parts[1u64].trim() } else { "" }
+            let ln_opt: Option<u64> = try { .Some(std.num.parse_u64(ln_raw)?) } catch { _ => .None }
+            if ln_opt is .Some(one_based_ln) {
+                let lc = app.buffers[bi].line_count()
+                let target_ln = if one_based_ln == 0u64 {
+                    0u64
+                } else {
+                    std.num.min(if lc > 0u64 { lc - 1u64 } else { 0u64 }, one_based_ln - 1u64)
+                }
+                let target_col: u64 = if col_raw.len() > 0u64 {
+                    let c_opt: Option<u64> = try { .Some(std.num.parse_u64(col_raw)?) } catch { _ => .None }
+                    match c_opt {
+                        .Some(c1) => if c1 > 0u64 { c1 - 1u64 } else { 0u64 }
+                        .None => 0u64
+                    }
+                } else {
+                    0u64
+                }
+                app.vim.push_jump(app.buffers[bi].cursor)
+                let raw_pos = moss.Pos.new(target_ln, target_col)
+                app.buffers[bi].cursor = if app.cfg.vim_mode {
+                    app.buffers[bi].clamp_normal_pos(raw_pos)
+                } else {
+                    app.buffers[bi].clamp_pos(raw_pos)
+                }
+                app.buffers[bi].preferred_col = app.buffers[bi].cursor.col
+                app.buffers[bi].selection_anchor = .None
+                app.buffers[bi].clear_extra_cursors()
+                app.ensure_scroll_visible()
+            } else {
+                app.status_msg = "Invalid line number: $entered"
+                app.status_is_err = true
+            }
+        }
+        app.dirty_frame = true
+        return
+    }
     if mode == "new_file" {
         let dest = std.path.normalize(std.path.join(dir, entered))
         let ok = try { moss.create_file(dest)?; true } catch { std.sys.IoError { .. } => false }
@@ -5743,6 +5856,7 @@ pub fn App.ensure_active_tab_visible(mut app: moss.App) {
 /// Switches the active buffer cleanly, clearing transient UI state and keeping cursor visible.
 pub fn App.switch_buffer(mut app: moss.App, idx: u64) {
     if idx >= app.buffers.len() { return }
+    app.prepare_buffer_switch()
     app.sync_active_pane_from_app()
     app.settings_active = false
     if app.acp_mode == moss.AcpViewMode.FullScreen {
@@ -5759,7 +5873,6 @@ pub fn App.switch_buffer(mut app: moss.App, idx: u64) {
     app.comp_active = false
     app.sig_help = .None
     app.vim.reset_pending()
-    app.clear_plugin_key_seq()
     app.ensure_cache(idx)
     app.ensure_scroll_visible()
     app.ensure_active_tab_visible()
@@ -5865,6 +5978,7 @@ pub fn App.open_file_at(mut app: moss.App, raw_path: str, goto_line: u64, goto_c
     }
     let cache = moss.BufferCache {}
     // Save outgoing tab's cursor & scroll before replacing or appending a new buffer.
+    app.prepare_buffer_switch()
     app.sync_active_pane_from_app()
     // Replace single untouched empty untitled buffer.
     if app.buffers.len() == 1u64 && app.buffers[0u64].path.is_empty() && !app.buffers[0u64].dirty && app.buffers[0u64].is_empty() {
@@ -6261,7 +6375,16 @@ pub fn App.handle_code_click_in_rect(
         code_area: code_rect
     }
     if ruler_tags.len() > 0u64 && moss.hit_todo_ruler(fake_layout, px, py, app.buffers[bi].line_count(), ruler_tags.view_of()) is .Some(target_ln) {
-        let pos = app.buffers[bi].clamp_pos(moss.Pos.new(target_ln, 0u64))
+        app.vim.break_coalesce_undo(mut app.buffers[bi])
+        if app.vim.mode != moss.EditorMode.Insert && app.vim.mode != moss.EditorMode.Normal {
+            app.vim.mode = if app.cfg.vim_mode { moss.EditorMode.Normal } else { moss.EditorMode.Insert }
+        }
+        let raw_pos = moss.Pos.new(target_ln, 0u64)
+        let pos = if app.vim.mode == moss.EditorMode.Insert || !app.cfg.vim_mode {
+            app.buffers[bi].clamp_pos(raw_pos)
+        } else {
+            app.buffers[bi].clamp_normal_pos(raw_pos)
+        }
         app.buffers[bi].cursor = pos
         app.buffers[bi].preferred_col = pos.col
         app.buffers[bi].clear_extra_cursors()
@@ -6310,14 +6433,23 @@ pub fn App.handle_code_click_in_rect(
     app.hover_active = false
     app.comp_active = false
     app.sig_help = .None
+    app.vim.break_coalesce_undo(mut app.buffers[bi])
     app.vim.reset_pending()
-    app.clear_plugin_key_seq()
-    let target = if app.vim.mode == moss.EditorMode.Insert || !app.cfg.vim_mode {
+    if app.vim.mode == moss.EditorMode.OperatorPending
+        || app.vim.mode == moss.EditorMode.ReplaceChar
+        || app.vim.mode == moss.EditorMode.SurroundAdd
+        || app.vim.mode == moss.EditorMode.SurroundDelete
+        || app.vim.mode == moss.EditorMode.SurroundReplace
+        || app.vim.mode == moss.EditorMode.SurroundFind {
+        app.vim.mode = if app.cfg.vim_mode { moss.EditorMode.Normal } else { moss.EditorMode.Insert }
+    }
+    let target = if alt || app.vim.mode == moss.EditorMode.Insert || !app.cfg.vim_mode {
         app.buffers[bi].clamp_pos(raw_target)
     } else {
         app.buffers[bi].clamp_normal_pos(raw_target)
     }
     if alt {
+        app.buffers[bi].selection_anchor = .None
         app.buffers[bi].toggle_extra_cursor(target)
         if app.buffers[bi].extra_cursors.len() > 0u64 {
             app.vim.mode = moss.EditorMode.Insert
@@ -6325,15 +6457,23 @@ pub fn App.handle_code_click_in_rect(
         }
         app.editor_dragging = false
     } else if shift {
-        if app.buffers[bi].selection_anchor is .None {
-            app.buffers[bi].selection_anchor = .Some(app.buffers[bi].cursor)
+        let anc = match app.buffers[bi].selection_anchor {
+            .Some(a) => a
+            .None => app.buffers[bi].cursor
         }
-        let anc = app.buffers[bi].selection_anchor ?? target
         app.buffers[bi].clear_extra_cursors()
         app.buffers[bi].cursor = target
         app.buffers[bi].preferred_col = target.col
-        if app.cfg.vim_mode && app.vim.mode == moss.EditorMode.Normal && target != anc {
-            app.vim.mode = moss.EditorMode.Visual
+        if target != anc {
+            app.buffers[bi].selection_anchor = .Some(anc)
+            if app.cfg.vim_mode && app.vim.mode == moss.EditorMode.Normal {
+                app.vim.mode = moss.EditorMode.Visual
+            }
+        } else {
+            app.buffers[bi].selection_anchor = .None
+            if app.cfg.vim_mode && app.vim.mode == moss.EditorMode.Visual {
+                app.vim.mode = moss.EditorMode.Normal
+            }
         }
         app.editor_dragging = true
         app.editor_drag_anchor = anc
@@ -6393,7 +6533,11 @@ pub fn App.handle_code_drag_move(mut app: moss.App, px: f32, py: f32) {
         hints_path,
         app,
     ) else { return }
-    let target = app.buffers[bi].clamp_pos(raw_target)
+    let target = if app.cfg.vim_mode && app.vim.mode != moss.EditorMode.Insert {
+        app.buffers[bi].clamp_normal_pos(raw_target)
+    } else {
+        app.buffers[bi].clamp_pos(raw_target)
+    }
     if target != app.editor_drag_anchor {
         app.buffers[bi].selection_anchor = .Some(app.editor_drag_anchor)
         app.buffers[bi].cursor = target
@@ -6937,7 +7081,7 @@ priv fn App.active_settings_path(app: moss.App) -> str needs { std.sys.Env } {
 
 pub fn App.persist_config(mut app: moss.App) needs { std.sys.Fs, std.sys.Env } {
     app.cfg = moss.clamp_config(app.cfg)
-    sync_vim_from_config(mut app.vim, app.cfg)
+    app.sync_vim_from_config()
     if app.config_file.is_empty() && !app.settings_project_scope {
         app.settings_note = "saved"
         app.dirty_frame = true
@@ -6996,7 +7140,7 @@ pub fn App.trust_current_workspace(mut app: moss.App) needs { std.sys.Env, std.s
         app.workspace_trusted = true
         app.cfg = moss.load_config_with_trust(app.project_root, true)
         app.theme = resolve_cfg_theme(app.cfg)
-        sync_vim_from_config(mut app.vim, app.cfg)
+        app.sync_vim_from_config()
         app.lsp_want_restart = true
         app.run_tasks_dirty = true
         refresh_js_tool_summaries(mut app)
@@ -7022,7 +7166,7 @@ pub fn App.revoke_current_workspace_trust(mut app: moss.App) needs { std.sys.Env
         app.clear_acp_preview_state()
         app.cfg = moss.load_config_with_trust(app.project_root, false)
         app.theme = resolve_cfg_theme(app.cfg)
-        sync_vim_from_config(mut app.vim, app.cfg)
+        app.sync_vim_from_config()
         app.lsp_want_restart = true
         app.run_tasks_dirty = true
         refresh_js_tool_summaries(mut app)
@@ -7060,7 +7204,7 @@ pub fn App.reload_config_if_changed(mut app: moss.App) needs { std.sys.Fs, std.s
     let reloaded = moss.load_config_with_trust(app.project_root, app.workspace_trusted)
     app.cfg = reloaded
     app.theme = resolve_cfg_theme(app.cfg)
-    sync_vim_from_config(mut app.vim, app.cfg)
+    app.sync_vim_from_config()
     if app.cfg.plugins_enabled != prev_pl_en || app.cfg.disabled_plugins != prev_pl_dis {
         app.plugins_want_reload = true
     }
@@ -8347,12 +8491,21 @@ pub fn App.handle_editor_key(mut app: moss.App, ev: moss.KeyEvent) -> Option<str
     if app.handle_git_commit_key(ev) {
         return .None
     }
-    if app.hunk_peek is .Some(_) && ev.code == moss.VIM_KEY_ESCAPE {
+    if app.lsp_popover_open {
+        if moss.key_is_cancel(ev) {
+            app.lsp_popover_open = false
+            app.dirty_frame = true
+        }
+        return .None
+    }
+    if app.hunk_peek is .Some(_) && moss.key_is_cancel(ev) {
         app.close_hunk_peek()
         return .None
     }
-    if app.ctx_menu_active && ev.code == moss.VIM_KEY_ESCAPE {
-        app.close_ctx_menu()
+    if app.ctx_menu_active {
+        if moss.key_is_cancel(ev) {
+            app.close_ctx_menu()
+        }
         return .None
     }
     if app.picker_active {
@@ -8363,19 +8516,21 @@ pub fn App.handle_editor_key(mut app: moss.App, ev: moss.KeyEvent) -> Option<str
         let _ = moss.app_handle_find_replace_key(mut app, ev)
         return .None
     }
-    // Inline file/folder/rename prompt and command/search bar take priority over sidebar focus.
-    if app.file_prompt_mode.len() > 0u64 && app.vim.mode == moss.EditorMode.Command {
-        if ev.code == moss.VIM_KEY_ESCAPE {
-            if app.file_prompt_mode == "lsp_rename" {
-                app.lsp_rename_active = false
-            }
-            app.file_prompt_mode = ""
-            app.file_prompt_dir = ""
-            app.file_prompt_src = ""
-            app.vim.mode = if app.cfg.vim_mode { moss.EditorMode.Normal } else { moss.EditorMode.Insert }
-            app.vim.cmd_buf = ""
-            app.vim.cmd_cursor = 0u64
+    if app.settings_active && app.file_prompt_mode.is_empty() {
+        if moss.key_is_cancel(ev) {
+            app.settings_active = false
+            app.settings_title_picker_open = false
+            app.keybind_capture_id = ""
+            app.keybind_note = ""
             app.dirty_frame = true
+        }
+        return .None
+    }
+    // Inline file/folder/rename/goto_line prompt and command/search bar take priority over sidebar focus.
+    if app.file_prompt_mode.len() > 0u64 && app.vim.mode == moss.EditorMode.Command {
+        if moss.key_is_cancel(ev)
+            || (ev.code == moss.VIM_KEY_BACKSPACE && !ev.mods.super && !ev.mods.alt && app.vim.cmd_buf.len() == 0u64) {
+            app.cancel_file_prompt()
             return .None
         }
         if ev.code == moss.VIM_KEY_ENTER {

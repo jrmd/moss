@@ -236,7 +236,7 @@ fn VimState.begin_insert_undo(mut vim: moss.VimState, mut buf: moss.Buffer) {
     }
 }
 
-fn VimState.end_insert_undo(mut vim: moss.VimState, mut buf: moss.Buffer) {
+pub fn VimState.end_insert_undo(mut vim: moss.VimState, mut buf: moss.Buffer) {
     if vim.insert_undo_open {
         buf.end_undo_group()
         vim.insert_undo_open = false
@@ -244,10 +244,18 @@ fn VimState.end_insert_undo(mut vim: moss.VimState, mut buf: moss.Buffer) {
     vim.insert_coalesce_kind = 0u8
 }
 
-fn VimState.break_coalesce_undo(mut vim: moss.VimState, mut buf: moss.Buffer) {
+pub fn VimState.break_coalesce_undo(mut vim: moss.VimState, mut buf: moss.Buffer) {
     if !vim.vim_mode {
         vim.end_insert_undo(mut buf)
     }
+}
+
+pub fn VimState.cancel_transient_insert(mut vim: moss.VimState) {
+    vim.block_insert_active = false
+    vim.block_insert_text = ""
+    vim.recording_insert = false
+    vim.recorded_insert_text = ""
+    vim.pending_insert_edit = .None
 }
 
 fn VimState.effective_count(vim: moss.VimState) -> u64 {
@@ -453,18 +461,18 @@ priv fn VimState.finish_insert_record(mut vim: moss.VimState) {
 // Key Event Helpers
 // ============================================================================
 
-fn key_is_esc(ev: moss.KeyEvent) -> bool {
+pub fn key_is_esc(ev: moss.KeyEvent) -> bool {
     ev.code == moss.VIM_KEY_ESCAPE
         || ev.text == "Escape"
         || ev.text == "Esc"
-        || (ev.mods.ctrl && ev.text == "[")
+        || (ev.mods.ctrl && (ev.text == "[" || ev.code == 91u32))
 }
 
-fn key_is_ctrl_c(ev: moss.KeyEvent) -> bool {
+pub fn key_is_ctrl_c(ev: moss.KeyEvent) -> bool {
     ev.mods.ctrl && (ev.text == "c" || ev.text == "C" || ev.code == 99u32 || ev.code == 67u32 || ev.code == 3u32)
 }
 
-fn key_is_cancel(ev: moss.KeyEvent) -> bool {
+pub fn key_is_cancel(ev: moss.KeyEvent) -> bool {
     moss.key_is_esc(ev) || moss.key_is_ctrl_c(ev)
 }
 
@@ -540,10 +548,10 @@ fn is_special_code(code: u32) -> bool {
 }
 
 fn is_leader_key(vim: moss.VimState, ev: moss.KeyEvent, key: str) -> bool {
-    if !ev.mods.is_empty() { return false }
+    if ev.mods.ctrl || ev.mods.alt || ev.mods.super { return false }
     let leader = vim.effective_leader()
     if leader == " " {
-        moss.key_is_space(ev)
+        !ev.mods.shift && moss.key_is_space(ev)
     } else {
         key == leader
     }
@@ -3343,8 +3351,6 @@ fn handle_insert(mut vim: moss.VimState, mut buf: moss.Buffer, ev: moss.KeyEvent
 
 fn handle_prompt(mut vim: moss.VimState, mut buf: moss.Buffer, ev: moss.KeyEvent) -> Vec<moss.EditorAction> {
     let actions: Vec<moss.EditorAction> = []
-    let cur = moss.clamp_char_col(vim.cmd_buf, vim.cmd_cursor)
-    let key = moss.key_text(ev)
 
     if moss.key_is_cancel(ev) {
         vim.mode = if vim.vim_mode { moss.EditorMode.Normal } else { moss.EditorMode.Insert }
@@ -3695,6 +3701,46 @@ fn handle_visual(mut vim: moss.VimState, mut buf: moss.Buffer, ev: moss.KeyEvent
         actions.push(moss.EditorAction.Redraw)
         return actions
     }
+    if ev.mods.ctrl && key == "d" {
+        let half = if vim.viewport_lines >= 2u64 { vim.viewport_lines / 2u64 } else { 1u64 }
+        let step = if vim.count > 0u64 { vim.count } else { half }
+        let nl = std.num.min(buf.line_count() - 1u64, buf.cursor.line + step)
+        buf.cursor = buf.clamp_normal_pos(moss.Pos.new(nl, buf.preferred_col))
+        vim.count = 0u64
+        actions.push(moss.EditorAction.Redraw)
+        return actions
+    }
+    if ev.mods.ctrl && key == "u" {
+        let half = if vim.viewport_lines >= 2u64 { vim.viewport_lines / 2u64 } else { 1u64 }
+        let step = if vim.count > 0u64 { vim.count } else { half }
+        let nl = if buf.cursor.line > step { buf.cursor.line - step } else { 0u64 }
+        buf.cursor = buf.clamp_normal_pos(moss.Pos.new(nl, buf.preferred_col))
+        vim.count = 0u64
+        actions.push(moss.EditorAction.Redraw)
+        return actions
+    }
+    if ev.mods.ctrl && key == "f" {
+        let page = if vim.viewport_lines > 0u64 { vim.viewport_lines } else { 24u64 }
+        let step = page * vim.effective_count()
+        let nl = std.num.min(buf.line_count() - 1u64, buf.cursor.line + step)
+        buf.cursor = buf.clamp_normal_pos(moss.Pos.new(nl, buf.preferred_col))
+        vim.count = 0u64
+        actions.push(moss.EditorAction.Redraw)
+        return actions
+    }
+    if ev.mods.ctrl && key == "b" {
+        let page = if vim.viewport_lines > 0u64 { vim.viewport_lines } else { 24u64 }
+        let step = page * vim.effective_count()
+        let nl = if buf.cursor.line > step { buf.cursor.line - step } else { 0u64 }
+        buf.cursor = buf.clamp_normal_pos(moss.Pos.new(nl, buf.preferred_col))
+        vim.count = 0u64
+        actions.push(moss.EditorAction.Redraw)
+        return actions
+    }
+    // Reject any unhandled Ctrl / Alt / Cmd chords so they never trigger bare Visual commands.
+    if ev.mods.ctrl || ev.mods.alt || ev.mods.super {
+        return actions
+    }
 
     // Named register prefix `"{reg}` in Visual mode
     if vim.pending_keys == "\"" {
@@ -3958,6 +4004,9 @@ fn handle_surround(mut vim: moss.VimState, mut buf: moss.Buffer, ev: moss.KeyEve
         vim.mode = moss.EditorMode.Normal
         vim.reset_pending()
         actions.push(moss.EditorAction.Redraw)
+        return actions
+    }
+    if ev.mods.ctrl || ev.mods.alt || ev.mods.super {
         return actions
     }
     let key = moss.key_text(ev)
@@ -4315,8 +4364,13 @@ fn handle_normal(mut vim: moss.VimState, mut buf: moss.Buffer, ev: moss.KeyEvent
         vim.mode = moss.EditorMode.Normal
         vim.search_highlighted = false
         buf.selection_anchor = .None
+        buf.clear_extra_cursors()
         actions.push(moss.EditorAction.CancelCompletion)
         actions.push(moss.EditorAction.Redraw)
+        return actions
+    }
+    // Reject any unhandled Ctrl / Alt / Cmd chords so they never execute bare Normal commands.
+    if ev.mods.ctrl || ev.mods.alt || ev.mods.super {
         return actions
     }
 

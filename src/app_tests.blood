@@ -3536,3 +3536,94 @@ test "removing trusted primary root recomputes workspace trust and blocks untrus
         assert app2.run_tasks.is_empty()
     }
 }
+
+test "dispatch guards: settings blocks editor keys, goto_line prompt works, and prompt cancel cleans state" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("moss_dispatch_guards_")?
+        defer td.close()?
+        let cfg = moss.default_config()
+        let app = moss.App.new(cfg, moss.theme_moss_dark(), td.path())
+        app.buffers[0u64] = moss.Buffer.from_text("a.txt", "line1\nline2\nline3\nline4")
+
+        // Keys sent while Settings is open must not mutate the underlying buffer.
+        app.settings_active = true
+        let _ = app.handle_editor_key(moss.KeyEvent { code: 120u32, text: "x" })
+        assert app.buffers[0u64].to_text() == "line1\nline2\nline3\nline4"
+        assert app.settings_active
+
+        // Esc closes Settings.
+        let _ = app.handle_editor_key(moss.KeyEvent { code: moss.VIM_KEY_ESCAPE })
+        assert !app.settings_active
+
+        // Goto line prompt jumps to line:col (1-based) and clears prompt state.
+        app.start_file_prompt("goto_line", "", "", "")
+        assert app.file_prompt_mode == "goto_line"
+        assert app.vim.mode == moss.EditorMode.Command
+        let _ = app.handle_editor_key(moss.KeyEvent { code: 51u32, text: "3" })
+        let _ = app.handle_editor_key(moss.KeyEvent { code: 58u32, text: ":" })
+        let _ = app.handle_editor_key(moss.KeyEvent { code: 50u32, text: "2" })
+        let _ = app.handle_editor_key(moss.KeyEvent { code: moss.VIM_KEY_ENTER })
+        assert app.file_prompt_mode == ""
+        assert app.vim.mode == moss.EditorMode.Normal
+        assert app.buffers[0u64].cursor == moss.Pos.new(2u64, 1u64)
+
+        // Backspace on empty file prompt cancels and cleans up lsp_rename_active.
+        app.lsp_rename_active = true
+        app.start_file_prompt("lsp_rename", "", "", "")
+        let _ = app.handle_editor_key(moss.KeyEvent { code: moss.VIM_KEY_BACKSPACE })
+        assert app.file_prompt_mode == ""
+        assert !app.lsp_rename_active
+        assert app.vim.mode == moss.EditorMode.Normal
+
+        // Ctrl+C cancels file prompt cleanly too.
+        app.lsp_rename_active = true
+        app.start_file_prompt("lsp_rename", "", "", "foo")
+        let _ = app.handle_editor_key(moss.KeyEvent { code: 99u32, text: "c", mods: moss.KeyMod { ctrl: true } })
+        assert app.file_prompt_mode == ""
+        assert !app.lsp_rename_active
+        assert app.vim.mode == moss.EditorMode.Normal
+    }
+}
+
+test "mode switching and tab switching sanitize vim state, cursor clamping, and open undo groups" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("moss_mode_switch_")?
+        defer td.close()?
+        let cfg = moss.default_config()
+        cfg.vim_mode = false
+        let app = moss.App.new(cfg, moss.theme_moss_dark(), td.path())
+        app.buffers[0u64] = moss.Buffer.from_text("a.txt", "hello")
+        // Non-vim typing opens a coalesced undo group and places cursor at EOL (col 5).
+        let _ = app.handle_editor_key(moss.KeyEvent { code: 33u32, text: "!" })
+        app.buffers[0u64].cursor = moss.Pos.new(0u64, 6u64)
+        app.buffers[0u64].selection_anchor = .Some(moss.Pos.new(0u64, 0u64))
+        app.buffers[0u64].toggle_extra_cursor(moss.Pos.new(0u64, 2u64))
+        assert app.vim.insert_undo_open
+
+        // Toggling vim_mode OFF -> ON must close undo group, clear selection & extra cursors, and clamp cursor <= 5.
+        app.cfg.vim_mode = true
+        app.sync_vim_from_config()
+        assert app.vim.mode == moss.EditorMode.Normal
+        assert !app.vim.insert_undo_open
+        assert app.buffers[0u64].undo_group_depth == 0u64
+        assert app.buffers[0u64].selection_anchor.is_none()
+        assert app.buffers[0u64].extra_cursors.is_empty()
+        assert app.buffers[0u64].cursor == moss.Pos.new(0u64, 5u64)
+
+        // Unhandled Cmd/Ctrl/Alt chords in Normal and Visual must not execute bare Vim commands.
+        let _ = app.handle_editor_key(moss.KeyEvent { code: 105u32, text: "i", mods: moss.KeyMod { super: true } })
+        assert app.vim.mode == moss.EditorMode.Normal
+        let _ = app.handle_editor_key(moss.KeyEvent { code: 118u32, text: "v" })
+        assert app.vim.mode == moss.EditorMode.Visual
+        let _ = app.handle_editor_key(moss.KeyEvent { code: 100u32, text: "d", mods: moss.KeyMod { ctrl: true } })
+        assert app.vim.mode == moss.EditorMode.Visual
+        assert app.buffers[0u64].to_text() == "!hello"
+
+        // Switching tabs clears Visual mode and transient pending state.
+        app.buffers.push(moss.Buffer.from_text("b.txt", "second"))
+        app.buf_caches.push(moss.BufferCache {})
+        app.switch_buffer(1u64)
+        assert app.vim.mode == moss.EditorMode.Normal
+        assert app.buffers[0u64].selection_anchor.is_none()
+    }
+}

@@ -1399,7 +1399,14 @@ priv fn handle_paste_text(mut app: moss.App, clip: str) needs { std.sys.Fs, std.
             moss.app_recompute_find_matches(mut app)
         }
     } else if app.is_cmd_bar_visible() {
-        app.vim.cmd_buf.push(clip)
+        let cur = moss.clamp_char_col(app.vim.cmd_buf, app.vim.cmd_cursor)
+        let single_line = clip.replace("\r\n", " ").replace("\n", " ")
+        let next = moss.str_slice(app.vim.cmd_buf, 0u64, cur)
+        next.push(single_line)
+        let new_cur = next.len()
+        next.push(moss.str_slice(app.vim.cmd_buf, cur, app.vim.cmd_buf.len()))
+        app.vim.cmd_buf = next
+        app.vim.cmd_cursor = new_cur
         app.dirty_frame = true
     } else if app.active_buf < app.buffers.len() {
         let bi = app.active_buf
@@ -3765,19 +3772,23 @@ pub fn run_gui(args: moss.CliArgs) -> u8 needs { std.sys.Host, std.os.Libc, ui.W
                         app.install_sheet = .None
                         app.dirty_frame = true
                     }
-                } else if app.lsp_popover_open && kev.code == moss.VIM_KEY_ESCAPE {
-                    app.lsp_popover_open = false
-                    app.dirty_frame = true
+                } else if app.lsp_popover_open {
+                    if moss.key_is_cancel(kev) {
+                        app.lsp_popover_open = false
+                        app.dirty_frame = true
+                    }
                 } else if app.confirm_action is .Some(cact) {
                     let two_btn = (cact is .DeleteFile(_, _)) || (cact is .PluginConfirm { .. }) || (cact is .TrustWorkspace(_)) || (cact is .InstallRecommendedPlugin { .. })
-                    if kev.code == moss.VIM_KEY_ESCAPE { app.resolve_confirm(0u64) }
+                    if moss.key_is_cancel(kev) { app.resolve_confirm(0u64) }
                     else if kev.code == moss.VIM_KEY_ENTER { app.resolve_confirm(2u64) }
                     else if !two_btn && (kev.text == "d" || kev.text == "D") { app.resolve_confirm(1u64) }
                 } else if app.handle_dropdown_key(kev) {
-                } else if app.hunk_peek is .Some(_) && kev.code == moss.VIM_KEY_ESCAPE {
+                } else if app.hunk_peek is .Some(_) && moss.key_is_cancel(kev) {
                     app.close_hunk_peek()
-                } else if app.ctx_menu_active && kev.code == moss.VIM_KEY_ESCAPE {
-                    app.close_ctx_menu()
+                } else if app.ctx_menu_active {
+                    if moss.key_is_cancel(kev) {
+                        app.close_ctx_menu()
+                    }
                 } else if app.handle_keybind_capture(kev) {
                 } else {
                     let pre_act = moss.resolve_global_action(app.cfg.keymap_overrides.view_of(), kev)
@@ -3811,7 +3822,7 @@ pub fn run_gui(args: moss.CliArgs) -> u8 needs { std.sys.Host, std.os.Libc, ui.W
                             app.settings_title_picker_scroll = 0u64
                             app.dirty_frame = true
                         }
-                    } else if app.settings_active && kev.code == moss.VIM_KEY_ESCAPE {
+                    } else if app.settings_active && app.file_prompt_mode.is_empty() && moss.key_is_cancel(kev) {
                         app.settings_active = false
                         app.settings_title_picker_open = false
                         app.keybind_capture_id = ""
@@ -3821,6 +3832,7 @@ pub fn run_gui(args: moss.CliArgs) -> u8 needs { std.sys.Host, std.os.Libc, ui.W
                         let editor_input_ok = !app.term_focused && !app.settings_active && !app.sidebar_focused
                             && !app.picker_active && !app.git_commit_focused && !app.acp_focused
                             && !app.acp_full_search_focused && app.acp_mode != moss.AcpViewMode.FullScreen
+                            && !app.find_replace.open && !app.is_cmd_bar_visible() && !app.projects_modal_open
                         let consumed_global = false
                         if pre_act is .Some(aid) {
                             if aid == "new_window" {
@@ -3872,6 +3884,33 @@ pub fn run_gui(args: moss.CliArgs) -> u8 needs { std.sys.Host, std.os.Libc, ui.W
                                 app.unfocus_acp()
                                 moss.app_open_find_replace(mut app, true)
                                 consumed_global = true
+                            } else if aid == "grep" {
+                                app.settings_active = false
+                                app.keybind_capture_id = ""
+                                app.keybind_note = ""
+                                app.term_focused = false
+                                app.sidebar_focused = false
+                                app.unfocus_acp()
+                                app.open_picker(.Grep)
+                                consumed_global = true
+                            } else if aid == "goto_line" {
+                                if !app.settings_active && !app.picker_active && !app.term_focused && !app.projects_modal_open {
+                                    app.find_replace.open = false
+                                    app.sidebar_focused = false
+                                    app.unfocus_acp()
+                                    app.start_file_prompt("goto_line", "", "", "")
+                                    consumed_global = true
+                                }
+                            } else if aid == "split_right" {
+                                if !app.settings_active && !app.picker_active && !app.term_focused && !app.projects_modal_open {
+                                    let _ = app.apply_action(.SplitV)
+                                    consumed_global = true
+                                }
+                            } else if aid == "split_down" {
+                                if !app.settings_active && !app.picker_active && !app.term_focused && !app.projects_modal_open {
+                                    let _ = app.apply_action(.SplitH)
+                                    consumed_global = true
+                                }
                             } else if aid == "save" {
                                 if !app.settings_active && !app.sidebar_focused && !app.picker_active && !app.git_commit_focused {
                                     let _ = app.save_active()
@@ -3965,7 +4004,7 @@ pub fn run_gui(args: moss.CliArgs) -> u8 needs { std.sys.Host, std.os.Libc, ui.W
                                         app.dirty_frame = true
                                     }
                                     consumed_global = true
-                                } else if !app.settings_active && !app.sidebar_focused && !app.picker_active {
+                                } else if (!app.settings_active || app.is_cmd_bar_visible()) && !app.sidebar_focused {
                                     let clip = sh.clipboard_read() ?? ""
                                     handle_paste_text(mut app, clip)
                                     consumed_global = true
@@ -4121,6 +4160,8 @@ pub fn run_gui(args: moss.CliArgs) -> u8 needs { std.sys.Host, std.os.Libc, ui.W
                                     app.dirty_frame = true
                                 }
                             }
+                        } else if app.settings_active && app.file_prompt_mode.is_empty() {
+                            // Consume non-global keys while Settings is open so the hidden code buffer is never mutated.
                         } else {
                             if app.handle_editor_key(kev) is .Some(clip) {
                                 let _ = sh.clipboard_write(clip)
