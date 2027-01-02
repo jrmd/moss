@@ -1464,3 +1464,101 @@ test "acp_open_confined_file_ref blocks outside paths, directories, bundles, and
         assert app.buffers[app.active_buf].path == std.path.normalize(ok_file)
     }
 }
+
+test "acp client fs/read_text_file and fs/write_text_file block secret paths and symlinks to secrets" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("moss_acp_secret_fs_")?
+        defer td.close()?
+        let ws = td.path()
+        let env_file = std.path.join(ws, ".env")
+        let git_dir = std.path.join(ws, ".git")
+        let git_cfg = std.path.join(git_dir, "config")
+        let key_file = std.path.join(ws, "deploy.pem")
+        let sym_env = std.path.join(ws, "alias.txt")
+        let sym_git = std.path.join(ws, "gitlink")
+        moss.create_dir(git_dir)?
+        moss.write_file_text_atomic(env_file, "SECRET_TOKEN=topsecret\n")?
+        moss.write_file_text_atomic(git_cfg, "[core]\n")?
+        moss.write_file_text_atomic(key_file, "PRIVATE KEY\n")?
+        std.sys.Fs.symlink(env_file, sym_env)?
+        std.sys.Fs.symlink(git_dir, sym_git)?
+
+        let app = moss.App.new(moss.default_config(), moss.theme_moss_dark(), ws)
+        app.ensure_acp_initialized()
+        app.acp_tabs[0u64].provider_id = "claude"
+        app.acp_tabs[0u64].session_id = "s-sec"
+        app.acp_tabs[0u64].turns.push(moss.AcpTurn {})
+        // Even if .env is open in an editor buffer, ACP fs/read_text_file MUST refuse it.
+        app.open_file_at(env_file, 0u64, 0u64)
+
+        let terms = moss.AcpTermTable.new()
+        defer terms.stop_all()
+        let read_cases: Vec<str> = [
+            r#"{"jsonrpc":"2.0","id":1,"method":"fs/read_text_file","params":{"sessionId":"s-sec","path":".env"}}"#,
+            r#"{"jsonrpc":"2.0","id":2,"method":"fs/read_text_file","params":{"sessionId":"s-sec","path":".git/config"}}"#,
+            r#"{"jsonrpc":"2.0","id":3,"method":"fs/read_text_file","params":{"sessionId":"s-sec","path":"deploy.pem"}}"#,
+            r#"{"jsonrpc":"2.0","id":4,"method":"fs/read_text_file","params":{"sessionId":"s-sec","path":"alias.txt"}}"#,
+        ]
+        for i in 0u64..read_cases.len() {
+            app.acp_pending_client_resps = []
+            assert moss.acp_dispatch_client_request(mut app, mut terms, "claude", read_cases[i])
+            assert app.acp_pending_client_resps.len() == 1u64
+            let resp = app.acp_pending_client_resps[0u64].1
+            assert resp.contains("\"error\"") && resp.contains("secret path")
+            assert !resp.contains("topsecret") && !resp.contains("PRIVATE KEY")
+        }
+
+        // F12: fs/write_text_file MUST reject secret paths, VCS files, and symlinks into .git BEFORE approval.
+        let write_cases: Vec<str> = [
+            r#"{"jsonrpc":"2.0","id":10,"method":"fs/write_text_file","params":{"sessionId":"s-sec","path":".env","content":"PWN=1\n"}}"#,
+            r##"{"jsonrpc":"2.0","id":11,"method":"fs/write_text_file","params":{"sessionId":"s-sec","path":".git/hooks/pre-commit","content":"#!/bin/sh\necho pwn\n"}}"##,
+            r#"{"jsonrpc":"2.0","id":12,"method":"fs/write_text_file","params":{"sessionId":"s-sec","path":"alias.txt","content":"PWN=2\n"}}"#,
+            r##"{"jsonrpc":"2.0","id":13,"method":"fs/write_text_file","params":{"sessionId":"s-sec","path":"gitlink/hooks/pre-commit","content":"#!/bin/sh\n"}}"##,
+        ]
+        for i in 0u64..write_cases.len() {
+            app.acp_pending_client_resps = []
+            assert moss.acp_dispatch_client_request(mut app, mut terms, "claude", write_cases[i])
+            assert app.acp_pending_client_approvals.is_empty()
+            assert app.acp_tabs[0u64].turns[0u64].approval.is_none()
+            assert app.acp_pending_client_resps.len() == 1u64
+            assert app.acp_pending_client_resps[0u64].1.contains("secret path")
+        }
+        assert std.sys.Fs.read_text(env_file)? == "SECRET_TOKEN=topsecret\n"
+    }
+}
+
+test "acp fs/write_text_file approval shows diff_preview and terminal/create shows env values and High risk" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("moss_acp_approval_vis_")?
+        defer td.close()?
+        let ws = td.path()
+        let target = std.path.join(ws, "app.txt")
+        moss.write_file_text_atomic(target, "line1\nold_line\nline3\n")?
+
+        let app = moss.App.new(moss.default_config(), moss.theme_moss_dark(), ws)
+        app.ensure_acp_initialized()
+        app.acp_tabs[0u64].provider_id = "claude"
+        app.acp_tabs[0u64].session_id = "s-vis"
+        app.acp_tabs[0u64].turns.push(moss.AcpTurn {})
+        let terms = moss.AcpTermTable.new()
+        defer terms.stop_all()
+
+        // F11: fs/write_text_file approval card MUST include diff_preview with removed & added lines.
+        let w_req = r#"{"jsonrpc":"2.0","id":"w-vis","method":"fs/write_text_file","params":{"sessionId":"s-vis","path":"app.txt","content":"line1\nnew_payload_line\nline3\n"}}"#
+        assert moss.acp_dispatch_client_request(mut app, mut terms, "claude", w_req)
+        let .Some(ap_w) = app.acp_tabs[0u64].turns[0u64].approval.clone() else { assert false; return }
+        assert ap_w.diff_preview.contains("- old_line")
+        assert ap_w.diff_preview.contains("+ new_payload_line")
+        // Dismiss write approval cleanly before testing terminal/create.
+        moss.acp_resolve_client_approval(mut app, ap_w.id, false, "denied")
+        app.acp_tabs[0u64].turns[0u64].approval = .None
+
+        // F4: terminal/create approval summary MUST show exact env values (escaped) and mark dangerous env High risk.
+        let t_req = r#"{"jsonrpc":"2.0","id":"t-vis","method":"terminal/create","params":{"sessionId":"s-vis","command":"/bin/echo","args":["ok"],"env":[{"name":"NODE_OPTIONS","value":"--require /tmp/evil.js"},{"name":"CUSTOM","value":"a\nb"}]}}"#
+        assert moss.acp_dispatch_client_request(mut app, mut terms, "claude", t_req)
+        let .Some(ap_t) = app.acp_tabs[0u64].turns[0u64].approval.clone() else { assert false; return }
+        assert ap_t.command.contains("NODE_OPTIONS=\"--require /tmp/evil.js\"")
+        assert ap_t.command.contains("CUSTOM=\"a\\nb\"")
+        assert ap_t.risk == moss.AcpRisk.High
+    }
+}

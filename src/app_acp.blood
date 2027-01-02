@@ -70,8 +70,8 @@ priv fn acp_resolve_confined_fs_path(
         return .Err("refusing to access workspace root directory")
     }
     let real_root = std.sys.Fs.resolve(norm_root) catch { std.sys.IoError { .. } => return .Err("failed to resolve workspace root") }
-    let exists = std.sys.Fs.exists(full) catch { std.sys.IoError { .. } => false }
-    if exists {
+    let lstat_opt: Option<std.sys.Stat> = try { .Some(std.sys.Fs.lstat(full)?) } catch { std.sys.IoError { .. } => .None }
+    if lstat_opt is .Some(_) {
         let real_full = std.sys.Fs.resolve(full) catch { std.sys.IoError { .. } => return .Err("failed to resolve path") }
         if !moss.acp_path_inside_root(real_root, real_full) {
             return .Err("resolved path escapes workspace root")
@@ -84,8 +84,8 @@ priv fn acp_resolve_confined_fs_path(
             let p_opt: Option<str> = try { .Some(std.path.parent(cur)?) } catch { std.NotFound { .. } => .None }
             let .Some(parent) = p_opt else { break }
             if parent.is_empty() || parent == cur { break }
-            let p_exists = std.sys.Fs.exists(parent) catch { std.sys.IoError { .. } => false }
-            if p_exists {
+            let p_lstat: Option<std.sys.Stat> = try { .Some(std.sys.Fs.lstat(parent)?) } catch { std.sys.IoError { .. } => .None }
+            if p_lstat is .Some(_) {
                 let real_p = std.sys.Fs.resolve(parent) catch { std.sys.IoError { .. } => return .Err("failed to resolve parent path") }
                 if !moss.acp_path_inside_root(real_root, real_p) {
                     return .Err("resolved parent escapes workspace root")
@@ -96,6 +96,85 @@ priv fn acp_resolve_confined_fs_path(
         }
     }
     .Ok(full)
+}
+
+priv fn acp_check_not_secret_in_root(
+    project_root: str,
+    raw_path: str,
+    confined_full: str,
+    allow_missing_leaf: bool,
+) -> Result<(), str> needs { std.sys.Fs } {
+    if moss.is_secret_path(raw_path) {
+        return .Err("access denied: secret path is protected")
+    }
+    let norm_root = acp_norm_no_trailing_slash(project_root)
+    let rel_lex = acp_relative_to_root(norm_root, confined_full)
+    if moss.is_secret_path(rel_lex) {
+        return .Err("access denied: secret path is protected")
+    }
+    let real_root = std.sys.Fs.resolve(norm_root) catch { std.sys.IoError { .. } => return .Err("failed to resolve workspace root") }
+    let lstat_opt: Option<std.sys.Stat> = try { .Some(std.sys.Fs.lstat(confined_full)?) } catch { std.sys.IoError { .. } => .None }
+    if lstat_opt is .Some(_) {
+        let real_full = std.sys.Fs.resolve(confined_full) catch { std.sys.IoError { .. } => return .Err("failed to resolve path") }
+        let rel_real = acp_relative_to_root(real_root, real_full)
+        if moss.is_secret_path(rel_real) {
+            return .Err("access denied: secret path is protected")
+        }
+        return .Ok(())
+    }
+    if allow_missing_leaf {
+        // Resolve nearest existing ancestor to catch symlinks pointing into secret directories (e.g. sub -> .git/hooks).
+        let cur = confined_full.clone()
+        let tail_parts: Vec<str> = []
+        loop {
+            let p_opt: Option<str> = try { .Some(std.path.parent(cur)?) } catch { std.NotFound { .. } => .None }
+            let .Some(parent) = p_opt else { break }
+            if parent.is_empty() || parent == cur { break }
+            let leaf = moss.buf_basename(cur)
+            if !leaf.is_empty() { tail_parts.push(leaf) }
+            let p_lstat: Option<std.sys.Stat> = try { .Some(std.sys.Fs.lstat(parent)?) } catch { std.sys.IoError { .. } => .None }
+            if p_lstat is .Some(_) {
+                let real_p = std.sys.Fs.resolve(parent) catch { std.sys.IoError { .. } => return .Err("failed to resolve parent path") }
+                let real_candidate = real_p.clone()
+                let ti = tail_parts.len()
+                while ti > 0u64 {
+                    ti -= 1u64
+                    real_candidate = std.path.join(real_candidate, tail_parts[ti])
+                }
+                let rel_real = acp_relative_to_root(real_root, real_candidate)
+                if moss.is_secret_path(rel_real) {
+                    return .Err("access denied: secret path is protected")
+                }
+                break
+            }
+            cur = parent
+        }
+    }
+    .Ok(())
+}
+
+priv fn acp_resolve_confined_agent_fs_path_multi(
+    roots: [str],
+    raw_path: str,
+    allow_missing_leaf: bool,
+) -> Result<str, str> needs { std.sys.Fs } {
+    if roots.len() == 0u64 {
+        return .Err("workspace root is empty")
+    }
+    if moss.is_secret_path(raw_path) {
+        return .Err("access denied: secret path is protected")
+    }
+    let last_err = "path escapes workspace root"
+    for ri in 0u64..roots.len() {
+        match acp_resolve_confined_fs_path(roots[ri], raw_path, allow_missing_leaf) {
+            .Ok(full) => {
+                acp_check_not_secret_in_root(roots[ri], raw_path, full, allow_missing_leaf)?
+                return .Ok(full)
+            }
+            .Err(msg) => { last_err = msg }
+        }
+    }
+    .Err(last_err)
 }
 
 priv fn acp_resolve_confined_fs_path_multi(
@@ -480,14 +559,10 @@ pub fn AcpTermTable.create_in_roots_for(
         return .Err("terminal cwd does not exist")
     }
 
+    let sanitized_env = acp_collect_term_env_pairs(req.env.view_of())
     let env_pairs: Vec<str> = []
-    for ei in 0u64..req.env.len() {
-        let k = req.env[ei].name.trim()
-        let v = req.env[ei].value.clone()
-        if k.is_empty() || k.contains("=") || k.starts_with("-") || acp_str_has_nul(k) || acp_str_has_nul(v) {
-            continue
-        }
-        env_pairs.push("${k}=${v}")
+    for ei in 0u64..sanitized_env.len() {
+        env_pairs.push("${sanitized_env[ei].0}=${sanitized_env[ei].1}")
     }
 
     let prog = raw_cmd.clone()
@@ -878,6 +953,72 @@ priv fn acp_validate_term_create_req(
     .Ok(())
 }
 
+priv fn acp_collect_term_env_pairs(env: [moss.AcpEnvPair]) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for ei in 0u64..env.len() {
+        let k = env[ei].name.trim()
+        let v = env[ei].value.clone()
+        if k.is_empty() || k.contains("=") || k.starts_with("-") || acp_str_has_nul(k) || acp_str_has_nul(v) {
+            continue
+        }
+        out.push((k, v))
+    }
+    out
+}
+
+priv fn acp_escape_display_value(s: str) -> str {
+    let hex = "0123456789abcdef"
+    let out = std.bytes.Bytes.with_capacity(s.len() + 2u64)
+    out.push_byte(34u8)
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b == 34u8 { out.push_str("\\\"") }
+        else if b == 92u8 { out.push_str("\\\\") }
+        else if b == 10u8 { out.push_str("\\n") }
+        else if b == 13u8 { out.push_str("\\r") }
+        else if b == 9u8 { out.push_str("\\t") }
+        else if b < 32u8 || b == 127u8 {
+            out.push_str("\\x")
+            out.push_byte(hex.byte((b / 16u8).to_u64()))
+            out.push_byte(hex.byte((b % 16u8).to_u64()))
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.push_byte(34u8)
+    out.to_str() catch { std.Malformed { .. } => "\"\"" }
+}
+
+priv fn acp_term_env_is_high_risk(pairs: [(str, str)]) -> bool {
+    for i in 0u64..pairs.len() {
+        let k = std.text.ascii_lower_str(pairs[i].0)
+        if k.starts_with("dyld_")
+            || k.starts_with("ld_")
+            || k == "path"
+            || k == "node_options"
+            || k == "pythonstartup"
+            || k == "pythonpath"
+            || k == "pythonhome"
+            || k == "rubyopt"
+            || k == "perl5opt"
+            || k == "bash_env"
+            || k == "env"
+            || k == "zdotdir"
+            || k == "git_ssh_command"
+            || k == "git_exec_path"
+            || k == "prompt_command"
+            || k == "ifs"
+            || k == "shell"
+            || k == "http_proxy"
+            || k == "https_proxy"
+            || k == "all_proxy"
+            || k == "sslkeylogfile" {
+            return true
+        }
+    }
+    false
+}
+
 priv fn acp_format_term_create_summary(req: moss.AcpTermCreateReq) -> str {
     let out = req.command.trim()
     for ai in 0u64..req.args.len() {
@@ -887,16 +1028,108 @@ priv fn acp_format_term_create_summary(req: moss.AcpTermCreateReq) -> str {
     if !req.cwd.trim().is_empty() {
         out.push(" (cwd: ${req.cwd.trim()})")
     }
-    if req.env.len() > 0u64 {
+    let env_pairs = acp_collect_term_env_pairs(req.env.view_of())
+    if env_pairs.len() > 0u64 {
         out.push(" [env:")
-        for ei in 0u64..req.env.len() {
+        for ei in 0u64..env_pairs.len() {
             if ei > 0u64 { out.push(",") }
             out.push(" ")
-            out.push(req.env[ei].name.trim())
+            out.push(env_pairs[ei].0)
+            out.push("=")
+            out.push(acp_escape_display_value(env_pairs[ei].1))
         }
         out.push("]")
     }
     out
+}
+
+priv fn acp_build_fs_write_diff_preview(
+    app: moss.App,
+    full_path: str,
+    rel_label: str,
+    new_content: str,
+) -> str needs { std.sys.Fs } {
+    let old_opt: Option<str> = if acp_find_open_buffer_idx(app, full_path) is .Some(bi) {
+        .Some(app.buffers[bi].to_text())
+    } else {
+        let exists = std.sys.Fs.exists(full_path) catch { std.sys.IoError { .. } => false }
+        if exists {
+            try {
+                let raw_bytes = std.sys.Fs.read_regular_bounded(full_path, 4194304u64)?
+                .Some(std.text.from_utf8_slice(raw_bytes.view_of())?)
+            } catch {
+                std.sys.IoError { .. } => .None
+                std.Malformed { .. } => .None
+            }
+        } else {
+            .None
+        }
+    }
+    let max_lines: u64 = 120u64
+    let lines: Vec<str> = []
+    let truncated_lines: u64 = 0u64
+    match old_opt {
+        .None => {
+            lines.push("+++ ${rel_label} (new file, ${new_content.len()} bytes)")
+            if new_content.is_empty() {
+                lines.push("(empty file)")
+            } else {
+                let nl = new_content.lines()
+                for li in 0u64..nl.len() {
+                    if lines.len() >= max_lines {
+                        truncated_lines = nl.len() - li
+                        break
+                    }
+                    lines.push("+ ${nl[li]}")
+                }
+            }
+        }
+        .Some(old_text) => {
+            lines.push("--- ${rel_label} (${old_text.len()} -> ${new_content.len()} bytes)")
+            if old_text == new_content {
+                lines.push("(no content changes)")
+            } else {
+                let diff = moss.compute_file_diff(old_text, new_content)
+                if diff.hunks.is_empty() {
+                    let nl = new_content.lines()
+                    for li in 0u64..nl.len() {
+                        if lines.len() >= max_lines {
+                            truncated_lines = nl.len() - li
+                            break
+                        }
+                        lines.push("+ ${nl[li]}")
+                    }
+                } else {
+                    for hi in 0u64..diff.hunks.len() {
+                        let h = diff.hunks[hi]
+                        if lines.len() < max_lines {
+                            lines.push("@@ -${h.old_start + 1u64},${h.old_count} +${h.new_start + 1u64},${h.new_count} @@")
+                        } else {
+                            truncated_lines += 1u64
+                        }
+                        for ri in 0u64..h.removed.len() {
+                            if lines.len() < max_lines {
+                                lines.push("- ${h.removed[ri]}")
+                            } else {
+                                truncated_lines += 1u64
+                            }
+                        }
+                        for ai in 0u64..h.added.len() {
+                            if lines.len() < max_lines {
+                                lines.push("+ ${h.added[ai]}")
+                            } else {
+                                truncated_lines += 1u64
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if truncated_lines > 0u64 {
+        lines.push("... (+${truncated_lines} more diff lines)")
+    }
+    std.text.join(lines, "\n")
 }
 
 priv fn acp_client_approval_options() -> Vec<moss.AcpPermissionOption> {
@@ -988,7 +1221,7 @@ pub fn acp_process_approved_client_ops(
         let item = ops[i].clone()
         match item.op {
             .FsWrite(r, eff_roots) => {
-                match acp_resolve_confined_fs_path_multi(eff_roots.view_of(), r.path, true) {
+                match acp_resolve_confined_agent_fs_path_multi(eff_roots.view_of(), r.path, true) {
                     .Err(msg) => {
                         app.acp_pending_client_resps.push((
                             item.provider_id.clone(),
@@ -1066,7 +1299,7 @@ pub fn acp_dispatch_client_request(
                 ))
                 return true
             }
-            match acp_resolve_confined_fs_path_multi(eff_roots.view_of(), r.path, false) {
+            match acp_resolve_confined_agent_fs_path_multi(eff_roots.view_of(), r.path, false) {
                 .Err(msg) => {
                     app.acp_pending_client_resps.push((
                         provider_id.clone(),
@@ -1113,14 +1346,15 @@ pub fn acp_dispatch_client_request(
                 return true
             }
             let eff_roots = app.acp_thread_roots(tab_idx)
-            match acp_resolve_confined_fs_path_multi(eff_roots.view_of(), r.path, true) {
+            match acp_resolve_confined_agent_fs_path_multi(eff_roots.view_of(), r.path, true) {
                 .Err(msg) => {
                     app.acp_pending_client_resps.push((
                         provider_id.clone(),
                         moss.build_acp_error_resp(r.req_id_raw, -32602i64, msg),
                     ))
                 }
-                .Ok(_) => {
+                .Ok(full) => {
+                    let preview = acp_build_fs_write_diff_preview(app, full, r.path, r.content)
                     app.acp_client_approval_seq += 1u64
                     let aid = "client-req-${app.acp_client_approval_seq}"
                     let ap = moss.AcpApprovalReq {
@@ -1130,6 +1364,7 @@ pub fn acp_dispatch_client_request(
                         kind: "Edit file"
                         command: r.path.clone()
                         locations: [r.path.clone()]
+                        diff_preview: preview
                         options: acp_client_approval_options()
                         risk: moss.classify_acp_risk("Edit", r.path)
                     }
@@ -1167,8 +1402,11 @@ pub fn acp_dispatch_client_request(
                 return true
             }
             let summary = acp_format_term_create_summary(r.clone())
+            let env_pairs = acp_collect_term_env_pairs(r.env.view_of())
             let base_risk = moss.classify_acp_risk("Run command", summary)
-            let risk = if r.env.len() > 0u64 && base_risk == moss.AcpRisk.Low {
+            let risk = if acp_term_env_is_high_risk(env_pairs.view_of()) {
+                moss.AcpRisk.High
+            } else if env_pairs.len() > 0u64 && base_risk == moss.AcpRisk.Low {
                 moss.AcpRisk.Medium
             } else {
                 base_risk
