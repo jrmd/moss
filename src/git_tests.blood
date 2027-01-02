@@ -358,3 +358,68 @@ test "build_hunk_patch, git_stage_hunk, git_discard_path, and non-ASCII git_stat
         assert !moss.git_stage_hunk(root, "evil.txt\n+++ b/other.txt", old_lines.view_of(), new_lines.view_of(), diff.hunks[0u64])
     }
 }
+
+test "git stage, unstage, and discard treat magic pathspecs and globs literally" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("moss-git-pathspec-")?
+        defer td.close_quiet()
+
+        let dir = td.path()
+        moss.git_test_run(dir, ["init", "-b", "main"])?
+        moss.git_test_run(dir, ["config", "user.name", "Moss Test"])?
+        moss.git_test_run(dir, ["config", "user.email", "moss@example.com"])?
+        moss.git_test_run(dir, ["config", "commit.gpgsign", "false"])?
+
+        let .Some(root) = moss.git_repo_root(dir) else {
+            assert false
+            return
+        }
+
+        let work_path = std.path.join(dir, "work.txt")
+        let magic_name = ":(glob)**"
+        let magic_path = std.path.join(dir, magic_name)
+        let secret_path = std.path.join(dir, ".env")
+        std.sys.write_text(work_path, "original work\n")?
+        std.sys.write_text(magic_path, "magic v1\n")?
+        assert moss.git_stage_file(root, "work.txt").ok
+        assert moss.git_stage_file(root, magic_name).ok
+        assert moss.git_commit(root, "initial").ok
+
+        // Modify both tracked files and add an untracked .env file.
+        std.sys.write_text(work_path, "uncommitted precious work\n")?
+        std.sys.write_text(magic_path, "magic v2\n")?
+        std.sys.write_text(secret_path, "API_KEY=secret\n")?
+
+        // F2: Discarding magic_name must ONLY revert magic_name, preserving work.txt.
+        assert moss.git_discard_file(root, magic_name).ok
+        assert std.sys.Fs.read_text(magic_path)? == "magic v1\n"
+        assert std.sys.Fs.read_text(work_path)? == "uncommitted precious work\n"
+
+        // Same through git_discard_path (tracked branch) and wildcard pathspec.
+        std.sys.write_text(magic_path, "magic v3\n")?
+        assert moss.git_discard_path(root, magic_name, false)
+        assert std.sys.Fs.read_text(magic_path)? == "magic v1\n"
+        assert std.sys.Fs.read_text(work_path)? == "uncommitted precious work\n"
+        assert !moss.git_discard_file(root, "*.txt").ok
+        assert std.sys.Fs.read_text(work_path)? == "uncommitted precious work\n"
+
+        // F6: Staging magic_name must ONLY stage magic_name, NOT work.txt or .env.
+        std.sys.write_text(magic_path, "magic v4\n")?
+        assert moss.git_stage_file(root, magic_name).ok
+        let st_after_stage = moss.git_status(root)
+        assert st_after_stage.staged.len() == 1u64
+        assert st_after_stage.staged[0u64].rel_path == magic_name
+
+        // F13: Unstaging magic_name must ONLY unstage magic_name, leaving work.txt staged.
+        assert moss.git_stage_file(root, "work.txt").ok
+        assert moss.git_unstage_file(root, magic_name).ok
+        let st_after_unstage = moss.git_status(root)
+        assert st_after_unstage.staged.len() == 1u64
+        assert st_after_unstage.staged[0u64].rel_path == "work.txt"
+
+        // Traversal and absolute paths are rejected before invoking git.
+        assert !moss.git_stage_file(root, "../escape").ok
+        assert !moss.git_unstage_file(root, "/etc/passwd").ok
+        assert !moss.git_discard_file(root, "").ok
+    }
+}
