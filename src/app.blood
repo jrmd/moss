@@ -1604,7 +1604,12 @@ pub fn App.trusted_task_roots(app: moss.App) -> Vec<str> needs { std.sys.Env, st
     let primary_norm = if !app.project_root.trim().is_empty() {
         std.path.normalize(app.project_root.trim())
     } else { "" }
-    let trust_store = moss.load_trusted_workspaces(moss.trusted_workspaces_path())
+    let trust_path = if !app.trusted_workspaces_file.is_empty() {
+        app.trusted_workspaces_file.clone()
+    } else {
+        moss.trusted_workspaces_path()
+    }
+    let trust_store = moss.load_trusted_workspaces(trust_path)
     let out: Vec<str> = []
     for ri in 0u64..candidates.len() {
         let raw = candidates[ri].trim()
@@ -3946,6 +3951,9 @@ pub fn App.persist_active_project(mut app: moss.App) needs { std.sys.Fs, std.sys
 }
 
 priv fn App.sync_tree_from_roots(mut app: moss.App) needs { std.sys.Fs } {
+    let prev_root = if !app.project_root.trim().is_empty() {
+        std.path.normalize(app.project_root.trim())
+    } else { "" }
     let roots: Vec<str> = []
     let raw_roots = moss.normalize_roots(app.project_roots.view_of())
     for i in 0u64..raw_roots.len() {
@@ -3963,6 +3971,8 @@ priv fn App.sync_tree_from_roots(mut app: moss.App) needs { std.sys.Fs } {
     if roots.len() == 0u64 {
         app.project_roots = []
         app.project_root = ""
+        app.workspace_trusted = false
+        app.clear_acp_preview_state()
         app.tree = moss.scan_tree_lazy("")
         app.tree_rows = []
         app.tree_scroll_y = 0.0
@@ -3977,6 +3987,21 @@ priv fn App.sync_tree_from_roots(mut app: moss.App) needs { std.sys.Fs } {
     }
     app.project_roots = roots.clone()
     app.project_root = roots[0u64].clone()
+    let next_root = std.path.normalize(app.project_root.trim())
+    if prev_root != next_root {
+        app.workspace_trusted = if !app.trusted_workspaces_file.is_empty() {
+            moss.is_workspace_trusted_in(moss.load_trusted_workspaces(app.trusted_workspaces_file).view_of(), app.project_root)
+        } else {
+            false
+        }
+        if !app.workspace_trusted {
+            app.clear_acp_preview_state()
+        }
+        app.lsp_want_restart = true
+        app.plugins_want_reload = true
+        app.git_dirty = true
+        app.invalidate_git_heads()
+    }
     app.tree = moss.scan_multi_tree_lazy(roots.view_of())
     app.tree_rows = moss.visible_entries(app.tree)
     app.tree_scroll_y = 0.0
@@ -4662,6 +4687,26 @@ pub fn App.add_folder_to_project_named(mut app: moss.App, proj_name: str, dir_ra
     true
 }
 
+priv fn App.refresh_trust_and_config_for_primary_root(mut app: moss.App) needs { std.sys.Fs, std.sys.Env } {
+    app.workspace_trusted = if !app.trusted_workspaces_file.is_empty() {
+        moss.is_workspace_trusted_in(moss.load_trusted_workspaces(app.trusted_workspaces_file).view_of(), app.project_root)
+    } else {
+        moss.is_workspace_trusted(app.project_root)
+    }
+    if !app.workspace_trusted {
+        app.clear_acp_preview_state()
+    }
+    let reloaded = moss.load_config_with_trust(app.project_root, app.workspace_trusted)
+    app.cfg = reloaded
+    app.theme = resolve_cfg_theme(app.cfg)
+    sync_vim_from_config(mut app.vim, app.cfg)
+    app.config_mtime_project = moss.config_mtime(moss.project_config_path(app.project_root))
+    app.lsp_want_restart = true
+    app.plugins_want_reload = true
+    app.run_tasks_dirty = true
+    app.maybe_prompt_workspace_trust()
+}
+
 pub fn App.remove_root_from_project_at(mut app: moss.App, proj_idx: u64, root_idx: u64) -> bool needs { std.sys.Fs, std.sys.Env } {
     if proj_idx >= app.projects.len() { return false }
     if root_idx >= app.projects[proj_idx].roots.len() { return false }
@@ -4675,8 +4720,12 @@ pub fn App.remove_root_from_project_at(mut app: moss.App, proj_idx: u64, root_id
     }
     let is_active = std.text.ascii_lower_str(app.active_project_name.trim()) == std.text.ascii_lower_str(pname.trim())
     if is_active {
+        let prev_root = app.project_root.clone()
         app.project_roots = app.projects[proj_idx].roots.clone()
         app.sync_tree_from_roots()
+        if prev_root != app.project_root {
+            app.refresh_trust_and_config_for_primary_root()
+        }
     }
     app.save_projects_file()
     app.clamp_projects_modal_scroll()
@@ -5444,9 +5493,13 @@ pub fn App.add_folder_to_project(mut app: moss.App, dir_raw: str) needs { std.sy
         app.dirty_frame = true
         return
     }
+    let prev_root = app.project_root.clone()
     app.project_roots = cur_proj.roots.clone()
     app.sync_tree_from_roots()
     app.persist_active_project()
+    if prev_root != app.project_root {
+        app.refresh_trust_and_config_for_primary_root()
+    }
     app.status_msg = "Added folder ${moss.buf_basename(target)} to ${app.active_project_name}"
     app.status_is_err = false
     app.dirty_frame = true
@@ -5477,9 +5530,13 @@ pub fn App.remove_folder_from_project(mut app: moss.App, dir_raw: str) needs { s
         app.dirty_frame = true
         return
     }
+    let prev_root = app.project_root.clone()
     app.project_roots = cur_proj.roots.clone()
     app.sync_tree_from_roots()
     app.persist_active_project()
+    if prev_root != app.project_root {
+        app.refresh_trust_and_config_for_primary_root()
+    }
     app.status_msg = "Removed folder ${moss.buf_basename(matched)} from ${app.active_project_name}"
     app.status_is_err = false
     app.dirty_frame = true
@@ -5738,6 +5795,9 @@ pub fn App.open_file_at(mut app: moss.App, raw_path: str, goto_line: u64, goto_c
                 moss.is_workspace_trusted_in(moss.load_trusted_workspaces(app.trusted_workspaces_file).view_of(), path)
             } else {
                 false
+            }
+            if !app.workspace_trusted {
+                app.clear_acp_preview_state()
             }
             app.reset_terminals_for_project()
             app.lsp_want_restart = true
@@ -6143,9 +6203,13 @@ pub fn App.handle_sidebar_click(mut app: moss.App, px: f32, py: f32) -> bool nee
             let rm_path = app.tree_rows[ri].path.clone()
             let cur_proj = moss.ProjectDef { name: app.active_project_name.clone(), roots: app.project_roots.clone() }
             if moss.remove_root_from_project(mut cur_proj, rm_path) {
+                let prev_root = app.project_root.clone()
                 app.project_roots = cur_proj.roots.clone()
                 app.sync_tree_from_roots()
                 app.persist_active_project()
+                if prev_root != app.project_root {
+                    app.refresh_trust_and_config_for_primary_root()
+                }
                 app.status_msg = "Removed folder ${moss.buf_basename(rm_path)}"
                 app.status_is_err = false
             }

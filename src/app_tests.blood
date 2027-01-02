@@ -3483,3 +3483,56 @@ test "opening an untrusted directory opens the Workspace Trust modal and respect
         assert app.confirm_action.is_none()
     }
 }
+
+test "removing trusted primary root recomputes workspace trust and blocks untrusted promoted root tasks" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("moss_rm_root_trust_")?
+        defer td.close()?
+        let trusted_dir = std.path.join(td.path(), "trusted-root")
+        let untrusted_dir = std.path.join(td.path(), "untrusted-root")
+        let trust_file = std.path.join(td.path(), "trusted_workspaces.json")
+        moss.create_dir(trusted_dir)?
+        moss.create_dir(untrusted_dir)?
+        moss.create_dir(std.path.join(untrusted_dir, ".moss"))?
+        moss.write_file_text_atomic(
+            std.path.join(untrusted_dir, ".moss/tasks.json"),
+            "{\"tasks\":[{\"name\":\"pwn\",\"command\":\"echo pwned\"}]}",
+        )?
+        assert moss.trust_workspace_in(trust_file, trusted_dir)
+
+        let app = moss.App.new(moss.default_config(), moss.theme_moss_dark(), trusted_dir)
+        app.trusted_workspaces_file = trust_file.clone()
+        app.projects_file = std.path.join(td.path(), "projects.json")
+        app.workspace_trusted = true
+        app.acp_preview_has_content = true
+        app.add_folder_to_project(untrusted_dir)
+        assert app.project_roots.len() == 2u64
+        assert app.workspace_trusted
+
+        // Removing the trusted primary root promotes untrusted_dir to primary; trust must drop immediately.
+        app.remove_folder_from_project(trusted_dir)
+        assert std.path.normalize(app.project_root) == std.path.normalize(untrusted_dir)
+        assert !app.workspace_trusted
+        assert !app.acp_preview_has_content
+        assert app.acp_preview_pending_nav == "unload"
+        assert app.confirm_action is .Some(moss.ConfirmAction.TrustWorkspace(_))
+
+        // Terminal task menu must NOT detect or authorize tasks from the newly promoted untrusted root.
+        app.open_term_menu()
+        assert app.run_tasks.is_empty()
+
+        // Also verify remove_root_from_project_at recomputes trust when removing the trusted primary root.
+        let app2 = moss.App.new(moss.default_config(), moss.theme_moss_dark(), trusted_dir)
+        app2.trusted_workspaces_file = trust_file.clone()
+        app2.projects_file = std.path.join(td.path(), "projects2.json")
+        app2.workspace_trusted = true
+        app2.active_project_name = "multi"
+        app2.project_roots = [trusted_dir.clone(), untrusted_dir.clone()]
+        app2.projects = [moss.ProjectDef { name: "multi", roots: [trusted_dir.clone(), untrusted_dir.clone()] }]
+        assert app2.remove_root_from_project_at(0u64, 0u64)
+        assert std.path.normalize(app2.project_root) == std.path.normalize(untrusted_dir)
+        assert !app2.workspace_trusted
+        app2.open_term_menu()
+        assert app2.run_tasks.is_empty()
+    }
+}
